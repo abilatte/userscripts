@@ -1,5 +1,5 @@
 import { GM_getResourceText } from '$';
-import type { ScriptMode } from '../types';
+import type { ReplaceRule, ScriptMode } from '../types';
 
 type Convert = (text: string) => string;
 type Mode = 'hans' | 'hant';
@@ -81,14 +81,28 @@ for (const [vars, target] of [
 
 const HAS_PATCH_CHAR = /[乾著徵]/;
 const HANS_PATCH_RE = new RegExp([...HANS_PATCH_MAP.keys()].join('|'), 'g');
+const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** 在 OpenCC 繁→简前后用占位符保护易错词，不误伤「天干地支」「乾燥」等正常词 */
-export function applyHansPatch(rawConvert: Convert): Convert {
+export function applyHansPatch(rawConvert: Convert, extra?: ReplaceRule[]): Convert {
+  let map = HANS_PATCH_MAP;
+  let re = HANS_PATCH_RE;
+  const useFastCheck = !extra?.length;
+  if (!useFastCheck) {
+    const merged = new Map(HANS_PATCH_MAP);
+    for (const r of extra!) {
+      if (r.from) merged.set(r.from, r.to || r.from);
+    }
+    const keys = [...merged.keys()].sort((a, b) => b.length - a.length);
+    if (!keys.length) return rawConvert;
+    map = merged;
+    re = new RegExp(keys.map(escapeRegex).join('|'), 'g');
+  }
   return (text: string) => {
-    if (!HAS_PATCH_CHAR.test(text)) return rawConvert(text);
+    if (useFastCheck && !HAS_PATCH_CHAR.test(text)) return rawConvert(text);
     const tokens: string[] = [];
-    const masked = text.replace(HANS_PATCH_RE, (m) => {
-      const idx = tokens.push(HANS_PATCH_MAP.get(m)!) - 1;
+    const masked = text.replace(re, (m) => {
+      const idx = tokens.push(map.get(m)!) - 1;
       return `\uE000${idx}\uE001`;
     });
     if (!tokens.length) return rawConvert(text);
@@ -96,10 +110,10 @@ export function applyHansPatch(rawConvert: Convert): Convert {
   };
 }
 
-const converters: Partial<Record<Mode, Promise<Convert>>> = {};
+const rawConverters: Partial<Record<Mode, Promise<Convert>>> = {};
 
-function load(mode: Mode): Promise<Convert> {
-  const cached = converters[mode];
+function loadRaw(mode: Mode): Promise<Convert> {
+  const cached = rawConverters[mode];
   if (cached) return cached;
   const { resource, from, to } = SOURCES[mode];
   const p = (async () => {
@@ -109,15 +123,15 @@ function load(mode: Mode): Promise<Convert> {
     new Function('exports', 'module', code)(module.exports, module);
     const OpenCC = module.exports as unknown as OpenCCModule;
     if (typeof OpenCC.Converter !== 'function') throw new Error('简繁转换字典格式异常');
-    const fn = OpenCC.Converter({ from, to });
-    return mode === 'hans' ? applyHansPatch(fn) : fn;
+    return OpenCC.Converter({ from, to });
   })();
-  converters[mode] = p;
-  p.catch(() => delete converters[mode]);
+  rawConverters[mode] = p;
+  p.catch(() => delete rawConverters[mode]);
   return p;
 }
 
-export async function getConverter(mode: ScriptMode): Promise<Convert> {
+export async function getConverter(mode: ScriptMode, hansPatch?: ReplaceRule[]): Promise<Convert> {
   if (mode === 'raw' || mode === 'auto') return (s) => s;
-  return load(mode);
+  const fn = await loadRaw(mode);
+  return mode === 'hans' ? applyHansPatch(fn, hansPatch) : fn;
 }

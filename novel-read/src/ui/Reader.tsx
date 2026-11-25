@@ -14,10 +14,13 @@ import {
   addShelfSource,
   addToShelf,
   type Arrival,
+  AUTO_SCROLL_SPEED,
   bookKeyOf,
   DEFAULT_SETTINGS,
+  GLOBAL_RULES_KEY,
+  loadAutoScrollSpeed,
   loadBookInfo,
-  loadExcerpts,
+  loadGlobalRules,
   loadReadChapters,
   loadReadingPosition,
   loadReadTitles,
@@ -28,18 +31,20 @@ import {
   patchSettings,
   removeShelfSource,
   requestAutoOpen,
+  saveAutoScrollSpeed,
   saveBookInfo,
-  saveExcerpts,
   saveReadingPosition,
   SETTINGS_KEY,
   SHELF_KEY,
   SITES_KEY,
+  updateShelfBook,
   updateShelfProgress,
   updateSiteStrip,
 } from '../storage';
 import type {
   BookInfo,
   Chapter,
+  GlobalRules,
   ReplaceRule,
   ScriptMode,
   Settings,
@@ -49,19 +54,19 @@ import type {
   ThemeId,
   TocItem,
 } from '../types';
-import { ExcerptPanel } from './ExcerptPanel';
 import { ShelfPanel } from './ShelfPanel';
 import { SourcePanel, type SourceRow } from './SourcePanel';
 import { SearchPanel } from './SearchPanel';
 import { openVerify } from './verify';
 import {
   IconArrowUp,
-  IconBookmark,
   IconChevronLeft,
   IconChevronRight,
   IconExit,
   IconFilter,
   IconList,
+  IconPause,
+  IconPlay,
   IconRefresh,
   IconSearch,
   IconShelf,
@@ -242,7 +247,6 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
   const [bookInfo, setBookInfo] = useState<BookInfo>(cachedInfo ?? { name: guessedBookName });
   const [infoReady, setInfoReady] = useState(!!cachedInfo);
   const [shelf, setShelf] = useState<ShelfBook[]>(loadShelf);
-  const bookName = bookInfo.name;
   const [settings, setSettings] = useState<Settings>(loadSettings);
   const lastLightTheme = useRef<ThemeId>(settings.theme === 'dark' ? 'parchment' : settings.theme);
   if (settings.theme !== 'dark') lastLightTheme.current = settings.theme;
@@ -269,28 +273,32 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
   const [strip, setStrip] = useState<string[]>(site.strip ?? []);
   const [siteFilters, setSiteFilters] = useState<string[]>(site.filters ?? []);
   const [siteReplace, setSiteReplace] = useState<ReplaceRule[]>(site.replace ?? []);
+  const [globalRules, setGlobalRules] = useState<GlobalRules>(loadGlobalRules);
+  const [autoScroll, setAutoScroll] = useState(false);
+  const [autoSpeed, setAutoSpeed] = useState(loadAutoScrollSpeed);
   // 规则在保存时已校验过；这里仍逐条编译，单条写错不影响其它规则
   const compiledFilters = useMemo(
     () =>
-      siteFilters.flatMap((f) => {
+      [...globalRules.filters, ...siteFilters].flatMap((f) => {
         try {
           return [new RegExp(f, 'i')];
         } catch {
           return [];
         }
       }),
-    [siteFilters],
+    [globalRules.filters, siteFilters],
   );
+  const allStrip = useMemo(() => [...new Set([...globalRules.strip, ...strip])], [globalRules.strip, strip]);
   const compiledReplace = useMemo<CompiledReplace[]>(
     () =>
-      siteReplace.flatMap((r) => {
+      [...globalRules.replace, ...siteReplace].flatMap((r) => {
         try {
           return [{ re: new RegExp(r.from, 'g'), to: r.to }];
         } catch {
           return [];
         }
       }),
-    [siteReplace],
+    [globalRules.replace, siteReplace],
   );
 
   const loader = useMemo(() => createLoader(activeSite), [activeSite]);
@@ -303,8 +311,8 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
   const frame = useRef(0);
   const posTimer = useRef(0);
   const pendingPos = useRef<{ url: string; ratio: number }>();
-  const live = useRef({ stream, status, settings, current, readSet, matchKey, scripts });
-  live.current = { stream, status, settings, current, readSet, matchKey, scripts };
+  const live = useRef({ stream, status, settings, current, readSet, matchKey, scripts, autoScroll, autoSpeed, panel, selection });
+  live.current = { stream, status, settings, current, readSet, matchKey, scripts, autoScroll, autoSpeed, panel, selection };
 
   useEffect(() => {
     mounted.current = true;
@@ -345,6 +353,9 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
           setSiteReplace(entry.replace ?? []);
         }
       }),
+      GM_addValueChangeListener(GLOBAL_RULES_KEY, (_k, _old, _val, remote) => {
+        if (remote) setGlobalRules(loadGlobalRules());
+      }),
     ];
     return () => {
       if (typeof GM_removeValueChangeListener === 'function') {
@@ -377,7 +388,7 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
 
   useEffect(() => {
     let alive = true;
-    getConverter(effectiveScript).then(
+    getConverter(effectiveScript, effectiveScript === 'hans' ? globalRules.hansPatch : undefined).then(
       (fn) => alive && setConvert({ fn }),
       (e: Error) => {
         if (!alive) return;
@@ -388,7 +399,7 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
     return () => {
       alive = false;
     };
-  }, [effectiveScript, showToast]);
+  }, [effectiveScript, globalRules.hansPatch, showToast]);
 
   useEffect(() => {
     let alive = true;
@@ -433,6 +444,7 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
   // ---------- 章节加载 ----------
   const showChapter = useCallback(
     (url: string, doc?: Document) => {
+      setAutoScroll(false);
       const t = ++token.current;
       setStream([]);
       setStatus({ kind: 'loading' });
@@ -612,6 +624,7 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
       setSiteFilters(entry.filters ?? []);
       setSiteReplace(entry.replace ?? []);
     }
+    setGlobalRules(loadGlobalRules());
   };
 
   // ---------- 滚动跟踪 ----------
@@ -713,33 +726,7 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
     if (updated) setShelf(updated);
   }, [currentChapter, convert]);
 
-  // ---------- 划选：摘录 / 过滤 ----------
-  const addExcerpt = () => {
-    if (!selection) return;
-    const text = cleanText(selection.text);
-    const list = loadExcerpts();
-    if (list.some((e) => e.bookKey === bookKey && e.text === text)) {
-      showToast('已在摘录中');
-    } else {
-      const chapter = live.current.stream.find((c) => c.url === selection.chapterUrl);
-      const fn = convert?.fn ?? ((s: string) => s);
-      saveExcerpts([
-        ...list,
-        {
-          id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-          text,
-          book: fn(bookName),
-          bookKey,
-          chapter: chapter ? fn(chapter.title) : '',
-          url: selection.chapterUrl,
-          time: Date.now(),
-        },
-      ]);
-      showToast(`已摘录：${text.length > 24 ? `${text.slice(0, 24)}…` : text}`);
-    }
-    clearSelection();
-  };
-
+  // ---------- 划选：过滤 ----------
   const addStrip = () => {
     if (!selection) return;
     const text = selection.text.trim();
@@ -827,7 +814,55 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
     [showChapter],
   );
 
+  const changeAutoSpeed = useCallback((delta: number) => {
+    setAutoSpeed((prev) => {
+      const next = Math.max(AUTO_SCROLL_SPEED.min, Math.min(AUTO_SCROLL_SPEED.max, prev + delta));
+      saveAutoScrollSpeed(next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    if (!autoScroll) return;
+    let raf = 0;
+    let last = performance.now();
+    let carry = 0;
+    const step = (now: number) => {
+      const dt = Math.min(100, Math.max(0, now - last));
+      last = now;
+      const cur = live.current;
+      const el = scrollRef.current;
+      if (el && !document.hidden && cur.panel === 'none' && !cur.selection && cur.stream.length) {
+        const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+        if (atBottom) {
+          if (cur.settings.pageMode === 'chapter') {
+            setAutoScroll(false);
+            showToast('已滚到本章末尾');
+            return;
+          }
+          if (cur.status.kind === 'end') {
+            setAutoScroll(false);
+            showToast('已滚到最新章节末尾');
+            return;
+          }
+          carry = 0;
+        } else {
+          carry += (cur.autoSpeed * dt) / 1000;
+          if (carry >= 1) {
+            const px = Math.floor(carry);
+            el.scrollTop += px;
+            carry -= px;
+          }
+        }
+      }
+      raf = requestAnimationFrame(step);
+    };
+    raf = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(raf);
+  }, [autoScroll, showToast]);
+
   const exit = useCallback(() => {
+    setAutoScroll(false);
     if (pendingPos.current) saveReadingPosition(bookKey, pendingPos.current);
     onExit(live.current.current);
   }, [bookKey, onExit]);
@@ -847,14 +882,17 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
   useReaderKeys(scrollRef, {
     chapterMode: isChapterMode,
     hasSelection: !!selection && panel === 'none',
+    autoScrolling: autoScroll,
     onClearSelection: clearSelection,
-    onEscape: () => (panel !== 'none' ? setPanel('none') : exit()),
+    onEscape: () => (autoScroll ? setAutoScroll(false) : panel !== 'none' ? setPanel('none') : exit()),
     onNext: goNext,
     onPrev: goPrev,
     onTogglePanel: (p) => setPanel((cur) => (cur === p ? 'none' : p)),
     onToggleDark: () => updateSettings({ theme: live.current.settings.theme === 'dark' ? lastLightTheme.current : 'dark' }),
     onFontSize: (delta) =>
       updateSettings({ fontSize: Math.max(FONT_SIZE.min, Math.min(FONT_SIZE.max, live.current.settings.fontSize + delta)) }),
+    onToggleAutoScroll: () => setAutoScroll((v) => !v),
+    onAutoScrollSpeed: changeAutoSpeed,
   });
 
   const fn = convert?.fn;
@@ -904,7 +942,7 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
                   chapter={ch}
                   convert={fn}
                   filters={compiledFilters}
-                  strip={strip}
+                  strip={allStrip}
                   replace={compiledReplace}
                   mergeParagraphs={settings.mergeParagraphs !== false}
                 />
@@ -954,14 +992,34 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
           style={{ left: `${selection.x}px`, top: `${selection.y}px` }}
           onMouseDown={(e) => e.preventDefault()}
         >
-          <button onClick={addExcerpt}>
-            <IconBookmark width={16} height={16} />
-            摘录
-          </button>
-          <span class="nr-selpop-sep" />
           <button onClick={addStrip}>
             <IconFilter width={16} height={16} />
             过滤
+          </button>
+        </div>
+      )}
+
+      {autoScroll && panel === 'none' && (
+        <div class="nr-autoscroll-bar" role="status" aria-label="自动滚动控制">
+          <button
+            class="nr-btn is-small is-ghost"
+            disabled={autoSpeed <= AUTO_SCROLL_SPEED.min}
+            onClick={() => changeAutoSpeed(-AUTO_SCROLL_SPEED.step)}
+            title="减速 (,)"
+          >
+            −
+          </button>
+          <span class="nr-autoscroll-speed">{autoSpeed} px/s</span>
+          <button
+            class="nr-btn is-small is-ghost"
+            disabled={autoSpeed >= AUTO_SCROLL_SPEED.max}
+            onClick={() => changeAutoSpeed(AUTO_SCROLL_SPEED.step)}
+            title="加速 (.)"
+          >
+            +
+          </button>
+          <button class="nr-btn is-small is-primary" onClick={() => setAutoScroll(false)} title="停止 (A / Esc)">
+            停止
           </button>
         </div>
       )}
@@ -983,9 +1041,9 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
           <IconSearch />
           搜书
         </button>
-        <button class={`nr-tool${panel === 'excerpts' ? ' is-active' : ''}`} onClick={() => togglePanel('excerpts')} title="摘录 (E)">
-          <IconBookmark />
-          摘录
+        <button class={`nr-tool${autoScroll ? ' is-active' : ''}`} onClick={() => setAutoScroll((v) => !v)} title="自动滚动 (A)">
+          {autoScroll ? <IconPause /> : <IconPlay />}
+          滚动
         </button>
         <button class={`nr-tool${panel === 'settings' ? ' is-active' : ''}`} onClick={() => togglePanel('settings')}>
           <IconSliders />
@@ -1024,6 +1082,7 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
           onAdd={addCurrentToShelf}
           onOpen={openShelfSource}
           onRemove={(id, key) => setShelf(removeShelfSource(id, key))}
+          onUpdateBook={(id, patch) => setShelf(updateShelfBook(id, patch))}
           onClose={() => setPanel('none')}
         />
       )}
@@ -1045,13 +1104,6 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
           onClose={() => setPanel('none')}
         />
       )}
-      {panel === 'excerpts' && (
-        <ExcerptPanel
-          bookKey={bookKey}
-          onClose={() => setPanel('none')}
-          showToast={showToast}
-        />
-      )}
       {panel === 'search' && <SearchPanel convert={fn ?? ((s) => s)} onClose={() => setPanel('none')} />}
       {panel === 'settings' && (
         <SettingsPanel
@@ -1059,6 +1111,7 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
           update={updateSettings}
           setPageMode={setPageMode}
           site={activeSite}
+          globalRules={globalRules}
           onReadapt={onReadapt}
           onSiteChange={(s) => {
             setActiveSite(s);
@@ -1066,6 +1119,7 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
             setSiteFilters(s.filters ?? []);
             setSiteReplace(s.replace ?? []);
           }}
+          onGlobalRulesChange={setGlobalRules}
           onImported={reloadStored}
           onClose={() => setPanel('none')}
           showToast={showToast}

@@ -106,9 +106,16 @@ export const IconLocate = (p: IconProps) => (
   </Svg>
 );
 
-export const IconBookmark = (p: IconProps) => (
+export const IconPlay = (p: IconProps) => (
   <Svg {...p}>
-    <path d="M6.5 4.5h11a1 1 0 0 1 1 1V20l-6.5-4-6.5 4V5.5a1 1 0 0 1 1-1z" />
+    <polygon points="7 5 19 12 7 19 7 5" fill="currentColor" stroke="none" />
+  </Svg>
+);
+
+export const IconPause = (p: IconProps) => (
+  <Svg {...p}>
+    <rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none" />
+    <rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none" />
   </Svg>
 );
 

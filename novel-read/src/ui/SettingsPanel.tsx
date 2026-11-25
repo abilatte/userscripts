@@ -1,6 +1,6 @@
 import type { ComponentChildren } from 'preact';
 import { useState } from 'preact/hooks';
-import type { Settings, SiteEntry } from '../types';
+import type { GlobalRules, Settings, SiteEntry } from '../types';
 import { IconCheck, IconClose, IconMoon } from './icons';
 import {
   FONT_SIZE,
@@ -21,9 +21,11 @@ interface Props {
   update(patch: Partial<Settings>): void;
   setPageMode(mode: Settings['pageMode']): void;
   site: SiteEntry;
+  globalRules: GlobalRules;
   onReadapt(): void;
   /** 当前站点规则被修改（例如删除过滤文字）时通知阅读器 */
   onSiteChange(site: SiteEntry): void;
+  onGlobalRulesChange(rules: GlobalRules): void;
   onImported(): void;
   onClose(): void;
   showToast(msg: string): void;
@@ -114,8 +116,10 @@ export function SettingsPanel({
   update,
   setPageMode,
   site,
+  globalRules,
   onReadapt,
   onSiteChange,
+  onGlobalRulesChange,
   onImported,
   onClose,
   showToast,
@@ -267,7 +271,15 @@ export function SettingsPanel({
             </Row>
           </>
         )}
-        {tab === 'filters' && <FiltersPanel site={site} onSiteChange={onSiteChange} showToast={showToast} />}
+        {tab === 'filters' && (
+          <FiltersPanel
+            site={site}
+            globalRules={globalRules}
+            onSiteChange={onSiteChange}
+            onGlobalRulesChange={onGlobalRulesChange}
+            showToast={showToast}
+          />
+        )}
         {tab === 'sites' && (
           <SitesPanel currentSite={site} onReadapt={onReadapt} onSiteChange={onSiteChange} showToast={showToast} />
         )}

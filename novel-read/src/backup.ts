@@ -2,30 +2,31 @@ import { GM_getValue, GM_listValues, GM_setValue } from '$';
 import {
   BOOK_INFO_PREFIX,
   DEFAULT_SETTINGS,
-  EXCERPTS_KEY,
   importSites,
   isObject,
   loadCustomizedSites,
+  loadGlobalRules,
   READ_PREFIX,
   READ_TITLES_PREFIX,
+  saveGlobalRules,
   SETTINGS_KEY,
   SHELF_KEY,
+  validateGlobalRules,
   validateSite,
 } from './storage';
-import type { BookInfo, Excerpt, Settings, ShelfBook, SiteEntry } from './types';
+import type { BookInfo, GlobalRules, ReplaceRule, Settings, ShelfBook, SiteEntry } from './types';
 
 /**
  * 配置备份：把脚本存储导出为一个 JSON 文件，导入时与现有数据合并（不会删除本机已有的内容）。
  * 存储键见 storage.ts；autoOpen 是一次性跳转标记，不导出。
  */
 
-export type BackupCategory = 'settings' | 'sites' | 'reading' | 'excerpts';
+export type BackupCategory = 'settings' | 'sites' | 'reading';
 
 export const BACKUP_CATEGORIES: { id: BackupCategory; name: string; desc: string }[] = [
   { id: 'settings', name: '阅读设置', desc: '主题、字体、字号、宽度、间距、翻页、简繁' },
-  { id: 'sites', name: '站点与过滤', desc: '站点规则、站点过滤正则、划选过滤文字、正文替换' },
+  { id: 'sites', name: '站点与过滤', desc: '站点规则、全局与站点过滤、正文替换、繁简纠错' },
   { id: 'reading', name: '阅读记录', desc: '书架、阅读进度、已读章节、书名作者' },
-  { id: 'excerpts', name: '摘录', desc: '所有书的摘录' },
 ];
 
 const FORMAT = 'novel-reader-backup';
@@ -35,12 +36,12 @@ export interface BackupData {
   settings?: Partial<Settings>;
   /** 完整站点规则：用户站点 + 改过的内置站点 */
   sites?: SiteEntry[];
+  globalRules?: GlobalRules;
   shelf?: ShelfBook[];
   read?: Record<string, string[]>;
   /** 按书记录的已读章节标题，跨站点同步已读用 */
   readTitles?: Record<string, string[]>;
   bookInfo?: Record<string, BookInfo>;
-  excerpts?: Excerpt[];
 }
 
 export interface BackupFile {
@@ -62,14 +63,17 @@ export function collectBackup(categories: BackupCategory[]): BackupFile {
   const data: BackupData = {};
   const has = (c: BackupCategory) => categories.includes(c);
   if (has('settings')) data.settings = GM_getValue<Partial<Settings>>(SETTINGS_KEY, {});
-  if (has('sites')) data.sites = loadCustomizedSites();
+  if (has('sites')) {
+    data.sites = loadCustomizedSites();
+    const g = loadGlobalRules();
+    if (g.filters.length || g.strip.length || g.replace.length || g.hansPatch.length) data.globalRules = g;
+  }
   if (has('reading')) {
     data.shelf = GM_getValue<ShelfBook[]>(SHELF_KEY, []);
     data.read = prefixed<string[]>(READ_PREFIX);
     data.readTitles = prefixed<string[]>(READ_TITLES_PREFIX);
     data.bookInfo = prefixed<BookInfo>(BOOK_INFO_PREFIX);
   }
-  if (has('excerpts')) data.excerpts = GM_getValue<Excerpt[]>(EXCERPTS_KEY, []);
   return { format: FORMAT, version: VERSION, exportedAt: new Date().toISOString(), data };
 }
 
@@ -79,7 +83,6 @@ export interface BackupSummary {
   books: number;
   readBooks: number;
   readChapters: number;
-  excerpts: number;
 }
 
 export function summarize(data: BackupData): BackupSummary {
@@ -90,7 +93,6 @@ export function summarize(data: BackupData): BackupSummary {
     books: data.shelf?.length ?? 0,
     readBooks: read.length,
     readChapters: read.reduce((n, list) => n + list.length, 0),
-    excerpts: data.excerpts?.length ?? 0,
   };
 }
 
@@ -136,6 +138,7 @@ export function parseBackup(text: string): BackupFile {
     if (!Array.isArray(d.sites)) throw new Error('sites 必须是数组');
     d.sites.forEach(validateSite);
   }
+  if (d.globalRules !== undefined) validateGlobalRules(d.globalRules);
   if (d.shelf !== undefined) {
     if (!Array.isArray(d.shelf)) throw new Error('shelf 必须是数组');
     for (const b of d.shelf as unknown[]) {
@@ -163,12 +166,6 @@ export function parseBackup(text: string): BackupFile {
   if (d.bookInfo !== undefined && !(isObject(d.bookInfo) && Object.values(d.bookInfo).every((i) => isObject(i) && typeof i.name === 'string'))) {
     throw new Error('bookInfo 格式不正确');
   }
-  if (d.excerpts !== undefined) {
-    if (!Array.isArray(d.excerpts)) throw new Error('excerpts 必须是数组');
-    for (const e of d.excerpts as unknown[]) {
-      if (!isObject(e) || typeof e.id !== 'string' || typeof e.text !== 'string') throw new Error('摘录条目格式不正确');
-    }
-  }
   return raw as unknown as BackupFile;
 }
 
@@ -181,6 +178,8 @@ function mergeShelf(local: ShelfBook[], incoming: ShelfBook[]): ShelfBook[] {
       continue;
     }
     existing.author ??= book.author;
+    if (book.pinned) existing.pinned = true;
+    if (book.completed) existing.completed = true;
     for (const src of book.sources) {
       const idx = existing.sources.findIndex((s) => s.bookKey === src.bookKey);
       // 同一来源保留进度更新的那份
@@ -191,9 +190,15 @@ function mergeShelf(local: ShelfBook[], incoming: ShelfBook[]): ShelfBook[] {
   return shelf;
 }
 
+function mergeRules(local: ReplaceRule[], incoming: ReplaceRule[]): ReplaceRule[] {
+  const map = new Map(local.map((r) => [r.from, r]));
+  for (const r of incoming) map.set(r.from, r);
+  return [...map.values()];
+}
+
 /**
  * 把备份合并进本机存储：
- * 设置与站点规则按项覆盖；书架按书合并、进度取较新；已读章节取并集；摘录按 id 去重。
+ * 设置与站点规则按项覆盖；全局规则取并集（同正则/词条以导入为准）；书架按书合并、进度取较新；已读章节取并集。
  */
 export function importBackup(data: BackupData): void {
   if (data.settings) {
@@ -204,6 +209,16 @@ export function importBackup(data: BackupData): void {
     GM_setValue(SETTINGS_KEY, { ...GM_getValue<Partial<Settings>>(SETTINGS_KEY, {}), ...known });
   }
   if (data.sites) importSites(data.sites);
+  if (data.globalRules) {
+    const cur = loadGlobalRules();
+    const inc = data.globalRules;
+    saveGlobalRules({
+      filters: [...new Set([...cur.filters, ...(inc.filters ?? [])])],
+      strip: [...new Set([...cur.strip, ...(inc.strip ?? [])])],
+      replace: mergeRules(cur.replace, inc.replace ?? []),
+      hansPatch: mergeRules(cur.hansPatch, inc.hansPatch ?? []),
+    });
+  }
   if (data.shelf) GM_setValue(SHELF_KEY, mergeShelf(GM_getValue<ShelfBook[]>(SHELF_KEY, []), data.shelf));
   const union = (prefix: string, lists: Record<string, string[]> | undefined) => {
     for (const [id, values] of Object.entries(lists ?? {})) {
@@ -215,11 +230,5 @@ export function importBackup(data: BackupData): void {
   union(READ_TITLES_PREFIX, data.readTitles);
   for (const [bookKey, info] of Object.entries(data.bookInfo ?? {})) {
     GM_setValue(BOOK_INFO_PREFIX + bookKey, info);
-  }
-  if (data.excerpts) {
-    const local = GM_getValue<Excerpt[]>(EXCERPTS_KEY, []);
-    const ids = new Set(local.map((e) => e.id));
-    const merged = [...local, ...data.excerpts.filter((e) => !ids.has(e.id))].sort((a, b) => a.time - b.time);
-    GM_setValue(EXCERPTS_KEY, merged);
   }
 }

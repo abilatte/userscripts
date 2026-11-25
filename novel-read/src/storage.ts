@@ -1,7 +1,7 @@
 import { GM_deleteValue, GM_getValue, GM_setValue } from '$';
 import { ADAPTERS } from './sites/adapters';
 import { BUILTIN_SITES } from './sites/builtin';
-import type { BookInfo, Excerpt, ReplaceRule, Settings, ShelfBook, ShelfSource, SiteEntry } from './types';
+import type { BookInfo, GlobalRules, ReplaceRule, Settings, ShelfBook, ShelfSource, SiteEntry } from './types';
 
 export const SETTINGS_KEY = 'settings';
 export const SITES_KEY = 'sites';
@@ -353,26 +353,78 @@ export function markChaptersRead(bookKey: string, urls: string[]): string[] {
   return loadReadChapters(bookKey);
 }
 
-export const EXCERPTS_KEY = 'excerpts';
+export const GLOBAL_RULES_KEY = 'globalRules';
 
-export function loadExcerpts(): Excerpt[] {
-  const list = GM_getValue<Excerpt[]>(EXCERPTS_KEY, []);
-  return list.map((e) => {
-    try {
-      const originRoot = `${new URL(e.url).origin}/`;
-      const actualKey = bookKeyOf(e.url);
-      if (e.bookKey === originRoot && actualKey !== e.bookKey) {
-        return { ...e, bookKey: actualKey };
-      }
-    } catch {
-      // 保留非标准 url 的原有 bookKey
-    }
-    return e;
-  });
+export const DEFAULT_GLOBAL_RULES: GlobalRules = {
+  filters: [],
+  strip: [],
+  replace: [],
+  hansPatch: [],
+};
+
+export function loadGlobalRules(): GlobalRules {
+  const raw = GM_getValue<Partial<GlobalRules> | undefined>(GLOBAL_RULES_KEY, undefined);
+  if (!isObject(raw)) return { ...DEFAULT_GLOBAL_RULES };
+  return {
+    filters: Array.isArray(raw.filters) ? raw.filters.filter((x): x is string => typeof x === 'string' && !!x) : [],
+    strip: Array.isArray(raw.strip) ? raw.strip.filter((x): x is string => typeof x === 'string' && !!x) : [],
+    replace: Array.isArray(raw.replace)
+      ? raw.replace.filter((r): r is ReplaceRule => isObject(r) && typeof r.from === 'string' && !!r.from && typeof r.to === 'string')
+      : [],
+    hansPatch: Array.isArray(raw.hansPatch)
+      ? raw.hansPatch.filter((r): r is ReplaceRule => isObject(r) && typeof r.from === 'string' && !!r.from && typeof r.to === 'string')
+      : [],
+  };
 }
 
-export function saveExcerpts(list: Excerpt[]): void {
-  GM_setValue(EXCERPTS_KEY, list);
+export function saveGlobalRules(rules: GlobalRules): void {
+  GM_setValue(GLOBAL_RULES_KEY, rules);
+}
+
+export function updateGlobalRules(change: (rules: GlobalRules) => GlobalRules): GlobalRules {
+  const next = change(loadGlobalRules());
+  saveGlobalRules(next);
+  return next;
+}
+
+export function validateGlobalRules(raw: unknown): GlobalRules {
+  if (!isObject(raw)) throw new Error('globalRules 必须是对象');
+  for (const key of ['filters', 'strip'] as const) {
+    const list = raw[key];
+    if (list !== undefined && !(Array.isArray(list) && list.every((x) => typeof x === 'string' && x))) {
+      throw new Error(`globalRules.${key} 必须是非空字符串组成的数组`);
+    }
+  }
+  for (const p of (raw.filters as string[] | undefined) ?? []) {
+    try {
+      new RegExp(p);
+    } catch {
+      throw new Error(`globalRules.filters 正则不合法：${p}`);
+    }
+  }
+  for (const key of ['replace', 'hansPatch'] as const) {
+    const list = raw[key];
+    if (list === undefined) continue;
+    if (!Array.isArray(list)) throw new Error(`globalRules.${key} 必须是数组`);
+    for (const r of list) {
+      if (!isObject(r) || typeof r.from !== 'string' || !r.from || typeof r.to !== 'string') {
+        throw new Error(`globalRules.${key} 条目必须是 { from, to }，且 from 不能为空`);
+      }
+      if (key === 'replace') {
+        try {
+          new RegExp(r.from, 'g');
+        } catch {
+          throw new Error(`globalRules.replace 正则不合法：${r.from}`);
+        }
+      }
+    }
+  }
+  return {
+    filters: (raw.filters as string[] | undefined) ?? [],
+    strip: (raw.strip as string[] | undefined) ?? [],
+    replace: (raw.replace as ReplaceRule[] | undefined) ?? [],
+    hansPatch: (raw.hansPatch as ReplaceRule[] | undefined) ?? [],
+  };
 }
 
 function ensureEditableSite(siteId: string): SiteEntry {
@@ -496,6 +548,27 @@ export function addShelfSource(bookId: string, source: ShelfSource): ShelfBook[]
   return shelf;
 }
 
+export function updateShelfBook(
+  bookId: string,
+  patch: Partial<Pick<ShelfBook, 'pinned' | 'completed'>>,
+): ShelfBook[] {
+  const shelf = loadShelf().map((b) => {
+    if (b.id !== bookId) return b;
+    const next: ShelfBook = { ...b };
+    if ('pinned' in patch) {
+      if (patch.pinned) next.pinned = true;
+      else delete next.pinned;
+    }
+    if ('completed' in patch) {
+      if (patch.completed) next.completed = true;
+      else delete next.completed;
+    }
+    return next;
+  });
+  saveShelf(shelf);
+  return shelf;
+}
+
 const AUTO_OPEN_KEY = 'autoOpen';
 /** 书架跳转后自动进入阅读模式的有效期 */
 const AUTO_OPEN_TTL = 60_000;
@@ -590,4 +663,18 @@ export function saveSourceCache<T>(matchKey: string, data: T): void {
   const index = [matchKey, ...GM_getValue<string[]>(SOURCES_INDEX_KEY, []).filter((k) => k !== matchKey)];
   for (const old of index.splice(SOURCES_CACHE_LIMIT)) GM_deleteValue(SOURCES_PREFIX + old);
   GM_setValue(SOURCES_INDEX_KEY, index);
+}
+
+export const AUTO_SCROLL_SPEED_KEY = 'autoScrollSpeed';
+export const AUTO_SCROLL_SPEED = { min: 20, max: 300, step: 15, def: 60 };
+
+export function loadAutoScrollSpeed(): number {
+  const v = GM_getValue<number>(AUTO_SCROLL_SPEED_KEY, AUTO_SCROLL_SPEED.def);
+  if (typeof v !== 'number' || Number.isNaN(v)) return AUTO_SCROLL_SPEED.def;
+  return Math.max(AUTO_SCROLL_SPEED.min, Math.min(AUTO_SCROLL_SPEED.max, v));
+}
+
+export function saveAutoScrollSpeed(speed: number): void {
+  const clamped = Math.max(AUTO_SCROLL_SPEED.min, Math.min(AUTO_SCROLL_SPEED.max, speed));
+  GM_setValue(AUTO_SCROLL_SPEED_KEY, clamped);
 }

@@ -1,10 +1,12 @@
 import { GM_addStyle, GM_registerMenuCommand } from '$';
 import { detectPage } from './core/extract';
+import { extractQidianContext, isQidianHost, isQidianPage } from './core/qidian';
 import { type Arrival, consumeAutoOpen, createSite, findSite, loadSites, normalizeHost, upsertSite } from './storage';
 import type { SiteEntry } from './types';
 import { Entry } from './ui/Entry';
 import { mountHost, type Host } from './ui/host';
 import { Picker } from './ui/Picker';
+import { QidianBridge } from './ui/QidianBridge';
 import { QuickHub } from './ui/QuickHub';
 import { Reader } from './ui/Reader';
 
@@ -12,6 +14,7 @@ const ENTRY_ID = 'nr-entry';
 const READER_ID = 'nr-reader';
 const PICKER_ID = 'nr-picker';
 const HUB_ID = 'nr-hub';
+const BRIDGE_ID = 'nr-bridge';
 /** 强制打开时使用的临时站点 id，适配保存后才加入站点列表 */
 const TEMP_ID = 'temp';
 
@@ -19,6 +22,7 @@ let entry: Host | undefined;
 let reader: Host | undefined;
 let picker: Host | undefined;
 let hub: Host | undefined;
+let bridge: Host | undefined;
 let styleInjected = false;
 
 function hideEntry() {
@@ -31,26 +35,42 @@ function hideHub() {
   hub = undefined;
 }
 
+function hideBridge() {
+  bridge?.destroy();
+  bridge = undefined;
+}
+
 function openHub() {
   if (hub) {
     hideHub();
     return;
   }
+  hideBridge();
   hub = mountHost(HUB_ID, <QuickHub onClose={hideHub} />);
 }
 
-function showEntry(site: SiteEntry, kind: 'read' | 'adapt') {
+function openQidianBridge() {
+  if (bridge) {
+    hideBridge();
+    return;
+  }
+  hideHub();
+  const initial = extractQidianContext(document, location.href) ?? { bookName: '' };
+  bridge = mountHost(BRIDGE_ID, <QidianBridge initial={initial} onClose={hideBridge} />);
+}
+
+function showEntry(site: SiteEntry, kind: 'read' | 'adapt' | 'continue') {
   hideEntry();
-  entry = mountHost(
-    ENTRY_ID,
-    <Entry kind={kind} onClick={() => (kind === 'read' ? openReader(site) : startPicker(site))} onDismiss={hideEntry} />,
-  );
+  const onClick =
+    kind === 'read' ? () => openReader(site) : kind === 'adapt' ? () => startPicker(site) : openQidianBridge;
+  entry = mountHost(ENTRY_ID, <Entry kind={kind} onClick={onClick} onDismiss={hideEntry} />);
 }
 
 function openReader(site: SiteEntry, arrival?: Arrival) {
   if (reader) return;
   hideEntry();
   hideHub();
+  hideBridge();
   if (!styleInjected) {
     // 阅读模式下隐藏原页面（含后插入的广告），只保留阅读器
     GM_addStyle(`
@@ -131,6 +151,7 @@ function startPicker(site: SiteEntry) {
   if (picker) return;
   hideEntry();
   hideHub();
+  hideBridge();
   const stop = () => {
     picker?.destroy();
     picker = undefined;
@@ -189,6 +210,9 @@ function registerMenus(site: SiteEntry | undefined) {
     GM_registerMenuCommand('适配本站（点选正文）', () => startPicker(findSite(loadSites(), location.hostname) ?? site));
   }
   GM_registerMenuCommand('强制在此页打开阅读模式', () => openReader(findSite(loadSites(), location.hostname) ?? tempSite()));
+  if (isQidianHost(location.hostname)) {
+    GM_registerMenuCommand('从外站续看当前书', openQidianBridge);
+  }
   GM_registerMenuCommand('打开书架 / 搜书', openHub);
 }
 
@@ -225,4 +249,6 @@ registerMenus(initialSite);
 if (initialSite?.enabled && !boot(initialSite)) {
   if (document.readyState === 'complete') bootLater(initialSite);
   else window.addEventListener('load', () => bootLater(initialSite), { once: true });
+} else if (!initialSite && isQidianPage(location.href)) {
+  showEntry(tempSite(), 'continue');
 }

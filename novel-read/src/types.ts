@@ -117,16 +117,19 @@ export interface ShelfBook {
   matchKey: string;
   sources: ShelfSource[];
   added: number;
+  pinned?: boolean;
+  completed?: boolean;
 }
 
-export interface Excerpt {
-  id: string;
-  text: string;
-  book: string;
-  bookKey: string;
-  chapter: string;
-  url: string;
-  time: number;
+export interface GlobalRules {
+  /** 全局段落过滤正则（命中则整段删除） */
+  filters: string[];
+  /** 全局过滤文字（只删除文字本身，删完为空的段落整段去掉） */
+  strip: string[];
+  /** 全局正文替换规则（按正则全局替换） */
+  replace: ReplaceRule[];
+  /** 用户自定义繁→简纠错词条（在 OpenCC 繁→简转换前按字面量保护并替换） */
+  hansPatch: ReplaceRule[];
 }
 
 export interface TocItem {

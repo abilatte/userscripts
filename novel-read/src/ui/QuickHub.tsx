@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'preact/hooks';
 import { getConverter } from '../core/opencc';
-import { loadSettings, loadShelf, removeShelfSource, requestAutoOpen } from '../storage';
+import { loadSettings, loadShelf, removeShelfSource, requestAutoOpen, updateShelfBook } from '../storage';
 import type { ShelfBook, ShelfSource } from '../types';
 import { SearchPanel } from './SearchPanel';
 import { ShelfPanel } from './ShelfPanel';
@@ -64,6 +64,7 @@ export function QuickHub({ onClose }: { onClose(): void }) {
           onAdd={() => {}}
           onOpen={openSource}
           onRemove={(id, key) => setShelf(removeShelfSource(id, key))}
+          onUpdateBook={(id, patch) => setShelf(updateShelfBook(id, patch))}
           onClose={onClose}
         />
       ) : (

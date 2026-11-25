@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小说阅读模式
 // @namespace    novel-reader
-// @version      0.2.2
+// @version      0.3.0
 // @author       Abilatte
 // @description  在第三方小说站提供起点风格的阅读模式：滚动/章节翻页、目录、简繁转换、站点点选适配
 // @homepageURL  https://github.com/abilatte/userscripts
@@ -300,6 +300,98 @@
 	}
 	function stripPageMark(title) {
 		return title.replace(/[（(]\s*\d+\s*\/\s*\d+\s*[)）]|[（(]?第?\s*\d+\s*[页頁][)）]?/g, "").trim();
+	}
+	var QIDIAN_HOST_RE = /^(?:www\.|book\.|read\.|vipreader\.)?qidian\.com$/i;
+	var QIDIAN_PAGE_RE = /^\/(?:chapter|book|info)\//i;
+	var BOOK_LINK_SKIP = /^(?:书页|详情|书籍详情|目录|返回书页|作品信息)$/;
+	function isQidianHost(hostname) {
+		return QIDIAN_HOST_RE.test(hostname);
+	}
+	function isQidianPage(href) {
+		try {
+			const u = new URL(href);
+			return isQidianHost(u.hostname) && QIDIAN_PAGE_RE.test(u.pathname);
+		} catch {
+			return false;
+		}
+	}
+	var stripBookQuotes = (s) => cleanText(s).replace(/^《+|》+$/g, "").trim();
+	function metaContent(doc, name) {
+		return cleanText(doc.querySelector(`meta[property="${name}"], meta[name="${name}"]`)?.getAttribute("content") ?? "");
+	}
+	function directText(el) {
+		if (!el) return "";
+		return cleanText([...el.childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent ?? "").join("")) || cleanText(el.textContent);
+	}
+	function extractQidianContext(doc, href) {
+		let pathname = "";
+		try {
+			pathname = new URL(href).pathname;
+		} catch {
+			pathname = "";
+		}
+		const isChapter = /^\/chapter\//i.test(pathname);
+		const isBook = /^\/(?:book|info)\//i.test(pathname);
+		let bookName = stripBookQuotes(metaContent(doc, "og:novel:book_name"));
+		if (!bookName && isBook) bookName = stripBookQuotes(directText(doc.querySelector(".book-info h1, h1#bookName, .book-cover-wrap h1, main h1, h1")));
+		if (!bookName && isChapter) for (const a of doc.querySelectorAll("a[href*=\"/book/\"], a[href*=\"/info/\"]")) {
+			const t = stripBookQuotes(a.textContent ?? "");
+			if (t && !BOOK_LINK_SKIP.test(t)) {
+				bookName = t;
+				break;
+			}
+		}
+		if (!bookName) {
+			const title = cleanText(doc.title);
+			const quoted = title.match(/《([^》]+)》/);
+			if (quoted) bookName = quoted[1].trim();
+			else {
+				const seg = title.split(/[_-]/).map((s) => s.trim()).find((s) => s && !/起点/.test(s) && !/第[\d零〇一二两三四五六七八九十百千万]+[章节回]/.test(s) && !/著$/.test(s));
+				if (seg) bookName = stripBookQuotes(seg);
+			}
+		}
+		if (!bookName) return void 0;
+		let author = metaContent(doc, "og:novel:author");
+		if (!author) {
+			const el = doc.querySelector("a[href*=\"/author/\"], .writer");
+			if (el) author = cleanText(el.textContent).replace(/^作者[:：]\s*/, "").replace(/著$/, "").trim();
+		}
+		if (!author) {
+			const m = cleanText(doc.title).match(/_([^_]+)著_/);
+			if (m) author = m[1].trim();
+		}
+		let chapterTitle;
+		if (isChapter) {
+			for (const sel of [
+				"h1.title",
+				".chapter-wrapper h1",
+				".text-head h3.j_chapterName",
+				"h3.j_chapterName",
+				".j_chapterName",
+				"main h1",
+				"h1"
+			]) {
+				const t = cleanText(doc.querySelector(sel)?.textContent);
+				if (t && stripBookQuotes(t) !== bookName) {
+					chapterTitle = t;
+					break;
+				}
+			}
+			if (!chapterTitle) {
+				const title = cleanText(doc.title);
+				const seg = title.split(/[_-]/).map((s) => s.trim()).find((s) => /第[\d零〇一二两三四五六七八九十百千万]+[章节回]/.test(s));
+				if (seg) chapterTitle = seg.replace(/.*《[^》]+》\s*/, "").trim();
+				else {
+					const m = title.match(/《[^》]+》([^_-]+)[_-]\s*起点/);
+					if (m?.[1]?.trim()) chapterTitle = m[1].trim();
+				}
+			}
+		}
+		return {
+			bookName,
+			...author ? { author } : {},
+			...chapterTitle ? { chapterTitle } : {}
+		};
 	}
 	var ChallengeError = class extends Error {
 		verifyUrl;
@@ -970,22 +1062,61 @@
 		_GM_setValue(readKey(bookKey), next);
 		return loadReadChapters(bookKey);
 	}
-	var EXCERPTS_KEY = "excerpts";
-	function loadExcerpts() {
-		return _GM_getValue(EXCERPTS_KEY, []).map((e) => {
-			try {
-				const originRoot = `${new URL(e.url).origin}/`;
-				const actualKey = bookKeyOf(e.url);
-				if (e.bookKey === originRoot && actualKey !== e.bookKey) return {
-					...e,
-					bookKey: actualKey
-				};
-			} catch {}
-			return e;
-		});
+	var GLOBAL_RULES_KEY = "globalRules";
+	var DEFAULT_GLOBAL_RULES = {
+		filters: [],
+		strip: [],
+		replace: [],
+		hansPatch: []
+	};
+	function loadGlobalRules() {
+		const raw = _GM_getValue(GLOBAL_RULES_KEY, void 0);
+		if (!isObject(raw)) return { ...DEFAULT_GLOBAL_RULES };
+		return {
+			filters: Array.isArray(raw.filters) ? raw.filters.filter((x) => typeof x === "string" && !!x) : [],
+			strip: Array.isArray(raw.strip) ? raw.strip.filter((x) => typeof x === "string" && !!x) : [],
+			replace: Array.isArray(raw.replace) ? raw.replace.filter((r) => isObject(r) && typeof r.from === "string" && !!r.from && typeof r.to === "string") : [],
+			hansPatch: Array.isArray(raw.hansPatch) ? raw.hansPatch.filter((r) => isObject(r) && typeof r.from === "string" && !!r.from && typeof r.to === "string") : []
+		};
 	}
-	function saveExcerpts(list) {
-		_GM_setValue(EXCERPTS_KEY, list);
+	function saveGlobalRules(rules) {
+		_GM_setValue(GLOBAL_RULES_KEY, rules);
+	}
+	function updateGlobalRules(change) {
+		const next = change(loadGlobalRules());
+		saveGlobalRules(next);
+		return next;
+	}
+	function validateGlobalRules(raw) {
+		if (!isObject(raw)) throw new Error("globalRules 必须是对象");
+		for (const key of ["filters", "strip"]) {
+			const list = raw[key];
+			if (list !== void 0 && !(Array.isArray(list) && list.every((x) => typeof x === "string" && x))) throw new Error(`globalRules.${key} 必须是非空字符串组成的数组`);
+		}
+		for (const p of raw.filters ?? []) try {
+			new RegExp(p);
+		} catch {
+			throw new Error(`globalRules.filters 正则不合法：${p}`);
+		}
+		for (const key of ["replace", "hansPatch"]) {
+			const list = raw[key];
+			if (list === void 0) continue;
+			if (!Array.isArray(list)) throw new Error(`globalRules.${key} 必须是数组`);
+			for (const r of list) {
+				if (!isObject(r) || typeof r.from !== "string" || !r.from || typeof r.to !== "string") throw new Error(`globalRules.${key} 条目必须是 { from, to }，且 from 不能为空`);
+				if (key === "replace") try {
+					new RegExp(r.from, "g");
+				} catch {
+					throw new Error(`globalRules.replace 正则不合法：${r.from}`);
+				}
+			}
+		}
+		return {
+			filters: raw.filters ?? [],
+			strip: raw.strip ?? [],
+			replace: raw.replace ?? [],
+			hansPatch: raw.hansPatch ?? []
+		};
 	}
 	function ensureEditableSite(siteId) {
 		const sites = loadSites();
@@ -1085,6 +1216,23 @@
 		saveShelf(shelf);
 		return shelf;
 	}
+	function updateShelfBook(bookId, patch) {
+		const shelf = loadShelf().map((b) => {
+			if (b.id !== bookId) return b;
+			const next = { ...b };
+			if ("pinned" in patch) {
+				if (patch.pinned) next.pinned = true;
+				else delete next.pinned;
+			}
+			if ("completed" in patch) {
+				if (patch.completed) next.completed = true;
+				else delete next.completed;
+			}
+			return next;
+		});
+		saveShelf(shelf);
+		return shelf;
+	}
 	var AUTO_OPEN_KEY = "autoOpen";
 	var AUTO_OPEN_TTL = 6e4;
 	function loadAutoOpenQueue() {
@@ -1148,6 +1296,21 @@
 		const index = [matchKey, ..._GM_getValue(SOURCES_INDEX_KEY, []).filter((k) => k !== matchKey)];
 		for (const old of index.splice(SOURCES_CACHE_LIMIT)) _GM_deleteValue(SOURCES_PREFIX + old);
 		_GM_setValue(SOURCES_INDEX_KEY, index);
+	}
+	var AUTO_SCROLL_SPEED_KEY = "autoScrollSpeed";
+	var AUTO_SCROLL_SPEED = {
+		min: 20,
+		max: 300,
+		step: 15,
+		def: 60
+	};
+	function loadAutoScrollSpeed() {
+		const v = _GM_getValue(AUTO_SCROLL_SPEED_KEY, AUTO_SCROLL_SPEED.def);
+		if (typeof v !== "number" || Number.isNaN(v)) return AUTO_SCROLL_SPEED.def;
+		return Math.max(AUTO_SCROLL_SPEED.min, Math.min(AUTO_SCROLL_SPEED.max, v));
+	}
+	function saveAutoScrollSpeed(speed) {
+		_GM_setValue(AUTO_SCROLL_SPEED_KEY, Math.max(AUTO_SCROLL_SPEED.min, Math.min(AUTO_SCROLL_SPEED.max, speed)));
 	}
 	var n;
 	var l$1;
@@ -1544,27 +1707,37 @@
 			r: "3"
 		}), u$1("path", { d: "M12 2v3M12 19v3M2 12h3M19 12h3" })]
 	});
-	var IconBookmark = (p) => u$1(Svg, {
+	var IconPlay = (p) => u$1(Svg, {
 		...p,
-		children: u$1("path", { d: "M6.5 4.5h11a1 1 0 0 1 1 1V20l-6.5-4-6.5 4V5.5a1 1 0 0 1 1-1z" })
+		children: u$1("polygon", {
+			points: "7 5 19 12 7 19 7 5",
+			fill: "currentColor",
+			stroke: "none"
+		})
+	});
+	var IconPause = (p) => u$1(Svg, {
+		...p,
+		children: [u$1("rect", {
+			x: "6",
+			y: "5",
+			width: "4",
+			height: "14",
+			rx: "1",
+			fill: "currentColor",
+			stroke: "none"
+		}), u$1("rect", {
+			x: "14",
+			y: "5",
+			width: "4",
+			height: "14",
+			rx: "1",
+			fill: "currentColor",
+			stroke: "none"
+		})]
 	});
 	var IconFilter = (p) => u$1(Svg, {
 		...p,
 		children: u$1("path", { d: "M4 5h16l-6 7.5V19l-4-2v-4.5z" })
-	});
-	var IconCopy = (p) => u$1(Svg, {
-		...p,
-		children: [u$1("rect", {
-			x: "8.5",
-			y: "8.5",
-			width: "11",
-			height: "11",
-			rx: "2"
-		}), u$1("path", { d: "M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" })]
-	});
-	var IconTrash = (p) => u$1(Svg, {
-		...p,
-		children: u$1("path", { d: "M4.5 7h15M10 11v6M14 11v6M6.5 7l1 12a1.5 1.5 0 0 0 1.5 1.4h6a1.5 1.5 0 0 0 1.5-1.4l1-12M9.5 7V4.5h5V7" })
 	});
 	var IconShelf = (p) => u$1(Svg, {
 		...p,
@@ -1594,21 +1767,33 @@
 		...p,
 		children: u$1("path", { d: "M12 15V4M7.5 8.5 12 4l4.5 4.5M5 19.5h14" })
 	});
+	var ENTRY_META = {
+		read: {
+			label: "阅读模式",
+			title: "进入阅读模式"
+		},
+		adapt: {
+			label: "适配本站",
+			title: "点选正文和下一章来适配本站"
+		},
+		continue: {
+			label: "外站续看",
+			title: "在第三方站点搜索并续看当前章节"
+		}
+	};
 	function Entry({ kind, onClick, onDismiss }) {
+		const { label, title } = ENTRY_META[kind];
 		return u$1("div", {
 			class: "nr-ui nr-entry",
 			"data-theme": "dark",
 			children: [u$1("button", {
 				class: "nr-entry-main",
 				onClick,
-				title: kind === "read" ? "进入阅读模式" : "点选正文和下一章来适配本站",
-				children: [kind === "read" ? u$1(IconBook, {
+				title,
+				children: [u$1(kind === "read" ? IconBook : kind === "adapt" ? IconWand : IconSwap, {
 					width: 18,
 					height: 18
-				}) : u$1(IconWand, {
-					width: 18,
-					height: 18
-				}), kind === "read" ? "阅读模式" : "适配本站"]
+				}), label]
 			}), u$1("button", {
 				class: "nr-entry-close",
 				onClick: onDismiss,
@@ -1617,7 +1802,7 @@
 			})]
 		});
 	}
-	var styles_default = ":host{all:initial}*{box-sizing:border-box}.nr-ui{--accent:#e5484d;--accent-soft:#e5484d1a;--ui-font:-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"Noto Sans CJK SC\", sans-serif;--ease:cubic-bezier(.2, .8, .2, 1);font-family:var(--ui-font);color:var(--text);-webkit-font-smoothing:antialiased;font-size:14px;line-height:1.5}.nr-ui[data-theme=parchment]{--bg:#e4d3a8;--paper:#efe3c2;--text:#2b2418;--surface:#f5ecd3;--ctl:#5c461e14;--ctl-hover:#5c461e24;--line:#5c461e24;--muted:#2b24188c;--shadow:0 1px 2px #503c1414, 0 8px 24px #503c141a}.nr-ui[data-theme=gray]{--bg:#d8d8d8;--paper:#ececec;--text:#222;--surface:#f4f4f4;--ctl:#0000000f;--ctl-hover:#0000001a;--line:#0000001a;--muted:#00000080;--shadow:0 1px 2px #0000000f, 0 8px 24px #00000014}.nr-ui[data-theme=white]{--bg:#ebe7e0;--paper:#faf8f4;--text:#222;--surface:#fffefb;--ctl:#3c2d140f;--ctl-hover:#3c2d141a;--line:#3c2d141a;--muted:#00000080;--shadow:0 1px 2px #3c2d140f, 0 8px 24px #3c2d1414}.nr-ui[data-theme=green]{--bg:#cde3cf;--paper:#e2efe2;--text:#1f2b21;--surface:#eaf5ea;--ctl:#1e462812;--ctl-hover:#1e46281f;--line:#1e46281f;--muted:#1f2b218c;--shadow:0 1px 2px #1e46280f, 0 8px 24px #1e462817}.nr-ui[data-theme=blue]{--bg:#cddde6;--paper:#e2edf3;--text:#1b2830;--surface:#ebf3f7;--ctl:#193c5512;--ctl-hover:#193c551f;--line:#193c551f;--muted:#1b28308c;--shadow:0 1px 2px #193c550f, 0 8px 24px #193c5517}.nr-ui[data-theme=dark]{--accent:#f2555a;--accent-soft:#f2555a24;--bg:#0e0e10;--paper:#18181b;--text:#b4b4b8;--surface:#222226;--ctl:#ffffff0f;--ctl-hover:#ffffff1a;--line:#ffffff14;--muted:#ffffff6b;--shadow:0 1px 2px #0006, 0 10px 30px #00000073}.nr-reader{z-index:2147483646;background:var(--bg);transition:background-color .3s var(--ease);position:fixed;inset:0}.nr-reader:not([data-theme=dark]):before{content:\"\";pointer-events:none;opacity:.35;background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .4 0 0 0 0 .32 0 0 0 0 .2 0 0 0 .09 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E\");position:absolute;inset:0}.nr-progress{background:var(--accent);z-index:4;transform-origin:0;opacity:.85;pointer-events:none;width:100%;height:2px;transition:transform .15s linear;position:fixed;top:0;left:0;transform:scaleX(0)}.nr-scroll{scrollbar-width:thin;scrollbar-color:var(--line) transparent;outline:none;position:absolute;inset:0;overflow:hidden auto}.nr-reader.has-statusbar .nr-scroll{top:30px}.nr-paper{width:var(--pw);background:var(--paper);min-height:100%;box-shadow:0 0 0 1px var(--line), 0 0 40px #0000000a;transition:background-color .3s var(--ease), width .25s var(--ease);margin:0 auto;padding:56px 64px 40px;position:relative}.nr-chapter{font-family:var(--read-font);font-size:var(--fs);line-height:var(--lh);color:var(--text);word-break:break-word;animation:nr-fade-in .35s var(--ease)}.nr-chapter+.nr-chapter{border-top:1px dashed var(--line);margin-top:72px;padding-top:56px}.nr-chapter h1{margin:8px 0 calc(var(--fs) * 1.6);font-size:calc(var(--fs) * 1.36);letter-spacing:.02em;font-weight:700;line-height:1.4}.nr-chapter p{margin:0 0 var(--ps);text-indent:var(--indent,2em);text-align:var(--align,justify)}@keyframes nr-fade-in{0%{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}.nr-status{color:var(--muted);text-align:center;flex-direction:column;align-items:center;gap:14px;padding:56px 0 72px;font-size:14px;display:flex}.nr-status .nr-status-title{color:var(--text);font-size:15px;font-weight:600}.nr-status .nr-status-msg{word-break:break-all;max-width:420px}.nr-status.is-full{justify-content:center;min-height:70vh}.nr-spinner{border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;width:22px;height:22px;animation:.8s linear infinite nr-spin}@keyframes nr-spin{to{transform:rotate(360deg)}}.nr-pager{grid-template-columns:1fr auto 1fr;gap:12px;margin-top:56px;padding-bottom:24px;display:grid}.nr-pager .nr-btn{height:44px;font-size:15px}.nr-btn{background:var(--ctl);height:36px;color:var(--text);font:inherit;cursor:pointer;white-space:nowrap;-webkit-user-select:none;user-select:none;border:1px solid #0000;border-radius:10px;justify-content:center;align-items:center;gap:6px;padding:0 14px;transition:background-color .15s,border-color .15s,color .15s,transform .1s;display:inline-flex}.nr-btn:hover:not(:disabled){background:var(--ctl-hover)}.nr-btn:active:not(:disabled){transform:scale(.97)}.nr-btn:disabled{opacity:.4;cursor:default}.nr-btn.is-active{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}.nr-btn.is-primary{background:var(--accent);color:#fff}.nr-btn.is-primary:hover:not(:disabled){background:var(--accent);filter:brightness(1.06)}.nr-btn.is-ghost{background:0 0}.nr-btn.is-ghost:hover:not(:disabled){background:var(--ctl)}.nr-btn.is-danger{color:var(--accent)}.nr-btn.is-small{border-radius:8px;height:30px;padding:0 10px;font-size:13px}.nr-icon-btn{border-radius:8px;width:32px;height:32px;padding:0}.nr-input,.nr-textarea{border:1px solid var(--line);background:var(--surface);width:100%;color:var(--text);font:inherit;border-radius:10px;outline:none;transition:border-color .15s,box-shadow .15s}.nr-input{height:36px;padding:0 12px}.nr-textarea{resize:vertical;min-height:180px;padding:10px 12px;font-family:ui-monospace,Cascadia Code,Consolas,monospace;font-size:12px;line-height:1.55}.nr-input:focus,.nr-textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}.nr-segment{background:var(--ctl);border-radius:10px;padding:3px;display:inline-flex}.nr-segment button{height:30px;color:var(--muted);font:inherit;cursor:pointer;background:0 0;border:0;border-radius:8px;padding:0 16px;font-size:13px;transition:background-color .2s,color .2s,box-shadow .2s}.nr-segment button.is-active{background:var(--surface);color:var(--text);font-weight:600;box-shadow:0 1px 3px #0000001a}.nr-switch{background:var(--ctl-hover);cursor:pointer;border:0;border-radius:999px;flex:none;width:36px;height:20px;transition:background-color .2s;position:relative}.nr-switch:after{content:\"\";width:16px;height:16px;transition:transform .2s var(--ease);background:#fff;border-radius:50%;position:absolute;top:2px;left:2px;box-shadow:0 1px 2px #00000040}.nr-switch.is-on{background:var(--accent)}.nr-switch.is-on:after{transform:translate(16px)}.nr-chip{background:var(--ctl);height:20px;color:var(--muted);border-radius:6px;align-items:center;padding:0 7px;font-size:11px;font-weight:500;display:inline-flex}.nr-chip.is-accent{background:var(--accent-soft);color:var(--accent)}.nr-toolbar{z-index:4;left:min(calc(50% + var(--pw) / 2 + 14px), calc(100vw - 80px));flex-direction:column;gap:8px;display:flex;position:fixed;bottom:12vh}.nr-tool{background:var(--paper);width:60px;height:60px;color:var(--muted);font:inherit;cursor:pointer;box-shadow:var(--shadow);transition:color .15s, transform .15s var(--ease), background-color .3s;border:0;border-radius:12px;flex-direction:column;justify-content:center;align-items:center;gap:3px;font-size:12px;display:flex}.nr-tool:hover{color:var(--text);transform:translateY(-1px)}.nr-tool.is-active{color:var(--accent)}.nr-backdrop{z-index:5;position:fixed;inset:0}.nr-panel{--panel-w:460px;z-index:6;top:50%;left:clamp(12px, calc(50% + var(--pw,640px) / 2 - var(--panel-w) + 2px), calc(100vw - var(--panel-w) - 90px));width:min(var(--panel-w), calc(100vw - 24px));background:var(--surface);max-height:min(760px,100vh - 48px);color:var(--text);box-shadow:0 0 0 1px var(--line), 0 24px 64px #0000002e, 0 4px 12px #0000000f;animation:nr-panel-in .24s var(--ease);border-radius:16px;flex-direction:column;display:flex;position:fixed;overflow:hidden;transform:translateY(-50%)}.nr-panel.is-toc{--panel-w:380px;height:min(760px,100vh - 48px)}@keyframes nr-panel-in{0%{opacity:0;transform:translateY(calc(10px - 50%))scale(.985)}to{opacity:1;transform:translateY(-50%)}}.nr-panel-head{justify-content:space-between;align-items:center;gap:12px;padding:20px 20px 14px;display:flex}.nr-panel-head h2{letter-spacing:.02em;margin:0;font-size:20px;font-weight:650}.nr-panel-body{scrollbar-width:thin;scrollbar-color:var(--line) transparent;flex:1;min-height:0;padding:4px 20px 20px;overflow-y:auto}.nr-panel-sub{justify-content:space-between;align-items:center;gap:8px;padding:0 20px 12px;display:flex}.nr-book-search .nr-input{flex:1;min-width:0}.nr-book-search .nr-btn{flex:none}.nr-search-group+.nr-search-group{margin-top:16px}.nr-search-group h3{color:var(--muted);margin:6px 0;font-size:13px}.nr-search-group .nr-btn+.nr-btn{margin-left:6px}.nr-search-book{border-bottom:1px solid var(--line);padding:10px 0}.nr-search-book-row,.nr-search-book-link{align-items:center;gap:8px;display:flex}.nr-search-book-row{justify-content:space-between}.nr-search-book-link{min-width:0;color:var(--text);overflow-wrap:anywhere;text-decoration:none}.nr-search-book-link:hover{color:var(--accent)}.nr-search-book-link svg,.nr-search-book-row>button{flex:none}.nr-search-book>p{margin:6px 0 0}.nr-search-book small{color:var(--muted);display:block}@media (width>=761px) and (height<=680px),(height<=460px){.nr-reader .nr-toolbar{--tool-size:clamp(28px, 9vh, 46px);gap:4px}.nr-toolbar .nr-tool{width:var(--tool-size);height:var(--tool-size);gap:0;font-size:0}}.nr-row{grid-template-columns:64px 1fr;align-items:center;gap:12px;padding:10px 0;display:grid}.nr-row-label{color:var(--muted);font-size:13px}.nr-options{flex-wrap:wrap;gap:8px;display:flex}.nr-options .nr-btn{flex:1 1 0;min-width:0;padding:0 8px}.nr-options.is-compact .nr-btn{flex:auto}.nr-swatches{flex-wrap:wrap;gap:12px;display:flex}.nr-swatch{cursor:pointer;width:38px;height:38px;color:var(--accent);transition:transform .15s var(--ease), box-shadow .15s;border:1px solid #0000001a;border-radius:50%;place-items:center;display:grid;position:relative}.nr-swatch:hover{transform:scale(1.06)}.nr-swatch.is-active{box-shadow:0 0 0 2px var(--surface), 0 0 0 3.5px var(--accent)}.nr-swatch[data-swatch=dark]{color:#ddd}.nr-stepper{background:var(--ctl);border-radius:10px;grid-template-columns:1fr 1fr 1fr;align-items:center;height:36px;display:grid;overflow:hidden}.nr-stepper button{height:100%;color:var(--text);font:inherit;cursor:pointer;background:0 0;border:0;font-size:16px;font-weight:600;transition:background-color .15s}.nr-stepper button:hover:not(:disabled){background:var(--ctl-hover)}.nr-stepper button:disabled{opacity:.35;cursor:default}.nr-stepper span{text-align:center;font-variant-numeric:tabular-nums;color:var(--muted);font-size:15px}.nr-range-row{align-items:center;gap:6px;display:flex}.nr-range-step{flex:none;width:28px;padding:0;font-weight:600}.nr-range{min-width:0;height:4px;accent-color:var(--accent);cursor:pointer;flex:1}.nr-range-val{text-align:right;font-variant-numeric:tabular-nums;min-width:52px;color:var(--muted);flex:none;font-size:13px}.nr-toc-tools{align-items:center;gap:8px;padding:0 20px 10px;display:flex}.nr-toc-tools .nr-input{flex:1;min-width:0;height:32px;font-size:13px}.nr-toc-list{margin:0;padding:0 10px 16px;list-style:none}.nr-toc-list>li{content-visibility:auto;contain-intrinsic-size:auto 38px}.nr-toc-item{width:100%;height:38px;color:var(--text);font:inherit;text-align:left;cursor:pointer;background:0 0;border:0;border-radius:8px;align-items:center;gap:8px;padding:0 10px;font-size:14px;transition:background-color .12s;display:flex}.nr-toc-item:hover{background:var(--ctl)}.nr-toc-item .nr-toc-title{text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;overflow:hidden}.nr-toc-item.is-read{color:var(--muted)}.nr-toc-item.is-current{background:var(--accent-soft);color:var(--accent);font-weight:600}.nr-empty{text-align:center;color:var(--muted);padding:40px 20px}.nr-site{border:1px solid var(--line);background:var(--paper);border-radius:12px;margin-bottom:10px;padding:12px 14px}.nr-site.is-current{border-color:var(--accent)}.nr-site-head{align-items:center;gap:8px;display:flex}.nr-site-name{text-overflow:ellipsis;white-space:nowrap;font-weight:600;overflow:hidden}.nr-site-hosts{color:var(--muted);margin-top:2px;font-size:12px}.nr-site-actions{flex-wrap:wrap;gap:6px;margin-top:10px;display:flex}.nr-site-editor{margin-top:10px}.nr-error{background:var(--accent-soft);color:var(--accent);word-break:break-all;border-radius:8px;margin-top:8px;padding:8px 10px;font-size:12px}.nr-hint{color:var(--muted);font-size:12px}.nr-add-row{gap:8px;margin-bottom:14px;display:flex}.nr-add-row .nr-input{flex:1}.nr-toast{z-index:8;color:#fff;max-width:min(560px,100vw - 32px);animation:nr-fade-in .25s var(--ease);background:#1e1e20eb;border-radius:12px;padding:10px 16px;font-size:13px;position:fixed;bottom:40px;left:50%;transform:translate(-50%);box-shadow:0 8px 24px #00000040}.nr-entry{z-index:2147483645;-webkit-backdrop-filter:blur(12px);animation:nr-fade-in .3s var(--ease);background:#1c1c1ee0;border-radius:999px;align-items:center;gap:2px;padding:4px;display:flex;position:fixed;bottom:24px;right:24px;box-shadow:0 8px 28px #00000040,inset 0 0 0 1px #ffffff14}.nr-entry-main{color:#fff;height:40px;font:inherit;cursor:pointer;background:0 0;border:0;border-radius:999px;align-items:center;gap:8px;padding:0 16px 0 14px;font-size:14px;font-weight:600;transition:background-color .15s;display:flex}.nr-entry-main:hover{background:#ffffff1a}.nr-entry-main svg{color:#ff7a7e}.nr-entry-close{color:#ffffff80;cursor:pointer;background:0 0;border:0;border-radius:50%;place-items:center;width:30px;height:30px;display:grid}.nr-entry-close:hover{color:#fff;background:#ffffff1a}.nr-entry-close svg{width:14px;height:14px}.nr-pick-box{z-index:2147483644;pointer-events:none;border-radius:4px;transition:all 80ms linear;position:fixed}.nr-pick-box.is-hover{background:#e5484d14;outline:2px dashed #e5484d}.nr-pick-box.is-chosen{background:#16a34a14;outline:2px solid #16a34a}.nr-pick-tag{color:#fff;white-space:nowrap;background:#16a34a;border-radius:6px 6px 6px 0;padding:1px 8px;font-size:12px;position:absolute;top:-22px;left:-2px}.nr-pick-bar{z-index:2147483646;background:var(--surface);width:min(620px,100vw - 24px);max-height:calc(100vh - 32px);color:var(--text);box-shadow:0 0 0 1px var(--line), 0 24px 64px #00000040;animation:nr-fade-in .25s var(--ease);border-radius:16px;padding:16px 18px;position:fixed;top:16px;left:50%;overflow-y:auto;transform:translate(-50%)}.nr-pick-steps{gap:6px;margin-bottom:12px;display:flex}.nr-pick-step{background:var(--ctl-hover);border-radius:2px;flex:1;height:4px}.nr-pick-step.is-done{background:#16a34a}.nr-pick-step.is-active{background:var(--accent)}.nr-pick-title{font-size:16px;font-weight:650}.nr-pick-desc{color:var(--muted);margin-top:4px;font-size:13px}.nr-pick-current{background:var(--ctl);word-break:break-all;border-radius:10px;margin-top:10px;padding:8px 10px;font-size:12px}.nr-pick-current code{font-family:ui-monospace,Consolas,monospace}.nr-pick-actions{flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:12px;display:flex}.nr-pick-actions .nr-spacer{flex:1}.nr-preview{background:var(--paper);border-radius:10px;max-height:240px;margin-top:10px;padding:12px 14px;font-size:14px;line-height:1.8;overflow-y:auto}.nr-preview h4{margin:0 0 6px;font-size:15px}.nr-preview p{text-indent:2em;margin:0 0 6px}.nr-kv{grid-template-columns:72px 1fr;gap:4px 10px;margin-top:10px;font-size:12px;display:grid}.nr-kv dt{color:var(--muted)}.nr-kv dd{word-break:break-all;margin:0}.nr-toc-badge{background:var(--ctl);color:var(--muted);border-radius:5px;flex:none;padding:0 6px;font-size:11px;font-weight:500;line-height:18px}.nr-selpop{-webkit-user-select:none;user-select:none;z-index:7;-webkit-backdrop-filter:blur(12px);animation:nr-pop-in .16s var(--ease);white-space:nowrap;background:#1c1c1eeb;border-radius:12px;align-items:center;padding:4px;display:flex;position:fixed;transform:translate(-50%,calc(-100% - 10px));box-shadow:0 8px 24px #00000040}@keyframes nr-pop-in{0%{opacity:0;transform:translate(-50%,calc(-100% - 4px))}to{opacity:1;transform:translate(-50%,calc(-100% - 10px))}}.nr-selpop:after{content:\"\";background:inherit;border-radius:2px;width:10px;height:10px;position:absolute;bottom:-5px;left:50%;transform:translate(-50%)rotate(45deg)}.nr-selpop.is-below{animation:nr-pop-in-below .16s var(--ease);transform:translate(-50%,10px)}@keyframes nr-pop-in-below{0%{opacity:0;transform:translate(-50%,4px)}to{opacity:1;transform:translate(-50%,10px)}}.nr-selpop.is-below:after{top:-5px;bottom:auto}.nr-selpop button{z-index:1;color:#fff;height:32px;font:inherit;cursor:pointer;background:0 0;border:0;border-radius:8px;align-items:center;gap:5px;padding:0 12px;font-size:13px;display:inline-flex;position:relative}.nr-selpop button:hover{background:#ffffff1f}.nr-selpop-sep{background:#ffffff2e;width:1px;height:16px}.nr-excerpts{margin:0;padding:0 0 12px;list-style:none}.nr-excerpt{cursor:pointer;border-radius:10px;align-items:flex-start;gap:10px;padding:10px;transition:background-color .12s;display:flex}.nr-excerpt:hover{background:var(--ctl)}.nr-excerpt.is-checked{background:var(--accent-soft)}.nr-check{border:1.5px solid var(--line);background:var(--surface);color:#fff;border-radius:5px;flex:none;place-items:center;width:18px;height:18px;margin-top:2px;transition:background-color .12s,border-color .12s;display:grid}.nr-excerpt.is-checked .nr-check{border-color:var(--accent);background:var(--accent)}.nr-excerpt-main{flex:1;min-width:0}.nr-excerpt-text{word-break:break-word;font-size:15px;line-height:1.6}.nr-excerpt-meta{color:var(--muted);margin-top:2px;font-size:12px}.nr-excerpt-del{opacity:0;flex:none;width:26px;height:26px;transition:opacity .12s}.nr-excerpt:hover .nr-excerpt-del,.nr-excerpt:focus-within .nr-excerpt-del,.nr-excerpt-del:focus-visible{opacity:1}.nr-panel-foot{border-top:1px solid var(--line);padding:12px 16px 16px}.nr-strips{flex-wrap:wrap;gap:6px;margin-top:10px;display:flex}.nr-strip{background:var(--ctl);border-radius:6px;align-items:center;gap:2px;max-width:100%;padding:2px 4px 2px 8px;font-size:12px;display:inline-flex}.nr-strip span{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}.nr-strip button{width:18px;height:18px;color:var(--muted);cursor:pointer;background:0 0;border:0;border-radius:4px;place-items:center;padding:0;display:grid}.nr-strip button:hover{background:var(--ctl-hover);color:var(--accent)}.nr-shelf-current{flex:1;min-width:0}.nr-shelf-name{text-overflow:ellipsis;white-space:nowrap;font-weight:650;overflow:hidden}.nr-shelf-book{border:1px solid var(--line);background:var(--paper);border-radius:12px;margin-bottom:10px;padding:12px}.nr-shelf-title{align-items:baseline;gap:8px;margin-bottom:6px;display:flex}.nr-shelf-source{border-radius:8px;align-items:center;gap:4px;display:flex}.nr-shelf-source.is-current .nr-chip{background:var(--accent-soft);color:var(--accent)}.nr-shelf-open{min-width:0;color:var(--text);font:inherit;text-align:left;cursor:pointer;background:0 0;border:0;border-radius:8px;flex:1;align-items:center;gap:8px;padding:7px 8px;font-size:13px;transition:background-color .12s;display:flex}.nr-shelf-open:hover{background:var(--ctl)}.nr-shelf-last{text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;overflow:hidden}.nr-shelf-del{opacity:0;width:26px;height:26px;transition:opacity .12s}.nr-shelf-source:hover .nr-shelf-del,.nr-shelf-source:focus-within .nr-shelf-del,.nr-shelf-del:focus-visible{opacity:1}.nr-empty svg{margin:0 auto 10px;display:block}.nr-filter-section+.nr-filter-section,.nr-filter-section+.nr-error{margin-top:18px}.nr-filter-title{align-items:center;gap:8px;font-weight:650;display:flex}.nr-filter-section>.nr-hint{margin:4px 0 8px;line-height:1.6}.nr-filter-list{border:1px solid var(--line);background:var(--paper);border-radius:10px;margin:0;padding:0;list-style:none;overflow:hidden}.nr-filter-list li{align-items:center;gap:8px;min-height:36px;padding:6px 6px 6px 12px;display:flex}.nr-filter-list li+li{border-top:1px solid var(--line)}.nr-filter-list code{word-break:break-all;flex:none;max-width:60%;font-family:ui-monospace,Cascadia Code,Consolas,monospace;font-size:12px}.nr-filter-list li>.nr-hint{text-align:right;flex:1}.nr-filter-text{word-break:break-all;flex:1;min-width:0;font-size:13px}.nr-filter-list li:has(code) .nr-filter-del{margin-left:auto}.nr-filter-del{flex:none;width:26px;height:26px}.nr-filter-empty{padding:4px 0}@media (width<=760px){.nr-paper{box-shadow:none;padding:32px 20px 24px}.nr-toolbar{bottom:16px;left:auto;right:10px}.nr-tool{gap:0;width:46px;height:46px;font-size:0}.nr-panel,.nr-panel.is-toc{left:12px}.nr-reader{--pw:100vw!important}}.nr-data-list{border:1px solid var(--line);background:var(--paper);border-radius:10px;margin:0;padding:0;list-style:none;overflow:hidden}.nr-data-list li{cursor:pointer;gap:10px;padding:10px 12px;transition:background-color .12s;display:flex}.nr-data-list li+li{border-top:1px solid var(--line)}.nr-data-list li:hover{background:var(--ctl)}.nr-data-list li.is-checked .nr-check{border-color:var(--accent);background:var(--accent)}.nr-data-main{flex:1;min-width:0}.nr-data-name{flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:2px;font-size:14px;font-weight:550;display:flex}.nr-data-file{flex-wrap:wrap;align-items:baseline;gap:4px 10px;margin-bottom:8px;display:flex}.nr-source{border:1px solid var(--line);background:var(--paper);border-radius:12px;align-items:center;gap:8px;margin-top:8px;padding:4px 8px 4px 4px;display:flex}.nr-source.is-current{border-color:var(--accent);background:var(--accent-soft)}.nr-source.is-missing{opacity:.6}.nr-source-main{min-width:0;color:inherit;font:inherit;text-align:left;background:0 0;border:0;border-radius:9px;flex:1;padding:8px 10px}button.nr-source-main{cursor:pointer;transition:background-color .12s}button.nr-source-main:hover{background:var(--ctl)}.nr-source-line{flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:4px;display:flex}.nr-source-site{font-weight:650}.nr-source-match{margin-left:auto}.nr-source .nr-hint{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}.nr-chip.is-warn{color:#b26b00;background:#d68c1e29}.nr-diff-up{color:#2f8f4e;font-weight:600}.nr-diff-down{color:#c0392b;font-weight:600}.nr-spinner.is-small{flex:none;width:16px;height:16px;margin-right:8px}.nr-statusbar{z-index:3;background:var(--bg);border-bottom:1px solid var(--line);height:30px;color:var(--muted);pointer-events:none;font-variant-numeric:tabular-nums;justify-content:center;align-items:center;font-size:12px;display:flex;position:fixed;top:0;left:0;right:0}.nr-statusbar-inner{width:var(--pw,640px);justify-content:space-between;align-items:center;gap:16px;max-width:calc(100vw - 32px);padding:0 12px;display:flex}.nr-statusbar-title{text-overflow:ellipsis;white-space:nowrap;min-width:0;overflow:hidden}.nr-statusbar-meta{white-space:nowrap;flex:none;align-items:center;gap:12px;display:inline-flex}";
+	var styles_default = ":host{all:initial}*{box-sizing:border-box}.nr-ui{--accent:#e5484d;--accent-soft:#e5484d1a;--ui-font:-apple-system, BlinkMacSystemFont, \"Segoe UI\", \"PingFang SC\", \"Microsoft YaHei\", \"Noto Sans CJK SC\", sans-serif;--ease:cubic-bezier(.2, .8, .2, 1);font-family:var(--ui-font);color:var(--text);-webkit-font-smoothing:antialiased;font-size:14px;line-height:1.5}.nr-ui[data-theme=parchment]{--bg:#e4d3a8;--paper:#efe3c2;--text:#2b2418;--surface:#f5ecd3;--ctl:#5c461e14;--ctl-hover:#5c461e24;--line:#5c461e24;--muted:#2b24188c;--shadow:0 1px 2px #503c1414, 0 8px 24px #503c141a}.nr-ui[data-theme=gray]{--bg:#d8d8d8;--paper:#ececec;--text:#222;--surface:#f4f4f4;--ctl:#0000000f;--ctl-hover:#0000001a;--line:#0000001a;--muted:#00000080;--shadow:0 1px 2px #0000000f, 0 8px 24px #00000014}.nr-ui[data-theme=white]{--bg:#ebe7e0;--paper:#faf8f4;--text:#222;--surface:#fffefb;--ctl:#3c2d140f;--ctl-hover:#3c2d141a;--line:#3c2d141a;--muted:#00000080;--shadow:0 1px 2px #3c2d140f, 0 8px 24px #3c2d1414}.nr-ui[data-theme=green]{--bg:#cde3cf;--paper:#e2efe2;--text:#1f2b21;--surface:#eaf5ea;--ctl:#1e462812;--ctl-hover:#1e46281f;--line:#1e46281f;--muted:#1f2b218c;--shadow:0 1px 2px #1e46280f, 0 8px 24px #1e462817}.nr-ui[data-theme=blue]{--bg:#cddde6;--paper:#e2edf3;--text:#1b2830;--surface:#ebf3f7;--ctl:#193c5512;--ctl-hover:#193c551f;--line:#193c551f;--muted:#1b28308c;--shadow:0 1px 2px #193c550f, 0 8px 24px #193c5517}.nr-ui[data-theme=dark]{--accent:#f2555a;--accent-soft:#f2555a24;--bg:#0e0e10;--paper:#18181b;--text:#b4b4b8;--surface:#222226;--ctl:#ffffff0f;--ctl-hover:#ffffff1a;--line:#ffffff14;--muted:#ffffff6b;--shadow:0 1px 2px #0006, 0 10px 30px #00000073}.nr-reader{z-index:2147483646;background:var(--bg);transition:background-color .3s var(--ease);position:fixed;inset:0}.nr-reader:not([data-theme=dark]):before{content:\"\";pointer-events:none;opacity:.35;background-image:url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .4 0 0 0 0 .32 0 0 0 0 .2 0 0 0 .09 0'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E\");position:absolute;inset:0}.nr-progress{background:var(--accent);z-index:4;transform-origin:0;opacity:.85;pointer-events:none;width:100%;height:2px;transition:transform .15s linear;position:fixed;top:0;left:0;transform:scaleX(0)}.nr-scroll{scrollbar-width:thin;scrollbar-color:var(--line) transparent;outline:none;position:absolute;inset:0;overflow:hidden auto}.nr-reader.has-statusbar .nr-scroll{top:30px}.nr-paper{width:var(--pw);background:var(--paper);min-height:100%;box-shadow:0 0 0 1px var(--line), 0 0 40px #0000000a;transition:background-color .3s var(--ease), width .25s var(--ease);margin:0 auto;padding:56px 64px 40px;position:relative}.nr-chapter{font-family:var(--read-font);font-size:var(--fs);line-height:var(--lh);color:var(--text);word-break:break-word;animation:nr-fade-in .35s var(--ease)}.nr-chapter+.nr-chapter{border-top:1px dashed var(--line);margin-top:72px;padding-top:56px}.nr-chapter h1{margin:8px 0 calc(var(--fs) * 1.6);font-size:calc(var(--fs) * 1.36);letter-spacing:.02em;font-weight:700;line-height:1.4}.nr-chapter p{margin:0 0 var(--ps);text-indent:var(--indent,2em);text-align:var(--align,justify)}@keyframes nr-fade-in{0%{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}.nr-status{color:var(--muted);text-align:center;flex-direction:column;align-items:center;gap:14px;padding:56px 0 72px;font-size:14px;display:flex}.nr-status .nr-status-title{color:var(--text);font-size:15px;font-weight:600}.nr-status .nr-status-msg{word-break:break-all;max-width:420px}.nr-status.is-full{justify-content:center;min-height:70vh}.nr-spinner{border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;width:22px;height:22px;animation:.8s linear infinite nr-spin}@keyframes nr-spin{to{transform:rotate(360deg)}}.nr-pager{grid-template-columns:1fr auto 1fr;gap:12px;margin-top:56px;padding-bottom:24px;display:grid}.nr-pager .nr-btn{height:44px;font-size:15px}.nr-btn{background:var(--ctl);height:36px;color:var(--text);font:inherit;cursor:pointer;white-space:nowrap;-webkit-user-select:none;user-select:none;border:1px solid #0000;border-radius:10px;justify-content:center;align-items:center;gap:6px;padding:0 14px;transition:background-color .15s,border-color .15s,color .15s,transform .1s;display:inline-flex}.nr-btn:hover:not(:disabled){background:var(--ctl-hover)}.nr-btn:active:not(:disabled){transform:scale(.97)}.nr-btn:disabled{opacity:.4;cursor:default}.nr-btn.is-active{border-color:var(--accent);background:var(--accent-soft);color:var(--accent)}.nr-btn.is-primary{background:var(--accent);color:#fff}.nr-btn.is-primary:hover:not(:disabled){background:var(--accent);filter:brightness(1.06)}.nr-btn.is-ghost{background:0 0}.nr-btn.is-ghost:hover:not(:disabled){background:var(--ctl)}.nr-btn.is-danger{color:var(--accent)}.nr-btn.is-small{border-radius:8px;height:30px;padding:0 10px;font-size:13px}.nr-icon-btn{border-radius:8px;width:32px;height:32px;padding:0}.nr-input,.nr-textarea{border:1px solid var(--line);background:var(--surface);width:100%;color:var(--text);font:inherit;border-radius:10px;outline:none;transition:border-color .15s,box-shadow .15s}.nr-input{height:36px;padding:0 12px}.nr-textarea{resize:vertical;min-height:180px;padding:10px 12px;font-family:ui-monospace,Cascadia Code,Consolas,monospace;font-size:12px;line-height:1.55}.nr-input:focus,.nr-textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}.nr-segment{background:var(--ctl);border-radius:10px;padding:3px;display:inline-flex}.nr-segment button{height:30px;color:var(--muted);font:inherit;cursor:pointer;background:0 0;border:0;border-radius:8px;padding:0 16px;font-size:13px;transition:background-color .2s,color .2s,box-shadow .2s}.nr-segment button.is-active{background:var(--surface);color:var(--text);font-weight:600;box-shadow:0 1px 3px #0000001a}.nr-switch{background:var(--ctl-hover);cursor:pointer;border:0;border-radius:999px;flex:none;width:36px;height:20px;transition:background-color .2s;position:relative}.nr-switch:after{content:\"\";width:16px;height:16px;transition:transform .2s var(--ease);background:#fff;border-radius:50%;position:absolute;top:2px;left:2px;box-shadow:0 1px 2px #00000040}.nr-switch.is-on{background:var(--accent)}.nr-switch.is-on:after{transform:translate(16px)}.nr-chip{background:var(--ctl);height:20px;color:var(--muted);border-radius:6px;align-items:center;padding:0 7px;font-size:11px;font-weight:500;display:inline-flex}.nr-chip.is-accent{background:var(--accent-soft);color:var(--accent)}.nr-toolbar{z-index:4;left:min(calc(50% + var(--pw) / 2 + 14px), calc(100vw - 80px));flex-direction:column;gap:8px;display:flex;position:fixed;bottom:12vh}.nr-tool{background:var(--paper);width:60px;height:60px;color:var(--muted);font:inherit;cursor:pointer;box-shadow:var(--shadow);transition:color .15s, transform .15s var(--ease), background-color .3s;border:0;border-radius:12px;flex-direction:column;justify-content:center;align-items:center;gap:3px;font-size:12px;display:flex}.nr-tool:hover{color:var(--text);transform:translateY(-1px)}.nr-tool.is-active{color:var(--accent)}.nr-backdrop{z-index:5;position:fixed;inset:0}.nr-panel{--panel-w:460px;z-index:6;top:50%;left:clamp(12px, calc(50% + var(--pw,640px) / 2 - var(--panel-w) + 2px), calc(100vw - var(--panel-w) - 90px));width:min(var(--panel-w), calc(100vw - 24px));background:var(--surface);max-height:min(760px,100vh - 48px);color:var(--text);box-shadow:0 0 0 1px var(--line), 0 24px 64px #0000002e, 0 4px 12px #0000000f;animation:nr-panel-in .24s var(--ease);border-radius:16px;flex-direction:column;display:flex;position:fixed;overflow:hidden;transform:translateY(-50%)}.nr-panel.is-toc{--panel-w:380px;height:min(760px,100vh - 48px)}@keyframes nr-panel-in{0%{opacity:0;transform:translateY(calc(10px - 50%))scale(.985)}to{opacity:1;transform:translateY(-50%)}}.nr-panel-head{justify-content:space-between;align-items:center;gap:12px;padding:20px 20px 14px;display:flex}.nr-panel-head h2{letter-spacing:.02em;margin:0;font-size:20px;font-weight:650}.nr-panel-body{scrollbar-width:thin;scrollbar-color:var(--line) transparent;flex:1;min-height:0;padding:4px 20px 20px;overflow-y:auto}.nr-panel-sub{justify-content:space-between;align-items:center;gap:8px;padding:0 20px 12px;display:flex}.nr-book-search .nr-input{flex:1;min-width:0}.nr-book-search .nr-btn{flex:none}.nr-search-group+.nr-search-group{margin-top:16px}.nr-search-group h3{color:var(--muted);margin:6px 0;font-size:13px}.nr-search-group .nr-btn+.nr-btn{margin-left:6px}.nr-search-book{border-bottom:1px solid var(--line);padding:10px 0}.nr-search-book-row,.nr-search-book-link{align-items:center;gap:8px;display:flex}.nr-search-book-row{justify-content:space-between}.nr-search-book-link{min-width:0;color:var(--text);overflow-wrap:anywhere;text-decoration:none}.nr-search-book-link:hover{color:var(--accent)}.nr-search-book-link svg,.nr-search-book-row>button{flex:none}.nr-search-book>p{margin:6px 0 0}.nr-search-book small{color:var(--muted);display:block}@media (width>=761px) and (height<=680px),(height<=460px){.nr-reader .nr-toolbar{--tool-size:clamp(28px, 9vh, 46px);gap:4px}.nr-toolbar .nr-tool{width:var(--tool-size);height:var(--tool-size);gap:0;font-size:0}}.nr-row{grid-template-columns:64px 1fr;align-items:center;gap:12px;padding:10px 0;display:grid}.nr-row-label{color:var(--muted);font-size:13px}.nr-options{flex-wrap:wrap;gap:8px;display:flex}.nr-options .nr-btn{flex:1 1 0;min-width:0;padding:0 8px}.nr-options.is-compact .nr-btn{flex:auto}.nr-swatches{flex-wrap:wrap;gap:12px;display:flex}.nr-swatch{cursor:pointer;width:38px;height:38px;color:var(--accent);transition:transform .15s var(--ease), box-shadow .15s;border:1px solid #0000001a;border-radius:50%;place-items:center;display:grid;position:relative}.nr-swatch:hover{transform:scale(1.06)}.nr-swatch.is-active{box-shadow:0 0 0 2px var(--surface), 0 0 0 3.5px var(--accent)}.nr-swatch[data-swatch=dark]{color:#ddd}.nr-stepper{background:var(--ctl);border-radius:10px;grid-template-columns:1fr 1fr 1fr;align-items:center;height:36px;display:grid;overflow:hidden}.nr-stepper button{height:100%;color:var(--text);font:inherit;cursor:pointer;background:0 0;border:0;font-size:16px;font-weight:600;transition:background-color .15s}.nr-stepper button:hover:not(:disabled){background:var(--ctl-hover)}.nr-stepper button:disabled{opacity:.35;cursor:default}.nr-stepper span{text-align:center;font-variant-numeric:tabular-nums;color:var(--muted);font-size:15px}.nr-range-row{align-items:center;gap:6px;display:flex}.nr-range-step{flex:none;width:28px;padding:0;font-weight:600}.nr-range{min-width:0;height:4px;accent-color:var(--accent);cursor:pointer;flex:1}.nr-range-val{text-align:right;font-variant-numeric:tabular-nums;min-width:52px;color:var(--muted);flex:none;font-size:13px}.nr-toc-tools{align-items:center;gap:8px;padding:0 20px 10px;display:flex}.nr-toc-tools .nr-input{flex:1;min-width:0;height:32px;font-size:13px}.nr-toc-list{margin:0;padding:0 10px 16px;list-style:none}.nr-toc-list>li{content-visibility:auto;contain-intrinsic-size:auto 38px}.nr-toc-item{width:100%;height:38px;color:var(--text);font:inherit;text-align:left;cursor:pointer;background:0 0;border:0;border-radius:8px;align-items:center;gap:8px;padding:0 10px;font-size:14px;transition:background-color .12s;display:flex}.nr-toc-item:hover{background:var(--ctl)}.nr-toc-item .nr-toc-title{text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;overflow:hidden}.nr-toc-item.is-read{color:var(--muted)}.nr-toc-item.is-current{background:var(--accent-soft);color:var(--accent);font-weight:600}.nr-empty{text-align:center;color:var(--muted);padding:40px 20px}.nr-site{border:1px solid var(--line);background:var(--paper);border-radius:12px;margin-bottom:10px;padding:12px 14px}.nr-site.is-current{border-color:var(--accent)}.nr-site-head{align-items:center;gap:8px;display:flex}.nr-site-name{text-overflow:ellipsis;white-space:nowrap;font-weight:600;overflow:hidden}.nr-site-hosts{color:var(--muted);margin-top:2px;font-size:12px}.nr-site-actions{flex-wrap:wrap;gap:6px;margin-top:10px;display:flex}.nr-site-editor{margin-top:10px}.nr-error{background:var(--accent-soft);color:var(--accent);word-break:break-all;border-radius:8px;margin-top:8px;padding:8px 10px;font-size:12px}.nr-hint{color:var(--muted);font-size:12px}.nr-add-row{gap:8px;margin-bottom:14px;display:flex}.nr-add-row .nr-input{flex:1}.nr-toast{z-index:8;color:#fff;max-width:min(560px,100vw - 32px);animation:nr-fade-in .25s var(--ease);background:#1e1e20eb;border-radius:12px;padding:10px 16px;font-size:13px;position:fixed;bottom:40px;left:50%;transform:translate(-50%);box-shadow:0 8px 24px #00000040}.nr-entry{z-index:2147483645;-webkit-backdrop-filter:blur(12px);animation:nr-fade-in .3s var(--ease);background:#1c1c1ee0;border-radius:999px;align-items:center;gap:2px;padding:4px;display:flex;position:fixed;bottom:24px;right:24px;box-shadow:0 8px 28px #00000040,inset 0 0 0 1px #ffffff14}.nr-entry-main{color:#fff;height:40px;font:inherit;cursor:pointer;background:0 0;border:0;border-radius:999px;align-items:center;gap:8px;padding:0 16px 0 14px;font-size:14px;font-weight:600;transition:background-color .15s;display:flex}.nr-entry-main:hover{background:#ffffff1a}.nr-entry-main svg{color:#ff7a7e}.nr-entry-close{color:#ffffff80;cursor:pointer;background:0 0;border:0;border-radius:50%;place-items:center;width:30px;height:30px;display:grid}.nr-entry-close:hover{color:#fff;background:#ffffff1a}.nr-entry-close svg{width:14px;height:14px}.nr-pick-box{z-index:2147483644;pointer-events:none;border-radius:4px;transition:all 80ms linear;position:fixed}.nr-pick-box.is-hover{background:#e5484d14;outline:2px dashed #e5484d}.nr-pick-box.is-chosen{background:#16a34a14;outline:2px solid #16a34a}.nr-pick-tag{color:#fff;white-space:nowrap;background:#16a34a;border-radius:6px 6px 6px 0;padding:1px 8px;font-size:12px;position:absolute;top:-22px;left:-2px}.nr-pick-bar{z-index:2147483646;background:var(--surface);width:min(620px,100vw - 24px);max-height:calc(100vh - 32px);color:var(--text);box-shadow:0 0 0 1px var(--line), 0 24px 64px #00000040;animation:nr-fade-in .25s var(--ease);border-radius:16px;padding:16px 18px;position:fixed;top:16px;left:50%;overflow-y:auto;transform:translate(-50%)}.nr-pick-steps{gap:6px;margin-bottom:12px;display:flex}.nr-pick-step{background:var(--ctl-hover);border-radius:2px;flex:1;height:4px}.nr-pick-step.is-done{background:#16a34a}.nr-pick-step.is-active{background:var(--accent)}.nr-pick-title{font-size:16px;font-weight:650}.nr-pick-desc{color:var(--muted);margin-top:4px;font-size:13px}.nr-pick-current{background:var(--ctl);word-break:break-all;border-radius:10px;margin-top:10px;padding:8px 10px;font-size:12px}.nr-pick-current code{font-family:ui-monospace,Consolas,monospace}.nr-pick-actions{flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:12px;display:flex}.nr-pick-actions .nr-spacer{flex:1}.nr-preview{background:var(--paper);border-radius:10px;max-height:240px;margin-top:10px;padding:12px 14px;font-size:14px;line-height:1.8;overflow-y:auto}.nr-preview h4{margin:0 0 6px;font-size:15px}.nr-preview p{text-indent:2em;margin:0 0 6px}.nr-kv{grid-template-columns:72px 1fr;gap:4px 10px;margin-top:10px;font-size:12px;display:grid}.nr-kv dt{color:var(--muted)}.nr-kv dd{word-break:break-all;margin:0}.nr-toc-badge{background:var(--ctl);color:var(--muted);border-radius:5px;flex:none;padding:0 6px;font-size:11px;font-weight:500;line-height:18px}.nr-selpop{-webkit-user-select:none;user-select:none;z-index:7;-webkit-backdrop-filter:blur(12px);animation:nr-pop-in .16s var(--ease);white-space:nowrap;background:#1c1c1eeb;border-radius:12px;align-items:center;padding:4px;display:flex;position:fixed;transform:translate(-50%,calc(-100% - 10px));box-shadow:0 8px 24px #00000040}@keyframes nr-pop-in{0%{opacity:0;transform:translate(-50%,calc(-100% - 4px))}to{opacity:1;transform:translate(-50%,calc(-100% - 10px))}}.nr-selpop:after{content:\"\";background:inherit;border-radius:2px;width:10px;height:10px;position:absolute;bottom:-5px;left:50%;transform:translate(-50%)rotate(45deg)}.nr-selpop.is-below{animation:nr-pop-in-below .16s var(--ease);transform:translate(-50%,10px)}@keyframes nr-pop-in-below{0%{opacity:0;transform:translate(-50%,4px)}to{opacity:1;transform:translate(-50%,10px)}}.nr-selpop.is-below:after{top:-5px;bottom:auto}.nr-selpop button{z-index:1;color:#fff;height:32px;font:inherit;cursor:pointer;background:0 0;border:0;border-radius:8px;align-items:center;gap:5px;padding:0 12px;font-size:13px;display:inline-flex;position:relative}.nr-selpop button:hover{background:#ffffff1f}.nr-autoscroll-bar{z-index:6;border:1px solid var(--line);background:var(--surface);color:var(--text);font-variant-numeric:tabular-nums;animation:nr-fade-in .16s var(--ease);border-radius:999px;align-items:center;gap:6px;padding:5px 8px 5px 10px;display:inline-flex;position:fixed;bottom:20px;left:50%;transform:translate(-50%);box-shadow:0 8px 24px #0000002e}.nr-autoscroll-speed{text-align:center;min-width:58px;color:var(--muted);font-size:12px}.nr-check{border:1.5px solid var(--line);background:var(--surface);color:#fff;border-radius:5px;flex:none;place-items:center;width:18px;height:18px;margin-top:2px;transition:background-color .12s,border-color .12s;display:grid}.nr-strips{flex-wrap:wrap;gap:6px;margin-top:10px;display:flex}.nr-strip{background:var(--ctl);border-radius:6px;align-items:center;gap:2px;max-width:100%;padding:2px 4px 2px 8px;font-size:12px;display:inline-flex}.nr-strip span{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}.nr-strip button{width:18px;height:18px;color:var(--muted);cursor:pointer;background:0 0;border:0;border-radius:4px;place-items:center;padding:0;display:grid}.nr-strip button:hover{background:var(--ctl-hover);color:var(--accent)}.nr-shelf-current{flex:1;min-width:0}.nr-shelf-name{text-overflow:ellipsis;white-space:nowrap;font-weight:650;overflow:hidden}.nr-shelf-book{border:1px solid var(--line);background:var(--paper);border-radius:12px;margin-bottom:10px;padding:12px}.nr-shelf-book.is-pinned{border-color:var(--accent)}.nr-shelf-book.is-completed{opacity:.72}.nr-shelf-title{align-items:center;gap:8px;margin-bottom:6px;display:flex}.nr-shelf-actions{opacity:.45;align-items:center;gap:2px;margin-left:auto;transition:opacity .12s;display:inline-flex}.nr-shelf-book:hover .nr-shelf-actions,.nr-shelf-book:focus-within .nr-shelf-actions,.nr-shelf-actions .is-active{opacity:1}.nr-shelf-actions .nr-btn.is-small{height:24px;padding:0 7px;font-size:11px}.nr-shelf-actions .nr-btn.is-active{background:var(--accent-soft);color:var(--accent)}.nr-shelf-source{border-radius:8px;align-items:center;gap:4px;display:flex}.nr-shelf-source.is-current .nr-chip{background:var(--accent-soft);color:var(--accent)}.nr-shelf-open{min-width:0;color:var(--text);font:inherit;text-align:left;cursor:pointer;background:0 0;border:0;border-radius:8px;flex:1;align-items:center;gap:8px;padding:7px 8px;font-size:13px;transition:background-color .12s;display:flex}.nr-shelf-open:hover{background:var(--ctl)}.nr-shelf-last{text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;overflow:hidden}.nr-shelf-del{opacity:0;width:26px;height:26px;transition:opacity .12s}.nr-shelf-source:hover .nr-shelf-del,.nr-shelf-source:focus-within .nr-shelf-del,.nr-shelf-del:focus-visible{opacity:1}.nr-empty svg{margin:0 auto 10px;display:block}.nr-filter-section+.nr-filter-section,.nr-filter-section+.nr-error{margin-top:18px}.nr-filter-title{align-items:center;gap:8px;font-weight:650;display:flex}.nr-filter-head-actions{align-items:center;gap:4px;margin-left:auto;display:inline-flex}.nr-legado-box{border:1px solid var(--line);background:var(--paper);border-radius:10px;margin:8px 0 10px;padding:10px}.nr-legado-box textarea.nr-input{resize:vertical;width:100%;font-family:ui-monospace,Cascadia Code,Consolas,monospace;font-size:12px}.nr-bridge-form{grid-template-columns:1fr 1fr auto;gap:8px;display:grid}.nr-filter-section>.nr-hint{margin:4px 0 8px;line-height:1.6}.nr-filter-list{border:1px solid var(--line);background:var(--paper);border-radius:10px;max-height:280px;margin:0;padding:0;list-style:none;overflow-y:auto}.nr-filter-list li{align-items:center;gap:8px;min-height:36px;padding:6px 6px 6px 12px;display:flex}.nr-filter-list li+li{border-top:1px solid var(--line)}.nr-filter-list code{word-break:break-all;flex:none;max-width:60%;font-family:ui-monospace,Cascadia Code,Consolas,monospace;font-size:12px}.nr-filter-list li>.nr-hint{text-align:right;flex:1}.nr-filter-text{word-break:break-all;flex:1;min-width:0;font-size:13px}.nr-filter-list li:has(code) .nr-filter-del{margin-left:auto}.nr-filter-del{flex:none;width:26px;height:26px}.nr-filter-empty{padding:4px 0}@media (width<=760px){.nr-paper{box-shadow:none;padding:32px 20px 24px}.nr-toolbar{bottom:16px;left:auto;right:10px}.nr-tool{gap:0;width:46px;height:46px;font-size:0}.nr-panel,.nr-panel.is-toc{left:12px}.nr-reader{--pw:100vw!important}}.nr-data-list{border:1px solid var(--line);background:var(--paper);border-radius:10px;margin:0;padding:0;list-style:none;overflow:hidden}.nr-data-list li{cursor:pointer;gap:10px;padding:10px 12px;transition:background-color .12s;display:flex}.nr-data-list li+li{border-top:1px solid var(--line)}.nr-data-list li:hover{background:var(--ctl)}.nr-data-list li.is-checked .nr-check{border-color:var(--accent);background:var(--accent)}.nr-data-main{flex:1;min-width:0}.nr-data-name{flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:2px;font-size:14px;font-weight:550;display:flex}.nr-data-file{flex-wrap:wrap;align-items:baseline;gap:4px 10px;margin-bottom:8px;display:flex}.nr-source{border:1px solid var(--line);background:var(--paper);border-radius:12px;align-items:center;gap:8px;margin-top:8px;padding:4px 8px 4px 4px;display:flex}.nr-source.is-current{border-color:var(--accent);background:var(--accent-soft)}.nr-source.is-missing{opacity:.6}.nr-source-main{min-width:0;color:inherit;font:inherit;text-align:left;background:0 0;border:0;border-radius:9px;flex:1;padding:8px 10px}button.nr-source-main{cursor:pointer;transition:background-color .12s}button.nr-source-main:hover{background:var(--ctl)}.nr-source-line{flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:4px;display:flex}.nr-source-site{font-weight:650}.nr-source-match{margin-left:auto}.nr-source .nr-hint{text-overflow:ellipsis;white-space:nowrap;overflow:hidden}.nr-chip.is-warn{color:#b26b00;background:#d68c1e29}.nr-diff-up{color:#2f8f4e;font-weight:600}.nr-diff-down{color:#c0392b;font-weight:600}.nr-spinner.is-small{flex:none;width:16px;height:16px;margin-right:8px}.nr-statusbar{z-index:3;background:var(--bg);border-bottom:1px solid var(--line);height:30px;color:var(--muted);pointer-events:none;font-variant-numeric:tabular-nums;justify-content:center;align-items:center;font-size:12px;display:flex;position:fixed;top:0;left:0;right:0}.nr-statusbar-inner{width:var(--pw,640px);justify-content:space-between;align-items:center;gap:16px;max-width:calc(100vw - 32px);padding:0 12px;display:flex}.nr-statusbar-title{text-overflow:ellipsis;white-space:nowrap;min-width:0;overflow:hidden}.nr-statusbar-meta{white-space:nowrap;flex:none;align-items:center;gap:12px;display:inline-flex}";
 	var sharedSheet;
 	function getStyleSheet() {
 		if (sharedSheet) return sharedSheet;
@@ -2242,20 +2427,32 @@
 	]) addPatch(vars, target);
 	var HAS_PATCH_CHAR = /[乾著徵]/;
 	var HANS_PATCH_RE = new RegExp([...HANS_PATCH_MAP.keys()].join("|"), "g");
-	function applyHansPatch(rawConvert) {
+	var escapeRegex$1 = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	function applyHansPatch(rawConvert, extra) {
+		let map = HANS_PATCH_MAP;
+		let re = HANS_PATCH_RE;
+		const useFastCheck = !extra?.length;
+		if (!useFastCheck) {
+			const merged = new Map(HANS_PATCH_MAP);
+			for (const r of extra) if (r.from) merged.set(r.from, r.to || r.from);
+			const keys = [...merged.keys()].sort((a, b) => b.length - a.length);
+			if (!keys.length) return rawConvert;
+			map = merged;
+			re = new RegExp(keys.map(escapeRegex$1).join("|"), "g");
+		}
 		return (text) => {
-			if (!HAS_PATCH_CHAR.test(text)) return rawConvert(text);
+			if (useFastCheck && !HAS_PATCH_CHAR.test(text)) return rawConvert(text);
 			const tokens = [];
-			const masked = text.replace(HANS_PATCH_RE, (m) => {
-				return `\uE000${tokens.push(HANS_PATCH_MAP.get(m)) - 1}\uE001`;
+			const masked = text.replace(re, (m) => {
+				return `\uE000${tokens.push(map.get(m)) - 1}\uE001`;
 			});
 			if (!tokens.length) return rawConvert(text);
 			return rawConvert(masked).replace(/\uE000(\d+)\uE001/g, (_, i) => tokens[Number(i)]);
 		};
 	}
-	var converters = {};
-	function load(mode) {
-		const cached = converters[mode];
+	var rawConverters = {};
+	function loadRaw(mode) {
+		const cached = rawConverters[mode];
 		if (cached) return cached;
 		const { resource, from, to } = SOURCES[mode];
 		const p = (async () => {
@@ -2265,19 +2462,42 @@
 			new Function("exports", "module", code)(module.exports, module);
 			const OpenCC = module.exports;
 			if (typeof OpenCC.Converter !== "function") throw new Error("简繁转换字典格式异常");
-			const fn = OpenCC.Converter({
+			return OpenCC.Converter({
 				from,
 				to
 			});
-			return mode === "hans" ? applyHansPatch(fn) : fn;
 		})();
-		converters[mode] = p;
-		p.catch(() => delete converters[mode]);
+		rawConverters[mode] = p;
+		p.catch(() => delete rawConverters[mode]);
 		return p;
 	}
-	async function getConverter(mode) {
+	async function getConverter(mode, hansPatch) {
 		if (mode === "raw" || mode === "auto") return (s) => s;
-		return load(mode);
+		const fn = await loadRaw(mode);
+		return mode === "hans" ? applyHansPatch(fn, hansPatch) : fn;
+	}
+	function parseBookInfo(doc, site) {
+		const meta = (p) => cleanText(doc.querySelector(`meta[property="${p}"]`)?.getAttribute("content"));
+		const text = (sel) => sel ? cleanText(doc.querySelector(sel)?.textContent) : "";
+		return {
+			name: text(site.book?.name) || meta("og:novel:book_name") || meta("og:title") || text("h1"),
+			author: (text(site.book?.author) || meta("og:novel:author")).replace(/^作者[:：]\s*/, "") || void 0
+		};
+	}
+	async function fetchBookInfo(candidates, site) {
+		const errors = [];
+		for (const url of [...new Set(candidates)]) try {
+			const { name, author } = parseBookInfo(await fetchDocument(url), site);
+			if (name) return {
+				name,
+				author,
+				bookUrl: url
+			};
+			errors.push(`${url}：页面里没有书名`);
+		} catch (e) {
+			errors.push(`${url}：${e.message}`);
+		}
+		throw new Error(errors.length ? errors.join("；") : "没有可用的书页地址");
 	}
 	var FULL_TOC_TEXT = /^[\s[【]*(查看|进入|點擊|点击)?(全部|完整|全文)?(章[节節])?目[录錄](列表)?[\s\]】]*$|^(全部|所有)章[节節]$/;
 	var NEXT_PAGE_TEXT = /^[\s[【<«‹]*(下一?[页頁]|next(\s*page)?)[\s\]】>»›→]*$/i;
@@ -2463,81 +2683,6 @@
 		const fullUrl = anchorUrl(link);
 		const full = await loadTocPages(fullUrl, await fetchDocument(fullUrl), filter);
 		return full.length > items.length ? full : items;
-	}
-	var START_READING = /^(开始阅读|開始閱讀)$/;
-	async function loadFirstChapter(site, bookUrl) {
-		const rule = BOOK_SEARCH[site.id];
-		const onSite = (u) => /^https?:$/.test(u.protocol) && site.hosts.some((host) => hostMatches(u.hostname, host));
-		const book = new URL(bookUrl);
-		if (!onSite(book)) throw new Error("不是本站可识别的书页");
-		const chapterPattern = site.chapterPattern && new RegExp(site.chapterPattern);
-		if (rule) {
-			const id = rule.bookPath.exec(book.pathname)?.[1];
-			if (!id) throw new Error("不是本站可识别的书页");
-			const chapterRoot = `${rule.chapterRoot}${id}/`;
-			const isChapter = (href) => {
-				const u = new URL(href);
-				return onSite(u) && u.pathname.startsWith(chapterRoot) && /^\d+(?:\.html)?$/.test(u.pathname.slice(chapterRoot.length)) && (!chapterPattern || chapterPattern.test(u.pathname));
-			};
-			const page = await fetchPage(bookUrl);
-			const current = new URL(page.url);
-			if (!onSite(current) || rule.bookPath.exec(current.pathname)?.[1] !== id) throw new Error("书页跳转到了意外的地址");
-			for (const a of page.doc.querySelectorAll("a[href]")) {
-				if (!START_READING.test(cleanText(a.textContent).replace(/\s/g, ""))) continue;
-				const url = new URL(a.href, page.url);
-				if (isChapter(url.href)) return url.href;
-				if (onSite(url) && url.pathname === rule.startDirectory?.replace("{id}", id)) {
-					const directory = await fetchPage(url.href);
-					const final = new URL(directory.url);
-					if (onSite(final) && final.pathname === url.pathname) {
-						const first = collectToc([directory.doc], isChapter)[0];
-						if (first) return first.url;
-					}
-				}
-			}
-			throw new Error("未找到第一章，请点书名到书页查看");
-		}
-		const bookId = (site.search?.bookPath ? new RegExp(site.search.bookPath) : void 0)?.exec(book.pathname)?.[1];
-		const chapterRoot = site.search?.chapterRoot && bookId ? `${site.search.chapterRoot}${bookId}/` : void 0;
-		const isCustomChapter = (href) => {
-			const u = new URL(href);
-			if (!onSite(u)) return false;
-			if (chapterPattern) return chapterPattern.test(u.pathname);
-			if (chapterRoot) return u.pathname.startsWith(chapterRoot);
-			return u.href.split("#")[0] !== book.href.split("#")[0];
-		};
-		const page = await fetchPage(bookUrl);
-		for (const a of page.doc.querySelectorAll("a[href]")) {
-			if (!START_READING.test(cleanText(a.textContent).replace(/\s/g, ""))) continue;
-			const url = new URL(a.href, page.url);
-			if (isCustomChapter(url.href)) return url.href;
-		}
-		const toc = await loadTocFromBookPage(site, page.url, page.doc);
-		if (toc[0]) return toc[0].url;
-		throw new Error("未找到第一章，请点书名到书页查看");
-	}
-	function parseBookInfo(doc, site) {
-		const meta = (p) => cleanText(doc.querySelector(`meta[property="${p}"]`)?.getAttribute("content"));
-		const text = (sel) => sel ? cleanText(doc.querySelector(sel)?.textContent) : "";
-		return {
-			name: text(site.book?.name) || meta("og:novel:book_name") || meta("og:title") || text("h1"),
-			author: (text(site.book?.author) || meta("og:novel:author")).replace(/^作者[:：]\s*/, "") || void 0
-		};
-	}
-	async function fetchBookInfo(candidates, site) {
-		const errors = [];
-		for (const url of [...new Set(candidates)]) try {
-			const { name, author } = parseBookInfo(await fetchDocument(url), site);
-			if (name) return {
-				name,
-				author,
-				bookUrl: url
-			};
-			errors.push(`${url}：页面里没有书名`);
-		} catch (e) {
-			errors.push(`${url}：${e.message}`);
-		}
-		throw new Error(errors.length ? errors.join("；") : "没有可用的书页地址");
 	}
 	var RateLimitError = class extends Error {
 		constructor() {
@@ -2848,6 +2993,395 @@
 			if (activeHandler === onBack) activeHandler = void 0;
 		};
 	}
+	function QidianBridge({ initial, onClose }) {
+		const [settings] = d(loadSettings);
+		const sites = T(() => loadSites().filter((s) => s.enabled), []);
+		const [bookInput, setBookInput] = d(initial.bookName);
+		const [chapterInput, setChapterInput] = d(initial.chapterTitle ?? "");
+		const [query, setQuery] = d(() => ({
+			bookName: initial.bookName.trim(),
+			chapterTitle: (initial.chapterTitle ?? "").trim()
+		}));
+		const [scripts, setScripts] = d();
+		const [states, setStates] = d({});
+		const alive = A(true);
+		const runToken = A(0);
+		const controllers = A(new Map());
+		const abortAll = () => {
+			for (const ac of controllers.current.values()) ac.abort();
+			controllers.current.clear();
+		};
+		h(() => {
+			alive.current = true;
+			return () => {
+				alive.current = false;
+				abortAll();
+			};
+		}, []);
+		h(() => {
+			const onKey = (e) => {
+				if (e.key !== "Escape") return;
+				e.preventDefault();
+				e.stopImmediatePropagation();
+				onClose();
+			};
+			window.addEventListener("keydown", onKey, true);
+			return () => window.removeEventListener("keydown", onKey, true);
+		}, [onClose]);
+		h(() => {
+			let cancel = false;
+			const identity = (s) => s;
+			const dispMode = settings.script === "auto" ? "hans" : settings.script;
+			Promise.all([
+				getConverter("hans").catch(() => identity),
+				getConverter("hant").catch(() => identity),
+				getConverter(dispMode).catch(() => identity)
+			]).then(([hans, hant, display]) => {
+				if (!cancel) setScripts({
+					hans,
+					hant,
+					display
+				});
+			});
+			return () => {
+				cancel = true;
+			};
+		}, [settings.script]);
+		const runSite = async (site, bookName, token = runToken.current) => {
+			if (!scripts || !bookName) return;
+			controllers.current.get(site.id)?.abort();
+			const ac = new AbortController();
+			controllers.current.set(site.id, ac);
+			const setSite = (state) => {
+				if (alive.current && token === runToken.current) setStates((prev) => ({
+					...prev,
+					[site.id]: state
+				}));
+			};
+			setSite({ kind: "loading" });
+			try {
+				const target = nameKey(bookName, scripts.hans);
+				const variants = [...new Set([
+					bookName,
+					scripts.hans(bookName),
+					scripts.hant(bookName)
+				])];
+				let rows = [];
+				for (const [i, v] of variants.entries()) {
+					if (!alive.current || token !== runToken.current || ac.signal.aborted) return;
+					if (i > 0) setSite({
+						kind: "loading",
+						note: `改搜「${v}」，站点限制搜索间隔，稍候…`
+					});
+					const urls = await searchBooks(site, v, scripts.hans, ac.signal);
+					const found = [];
+					for (const url of urls) {
+						if (!alive.current || token !== runToken.current || ac.signal.aborted) return;
+						const book = await inspectBook(site, url, ac.signal);
+						if (nameKey(book.name, scripts.hans) === target) found.push({
+							siteId: site.id,
+							...book
+						});
+					}
+					if (found.length) {
+						rows = found;
+						break;
+					}
+				}
+				setSite(rows.length ? {
+					kind: "done",
+					rows
+				} : { kind: "notfound" });
+			} catch (e) {
+				if (e.name === "AbortError" || ac.signal.aborted || !alive.current || token !== runToken.current) return;
+				if (e instanceof RateLimitError) setSite({ kind: "rate" });
+				else if (e instanceof ChallengeError) setSite({
+					kind: "verify",
+					url: `https://${site.hosts[0]}/`
+				});
+				else setSite({
+					kind: "error",
+					message: e.message
+				});
+			}
+		};
+		h(() => {
+			if (!scripts || !query.bookName) return;
+			abortAll();
+			const t = ++runToken.current;
+			setStates({});
+			sites.forEach((s) => void runSite(s, query.bookName, t));
+		}, [scripts, query.bookName]);
+		const convert = scripts?.display ?? ((s) => s);
+		const authorKey = initial.author && scripts ? nameKey(initial.author, scripts.hans) : "";
+		const sameAuthor = (row) => !scripts || !row.author || !authorKey ? "unknown" : nameKey(row.author, scripts.hans) === authorKey ? "same" : "different";
+		const matchedRows = sites.flatMap((s) => {
+			const st = states[s.id];
+			return st?.kind === "done" ? st.rows.map((row) => {
+				return {
+					row,
+					s,
+					match: query.chapterTitle && scripts ? matchChapter(query.chapterTitle, -1, row.toc, scripts.hans) : { kind: "none" }
+				};
+			}) : [];
+		}).sort((a, b) => {
+			const score = (x) => (sameAuthor(x.row) === "same" ? 0 : 2) + (x.match.kind === "title" ? 0 : 1);
+			return score(a) - score(b) || b.row.toc.length - a.row.toc.length;
+		});
+		const pending = sites.filter((s) => states[s.id] && states[s.id].kind !== "done" && states[s.id].kind !== "notfound");
+		const notFound = sites.filter((s) => states[s.id]?.kind === "notfound");
+		const openChapter = (url) => {
+			requestAutoOpen(url);
+			window.open(url, "_blank", "noopener");
+		};
+		return u$1("div", {
+			class: "nr-ui",
+			"data-theme": settings.theme,
+			style: "--pw:640px",
+			children: [u$1("div", {
+				class: "nr-backdrop",
+				style: "background:rgba(0,0,0,.35)",
+				onClick: onClose
+			}), u$1("section", {
+				class: "nr-panel is-toc",
+				role: "dialog",
+				"aria-label": "外站续看",
+				children: [
+					u$1("div", {
+						class: "nr-panel-head",
+						children: [u$1("h2", { children: "外站续看" }), u$1("button", {
+							class: "nr-btn is-ghost nr-icon-btn",
+							onClick: onClose,
+							title: "关闭 (Esc)",
+							children: u$1(IconClose, {
+								width: 18,
+								height: 18
+							})
+						})]
+					}),
+					u$1("form", {
+						class: "nr-panel-sub nr-bridge-form",
+						onSubmit: (e) => {
+							e.preventDefault();
+							const bookName = bookInput.trim();
+							if (!bookName) return;
+							setQuery({
+								bookName,
+								chapterTitle: chapterInput.trim()
+							});
+						},
+						children: [
+							u$1("input", {
+								class: "nr-input",
+								"aria-label": "书名",
+								placeholder: "输入书名",
+								value: bookInput,
+								onInput: (e) => setBookInput(e.currentTarget.value)
+							}),
+							u$1("input", {
+								class: "nr-input",
+								"aria-label": "目标章节",
+								placeholder: "可选：输入章节名用于定位",
+								value: chapterInput,
+								onInput: (e) => setChapterInput(e.currentTarget.value)
+							}),
+							u$1("button", {
+								class: "nr-btn is-primary is-small",
+								type: "submit",
+								disabled: !bookInput.trim() || !scripts,
+								children: [u$1(IconRefresh, {
+									width: 14,
+									height: 14
+								}), "搜索"]
+							})
+						]
+					}),
+					u$1("div", {
+						class: "nr-panel-body",
+						style: "padding:0 12px 16px",
+						children: [
+							!scripts && u$1("div", {
+								class: "nr-status",
+								children: [u$1("div", { class: "nr-spinner" }), u$1("span", { children: "正在加载简繁转换字典…" })]
+							}),
+							scripts && !query.bookName && u$1("div", {
+								class: "nr-empty",
+								children: "未识别到书名，请在上方输入书名后点击搜索"
+							}),
+							scripts && query.bookName && !sites.length && u$1("div", {
+								class: "nr-empty",
+								children: "没有已启用的站点，请先在阅读器设置 → 站点中启用站点"
+							}),
+							scripts && query.bookName && u$1(S, { children: [
+								matchedRows.map(({ row, s, match }) => {
+									const authorState = sameAuthor(row);
+									const matchedTitle = match.kind === "title" ? row.toc.find((t) => t.url === match.url)?.title : void 0;
+									const targetUrl = match.kind === "title" ? match.url : row.toc[0]?.url;
+									return u$1("div", {
+										class: "nr-source",
+										children: [
+											u$1("div", {
+												class: "nr-source-main",
+												children: [u$1("div", {
+													class: "nr-source-line",
+													children: [
+														u$1("span", {
+															class: "nr-source-site",
+															children: s.name
+														}),
+														authorState !== "same" && u$1("span", {
+															class: "nr-chip is-warn",
+															children: authorState === "different" ? `作者不同：${convert(row.author)}` : "作者未知"
+														}),
+														query.chapterTitle && u$1("span", {
+															class: `nr-chip${match.kind === "title" ? " is-accent" : ""}`,
+															children: match.kind === "title" ? "已匹配本章" : "未找到该章"
+														})
+													]
+												}), u$1("div", {
+													class: "nr-hint",
+													children: [
+														"共 ",
+														row.toc.length,
+														" 章",
+														row.toc.length > 0 && ` · 最新：${convert(row.toc.at(-1).title)}`
+													]
+												})]
+											}),
+											targetUrl && u$1("button", {
+												class: `nr-btn is-small${match.kind === "title" ? " is-primary" : ""}`,
+												title: matchedTitle ? `定位：${convert(matchedTitle)}` : "打开第一章",
+												onClick: () => openChapter(targetUrl),
+												children: match.kind === "title" ? "从本章续看" : "从首章阅读"
+											}),
+											u$1("button", {
+												class: "nr-btn is-ghost is-small",
+												title: "在新标签页打开书页",
+												onClick: () => window.open(row.bookUrl, "_blank", "noopener"),
+												children: [u$1(IconExternal, {
+													width: 14,
+													height: 14
+												}), "书页"]
+											})
+										]
+									}, row.bookUrl);
+								}),
+								pending.map((s) => {
+									const st = states[s.id];
+									return u$1("div", {
+										class: "nr-source is-pending",
+										children: [
+											u$1("div", {
+												class: "nr-source-main",
+												children: [u$1("div", {
+													class: "nr-source-line",
+													children: u$1("span", {
+														class: "nr-source-site",
+														children: s.name
+													})
+												}), u$1("div", {
+													class: "nr-hint",
+													children: [
+														st.kind === "loading" && (st.note ?? "搜索中…"),
+														st.kind === "verify" && "站点要求人机验证",
+														st.kind === "rate" && "搜索过于频繁",
+														st.kind === "error" && `出错：${st.message}`
+													]
+												})]
+											}),
+											st.kind === "loading" && u$1("div", { class: "nr-spinner is-small" }),
+											st.kind === "verify" && u$1("button", {
+												class: "nr-btn is-small is-primary",
+												onClick: () => openVerify(st.url, () => void runSite(s, query.bookName)),
+												children: "打开验证"
+											}),
+											(st.kind === "rate" || st.kind === "error") && u$1("button", {
+												class: "nr-btn is-small",
+												onClick: () => void runSite(s, query.bookName),
+												children: st.kind === "rate" ? "稍后重试" : "重试"
+											})
+										]
+									}, s.id);
+								}),
+								notFound.map((s) => u$1("div", {
+									class: "nr-source is-missing",
+									children: [u$1("div", {
+										class: "nr-source-main",
+										children: [u$1("div", {
+											class: "nr-source-line",
+											children: u$1("span", {
+												class: "nr-source-site",
+												children: s.name
+											})
+										}), u$1("div", {
+											class: "nr-hint",
+											children: "未找到同名书"
+										})]
+									}), u$1("button", {
+										class: "nr-btn is-ghost is-small",
+										onClick: () => window.open(searchPageUrl(s, query.bookName), "_blank", "noopener"),
+										children: "去站内搜索"
+									})]
+								}, s.id))
+							] })
+						]
+					})
+				]
+			})]
+		});
+	}
+	var START_READING = /^(开始阅读|開始閱讀)$/;
+	async function loadFirstChapter(site, bookUrl) {
+		const rule = BOOK_SEARCH[site.id];
+		const onSite = (u) => /^https?:$/.test(u.protocol) && site.hosts.some((host) => hostMatches(u.hostname, host));
+		const book = new URL(bookUrl);
+		if (!onSite(book)) throw new Error("不是本站可识别的书页");
+		const chapterPattern = site.chapterPattern && new RegExp(site.chapterPattern);
+		if (rule) {
+			const id = rule.bookPath.exec(book.pathname)?.[1];
+			if (!id) throw new Error("不是本站可识别的书页");
+			const chapterRoot = `${rule.chapterRoot}${id}/`;
+			const isChapter = (href) => {
+				const u = new URL(href);
+				return onSite(u) && u.pathname.startsWith(chapterRoot) && /^\d+(?:\.html)?$/.test(u.pathname.slice(chapterRoot.length)) && (!chapterPattern || chapterPattern.test(u.pathname));
+			};
+			const page = await fetchPage(bookUrl);
+			const current = new URL(page.url);
+			if (!onSite(current) || rule.bookPath.exec(current.pathname)?.[1] !== id) throw new Error("书页跳转到了意外的地址");
+			for (const a of page.doc.querySelectorAll("a[href]")) {
+				if (!START_READING.test(cleanText(a.textContent).replace(/\s/g, ""))) continue;
+				const url = new URL(a.href, page.url);
+				if (isChapter(url.href)) return url.href;
+				if (onSite(url) && url.pathname === rule.startDirectory?.replace("{id}", id)) {
+					const directory = await fetchPage(url.href);
+					const final = new URL(directory.url);
+					if (onSite(final) && final.pathname === url.pathname) {
+						const first = collectToc([directory.doc], isChapter)[0];
+						if (first) return first.url;
+					}
+				}
+			}
+			throw new Error("未找到第一章，请点书名到书页查看");
+		}
+		const bookId = (site.search?.bookPath ? new RegExp(site.search.bookPath) : void 0)?.exec(book.pathname)?.[1];
+		const chapterRoot = site.search?.chapterRoot && bookId ? `${site.search.chapterRoot}${bookId}/` : void 0;
+		const isCustomChapter = (href) => {
+			const u = new URL(href);
+			if (!onSite(u)) return false;
+			if (chapterPattern) return chapterPattern.test(u.pathname);
+			if (chapterRoot) return u.pathname.startsWith(chapterRoot);
+			return u.href.split("#")[0] !== book.href.split("#")[0];
+		};
+		const page = await fetchPage(bookUrl);
+		for (const a of page.doc.querySelectorAll("a[href]")) {
+			if (!START_READING.test(cleanText(a.textContent).replace(/\s/g, ""))) continue;
+			const url = new URL(a.href, page.url);
+			if (isCustomChapter(url.href)) return url.href;
+		}
+		const toc = await loadTocFromBookPage(site, page.url, page.doc);
+		if (toc[0]) return toc[0].url;
+		throw new Error("未找到第一章，请点书名到书页查看");
+	}
 	function SearchBookRow({ site, book, convert }) {
 		const [loading, setLoading] = d(false);
 		const [error, setError] = d();
@@ -3128,19 +3662,27 @@
 		}
 		return { load };
 	}
-	function ShelfPanel({ shelf, bookKey, info, infoReady, convert, onAdd, onOpen, onRemove, onClose, standalone, tabs }) {
+	function ShelfPanel({ shelf, bookKey, info, infoReady, convert, onAdd, onOpen, onRemove, onUpdateBook, onClose, standalone, tabs }) {
 		const onShelf = !standalone && shelf.some((b) => b.sources.some((s) => s.bookKey === bookKey));
 		const [checking, setChecking] = d(false);
 		const [updates, setUpdates] = d({});
 		const alive = A(true);
 		h(() => () => void (alive.current = false), []);
-		const sorted = T(() => [...shelf].sort((a, b) => Math.max(...b.sources.map((s) => s.updated), b.added) - Math.max(...a.sources.map((s) => s.updated), a.added)), [shelf]);
+		const hasActive = T(() => shelf.some((b) => !b.completed), [shelf]);
+		const sorted = T(() => {
+			const hasUnread = (b) => b.sources.some((s) => {
+				const u = updates[s.bookKey];
+				return u?.status === "done" && (u.unread ?? 0) > 0;
+			});
+			const lastTime = (b) => Math.max(...b.sources.map((s) => s.updated), b.added);
+			return [...shelf].sort((a, b) => (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) || (hasUnread(b) ? 1 : 0) - (hasUnread(a) ? 1 : 0) || (a.completed ? 1 : 0) - (b.completed ? 1 : 0) || lastTime(b) - lastTime(a));
+		}, [shelf, updates]);
 		const checkUpdates = async () => {
-			if (checking || !shelf.length) return;
+			const tasks = shelf.filter((b) => !b.completed).flatMap((b) => b.sources);
+			if (checking || !tasks.length) return;
 			setChecking(true);
 			const sites = loadSites();
 			const hans = await getConverter("hans").catch(() => (s) => s);
-			const tasks = shelf.flatMap((b) => b.sources);
 			setUpdates(Object.fromEntries(tasks.map((s) => [s.bookKey, { status: "loading" }])));
 			let cursor = 0;
 			const worker = async () => {
@@ -3197,9 +3739,9 @@
 						style: "display:flex;align-items:center;gap:6px",
 						children: [!!shelf.length && u$1("button", {
 							class: "nr-btn is-small",
-							disabled: checking,
+							disabled: checking || !hasActive,
 							onClick: checkUpdates,
-							title: "检查书架书籍是否有新章节",
+							title: hasActive ? "检查书架书籍是否有新章节" : "书架书籍均已标记完结",
 							children: [u$1(IconRefresh, {
 								width: 14,
 								height: 14
@@ -3244,16 +3786,41 @@
 							style: "opacity:.4"
 						}), u$1("div", { children: standalone ? "书架还是空的，可在阅读页面点「加入书架」" : "书架还是空的，点上方「加入书架」" })]
 					}) : sorted.map((book) => u$1("div", {
-						class: "nr-shelf-book",
+						class: `nr-shelf-book${book.pinned ? " is-pinned" : ""}${book.completed ? " is-completed" : ""}`,
 						children: [u$1("div", {
 							class: "nr-shelf-title",
-							children: [u$1("span", {
-								class: "nr-shelf-name",
-								children: convert(book.name)
-							}), book.author && u$1("span", {
-								class: "nr-hint",
-								children: convert(book.author)
-							})]
+							children: [
+								u$1("span", {
+									class: "nr-shelf-name",
+									children: convert(book.name)
+								}),
+								book.author && u$1("span", {
+									class: "nr-hint",
+									children: convert(book.author)
+								}),
+								book.pinned && u$1("span", {
+									class: "nr-chip is-accent",
+									children: "置顶"
+								}),
+								book.completed && u$1("span", {
+									class: "nr-chip",
+									children: "完结"
+								}),
+								u$1("span", {
+									class: "nr-shelf-actions",
+									children: [u$1("button", {
+										class: `nr-btn is-small is-ghost${book.pinned ? " is-active" : ""}`,
+										onClick: () => onUpdateBook(book.id, { pinned: !book.pinned }),
+										title: book.pinned ? "取消置顶" : "置顶此书",
+										children: "置顶"
+									}), u$1("button", {
+										class: `nr-btn is-small is-ghost${book.completed ? " is-active" : ""}`,
+										onClick: () => onUpdateBook(book.id, { completed: !book.completed }),
+										title: "标记完结后检查更新时将跳过",
+										children: "完结"
+									})]
+								})
+							]
 						}), book.sources.map((s) => {
 							const up = updates[s.bookKey];
 							return u$1("div", {
@@ -3363,191 +3930,13 @@
 				onAdd: () => {},
 				onOpen: openSource,
 				onRemove: (id, key) => setShelf(removeShelfSource(id, key)),
+				onUpdateBook: (id, patch) => setShelf(updateShelfBook(id, patch)),
 				onClose
 			}) : u$1(SearchPanel, {
 				tabs,
 				convert: convert.fn,
 				onClose
 			})]
-		});
-	}
-	var FORMATS = [
-		{
-			id: "numbered",
-			name: "1. 编号",
-			render: (items) => items.map((e, i) => `${i + 1}. ${e.text}`).join("\n")
-		},
-		{
-			id: "lines",
-			name: "每行一条",
-			render: (items) => items.map((e) => e.text).join("\n")
-		},
-		{
-			id: "joined",
-			name: "顿号连接",
-			render: (items) => items.map((e) => e.text).join("、")
-		}
-	];
-	function formatTime(t) {
-		const d = new Date(t);
-		return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
-	}
-	function ExcerptPanel({ bookKey, onClose, showToast }) {
-		const [all, setAll] = d(loadExcerpts);
-		const [scope, setScope] = d("book");
-		const [format, setFormat] = d("numbered");
-		const [checked, setChecked] = d(new Set());
-		const items = scope === "book" ? all.filter((e) => e.bookKey === bookKey) : all;
-		const picked = items.filter((e) => checked.has(e.id));
-		const allChecked = items.length > 0 && picked.length === items.length;
-		const toggle = (id) => setChecked((prev) => {
-			const next = new Set(prev);
-			if (next.has(id)) next.delete(id);
-			else next.add(id);
-			return next;
-		});
-		const copy = () => {
-			const target = picked.length ? picked : items;
-			_GM_setClipboard(FORMATS.find((f) => f.id === format).render(target), "text");
-			showToast(`已复制 ${target.length} 条摘录`);
-		};
-		const remove = (ids) => {
-			const next = loadExcerpts().filter((e) => !ids.has(e.id));
-			saveExcerpts(next);
-			setAll(next);
-			setChecked((prev) => new Set([...prev].filter((id) => !ids.has(id))));
-		};
-		return u$1("section", {
-			class: "nr-panel is-toc",
-			role: "dialog",
-			"aria-label": "摘录",
-			children: [
-				u$1("div", {
-					class: "nr-panel-head",
-					children: [u$1("h2", { children: "摘录" }), u$1("button", {
-						class: "nr-btn is-ghost nr-icon-btn",
-						onClick: onClose,
-						title: "关闭",
-						children: u$1(IconClose, {
-							width: 18,
-							height: 18
-						})
-					})]
-				}),
-				u$1("div", {
-					class: "nr-panel-sub",
-					children: [u$1("div", {
-						class: "nr-segment",
-						children: [u$1("button", {
-							class: scope === "book" ? "is-active" : "",
-							onClick: () => setScope("book"),
-							children: "本书"
-						}), u$1("button", {
-							class: scope === "all" ? "is-active" : "",
-							onClick: () => setScope("all"),
-							children: "全部"
-						})]
-					}), u$1("span", {
-						class: "nr-hint",
-						children: [
-							picked.length ? `已选 ${picked.length} / ` : "",
-							items.length,
-							" 条"
-						]
-					})]
-				}),
-				u$1("div", {
-					class: "nr-panel-body",
-					style: "padding:0 10px",
-					children: !items.length ? u$1("div", {
-						class: "nr-empty",
-						children: "在正文中划选文字，点「摘录」即可保存到这里"
-					}) : u$1("ul", {
-						class: "nr-excerpts",
-						children: items.map((e) => u$1("li", {
-							class: `nr-excerpt${checked.has(e.id) ? " is-checked" : ""}`,
-							onClick: () => toggle(e.id),
-							children: [
-								u$1("span", {
-									class: "nr-check",
-									children: checked.has(e.id) && u$1(IconCheck, {
-										width: 12,
-										height: 12
-									})
-								}),
-								u$1("div", {
-									class: "nr-excerpt-main",
-									children: [u$1("div", {
-										class: "nr-excerpt-text",
-										children: e.text
-									}), u$1("div", {
-										class: "nr-excerpt-meta",
-										children: [
-											scope === "all" && `《${e.book}》`,
-											e.chapter,
-											" · ",
-											formatTime(e.time)
-										]
-									})]
-								}),
-								u$1("button", {
-									class: "nr-btn is-ghost nr-icon-btn nr-excerpt-del",
-									title: "删除",
-									onClick: (ev) => {
-										ev.stopPropagation();
-										remove(new Set([e.id]));
-									},
-									children: u$1(IconClose, {
-										width: 14,
-										height: 14
-									})
-								})
-							]
-						}, e.id))
-					})
-				}),
-				u$1("div", {
-					class: "nr-panel-foot",
-					children: [u$1("div", {
-						class: "nr-options is-compact",
-						children: FORMATS.map((f) => u$1("button", {
-							class: `nr-btn is-small${format === f.id ? " is-active" : ""}`,
-							onClick: () => setFormat(f.id),
-							children: f.name
-						}, f.id))
-					}), u$1("div", {
-						class: "nr-site-actions",
-						style: "margin-top:10px",
-						children: [
-							u$1("button", {
-								class: "nr-btn is-small",
-								disabled: !items.length,
-								onClick: () => setChecked(allChecked ? new Set() : new Set(items.map((e) => e.id))),
-								children: allChecked ? "取消全选" : "全选"
-							}),
-							u$1("button", {
-								class: "nr-btn is-small is-ghost is-danger",
-								disabled: !picked.length,
-								onClick: () => confirm(`删除选中的 ${picked.length} 条摘录？`) && remove(new Set(picked.map((e) => e.id))),
-								children: [u$1(IconTrash, {
-									width: 14,
-									height: 14
-								}), "删除"]
-							}),
-							u$1("span", { style: "flex:1" }),
-							u$1("button", {
-								class: "nr-btn is-small is-primary",
-								disabled: !items.length,
-								onClick: copy,
-								children: [u$1(IconCopy, {
-									width: 14,
-									height: 14
-								}), picked.length ? `复制 ${picked.length} 条` : "复制全部"]
-							})
-						]
-					})]
-				})
-			]
 		});
 	}
 	var CACHE_TTL = 432e5;
@@ -4017,17 +4406,12 @@
 		{
 			id: "sites",
 			name: "站点与过滤",
-			desc: "站点规则、站点过滤正则、划选过滤文字、正文替换"
+			desc: "站点规则、全局与站点过滤、正文替换、繁简纠错"
 		},
 		{
 			id: "reading",
 			name: "阅读记录",
 			desc: "书架、阅读进度、已读章节、书名作者"
-		},
-		{
-			id: "excerpts",
-			name: "摘录",
-			desc: "所有书的摘录"
 		}
 	];
 	var FORMAT = "novel-reader-backup";
@@ -4041,14 +4425,17 @@
 		const data = {};
 		const has = (c) => categories.includes(c);
 		if (has("settings")) data.settings = _GM_getValue(SETTINGS_KEY, {});
-		if (has("sites")) data.sites = loadCustomizedSites();
+		if (has("sites")) {
+			data.sites = loadCustomizedSites();
+			const g = loadGlobalRules();
+			if (g.filters.length || g.strip.length || g.replace.length || g.hansPatch.length) data.globalRules = g;
+		}
 		if (has("reading")) {
 			data.shelf = _GM_getValue(SHELF_KEY, []);
 			data.read = prefixed(READ_PREFIX);
 			data.readTitles = prefixed(READ_TITLES_PREFIX);
 			data.bookInfo = prefixed(BOOK_INFO_PREFIX);
 		}
-		if (has("excerpts")) data.excerpts = _GM_getValue(EXCERPTS_KEY, []);
 		return {
 			format: FORMAT,
 			version: VERSION,
@@ -4063,8 +4450,7 @@
 			sites: data.sites?.length ?? 0,
 			books: data.shelf?.length ?? 0,
 			readBooks: read.length,
-			readChapters: read.reduce((n, list) => n + list.length, 0),
-			excerpts: data.excerpts?.length ?? 0
+			readChapters: read.reduce((n, list) => n + list.length, 0)
 		};
 	}
 	function currentSummary() {
@@ -4101,6 +4487,7 @@
 			if (!Array.isArray(d.sites)) throw new Error("sites 必须是数组");
 			d.sites.forEach(validateSite);
 		}
+		if (d.globalRules !== void 0) validateGlobalRules(d.globalRules);
 		if (d.shelf !== void 0) {
 			if (!Array.isArray(d.shelf)) throw new Error("shelf 必须是数组");
 			for (const b of d.shelf) {
@@ -4111,10 +4498,6 @@
 		if (d.read !== void 0 && !(isObject(d.read) && Object.values(d.read).every(isStringArray))) throw new Error("read 必须是「书 → 章节地址数组」");
 		if (d.readTitles !== void 0 && !(isObject(d.readTitles) && Object.values(d.readTitles).every(isStringArray))) throw new Error("readTitles 必须是「书 → 章节标题数组」");
 		if (d.bookInfo !== void 0 && !(isObject(d.bookInfo) && Object.values(d.bookInfo).every((i) => isObject(i) && typeof i.name === "string"))) throw new Error("bookInfo 格式不正确");
-		if (d.excerpts !== void 0) {
-			if (!Array.isArray(d.excerpts)) throw new Error("excerpts 必须是数组");
-			for (const e of d.excerpts) if (!isObject(e) || typeof e.id !== "string" || typeof e.text !== "string") throw new Error("摘录条目格式不正确");
-		}
 		return raw;
 	}
 	function mergeShelf(local, incoming) {
@@ -4129,6 +4512,8 @@
 				continue;
 			}
 			existing.author ??= book.author;
+			if (book.pinned) existing.pinned = true;
+			if (book.completed) existing.completed = true;
 			for (const src of book.sources) {
 				const idx = existing.sources.findIndex((s) => s.bookKey === src.bookKey);
 				if (idx < 0) existing.sources.push(src);
@@ -4136,6 +4521,11 @@
 			}
 		}
 		return shelf;
+	}
+	function mergeRules(local, incoming) {
+		const map = new Map(local.map((r) => [r.from, r]));
+		for (const r of incoming) map.set(r.from, r);
+		return [...map.values()];
 	}
 	function importBackup(data) {
 		if (data.settings) {
@@ -4147,6 +4537,16 @@
 			});
 		}
 		if (data.sites) importSites(data.sites);
+		if (data.globalRules) {
+			const cur = loadGlobalRules();
+			const inc = data.globalRules;
+			saveGlobalRules({
+				filters: [...new Set([...cur.filters, ...inc.filters ?? []])],
+				strip: [...new Set([...cur.strip, ...inc.strip ?? []])],
+				replace: mergeRules(cur.replace, inc.replace ?? []),
+				hansPatch: mergeRules(cur.hansPatch, inc.hansPatch ?? [])
+			});
+		}
 		if (data.shelf) _GM_setValue(SHELF_KEY, mergeShelf(_GM_getValue(SHELF_KEY, []), data.shelf));
 		const union = (prefix, lists) => {
 			for (const [id, values] of Object.entries(lists ?? {})) {
@@ -4157,27 +4557,20 @@
 		union(READ_PREFIX, data.read);
 		union(READ_TITLES_PREFIX, data.readTitles);
 		for (const [bookKey, info] of Object.entries(data.bookInfo ?? {})) _GM_setValue(BOOK_INFO_PREFIX + bookKey, info);
-		if (data.excerpts) {
-			const local = _GM_getValue(EXCERPTS_KEY, []);
-			const ids = new Set(local.map((e) => e.id));
-			_GM_setValue(EXCERPTS_KEY, [...local, ...data.excerpts.filter((e) => !ids.has(e.id))].sort((a, b) => a.time - b.time));
-		}
 	}
 	function describe(id, s) {
 		switch (id) {
 			case "settings": return s.settings ? "已自定义" : "默认";
 			case "sites": return `${s.sites} 个站点`;
 			case "reading": return `书架 ${s.books} 本 · 已读 ${s.readChapters} 章`;
-			case "excerpts": return `${s.excerpts} 条`;
 		}
 	}
 	function hasCategory(file, id) {
 		const d = file.data;
 		switch (id) {
 			case "settings": return !!d.settings;
-			case "sites": return !!d.sites;
+			case "sites": return !!(d.sites || d.globalRules);
 			case "reading": return !!(d.shelf || d.read || d.readTitles || d.bookInfo);
-			case "excerpts": return !!d.excerpts;
 		}
 	}
 	function CategoryList({ items, checked, onToggle, summary }) {
@@ -4248,11 +4641,11 @@
 			importBackup({
 				settings: has("settings") ? d.settings : void 0,
 				sites: has("sites") ? d.sites : void 0,
+				globalRules: has("sites") ? d.globalRules : void 0,
 				shelf: has("reading") ? d.shelf : void 0,
 				read: has("reading") ? d.read : void 0,
 				bookInfo: has("reading") ? d.bookInfo : void 0,
-				readTitles: has("reading") ? d.readTitles : void 0,
-				excerpts: has("excerpts") ? d.excerpts : void 0
+				readTitles: has("reading") ? d.readTitles : void 0
 			});
 			setPending(void 0);
 			setSummary(currentSummary());
@@ -4298,7 +4691,7 @@
 				}),
 				u$1("p", {
 					class: "nr-hint",
-					children: "与本机数据合并，不会删除已有内容：设置和同名站点规则以文件为准，书架按书合并并保留较新的进度，已读章节和摘录取并集。"
+					children: "与本机数据合并，不会删除已有内容：设置和同名站点规则以文件为准，全局规则和已读章节取并集，书架按书合并并保留较新的进度。"
 				}),
 				u$1("input", {
 					ref: fileInput,
@@ -4355,6 +4748,68 @@
 			]
 		})] });
 	}
+	var escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+	var JAVA_INLINE_FLAGS = /^\(\?[imsuxU-]+\)/;
+	function parseLegadoReplaceRules(text) {
+		let raw;
+		try {
+			raw = JSON.parse(text);
+		} catch {
+			throw new Error("不是合法的 JSON 文件");
+		}
+		const items = Array.isArray(raw) ? raw : raw && typeof raw === "object" ? [raw] : void 0;
+		if (!items) throw new Error("JSON 必须是规则数组或规则对象");
+		const map = new Map();
+		let skippedDisabled = 0;
+		let skippedScope = 0;
+		let skippedInvalid = 0;
+		for (const entry of items) {
+			if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+				skippedInvalid++;
+				continue;
+			}
+			const item = entry;
+			if (item.isEnabled === false) {
+				skippedDisabled++;
+				continue;
+			}
+			if (item.scopeContent === false || typeof item.scope === "number" && item.scope !== 0 || typeof item.scope === "string" && item.scope.trim().length > 0) {
+				skippedScope++;
+				continue;
+			}
+			if (typeof item.pattern !== "string" || !item.pattern) {
+				skippedInvalid++;
+				continue;
+			}
+			const from = item.isRegex === false ? escapeRegex(item.pattern) : item.pattern.replace(JAVA_INLINE_FLAGS, "");
+			if (!from) {
+				skippedInvalid++;
+				continue;
+			}
+			let re;
+			try {
+				re = new RegExp(from, "g");
+			} catch {
+				skippedInvalid++;
+				continue;
+			}
+			if (re.test("")) {
+				skippedInvalid++;
+				continue;
+			}
+			const to = typeof item.replacement === "string" ? item.replacement : "";
+			map.set(from, {
+				from,
+				to
+			});
+		}
+		return {
+			rules: [...map.values()],
+			skippedDisabled,
+			skippedScope,
+			skippedInvalid
+		};
+	}
 	function AddForm({ placeholder, onAdd }) {
 		const [value, setValue] = d("");
 		const [error, setError] = d();
@@ -4383,7 +4838,7 @@
 			children: error
 		})] });
 	}
-	function ReplaceForm({ onAdd }) {
+	function ReplaceForm({ fromPlaceholder = "查找正则或文字，例如 什幺", toPlaceholder = "替换为（可留空）", onAdd }) {
 		const [from, setFrom] = d("");
 		const [to, setTo] = d("");
 		const [error, setError] = d();
@@ -4402,13 +4857,13 @@
 			children: [
 				u$1("input", {
 					class: "nr-input",
-					placeholder: "查找正则或文字，例如 什幺",
+					placeholder: fromPlaceholder,
 					value: from,
 					onInput: (e) => setFrom(e.currentTarget.value)
 				}),
 				u$1("input", {
 					class: "nr-input",
-					placeholder: "替换为（可留空）",
+					placeholder: toPlaceholder,
 					value: to,
 					onInput: (e) => setTo(e.currentTarget.value)
 				}),
@@ -4424,12 +4879,20 @@
 			children: error
 		})] });
 	}
-	function FiltersPanel({ site, onSiteChange, showToast }) {
+	function FiltersPanel({ site, globalRules, onSiteChange, onGlobalRulesChange, showToast }) {
+		const [scope, setScope] = d("site");
+		const [legadoOpen, setLegadoOpen] = d(false);
+		const [legadoText, setLegadoText] = d("");
+		const [legadoError, setLegadoError] = d();
+		const legadoFile = A(null);
 		const [entry, setEntry] = d(() => loadSites().find((s) => s.id === site.id));
 		const builtinFilters = BUILTIN_SITES.find((b) => b.id === site.id)?.filters ?? [];
 		const apply = (updated) => {
 			setEntry(updated);
 			onSiteChange(updated);
+		};
+		const applyGlobal = (change) => {
+			onGlobalRulesChange(updateGlobalRules(change));
 		};
 		const addFilter = (pattern) => {
 			try {
@@ -4459,153 +4922,483 @@
 			}]));
 			showToast("已添加替换规则");
 		};
-		return u$1(S, { children: [u$1("section", {
-			class: "nr-filter-section",
-			children: [
-				u$1("div", {
-					class: "nr-filter-title",
-					children: ["系统规则", u$1("span", {
-						class: "nr-chip",
-						children: "所有站点 · 只读"
-					})]
-				}),
-				u$1("p", {
-					class: "nr-hint",
-					children: "命中则整段删除。匹配前会把花体字母（𝕥𝕨𝕜𝕒𝕟、🆃🆆🅺🅰🅽、t̴w̴k̴a̴n̴ 等）还原成普通字母。"
-				}),
-				u$1("ul", {
-					class: "nr-filter-list",
-					children: COMMON_FILTERS.map((f) => u$1("li", { children: [u$1("code", { children: f.pattern }), u$1("span", {
-						class: "nr-hint",
-						children: f.desc
-					})] }, f.pattern))
-				})
-			]
-		}), !entry ? u$1("div", {
-			class: "nr-error",
-			children: "本站还不在阅读站点列表中，先在「站点」里添加后才能设置本站的过滤规则。"
-		}) : u$1(S, { children: [
-			u$1("section", {
-				class: "nr-filter-section",
-				children: [
-					u$1("div", {
-						class: "nr-filter-title",
-						children: ["站点规则", u$1("span", {
-							class: "nr-chip",
-							children: entry.name
-						})]
-					}),
-					u$1("p", {
-						class: "nr-hint",
-						children: "正则表达式，命中则整段删除，适合整行的广告。"
-					}),
-					entry.filters?.length ? u$1("ul", {
-						class: "nr-filter-list",
-						children: entry.filters.map((f) => u$1("li", { children: [
-							u$1("code", { children: f }),
-							builtinFilters.includes(f) && u$1("span", {
+		const addGlobalFilter = (pattern) => {
+			try {
+				new RegExp(pattern);
+			} catch {
+				return `不是合法的正则表达式：${pattern}`;
+			}
+			if (globalRules.filters.includes(pattern)) return "这条规则已存在";
+			applyGlobal((r) => ({
+				...r,
+				filters: [...r.filters, pattern]
+			}));
+			showToast("已添加全局过滤规则");
+		};
+		const addGlobalStrip = (text) => {
+			if (globalRules.strip.includes(text)) return "这段文字已在列表中";
+			applyGlobal((r) => ({
+				...r,
+				strip: [...r.strip, text]
+			}));
+			showToast("已添加全局过滤文字");
+		};
+		const addGlobalReplace = (from, to) => {
+			try {
+				new RegExp(from, "g");
+			} catch {
+				return `不是合法的正则表达式：${from}`;
+			}
+			if (globalRules.replace.some((r) => r.from === from)) return "这条替换规则已存在";
+			applyGlobal((r) => ({
+				...r,
+				replace: [...r.replace, {
+					from,
+					to
+				}]
+			}));
+			showToast("已添加全局替换规则");
+		};
+		const addHansPatch = (from, to) => {
+			if (globalRules.hansPatch.some((r) => r.from === from)) return "这个词条已存在";
+			applyGlobal((r) => ({
+				...r,
+				hansPatch: [...r.hansPatch, {
+					from,
+					to: to.trim()
+				}]
+			}));
+			showToast("已添加繁→简纠错词条");
+		};
+		const importLegadoText = (raw) => {
+			try {
+				const res = parseLegadoReplaceRules(raw);
+				const existing = new Set(globalRules.replace.map((r) => r.from));
+				const added = res.rules.filter((r) => !existing.has(r.from));
+				const dup = res.rules.length - added.length;
+				const skipped = res.skippedDisabled + res.skippedScope + res.skippedInvalid;
+				if (added.length) applyGlobal((r) => ({
+					...r,
+					replace: [...r.replace, ...added]
+				}));
+				const notes = [];
+				if (dup) notes.push(`重复 ${dup} 条`);
+				if (skipped) notes.push(`跳过 ${skipped} 条`);
+				showToast(`已导入 ${added.length} 条 Legado 规则${notes.length ? `（${notes.join("、")}）` : ""}`);
+				setLegadoError(void 0);
+				setLegadoText("");
+				setLegadoOpen(false);
+			} catch (e) {
+				setLegadoError(e.message);
+			}
+		};
+		const pickLegadoFile = async (input) => {
+			const file = input.files?.[0];
+			input.value = "";
+			if (!file) return;
+			importLegadoText(await file.text());
+		};
+		return u$1(S, { children: [
+			u$1("div", {
+				class: "nr-segment",
+				style: "margin-bottom:14px",
+				children: [u$1("button", {
+					class: scope === "site" ? "is-active" : "",
+					onClick: () => setScope("site"),
+					children: "当前站点"
+				}), u$1("button", {
+					class: scope === "global" ? "is-active" : "",
+					onClick: () => setScope("global"),
+					children: "全局规则"
+				})]
+			}),
+			scope === "global" && u$1(S, { children: [
+				u$1("section", {
+					class: "nr-filter-section",
+					children: [
+						u$1("div", {
+							class: "nr-filter-title",
+							children: ["繁→简纠错词条", u$1("span", {
 								class: "nr-chip",
-								children: "内置"
-							}),
-							u$1("button", {
+								children: "繁转简前生效"
+							})]
+						}),
+						u$1("p", {
+							class: "nr-hint",
+							children: "在 OpenCC 繁转简之前保护专有名词、人名或年号（例如「承乾」不被误转为「承干」）；目标词留空表示按原词保留。"
+						}),
+						globalRules.hansPatch.length ? u$1("ul", {
+							class: "nr-filter-list",
+							children: globalRules.hansPatch.map((r) => u$1("li", { children: [
+								u$1("code", { children: r.from }),
+								u$1("span", {
+									class: "nr-hint",
+									style: "text-align:left",
+									children: ["→ ", r.to || `${r.from}（原样保留）`]
+								}),
+								u$1("button", {
+									class: "nr-btn is-ghost nr-icon-btn nr-filter-del",
+									title: "删除",
+									onClick: () => applyGlobal((g) => ({
+										...g,
+										hansPatch: g.hansPatch.filter((x) => x.from !== r.from)
+									})),
+									children: u$1(IconClose, {
+										width: 14,
+										height: 14
+									})
+								})
+							] }, r.from))
+						}) : u$1("div", {
+							class: "nr-hint nr-filter-empty",
+							children: "暂无"
+						}),
+						u$1(ReplaceForm, {
+							fromPlaceholder: "原词（繁/简，如 承乾）",
+							toPlaceholder: "目标词（留空=原样保留）",
+							onAdd: addHansPatch
+						})
+					]
+				}),
+				u$1("section", {
+					class: "nr-filter-section",
+					children: [
+						u$1("div", {
+							class: "nr-filter-title",
+							children: [
+								"全局正文替换",
+								u$1("span", {
+									class: "nr-chip",
+									children: "所有站点"
+								}),
+								u$1("span", {
+									class: "nr-filter-head-actions",
+									children: [u$1("button", {
+										class: "nr-btn is-small is-ghost",
+										onClick: () => setLegadoOpen((v) => !v),
+										children: "导入 Legado"
+									}), globalRules.replace.length >= 5 && u$1("button", {
+										class: "nr-btn is-small is-ghost is-danger",
+										onClick: () => confirm(`清空全部 ${globalRules.replace.length} 条全局替换规则？`) && applyGlobal((g) => ({
+											...g,
+											replace: []
+										})),
+										children: "清空"
+									})]
+								})
+							]
+						}),
+						u$1("p", {
+							class: "nr-hint",
+							children: "按正则表达式全局替换所有站点正文中的错别字或替代词，改动立即生效。"
+						}),
+						legadoOpen && u$1("div", {
+							class: "nr-legado-box",
+							children: [
+								u$1("input", {
+									ref: legadoFile,
+									type: "file",
+									accept: ".json,application/json",
+									hidden: true,
+									onChange: (e) => void pickLegadoFile(e.currentTarget)
+								}),
+								u$1("textarea", {
+									class: "nr-input",
+									rows: 4,
+									placeholder: "粘贴 Legado 净化规则 JSON（replaceRule 数组），或点下方选择 .json 文件…",
+									value: legadoText,
+									onInput: (e) => setLegadoText(e.currentTarget.value)
+								}),
+								legadoError && u$1("div", {
+									class: "nr-error",
+									children: legadoError
+								}),
+								u$1("div", {
+									class: "nr-site-actions",
+									style: "margin-top:8px",
+									children: [
+										u$1("button", {
+											class: "nr-btn is-small",
+											onClick: () => legadoFile.current?.click(),
+											children: "选择文件"
+										}),
+										u$1("span", { style: "flex:1" }),
+										u$1("button", {
+											class: "nr-btn is-small",
+											onClick: () => {
+												setLegadoOpen(false);
+												setLegadoError(void 0);
+											},
+											children: "取消"
+										}),
+										u$1("button", {
+											class: "nr-btn is-small is-primary",
+											disabled: !legadoText.trim(),
+											onClick: () => importLegadoText(legadoText),
+											children: "导入"
+										})
+									]
+								})
+							]
+						}),
+						globalRules.replace.length ? u$1("ul", {
+							class: "nr-filter-list",
+							children: globalRules.replace.map((r) => u$1("li", { children: [
+								u$1("code", { children: r.from }),
+								u$1("span", {
+									class: "nr-hint",
+									style: "text-align:left",
+									children: ["→ ", r.to || "（删除）"]
+								}),
+								u$1("button", {
+									class: "nr-btn is-ghost nr-icon-btn nr-filter-del",
+									title: "删除",
+									onClick: () => applyGlobal((g) => ({
+										...g,
+										replace: g.replace.filter((x) => x.from !== r.from)
+									})),
+									children: u$1(IconClose, {
+										width: 14,
+										height: 14
+									})
+								})
+							] }, r.from))
+						}) : u$1("div", {
+							class: "nr-hint nr-filter-empty",
+							children: "暂无"
+						}),
+						u$1(ReplaceForm, { onAdd: addGlobalReplace })
+					]
+				}),
+				u$1("section", {
+					class: "nr-filter-section",
+					children: [
+						u$1("div", {
+							class: "nr-filter-title",
+							children: ["全局过滤文字", u$1("span", {
+								class: "nr-chip",
+								children: "所有站点"
+							})]
+						}),
+						u$1("p", {
+							class: "nr-hint",
+							children: "在所有站点按原样删除这段文字本身；删完为空的段落整段去掉。"
+						}),
+						globalRules.strip.length ? u$1("ul", {
+							class: "nr-filter-list",
+							children: globalRules.strip.map((w) => u$1("li", { children: [u$1("span", {
+								class: "nr-filter-text",
+								children: w
+							}), u$1("button", {
 								class: "nr-btn is-ghost nr-icon-btn nr-filter-del",
 								title: "删除",
-								onClick: () => apply(updateSiteFilters(site.id, (list) => list.filter((x) => x !== f))),
+								onClick: () => applyGlobal((g) => ({
+									...g,
+									strip: g.strip.filter((x) => x !== w)
+								})),
 								children: u$1(IconClose, {
 									width: 14,
 									height: 14
 								})
-							})
-						] }, f))
-					}) : u$1("div", {
-						class: "nr-hint nr-filter-empty",
-						children: "暂无"
-					}),
-					u$1(AddForm, {
-						placeholder: "正则，例如 追.*就上.*小说网",
-						onAdd: addFilter
-					})
-				]
-			}),
-			u$1("section", {
-				class: "nr-filter-section",
-				children: [
-					u$1("div", {
-						class: "nr-filter-title",
-						children: ["划选过滤文字", u$1("span", {
-							class: "nr-chip",
-							children: entry.name
-						})]
-					}),
-					u$1("p", {
-						class: "nr-hint",
-						children: "按原样匹配显示出来的文字，只删除这段文字本身；删完为空的段落整段去掉。在正文中划选后点「过滤」即可添加。"
-					}),
-					entry.strip?.length ? u$1("ul", {
-						class: "nr-filter-list",
-						children: entry.strip.map((w) => u$1("li", { children: [u$1("span", {
-							class: "nr-filter-text",
-							children: w
-						}), u$1("button", {
-							class: "nr-btn is-ghost nr-icon-btn nr-filter-del",
-							title: "删除",
-							onClick: () => apply(updateSiteStrip(site.id, (list) => list.filter((x) => x !== w))),
-							children: u$1(IconClose, {
-								width: 14,
-								height: 14
-							})
-						})] }, w))
-					}) : u$1("div", {
-						class: "nr-hint nr-filter-empty",
-						children: "暂无"
-					}),
-					u$1(AddForm, {
-						placeholder: "要删除的文字",
-						onAdd: addStrip
-					})
-				]
-			}),
-			u$1("section", {
-				class: "nr-filter-section",
-				children: [
-					u$1("div", {
-						class: "nr-filter-title",
-						children: ["正文替换", u$1("span", {
-							class: "nr-chip",
-							children: entry.name
-						})]
-					}),
-					u$1("p", {
-						class: "nr-hint",
-						children: "按正则表达式全局替换显示正文中的错别字或替代词，改动立即生效。"
-					}),
-					entry.replace?.length ? u$1("ul", {
-						class: "nr-filter-list",
-						children: entry.replace.map((r) => u$1("li", { children: [
-							u$1("code", { children: r.from }),
-							u$1("span", {
+							})] }, w))
+						}) : u$1("div", {
+							class: "nr-hint nr-filter-empty",
+							children: "暂无"
+						}),
+						u$1(AddForm, {
+							placeholder: "要删除的文字",
+							onAdd: addGlobalStrip
+						})
+					]
+				}),
+				u$1("section", {
+					class: "nr-filter-section",
+					children: [
+						u$1("div", {
+							class: "nr-filter-title",
+							children: ["全局段落过滤", u$1("span", {
+								class: "nr-chip",
+								children: "所有站点"
+							})]
+						}),
+						u$1("p", {
+							class: "nr-hint",
+							children: "正则表达式，在所有站点命中则整段删除。"
+						}),
+						globalRules.filters.length ? u$1("ul", {
+							class: "nr-filter-list",
+							children: globalRules.filters.map((f) => u$1("li", { children: [u$1("code", { children: f }), u$1("button", {
+								class: "nr-btn is-ghost nr-icon-btn nr-filter-del",
+								title: "删除",
+								onClick: () => applyGlobal((g) => ({
+									...g,
+									filters: g.filters.filter((x) => x !== f)
+								})),
+								children: u$1(IconClose, {
+									width: 14,
+									height: 14
+								})
+							})] }, f))
+						}) : u$1("div", {
+							class: "nr-hint nr-filter-empty",
+							children: "暂无"
+						}),
+						u$1(AddForm, {
+							placeholder: "正则，例如 本章未完.*继续阅读",
+							onAdd: addGlobalFilter
+						})
+					]
+				}),
+				u$1("section", {
+					class: "nr-filter-section",
+					children: [
+						u$1("div", {
+							class: "nr-filter-title",
+							children: ["系统规则", u$1("span", {
+								class: "nr-chip",
+								children: "所有站点 · 只读"
+							})]
+						}),
+						u$1("p", {
+							class: "nr-hint",
+							children: "命中则整段删除。匹配前会把花体字母（𝕥𝕨𝕜𝕒𝕟、🆃🆆🅺🅰🅽、t̴w̴k̴a̴n̴ 等）还原成普通字母。"
+						}),
+						u$1("ul", {
+							class: "nr-filter-list",
+							children: COMMON_FILTERS.map((f) => u$1("li", { children: [u$1("code", { children: f.pattern }), u$1("span", {
 								class: "nr-hint",
-								style: "text-align:left",
-								children: ["→ ", r.to || "（删除）"]
-							}),
-							u$1("button", {
+								children: f.desc
+							})] }, f.pattern))
+						})
+					]
+				})
+			] }),
+			scope === "site" && (!entry ? u$1("div", {
+				class: "nr-error",
+				children: "本站还不在阅读站点列表中，先在「站点」里添加后才能设置本站的过滤规则。"
+			}) : u$1(S, { children: [
+				u$1("section", {
+					class: "nr-filter-section",
+					children: [
+						u$1("div", {
+							class: "nr-filter-title",
+							children: ["站点规则", u$1("span", {
+								class: "nr-chip",
+								children: entry.name
+							})]
+						}),
+						u$1("p", {
+							class: "nr-hint",
+							children: "正则表达式，命中则整段删除，适合整行的广告。"
+						}),
+						entry.filters?.length ? u$1("ul", {
+							class: "nr-filter-list",
+							children: entry.filters.map((f) => u$1("li", { children: [
+								u$1("code", { children: f }),
+								builtinFilters.includes(f) && u$1("span", {
+									class: "nr-chip",
+									children: "内置"
+								}),
+								u$1("button", {
+									class: "nr-btn is-ghost nr-icon-btn nr-filter-del",
+									title: "删除",
+									onClick: () => apply(updateSiteFilters(site.id, (list) => list.filter((x) => x !== f))),
+									children: u$1(IconClose, {
+										width: 14,
+										height: 14
+									})
+								})
+							] }, f))
+						}) : u$1("div", {
+							class: "nr-hint nr-filter-empty",
+							children: "暂无"
+						}),
+						u$1(AddForm, {
+							placeholder: "正则，例如 追.*就上.*小说网",
+							onAdd: addFilter
+						})
+					]
+				}),
+				u$1("section", {
+					class: "nr-filter-section",
+					children: [
+						u$1("div", {
+							class: "nr-filter-title",
+							children: ["划选过滤文字", u$1("span", {
+								class: "nr-chip",
+								children: entry.name
+							})]
+						}),
+						u$1("p", {
+							class: "nr-hint",
+							children: "按原样匹配显示出来的文字，只删除这段文字本身；删完为空的段落整段去掉。在正文中划选后点「过滤」即可添加。"
+						}),
+						entry.strip?.length ? u$1("ul", {
+							class: "nr-filter-list",
+							children: entry.strip.map((w) => u$1("li", { children: [u$1("span", {
+								class: "nr-filter-text",
+								children: w
+							}), u$1("button", {
 								class: "nr-btn is-ghost nr-icon-btn nr-filter-del",
 								title: "删除",
-								onClick: () => apply(updateSiteReplace(site.id, (list) => list.filter((x) => x.from !== r.from))),
+								onClick: () => apply(updateSiteStrip(site.id, (list) => list.filter((x) => x !== w))),
 								children: u$1(IconClose, {
 									width: 14,
 									height: 14
 								})
-							})
-						] }, r.from))
-					}) : u$1("div", {
-						class: "nr-hint nr-filter-empty",
-						children: "暂无"
-					}),
-					u$1(ReplaceForm, { onAdd: addReplace })
-				]
-			})
-		] })] });
+							})] }, w))
+						}) : u$1("div", {
+							class: "nr-hint nr-filter-empty",
+							children: "暂无"
+						}),
+						u$1(AddForm, {
+							placeholder: "要删除的文字",
+							onAdd: addStrip
+						})
+					]
+				}),
+				u$1("section", {
+					class: "nr-filter-section",
+					children: [
+						u$1("div", {
+							class: "nr-filter-title",
+							children: ["正文替换", u$1("span", {
+								class: "nr-chip",
+								children: entry.name
+							})]
+						}),
+						u$1("p", {
+							class: "nr-hint",
+							children: "按正则表达式全局替换显示正文中的错别字或替代词，改动立即生效。"
+						}),
+						entry.replace?.length ? u$1("ul", {
+							class: "nr-filter-list",
+							children: entry.replace.map((r) => u$1("li", { children: [
+								u$1("code", { children: r.from }),
+								u$1("span", {
+									class: "nr-hint",
+									style: "text-align:left",
+									children: ["→ ", r.to || "（删除）"]
+								}),
+								u$1("button", {
+									class: "nr-btn is-ghost nr-icon-btn nr-filter-del",
+									title: "删除",
+									onClick: () => apply(updateSiteReplace(site.id, (list) => list.filter((x) => x.from !== r.from))),
+									children: u$1(IconClose, {
+										width: 14,
+										height: 14
+									})
+								})
+							] }, r.from))
+						}) : u$1("div", {
+							class: "nr-hint nr-filter-empty",
+							children: "暂无"
+						}),
+						u$1(ReplaceForm, { onAdd: addReplace })
+					]
+				})
+			] }))
+		] });
 	}
 	function SiteCard({ site, isCurrent, onChange, onReadapt, showToast }) {
 		const [editing, setEditing] = d(false);
@@ -4917,7 +5710,7 @@
 			]
 		});
 	}
-	function SettingsPanel({ settings: s, update, setPageMode, site, onReadapt, onSiteChange, onImported, onClose, showToast }) {
+	function SettingsPanel({ settings: s, update, setPageMode, site, globalRules, onReadapt, onSiteChange, onGlobalRulesChange, onImported, onClose, showToast }) {
 		const [tab, setTab] = d("read");
 		return u$1("section", {
 			class: "nr-panel",
@@ -5094,7 +5887,9 @@
 					] }),
 					tab === "filters" && u$1(FiltersPanel, {
 						site,
+						globalRules,
 						onSiteChange,
+						onGlobalRulesChange,
 						showToast
 					}),
 					tab === "sites" && u$1(SitesPanel, {
@@ -5394,10 +6189,24 @@
 					case "/":
 						e.preventDefault();
 						return h.onTogglePanel("search");
-					case "e":
-					case "E":
+					case "a":
+					case "A":
 						e.preventDefault();
-						return h.onTogglePanel("excerpts");
+						return h.onToggleAutoScroll?.();
+					case ",":
+					case "<":
+						if (h.autoScrolling) {
+							e.preventDefault();
+							h.onAutoScrollSpeed?.(-15);
+						}
+						return;
+					case ".":
+					case ">":
+						if (h.autoScrolling) {
+							e.preventDefault();
+							h.onAutoScrollSpeed?.(15);
+						}
+						return;
 					case "d":
 					case "D":
 						e.preventDefault();
@@ -5618,7 +6427,6 @@
 		const [bookInfo, setBookInfo] = d(cachedInfo ?? { name: guessedBookName });
 		const [infoReady, setInfoReady] = d(!!cachedInfo);
 		const [shelf, setShelf] = d(loadShelf);
-		const bookName = bookInfo.name;
 		const [settings, setSettings] = d(loadSettings);
 		const lastLightTheme = A(settings.theme === "dark" ? "parchment" : settings.theme);
 		if (settings.theme !== "dark") lastLightTheme.current = settings.theme;
@@ -5644,14 +6452,18 @@
 		const [strip, setStrip] = d(site.strip ?? []);
 		const [siteFilters, setSiteFilters] = d(site.filters ?? []);
 		const [siteReplace, setSiteReplace] = d(site.replace ?? []);
-		const compiledFilters = T(() => siteFilters.flatMap((f) => {
+		const [globalRules, setGlobalRules] = d(loadGlobalRules);
+		const [autoScroll, setAutoScroll] = d(false);
+		const [autoSpeed, setAutoSpeed] = d(loadAutoScrollSpeed);
+		const compiledFilters = T(() => [...globalRules.filters, ...siteFilters].flatMap((f) => {
 			try {
 				return [new RegExp(f, "i")];
 			} catch {
 				return [];
 			}
-		}), [siteFilters]);
-		const compiledReplace = T(() => siteReplace.flatMap((r) => {
+		}), [globalRules.filters, siteFilters]);
+		const allStrip = T(() => [...new Set([...globalRules.strip, ...strip])], [globalRules.strip, strip]);
+		const compiledReplace = T(() => [...globalRules.replace, ...siteReplace].flatMap((r) => {
 			try {
 				return [{
 					re: new RegExp(r.from, "g"),
@@ -5660,7 +6472,7 @@
 			} catch {
 				return [];
 			}
-		}), [siteReplace]);
+		}), [globalRules.replace, siteReplace]);
 		const loader = T(() => createLoader(activeSite), [activeSite]);
 		const scrollRef = A(null);
 		const progressRef = A(null);
@@ -5678,7 +6490,11 @@
 			current,
 			readSet,
 			matchKey,
-			scripts
+			scripts,
+			autoScroll,
+			autoSpeed,
+			panel,
+			selection
 		});
 		live.current = {
 			stream,
@@ -5687,7 +6503,11 @@
 			current,
 			readSet,
 			matchKey,
-			scripts
+			scripts,
+			autoScroll,
+			autoSpeed,
+			panel,
+			selection
 		};
 		h(() => {
 			mounted.current = true;
@@ -5727,6 +6547,9 @@
 						setSiteFilters(entry.filters ?? []);
 						setSiteReplace(entry.replace ?? []);
 					}
+				}),
+				_GM_addValueChangeListener(GLOBAL_RULES_KEY, (_k, _old, _val, remote) => {
+					if (remote) setGlobalRules(loadGlobalRules());
 				})
 			];
 			return () => {
@@ -5749,7 +6572,7 @@
 		}, [settings.script, activeSite.id]);
 		h(() => {
 			let alive = true;
-			getConverter(effectiveScript).then((fn) => alive && setConvert({ fn }), (e) => {
+			getConverter(effectiveScript, effectiveScript === "hans" ? globalRules.hansPatch : void 0).then((fn) => alive && setConvert({ fn }), (e) => {
 				if (!alive) return;
 				showToast(`简繁转换不可用，已显示原文：${e.message}`);
 				setConvert({ fn: (s) => s });
@@ -5757,7 +6580,11 @@
 			return () => {
 				alive = false;
 			};
-		}, [effectiveScript, showToast]);
+		}, [
+			effectiveScript,
+			globalRules.hansPatch,
+			showToast
+		]);
 		h(() => {
 			let alive = true;
 			getConverter("hans").then((hans) => alive && setScripts({ hans }), (e) => {
@@ -5788,6 +6615,7 @@
 			setSettings(patchSettings(patch));
 		}, []);
 		const showChapter = q((url, doc) => {
+			setAutoScroll(false);
 			const t = ++token.current;
 			setStream([]);
 			setStatus({ kind: "loading" });
@@ -5945,6 +6773,7 @@
 				setSiteFilters(entry.filters ?? []);
 				setSiteReplace(entry.replace ?? []);
 			}
+			setGlobalRules(loadGlobalRules());
 		};
 		const anchor = A();
 		const onScroll = q(() => {
@@ -6041,27 +6870,6 @@
 			const updated = updateShelfProgress(bookKey, url, title);
 			if (updated) setShelf(updated);
 		}, [currentChapter, convert]);
-		const addExcerpt = () => {
-			if (!selection) return;
-			const text = cleanText(selection.text);
-			const list = loadExcerpts();
-			if (list.some((e) => e.bookKey === bookKey && e.text === text)) showToast("已在摘录中");
-			else {
-				const chapter = live.current.stream.find((c) => c.url === selection.chapterUrl);
-				const fn = convert?.fn ?? ((s) => s);
-				saveExcerpts([...list, {
-					id: `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
-					text,
-					book: fn(bookName),
-					bookKey,
-					chapter: chapter ? fn(chapter.title) : "",
-					url: selection.chapterUrl,
-					time: Date.now()
-				}]);
-				showToast(`已摘录：${text.length > 24 ? `${text.slice(0, 24)}…` : text}`);
-			}
-			clearSelection();
-		};
 		const addStrip = () => {
 			if (!selection) return;
 			const text = selection.text.trim();
@@ -6137,7 +6945,52 @@
 			if (url === live.current.current && live.current.settings.pageMode === "chapter") return;
 			showChapter(url);
 		}, [showChapter]);
+		const changeAutoSpeed = q((delta) => {
+			setAutoSpeed((prev) => {
+				const next = Math.max(AUTO_SCROLL_SPEED.min, Math.min(AUTO_SCROLL_SPEED.max, prev + delta));
+				saveAutoScrollSpeed(next);
+				return next;
+			});
+		}, []);
+		h(() => {
+			if (!autoScroll) return;
+			let raf = 0;
+			let last = performance.now();
+			let carry = 0;
+			const step = (now) => {
+				const dt = Math.min(100, Math.max(0, now - last));
+				last = now;
+				const cur = live.current;
+				const el = scrollRef.current;
+				if (el && !document.hidden && cur.panel === "none" && !cur.selection && cur.stream.length) {
+					if (el.scrollTop + el.clientHeight >= el.scrollHeight - 2) {
+						if (cur.settings.pageMode === "chapter") {
+							setAutoScroll(false);
+							showToast("已滚到本章末尾");
+							return;
+						}
+						if (cur.status.kind === "end") {
+							setAutoScroll(false);
+							showToast("已滚到最新章节末尾");
+							return;
+						}
+						carry = 0;
+					} else {
+						carry += cur.autoSpeed * dt / 1e3;
+						if (carry >= 1) {
+							const px = Math.floor(carry);
+							el.scrollTop += px;
+							carry -= px;
+						}
+					}
+				}
+				raf = requestAnimationFrame(step);
+			};
+			raf = requestAnimationFrame(step);
+			return () => cancelAnimationFrame(raf);
+		}, [autoScroll, showToast]);
 		const exit = q(() => {
+			setAutoScroll(false);
 			if (pendingPos.current) saveReadingPosition(bookKey, pendingPos.current);
 			onExit(live.current.current);
 		}, [bookKey, onExit]);
@@ -6155,13 +7008,16 @@
 		useReaderKeys(scrollRef, {
 			chapterMode: isChapterMode,
 			hasSelection: !!selection && panel === "none",
+			autoScrolling: autoScroll,
 			onClearSelection: clearSelection,
-			onEscape: () => panel !== "none" ? setPanel("none") : exit(),
+			onEscape: () => autoScroll ? setAutoScroll(false) : panel !== "none" ? setPanel("none") : exit(),
 			onNext: goNext,
 			onPrev: goPrev,
 			onTogglePanel: (p) => setPanel((cur) => cur === p ? "none" : p),
 			onToggleDark: () => updateSettings({ theme: live.current.settings.theme === "dark" ? lastLightTheme.current : "dark" }),
-			onFontSize: (delta) => updateSettings({ fontSize: Math.max(FONT_SIZE.min, Math.min(FONT_SIZE.max, live.current.settings.fontSize + delta)) })
+			onFontSize: (delta) => updateSettings({ fontSize: Math.max(FONT_SIZE.min, Math.min(FONT_SIZE.max, live.current.settings.fontSize + delta)) }),
+			onToggleAutoScroll: () => setAutoScroll((v) => !v),
+			onAutoScrollSpeed: changeAutoSpeed
 		});
 		const fn = convert?.fn;
 		const sourceChapter = currentChapter ?? head;
@@ -6215,7 +7071,7 @@
 							chapter: ch,
 							convert: fn,
 							filters: compiledFilters,
-							strip,
+							strip: allStrip,
 							replace: compiledReplace,
 							mergeParagraphs: settings.mergeParagraphs !== false
 						}, ch.url)), isChapterMode ? u$1("div", {
@@ -6279,21 +7135,42 @@
 						top: `${selection.y}px`
 					},
 					onMouseDown: (e) => e.preventDefault(),
+					children: u$1("button", {
+						onClick: addStrip,
+						children: [u$1(IconFilter, {
+							width: 16,
+							height: 16
+						}), "过滤"]
+					})
+				}),
+				autoScroll && panel === "none" && u$1("div", {
+					class: "nr-autoscroll-bar",
+					role: "status",
+					"aria-label": "自动滚动控制",
 					children: [
 						u$1("button", {
-							onClick: addExcerpt,
-							children: [u$1(IconBookmark, {
-								width: 16,
-								height: 16
-							}), "摘录"]
+							class: "nr-btn is-small is-ghost",
+							disabled: autoSpeed <= AUTO_SCROLL_SPEED.min,
+							onClick: () => changeAutoSpeed(-AUTO_SCROLL_SPEED.step),
+							title: "减速 (,)",
+							children: "−"
 						}),
-						u$1("span", { class: "nr-selpop-sep" }),
+						u$1("span", {
+							class: "nr-autoscroll-speed",
+							children: [autoSpeed, " px/s"]
+						}),
 						u$1("button", {
-							onClick: addStrip,
-							children: [u$1(IconFilter, {
-								width: 16,
-								height: 16
-							}), "过滤"]
+							class: "nr-btn is-small is-ghost",
+							disabled: autoSpeed >= AUTO_SCROLL_SPEED.max,
+							onClick: () => changeAutoSpeed(AUTO_SCROLL_SPEED.step),
+							title: "加速 (.)",
+							children: "+"
+						}),
+						u$1("button", {
+							class: "nr-btn is-small is-primary",
+							onClick: () => setAutoScroll(false),
+							title: "停止 (A / Esc)",
+							children: "停止"
 						})
 					]
 				}),
@@ -6325,10 +7202,10 @@
 							children: [u$1(IconSearch, {}), "搜书"]
 						}),
 						u$1("button", {
-							class: `nr-tool${panel === "excerpts" ? " is-active" : ""}`,
-							onClick: () => togglePanel("excerpts"),
-							title: "摘录 (E)",
-							children: [u$1(IconBookmark, {}), "摘录"]
+							class: `nr-tool${autoScroll ? " is-active" : ""}`,
+							onClick: () => setAutoScroll((v) => !v),
+							title: "自动滚动 (A)",
+							children: [autoScroll ? u$1(IconPause, {}) : u$1(IconPlay, {}), "滚动"]
 						}),
 						u$1("button", {
 							class: `nr-tool${panel === "settings" ? " is-active" : ""}`,
@@ -6374,6 +7251,7 @@
 					onAdd: addCurrentToShelf,
 					onOpen: openShelfSource,
 					onRemove: (id, key) => setShelf(removeShelfSource(id, key)),
+					onUpdateBook: (id, patch) => setShelf(updateShelfBook(id, patch)),
 					onClose: () => setPanel("none")
 				}),
 				panel === "source" && u$1(SourcePanel, {
@@ -6392,11 +7270,6 @@
 					onSwitch: switchSource,
 					onClose: () => setPanel("none")
 				}),
-				panel === "excerpts" && u$1(ExcerptPanel, {
-					bookKey,
-					onClose: () => setPanel("none"),
-					showToast
-				}),
 				panel === "search" && u$1(SearchPanel, {
 					convert: fn ?? ((s) => s),
 					onClose: () => setPanel("none")
@@ -6406,6 +7279,7 @@
 					update: updateSettings,
 					setPageMode,
 					site: activeSite,
+					globalRules,
 					onReadapt,
 					onSiteChange: (s) => {
 						setActiveSite(s);
@@ -6413,6 +7287,7 @@
 						setSiteFilters(s.filters ?? []);
 						setSiteReplace(s.replace ?? []);
 					},
+					onGlobalRulesChange: setGlobalRules,
 					onImported: reloadStored,
 					onClose: () => setPanel("none"),
 					showToast
@@ -6428,11 +7303,13 @@
 	var READER_ID = "nr-reader";
 	var PICKER_ID = "nr-picker";
 	var HUB_ID = "nr-hub";
+	var BRIDGE_ID = "nr-bridge";
 	var TEMP_ID = "temp";
 	var entry;
 	var reader;
 	var picker;
 	var hub;
+	var bridge;
 	var styleInjected = false;
 	function hideEntry() {
 		entry?.destroy();
@@ -6442,18 +7319,34 @@
 		hub?.destroy();
 		hub = void 0;
 	}
+	function hideBridge() {
+		bridge?.destroy();
+		bridge = void 0;
+	}
 	function openHub() {
 		if (hub) {
 			hideHub();
 			return;
 		}
+		hideBridge();
 		hub = mountHost(HUB_ID, u$1(QuickHub, { onClose: hideHub }));
+	}
+	function openQidianBridge() {
+		if (bridge) {
+			hideBridge();
+			return;
+		}
+		hideHub();
+		bridge = mountHost(BRIDGE_ID, u$1(QidianBridge, {
+			initial: extractQidianContext(document, location.href) ?? { bookName: "" },
+			onClose: hideBridge
+		}));
 	}
 	function showEntry(site, kind) {
 		hideEntry();
 		entry = mountHost(ENTRY_ID, u$1(Entry, {
 			kind,
-			onClick: () => kind === "read" ? openReader(site) : startPicker(site),
+			onClick: kind === "read" ? () => openReader(site) : kind === "adapt" ? () => startPicker(site) : openQidianBridge,
 			onDismiss: hideEntry
 		}));
 	}
@@ -6461,6 +7354,7 @@
 		if (reader) return;
 		hideEntry();
 		hideHub();
+		hideBridge();
 		if (!styleInjected) {
 			_GM_addStyle(`
       html.nr-active > :not(#${READER_ID}):not(head) { display: none !important; }
@@ -6519,6 +7413,7 @@
 		if (picker) return;
 		hideEntry();
 		hideHub();
+		hideBridge();
 		const stop = () => {
 			picker?.destroy();
 			picker = void 0;
@@ -6573,6 +7468,7 @@
 		});
 		else _GM_registerMenuCommand("适配本站（点选正文）", () => startPicker(findSite(loadSites(), location.hostname) ?? site));
 		_GM_registerMenuCommand("强制在此页打开阅读模式", () => openReader(findSite(loadSites(), location.hostname) ?? tempSite()));
+		if (isQidianHost(location.hostname)) _GM_registerMenuCommand("从外站续看当前书", openQidianBridge);
 		_GM_registerMenuCommand("打开书架 / 搜书", openHub);
 	}
 	var LATE_BOOT_DEBOUNCE = 400;
@@ -6603,5 +7499,5 @@
 	if (initialSite?.enabled && !boot(initialSite)) {
 		if (document.readyState === "complete") bootLater(initialSite);
 		else window.addEventListener("load", () => bootLater(initialSite), { once: true });
-	}
+	} else if (!initialSite && isQidianPage(location.href)) showEntry(tempSite(), "continue");
 })();

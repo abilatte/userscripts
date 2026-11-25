@@ -27,8 +27,6 @@ function describe(id: BackupCategory, s: BackupSummary): string {
       return `${s.sites} 个站点`;
     case 'reading':
       return `书架 ${s.books} 本 · 已读 ${s.readChapters} 章`;
-    case 'excerpts':
-      return `${s.excerpts} 条`;
   }
 }
 
@@ -38,11 +36,9 @@ function hasCategory(file: BackupFile, id: BackupCategory): boolean {
     case 'settings':
       return !!d.settings;
     case 'sites':
-      return !!d.sites;
+      return !!(d.sites || d.globalRules);
     case 'reading':
       return !!(d.shelf || d.read || d.readTitles || d.bookInfo);
-    case 'excerpts':
-      return !!d.excerpts;
   }
 }
 
@@ -117,11 +113,11 @@ export function DataPanel({ onImported, showToast }: Props) {
     importBackup({
       settings: has('settings') ? d.settings : undefined,
       sites: has('sites') ? d.sites : undefined,
+      globalRules: has('sites') ? d.globalRules : undefined,
       shelf: has('reading') ? d.shelf : undefined,
       read: has('reading') ? d.read : undefined,
       bookInfo: has('reading') ? d.bookInfo : undefined,
       readTitles: has('reading') ? d.readTitles : undefined,
-      excerpts: has('excerpts') ? d.excerpts : undefined,
     });
     setPending(undefined);
     setSummary(currentSummary());
@@ -151,7 +147,7 @@ export function DataPanel({ onImported, showToast }: Props) {
       <section class="nr-filter-section">
         <div class="nr-filter-title">导入</div>
         <p class="nr-hint">
-          与本机数据合并，不会删除已有内容：设置和同名站点规则以文件为准，书架按书合并并保留较新的进度，已读章节和摘录取并集。
+          与本机数据合并，不会删除已有内容：设置和同名站点规则以文件为准，全局规则和已读章节取并集，书架按书合并并保留较新的进度。
         </p>
         <input
           ref={fileInput}

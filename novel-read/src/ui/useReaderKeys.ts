@@ -1,12 +1,13 @@
 import type { RefObject } from 'preact';
 import { useEffect, useRef } from 'preact/hooks';
 
-export type KeyPanel = 'toc' | 'source' | 'shelf' | 'search' | 'excerpts' | 'settings';
+export type KeyPanel = 'toc' | 'source' | 'shelf' | 'search' | 'settings';
 
 export interface ReaderKeyHandlers {
   /** 是否为章节翻页模式：左右方向键只在这个模式下翻章 */
   chapterMode: boolean;
   hasSelection?: boolean;
+  autoScrolling?: boolean;
   onClearSelection?(): void;
   /** Esc：关闭面板或退出阅读模式 */
   onEscape(): void;
@@ -15,6 +16,8 @@ export interface ReaderKeyHandlers {
   onTogglePanel(panel: KeyPanel): void;
   onToggleDark?(): void;
   onFontSize?(delta: number): void;
+  onToggleAutoScroll?(): void;
+  onAutoScrollSpeed?(delta: number): void;
 }
 
 /** 阅读器键盘操作；在捕获阶段拦截全部按键事件，避免触发站点自身的快捷键 */
@@ -97,10 +100,24 @@ export function useReaderKeys(scrollRef: RefObject<HTMLElement>, handlers: Reade
         case '/':
           e.preventDefault();
           return h.onTogglePanel('search');
-        case 'e':
-        case 'E':
+        case 'a':
+        case 'A':
           e.preventDefault();
-          return h.onTogglePanel('excerpts');
+          return h.onToggleAutoScroll?.();
+        case ',':
+        case '<':
+          if (h.autoScrolling) {
+            e.preventDefault();
+            h.onAutoScrollSpeed?.(-15);
+          }
+          return;
+        case '.':
+        case '>':
+          if (h.autoScrolling) {
+            e.preventDefault();
+            h.onAutoScrollSpeed?.(15);
+          }
+          return;
         case 'd':
         case 'D':
           e.preventDefault();

@@ -18,6 +18,7 @@ interface Props {
   onAdd(): void;
   onOpen(source: ShelfSource): void;
   onRemove(bookId: string, bookKey: string): void;
+  onUpdateBook(bookId: string, patch: Partial<Pick<ShelfBook, 'pinned' | 'completed'>>): void;
   onClose(): void;
   standalone?: boolean;
   tabs?: ComponentChildren;
@@ -37,6 +38,7 @@ export function ShelfPanel({
   onAdd,
   onOpen,
   onRemove,
+  onUpdateBook,
   onClose,
   standalone,
   tabs,
@@ -47,22 +49,30 @@ export function ShelfPanel({
   const alive = useRef(true);
   useEffect(() => () => void (alive.current = false), []);
 
-  const sorted = useMemo(
-    () =>
-      [...shelf].sort(
-        (a, b) =>
-          Math.max(...b.sources.map((s) => s.updated), b.added) -
-          Math.max(...a.sources.map((s) => s.updated), a.added),
-      ),
-    [shelf],
-  );
+  const hasActive = useMemo(() => shelf.some((b) => !b.completed), [shelf]);
+
+  const sorted = useMemo(() => {
+    const hasUnread = (b: ShelfBook) =>
+      b.sources.some((s) => {
+        const u = updates[s.bookKey];
+        return u?.status === 'done' && (u.unread ?? 0) > 0;
+      });
+    const lastTime = (b: ShelfBook) => Math.max(...b.sources.map((s) => s.updated), b.added);
+    return [...shelf].sort(
+      (a, b) =>
+        (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0) ||
+        (hasUnread(b) ? 1 : 0) - (hasUnread(a) ? 1 : 0) ||
+        (a.completed ? 1 : 0) - (b.completed ? 1 : 0) ||
+        lastTime(b) - lastTime(a),
+    );
+  }, [shelf, updates]);
 
   const checkUpdates = async () => {
-    if (checking || !shelf.length) return;
+    const tasks = shelf.filter((b) => !b.completed).flatMap((b) => b.sources);
+    if (checking || !tasks.length) return;
     setChecking(true);
     const sites = loadSites();
     const hans = await getConverter('hans').catch(() => (s: string) => s);
-    const tasks = shelf.flatMap((b) => b.sources);
     setUpdates(Object.fromEntries(tasks.map((s) => [s.bookKey, { status: 'loading' }])));
 
     let cursor = 0;
@@ -107,7 +117,12 @@ export function ShelfPanel({
         {tabs ?? <h2>书架</h2>}
         <div style="display:flex;align-items:center;gap:6px">
           {!!shelf.length && (
-            <button class="nr-btn is-small" disabled={checking} onClick={checkUpdates} title="检查书架书籍是否有新章节">
+            <button
+              class="nr-btn is-small"
+              disabled={checking || !hasActive}
+              onClick={checkUpdates}
+              title={hasActive ? '检查书架书籍是否有新章节' : '书架书籍均已标记完结'}
+            >
               <IconRefresh width={14} height={14} />
               {checking ? '检查中…' : '检查更新'}
             </button>
@@ -136,10 +151,28 @@ export function ShelfPanel({
           </div>
         ) : (
           sorted.map((book) => (
-            <div key={book.id} class="nr-shelf-book">
+            <div key={book.id} class={`nr-shelf-book${book.pinned ? ' is-pinned' : ''}${book.completed ? ' is-completed' : ''}`}>
               <div class="nr-shelf-title">
                 <span class="nr-shelf-name">{convert(book.name)}</span>
                 {book.author && <span class="nr-hint">{convert(book.author)}</span>}
+                {book.pinned && <span class="nr-chip is-accent">置顶</span>}
+                {book.completed && <span class="nr-chip">完结</span>}
+                <span class="nr-shelf-actions">
+                  <button
+                    class={`nr-btn is-small is-ghost${book.pinned ? ' is-active' : ''}`}
+                    onClick={() => onUpdateBook(book.id, { pinned: !book.pinned })}
+                    title={book.pinned ? '取消置顶' : '置顶此书'}
+                  >
+                    置顶
+                  </button>
+                  <button
+                    class={`nr-btn is-small is-ghost${book.completed ? ' is-active' : ''}`}
+                    onClick={() => onUpdateBook(book.id, { completed: !book.completed })}
+                    title="标记完结后检查更新时将跳过"
+                  >
+                    完结
+                  </button>
+                </span>
               </div>
               {book.sources.map((s) => {
                 const up = updates[s.bookKey];
