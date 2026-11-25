@@ -137,7 +137,7 @@ export interface TocItem {
 export type ThemeId = 'gray' | 'white' | 'parchment' | 'green' | 'blue' | 'dark';
 export type FontId = 'hei' | 'song' | 'kai';
 export type PageMode = 'scroll' | 'chapter';
-export type ScriptMode = 'raw' | 'hans' | 'hant';
+export type ScriptMode = 'auto' | 'raw' | 'hans' | 'hant';
 
 export interface Settings {
   theme: ThemeId;
@@ -155,7 +155,7 @@ export interface Settings {
   justify: boolean;
   /** 自动合并句中异常断段 */
   mergeParagraphs: boolean;
-  /** 显示底部阅读信息栏（当前章、目录进度、时间） */
+  /** 显示顶部阅读信息栏（当前章、目录进度、时间） */
   statusBar: boolean;
   pageMode: PageMode;
   script: ScriptMode;

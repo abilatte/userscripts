@@ -19,7 +19,7 @@ export const DEFAULT_SETTINGS: Settings = {
   mergeParagraphs: true,
   statusBar: true,
   pageMode: 'scroll',
-  script: 'hans',
+  script: 'auto',
 };
 
 export const isObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);

@@ -13,7 +13,7 @@ export function QuickHub({ onClose }: { onClose(): void }) {
 
   useEffect(() => {
     let alive = true;
-    getConverter(settings.script).then(
+    getConverter(settings.script === 'auto' ? 'hans' : settings.script).then(
       (fn) => alive && setConvert({ fn }),
       () => undefined,
     );

@@ -49,7 +49,7 @@ export function useSelection(scrollRef: RefObject<HTMLElement>): [SelectionInfo 
         if (!picked || !text || !chapterEl || !el.contains(chapterEl)) return setSelection(undefined);
         const rect = picked.range.getBoundingClientRect();
         const x = Math.max(76, Math.min(window.innerWidth - 76, rect.left + rect.width / 2));
-        const below = rect.top < 56;
+        const below = rect.top < 84;
         const y = below ? rect.bottom : rect.top;
         setSelection({
           text,

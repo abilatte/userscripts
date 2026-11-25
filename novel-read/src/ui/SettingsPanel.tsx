@@ -5,12 +5,12 @@ import { IconCheck, IconClose, IconMoon } from './icons';
 import {
   FONT_SIZE,
   FONTS,
-  LINE_HEIGHTS,
+  LINE_HEIGHT,
   PAGE_MODES,
-  PARAGRAPH_SPACINGS,
+  PAGE_WIDTH,
+  PARAGRAPH_SPACING,
   SCRIPT_MODES,
   THEMES,
-  WIDTHS,
 } from './options';
 import { DataPanel } from './DataPanel';
 import { FiltersPanel } from './FiltersPanel';
@@ -58,6 +58,53 @@ function Options<T>({
           {label(it)}
         </button>
       ))}
+    </div>
+  );
+}
+
+const round2 = (v: number) => Math.round(v * 100) / 100;
+
+function RangeControl({
+  min,
+  max,
+  step,
+  value,
+  display,
+  onChange,
+  auto,
+}: {
+  min: number;
+  max: number;
+  step: number;
+  value: number;
+  display: string;
+  onChange(v: number): void;
+  auto?: { active: boolean; onToggle(): void };
+}) {
+  const clamp = (v: number) => Math.max(min, Math.min(max, round2(v)));
+  return (
+    <div class="nr-range-row">
+      {auto && (
+        <button class={`nr-btn is-small${auto.active ? ' is-active' : ''}`} onClick={auto.onToggle}>
+          自动
+        </button>
+      )}
+      <button class="nr-btn is-small nr-range-step" disabled={!auto?.active && value <= min} onClick={() => onChange(clamp(value - step))}>
+        −
+      </button>
+      <input
+        class="nr-range"
+        type="range"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onInput={(e) => onChange(clamp(Number(e.currentTarget.value)))}
+      />
+      <button class="nr-btn is-small nr-range-step" disabled={!auto?.active && value >= max} onClick={() => onChange(clamp(value + step))}>
+        +
+      </button>
+      <span class="nr-range-val">{display}</span>
     </div>
   );
 }
@@ -144,45 +191,39 @@ export function SettingsPanel({
               />
             </Row>
             <Row label="字体大小">
-              <div class="nr-stepper">
-                <button
-                  disabled={s.fontSize <= FONT_SIZE.min}
-                  onClick={() => update({ fontSize: s.fontSize - FONT_SIZE.step })}
-                >
-                  A-
-                </button>
-                <span>{s.fontSize}</span>
-                <button
-                  disabled={s.fontSize >= FONT_SIZE.max}
-                  onClick={() => update({ fontSize: s.fontSize + FONT_SIZE.step })}
-                >
-                  A+
-                </button>
-              </div>
+              <RangeControl
+                {...FONT_SIZE}
+                value={s.fontSize}
+                display={`${s.fontSize}px`}
+                onChange={(fontSize) => update({ fontSize })}
+              />
             </Row>
             <Row label="页面宽度">
-              <Options
-                compact
-                items={WIDTHS}
-                value={s.width}
+              <RangeControl
+                {...PAGE_WIDTH}
+                value={s.width || 800}
+                display={s.width ? `${s.width}px` : '自动'}
                 onChange={(width) => update({ width })}
-                label={(w) => (w ? String(w) : '自动')}
+                auto={{
+                  active: s.width === 0,
+                  onToggle: () => update({ width: s.width === 0 ? 800 : 0 }),
+                }}
               />
             </Row>
             <Row label="行间距">
-              <Options
-                items={LINE_HEIGHTS}
+              <RangeControl
+                {...LINE_HEIGHT}
                 value={s.lineHeight}
+                display={s.lineHeight.toFixed(1)}
                 onChange={(lineHeight) => update({ lineHeight })}
-                label={(v) => v.toFixed(1)}
               />
             </Row>
             <Row label="段间距">
-              <Options
-                items={PARAGRAPH_SPACINGS}
+              <RangeControl
+                {...PARAGRAPH_SPACING}
                 value={s.paragraphSpacing}
+                display={`${s.paragraphSpacing}em`}
                 onChange={(paragraphSpacing) => update({ paragraphSpacing })}
-                label={(v) => `${v}em`}
               />
             </Row>
             <Row label="翻页模式">
@@ -220,7 +261,7 @@ export function SettingsPanel({
                   class={`nr-btn${s.statusBar !== false ? ' is-active' : ''}`}
                   onClick={() => update({ statusBar: s.statusBar === false })}
                 >
-                  信息底栏
+                  信息顶栏
                 </button>
               </div>
             </Row>

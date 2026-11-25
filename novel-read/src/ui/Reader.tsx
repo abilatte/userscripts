@@ -8,6 +8,7 @@ import { createLoader } from '../core/loader';
 import { getConverter } from '../core/opencc';
 import { loadFullToc } from '../core/toc';
 import { bookMatchKey, type ChapterMatch, titleKey, tocTitleKeys } from '../core/source';
+import { BOOK_SEARCH } from '../sites/builtin';
 import {
   addReadTitles,
   addShelfSource,
@@ -36,7 +37,18 @@ import {
   updateShelfProgress,
   updateSiteStrip,
 } from '../storage';
-import type { BookInfo, Chapter, ReplaceRule, Settings, ShelfBook, ShelfSource, SiteEntry, ThemeId, TocItem } from '../types';
+import type {
+  BookInfo,
+  Chapter,
+  ReplaceRule,
+  ScriptMode,
+  Settings,
+  ShelfBook,
+  ShelfSource,
+  SiteEntry,
+  ThemeId,
+  TocItem,
+} from '../types';
 import { ExcerptPanel } from './ExcerptPanel';
 import { ShelfPanel } from './ShelfPanel';
 import { SourcePanel, type SourceRow } from './SourcePanel';
@@ -350,9 +362,22 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
   }, [settings.statusBar]);
 
   // ---------- 简繁转换 ----------
+  const effectiveScript = useMemo<Exclude<ScriptMode, 'auto'>>(() => {
+    if (settings.script !== 'auto') return settings.script;
+    const preset = BOOK_SEARCH[activeSite.id]?.script;
+    if (preset === 'hant') return 'hans';
+    if (preset === 'hans') return 'raw';
+    const lang = (
+      document.documentElement.lang ||
+      document.querySelector('meta[http-equiv="Content-Language"]')?.getAttribute('content') ||
+      ''
+    ).toLowerCase();
+    return /zh-(tw|hk|mo|hant)/.test(lang) ? 'hans' : 'raw';
+  }, [settings.script, activeSite.id]);
+
   useEffect(() => {
     let alive = true;
-    getConverter(settings.script).then(
+    getConverter(effectiveScript).then(
       (fn) => alive && setConvert({ fn }),
       (e: Error) => {
         if (!alive) return;
@@ -363,7 +388,7 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
     return () => {
       alive = false;
     };
-  }, [settings.script, showToast]);
+  }, [effectiveScript, showToast]);
 
   useEffect(() => {
     let alive = true;
@@ -861,7 +886,11 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
   }, [fullToc, currentChapter]);
 
   return (
-    <div class="nr-ui nr-reader" data-theme={settings.theme} style={readerVars(settings)}>
+    <div
+      class={`nr-ui nr-reader${settings.statusBar !== false ? ' has-statusbar' : ''}`}
+      data-theme={settings.theme}
+      style={readerVars(settings)}
+    >
       <div class="nr-progress" ref={progressRef} style="transform:scaleX(0)" />
       <div class="nr-scroll" ref={scrollRef} tabIndex={-1} onScroll={onScroll}>
         <div class="nr-paper">
@@ -904,15 +933,19 @@ export function Reader({ site, startUrl, firstDoc, guessedBookName, arrival, onE
       </div>
 
       {settings.statusBar !== false && currentChapter && (
-        <div class="nr-statusbar">
-          <span class="nr-statusbar-title">{fn ? fn(currentChapter.title) : currentChapter.title}</span>
-          {fullToc.kind === 'ready' && tocIndex >= 0 && (
-            <span>
-              {tocIndex + 1} / {fullToc.items.length} ({Math.round(((tocIndex + 1) / fullToc.items.length) * 100)}%)
+        <header class="nr-statusbar">
+          <div class="nr-statusbar-inner">
+            <span class="nr-statusbar-title">{fn ? fn(currentChapter.title) : currentChapter.title}</span>
+            <span class="nr-statusbar-meta">
+              {fullToc.kind === 'ready' && tocIndex >= 0 && (
+                <span>
+                  第 {tocIndex + 1} / {fullToc.items.length} 章 · {Math.round(((tocIndex + 1) / fullToc.items.length) * 100)}%
+                </span>
+              )}
+              <span>{clock}</span>
             </span>
-          )}
-          <span>{clock}</span>
-        </div>
+          </div>
+        </header>
       )}
 
       {selection && panel === 'none' && (

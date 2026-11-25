@@ -20,18 +20,24 @@ export const FONTS: { id: FontId; name: string; stack: string }[] = [
     name: '宋体',
     stack: "'Songti SC', STSong, SimSun, 'Noto Serif CJK SC', 'Source Han Serif SC', serif",
   },
-  { id: 'kai', name: '楷体', stack: "'Kaiti SC', STKaiti, KaiTi, BiauKai, serif" },
+  {
+    id: 'kai',
+    name: '楷体',
+    stack: "'Kaiti SC', STKaiti, KaiTi, BiauKai, serif",
+  },
 ];
 
-export const FONT_SIZE = { min: 12, max: 40, step: 2 };
-export const WIDTHS = [0, 640, 800, 900, 1000, 1280];
-export const LINE_HEIGHTS = [1.5, 1.8, 2.0, 2.2];
-export const PARAGRAPH_SPACINGS = [0.5, 1, 1.5, 2];
+export const FONT_SIZE = { min: 12, max: 48, step: 1 };
+export const PAGE_WIDTH = { min: 480, max: 1600, step: 20 };
+export const LINE_HEIGHT = { min: 1.2, max: 3.0, step: 0.1 };
+export const PARAGRAPH_SPACING = { min: 0, max: 3.0, step: 0.25 };
+
 export const PAGE_MODES: { id: PageMode; name: string }[] = [
   { id: 'chapter', name: '章节翻页' },
   { id: 'scroll', name: '滚动翻页' },
 ];
 export const SCRIPT_MODES: { id: ScriptMode; name: string }[] = [
+  { id: 'auto', name: '自动' },
   { id: 'raw', name: '原文' },
   { id: 'hans', name: '简体' },
   { id: 'hant', name: '繁体' },
@@ -42,7 +48,7 @@ export function readerVars(s: Settings): string {
   const font = FONTS.find((f) => f.id === s.font) ?? FONTS[0];
   const custom = s.customFont?.trim();
   const fontStack = custom ? `'${custom.replace(/['\\]/g, '')}', ${font.stack}` : font.stack;
-  const pw = s.width ? `min(${s.width}px, calc(100vw - 180px))` : 'min(1600px, calc(100vw - 180px))';
+  const pw = s.width ? `min(${s.width}px, calc(100vw - 180px))` : 'min(1800px, calc(100vw - 180px))';
   return [
     `--pw:${pw}`,
     `--fs:${s.fontSize}px`,
