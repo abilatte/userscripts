@@ -3,7 +3,7 @@
 // @name:en nhentai Pro
 // @namespace https://github.com/abilatte
 // @homepageURL https://github.com/abilatte/userscripts
-// @version 2.8.2.20
+// @version 3.0.0
 // @description 中文搜索标签、全站标签汉化、封面悬停预览、卷轴阅读、无限滚动与语言筛选
 // @description:en Chinese tag search, site-wide tag translation, cover hover preview, scroll reader, infinite scroll and language filter.
 // @author abilatte
@@ -25,6 +25,68 @@
 
 (function() {
     'use strict';
+
+    // 设置面板、旧配置迁移与阅读器共用数值边界，空输入不等于零间距。
+    const ReaderSettings = {
+        scale: { min: 40, max: 160, initial: 100 },
+        gap: { min: 0, max: 80, initial: 10 },
+        speed: { min: 10, max: 600, initial: 80 },
+        preload: { min: 0, max: 15, initial: null },
+        concurrency: { min: 0, max: 6, initial: 0 },
+        step: { min: 40, max: 100, step: 5, initial: 90 },
+        backgrounds: { dark: '#0e0e10', black: '#000000', warm: '#1a1815', gray: '#222428' },
+
+        number(name, value) {
+            const { min, max, initial, step = 1 } = this[name];
+            if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return initial;
+            const n = Number(value);
+            return Number.isFinite(n) ? Math.max(min, Math.min(max, Math.round(n / step) * step)) : initial;
+        },
+
+        normalize(raw) {
+            const width = Number(raw.readingModeImageMaxWidth);
+            const legacyScale = width > 0 ? width * 100 / READING_MODE_BASE_WIDTH : undefined;
+            return {
+                readingModePreloadAhead: this.number('preload', raw.readingModePreloadAhead),
+                readingModeImageConcurrency: this.number('concurrency', raw.readingModeImageConcurrency),
+                readingModeBackground: typeof raw.readingModeBackground === 'string' && Object.hasOwn(this.backgrounds, raw.readingModeBackground)
+                    ? raw.readingModeBackground : 'dark',
+                readingModeShowCornerPage: raw.readingModeShowCornerPage === true,
+                readingModeScrollStepPercent: this.number('step', raw.readingModeScrollStepPercent),
+                readingModeImageScalePercent: this.number('scale', raw.readingModeImageScalePercent ?? legacyScale),
+                readingModeImageGap: this.number('gap', raw.readingModeImageGap),
+                readingModeFitMode: raw.readingModeFitMode === 'height' ? 'height' : 'width',
+                readingModeAutoScrollSpeed: this.number('speed', raw.readingModeAutoScrollSpeed)
+            };
+        }
+    };
+
+    function readingPreloadCount(mobile, value) {
+        return ReaderSettings.number('preload', value) ?? (mobile ? 2 : 3);
+    }
+
+    function nearbyReadingOffsets(mobile, value) {
+        const count = readingPreloadCount(mobile, value);
+        if (!count) return [0];
+        const offsets = [0, 1, -1];
+        for (let i = 2; i <= count; i++) offsets.push(i);
+        return offsets;
+    }
+
+    // 只读取二分查找涉及的页面位置，长卷轴无需逐页扫描。
+    function findReadingPage(pages, scrollTop, clientHeight, scrollHeight) {
+        if (scrollTop <= 0 || pages.length <= 1) return 1;
+        if (scrollTop + clientHeight >= scrollHeight - 1) return pages.length;
+        let low = 0;
+        let high = pages.length - 1;
+        while (low < high) {
+            const mid = Math.ceil((low + high) / 2);
+            const advance = Math.min(clientHeight / 3, pages[mid - 1].offsetHeight / 2);
+            if (pages[mid].offsetTop <= scrollTop + advance) low = mid;
+            else high = mid - 1;
+        }
+        return low + 1;
+    }
 
     // ===== 1. 脚本头与全局常量 =====
     // 词库主源：EhTagTranslation 官方发布的单文件 db.text.json（纯文本），sha 文件用于判断是否有更新；
@@ -134,15 +196,21 @@
         showPageSettingsButton: true,
         showLangDropDown: true,
         showPageNumbers: true,
-        enableHoverPreview: true,
+        previewMode: 'click',
+        enableHoverPreview: false,
         enablePopupHoverPreview: false,
         popupHoverPreviewImageScalePercent: 100,
         popupHoverPreviewPosition: 'auto',
         enableReadingMode: true,
-        readingModeImageScalePercent: 100,
-        readingModeImageGap: 10,
+        readingModeImageScalePercent: ReaderSettings.scale.initial,
+        readingModeImageGap: ReaderSettings.gap.initial,
         readingModeFitMode: 'width',
-        readingModeAutoScrollSpeed: 80,
+        readingModeAutoScrollSpeed: ReaderSettings.speed.initial,
+        readingModePreloadAhead: ReaderSettings.preload.initial,
+        readingModeImageConcurrency: ReaderSettings.concurrency.initial,
+        readingModeBackground: 'dark',
+        readingModeShowCornerPage: false,
+        readingModeScrollStepPercent: ReaderSettings.step.initial,
         enableInfiniteScroll: true,
         enableFullBlacklistHide: true,
         enableDetailQuickBlacklist: true,
@@ -169,6 +237,13 @@
         }
     };
 
+    function normalizePreviewMode(raw) {
+        if (['click', 'inline', 'hover', 'off'].includes(raw.previewMode)) return raw.previewMode;
+        if (raw.enableHoverPreview === false) return 'off';
+        if (raw.enablePopupHoverPreview === true) return 'hover';
+        return 'enableHoverPreview' in raw || 'enablePopupHoverPreview' in raw ? 'inline' : 'click';
+    }
+
     const Config = {
         settings: {},
         load() {
@@ -177,95 +252,88 @@
             try {
                 parsed = JSON.parse(stored);
             } catch (e) {}
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) parsed = {};
+            this.settings = this.normalize(parsed);
             const parsedReadingModeWidth = Number(parsed.readingModeImageMaxWidth);
-            const parsedReadingModeScale = Number(parsed.readingModeImageScalePercent);
             const parsedReadingModeGap = Number(parsed.readingModeImageGap);
             const shouldAutoTuneReadingModeLayout =
                 !GM_getValue(READING_MODE_LAYOUT_PRESET_V2_KEY, false) &&
+                parsed.readingModeImageScalePercent == null &&
                 (!Number.isFinite(parsedReadingModeWidth) || parsedReadingModeWidth === 1120) &&
                 (!Number.isFinite(parsedReadingModeGap) || parsedReadingModeGap === 18);
-            this.settings = {
+            if (shouldAutoTuneReadingModeLayout) {
+                this.settings.readingModeImageScalePercent = ReaderSettings.scale.initial;
+                this.settings.readingModeImageGap = ReaderSettings.gap.initial;
+                GM_setValue(READING_MODE_LAYOUT_PRESET_V2_KEY, true);
+                this.save();
+            }
+        },
+        normalize(parsed) {
+            const previewMode = normalizePreviewMode(parsed);
+            const settings = {
                 ...DEFAULT_CONFIG,
-                ...parsed
+                ...parsed,
+                previewMode,
+                enableHoverPreview: ['inline', 'hover'].includes(previewMode),
+                enablePopupHoverPreview: previewMode === 'hover'
             };
-            this.settings.quickTagsSettings = {
+            settings.quickTagsSettings = {
                 ...DEFAULT_CONFIG.quickTagsSettings,
                 ...(parsed.quickTagsSettings || {})
             };
-            if (!['append', 'replace', 'clean', 'original'].includes(this.settings.translationMode)) {
-                this.settings.translationMode = DEFAULT_CONFIG.translationMode;
+            if (!['append', 'replace', 'clean', 'original'].includes(settings.translationMode)) {
+                settings.translationMode = DEFAULT_CONFIG.translationMode;
             }
-            if (!['relative', 'absolute', 'combined'].includes(this.settings.uploadTimeDisplayMode)) {
-                this.settings.uploadTimeDisplayMode = DEFAULT_CONFIG.uploadTimeDisplayMode;
+            if (!['relative', 'absolute', 'combined'].includes(settings.uploadTimeDisplayMode)) {
+                settings.uploadTimeDisplayMode = DEFAULT_CONFIG.uploadTimeDisplayMode;
             }
-            if (!['auto', 'helper', 'off'].includes(this.settings.searchSuggestionMode)) {
-                this.settings.searchSuggestionMode = DEFAULT_CONFIG.searchSuggestionMode;
-            }
-
-            if (typeof this.settings.langFilter === 'string') {
-                this.settings.langFilter = [this.settings.langFilter];
-            }
-            if (!Array.isArray(this.settings.langFilter)) {
-                this.settings.langFilter = [];
-            }
-            if (this.settings.langFilter.includes('0')) {
-                this.settings.langFilter = [];
-            }
-            if (typeof this.settings.enableMetaPersistentCache !== 'boolean') {
-                this.settings.enableMetaPersistentCache = DEFAULT_CONFIG.enableMetaPersistentCache;
-            }
-            if (typeof this.settings.apiKey !== 'string') {
-                this.settings.apiKey = '';
-            }
-            this.settings.apiKey = this.settings.apiKey.trim();
-            if (!['success', 'failure'].includes(this.settings.apiKeyTestStatus)) {
-                this.settings.apiKeyTestStatus = '';
-            }
-            if (!Number.isFinite(Number(this.settings.apiKeyTestedAt))) {
-                this.settings.apiKeyTestedAt = 0;
+            if (!['auto', 'helper', 'off'].includes(settings.searchSuggestionMode)) {
+                settings.searchSuggestionMode = DEFAULT_CONFIG.searchSuggestionMode;
             }
 
-            if (!Number.isFinite(Number(this.settings.popupHoverPreviewImageScalePercent))) {
+            if (typeof settings.langFilter === 'string') {
+                settings.langFilter = [settings.langFilter];
+            }
+            if (!Array.isArray(settings.langFilter)) {
+                settings.langFilter = [];
+            }
+            if (settings.langFilter.includes('0')) {
+                settings.langFilter = [];
+            }
+            if (typeof settings.enableMetaPersistentCache !== 'boolean') {
+                settings.enableMetaPersistentCache = DEFAULT_CONFIG.enableMetaPersistentCache;
+            }
+            if (typeof settings.apiKey !== 'string') {
+                settings.apiKey = '';
+            }
+            settings.apiKey = settings.apiKey.trim();
+            if (!['success', 'failure'].includes(settings.apiKeyTestStatus)) {
+                settings.apiKeyTestStatus = '';
+            }
+            if (!Number.isFinite(Number(settings.apiKeyTestedAt))) {
+                settings.apiKeyTestedAt = 0;
+            }
+
+            if (parsed.popupHoverPreviewImageScalePercent == null || !Number.isFinite(Number(parsed.popupHoverPreviewImageScalePercent))) {
                 const popupWidthRaw = Number(parsed.popupHoverPreviewWidth);
                 if (Number.isFinite(popupWidthRaw) && popupWidthRaw > 0) {
                     if (popupWidthRaw > 100) {
                         const viewportWidth = Math.max(window.innerWidth || 0, 1024);
-                        this.settings.popupHoverPreviewImageScalePercent = Math.round((popupWidthRaw / viewportWidth) / 0.34 * 100);
+                        settings.popupHoverPreviewImageScalePercent = Math.round((popupWidthRaw / viewportWidth) / 0.34 * 100);
                     } else {
-                        this.settings.popupHoverPreviewImageScalePercent = Math.round((popupWidthRaw / 34) * 100);
+                        settings.popupHoverPreviewImageScalePercent = Math.round((popupWidthRaw / 34) * 100);
                     }
                 } else {
-                    this.settings.popupHoverPreviewImageScalePercent = 100;
+                    settings.popupHoverPreviewImageScalePercent = 100;
                 }
             }
-            this.settings.popupHoverPreviewImageScalePercent = Math.max(60, Math.min(160, Number(this.settings.popupHoverPreviewImageScalePercent) || 100));
-            if (!['auto', 'top', 'right', 'left'].includes(this.settings.popupHoverPreviewPosition)) {
-                this.settings.popupHoverPreviewPosition = 'auto';
+            settings.popupHoverPreviewImageScalePercent = Math.max(60, Math.min(160, Number(settings.popupHoverPreviewImageScalePercent) || 100));
+            if (!['auto', 'top', 'right', 'left'].includes(settings.popupHoverPreviewPosition)) {
+                settings.popupHoverPreviewPosition = 'auto';
             }
-            if (!Number.isFinite(Number(this.settings.readingModeImageScalePercent))) {
-                const derivedScale = Number.isFinite(parsedReadingModeScale)
-                    ? parsedReadingModeScale
-                    : (Number.isFinite(parsedReadingModeWidth)
-                        ? Math.round((parsedReadingModeWidth / READING_MODE_BASE_WIDTH) * 100)
-                        : 100);
-                this.settings.readingModeImageScalePercent = Math.max(40, Math.min(160, derivedScale || 100));
-            }
-            if (!Number.isFinite(Number(this.settings.readingModeImageGap))) {
-                this.settings.readingModeImageGap = 10;
-            }
-            if (!['width', 'height'].includes(this.settings.readingModeFitMode)) {
-                this.settings.readingModeFitMode = DEFAULT_CONFIG.readingModeFitMode;
-            }
-            const autoScrollSpeed = Number(this.settings.readingModeAutoScrollSpeed);
-            this.settings.readingModeAutoScrollSpeed = Number.isFinite(autoScrollSpeed)
-                ? Math.max(10, Math.min(600, Math.round(autoScrollSpeed)))
-                : DEFAULT_CONFIG.readingModeAutoScrollSpeed;
-            if (shouldAutoTuneReadingModeLayout) {
-                this.settings.readingModeImageScalePercent = 100;
-                this.settings.readingModeImageGap = 10;
-                GM_setValue(READING_MODE_LAYOUT_PRESET_V2_KEY, true);
-                this.save();
-            }
+            // 先读取原始字段，避免 DEFAULT_CONFIG 的默认比例覆盖旧版像素宽度。
+            Object.assign(settings, ReaderSettings.normalize(parsed));
+            return settings;
         },
         saveTimer: null,
         save() {
@@ -289,11 +357,15 @@
             return this.settings[key];
         },
         set(key, val) {
-            this.settings[key] = val;
-            this.save();
+            this.setMany({ [key]: val });
         },
         setMany(patch) {
-            Object.assign(this.settings, patch);
+            const raw = { ...this.settings, ...patch };
+            if (!('previewMode' in patch) && ['enableHoverPreview', 'enablePopupHoverPreview']
+                .some(key => key in patch && patch[key] !== this.settings[key])) {
+                delete raw.previewMode;
+            }
+            this.settings = this.normalize(raw);
             this.save();
         }
     };
@@ -1052,7 +1124,9 @@
                 };
             }
 
-            const ext = EXT_MAP[page?.t] || 'jpg';
+            // 旧版有效类型码可推导路径，缺少路径和类型时不能补造 jpg。
+            const ext = Object.hasOwn(EXT_MAP, page?.t) && EXT_MAP[page.t];
+            if (!ext) return { number: index + 1, path: '' };
             return {
                 number: index + 1,
                 path: mediaId ? `galleries/${mediaId}/${index + 1}.${ext}` : '',
@@ -1072,7 +1146,7 @@
             galleryId: data.id || null,
             mediaId,
             pages,
-            total: Number(data.num_pages || data.total_pages) || pages.length,
+            total: Number(data.num_pages ?? data.total_pages ?? pages.length),
             tag_ids: tagIds,
             tagIds,
             blacklisted: data.blacklisted === true,
@@ -1164,6 +1238,1503 @@
         return buildImageCandidateUrls(path)[0] || '';
     }
 
+    const baseCss = `
+:root {
+    --nh-cinema: #0e0e10;
+    --nh-cinema-bar: rgba(24,24,28,.94);
+    --nh-color-bg: #1c1c21;
+    --nh-color-bg-elevated: #303036;
+    --nh-color-bg-muted: #2b2b2b;
+    --nh-color-bg-strong: #222;
+    --nh-color-bg-hover: #2f2f2f;
+    --nh-color-border: #333;
+    --nh-color-border-strong: #3e3e3e;
+    --nh-color-text: #f1f1f1;
+    --nh-color-text-soft: #ccc;
+    --nh-color-text-muted: #aaa;
+    --nh-color-text-subtle: #888;
+    --nh-color-accent: #ed2553;
+    --nh-range-shadow: 0 1px 6px rgba(0,0,0,.55), 0 0 0 2px rgba(237,37,83,.22);
+    --nh-color-accent-hover: #c01c42;
+    --nh-color-accent-soft: rgba(237, 37, 83, 0.1);
+    --nh-color-danger: #d92020;
+    --nh-focus-ring: rgba(237, 37, 83, 0.45);
+    --nh-shadow-sm: 0 4px 8px rgba(0,0,0,0.5);
+    --nh-shadow-md: 0 5px 15px rgba(0,0,0,0.5);
+    --nh-shadow-lg: 0 10px 25px rgba(0,0,0,0.8);
+    --nh-radius-sm: 4px;
+    --nh-radius-md: 6px;
+    --nh-radius-lg: 8px;
+    --nh-font-size-sm: 12px;
+    --nh-font-size-md: 13px;
+    --nh-font-size-lg: 14px;
+    --nh-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+.nh-helper-suggestion-box, #nh-helper-quick-tags { box-sizing: border-box; text-align: left; }
+.nh-helper-suggestion-box { position: absolute; top: 100%; left: 0; right: 0; background: var(--nh-color-bg); border: 1px solid var(--nh-color-border); border-top: none; font-size: var(--nh-font-size-lg); color: var(--nh-color-text); z-index: 1001; width: 100%; max-height: 300px; overflow-y: auto; box-shadow: 0 8px 16px rgba(0,0,0,0.6); border-radius: 0 0 5px 5px; }
+.nh-helper-suggestion-box::-webkit-scrollbar { width: 6px; }
+.nh-helper-suggestion-box::-webkit-scrollbar-thumb { background: var(--nh-color-border); border-radius: 3px; }
+form[action="/search/"].nh-helper-cn-suggestion-active > [role="listbox"] { display: none !important; }
+form[action="/search/"]:has(.nh-helper-suggestion-box) #nh-helper-quick-tags { display: none !important; }
+.nh-helper-suggestion-item { min-height: 42px; box-sizing: border-box; padding: 6px 12px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--nh-color-bg-elevated); display: flex; align-items: center; transition: background-color 0.1s; }
+.nh-helper-suggestion-item:hover, .nh-helper-suggestion-item.active { background-color: var(--nh-color-accent); color: #fff; }
+body.nh-shift-pressed .nh-helper-suggestion-item:hover, body.nh-shift-pressed .nh-helper-suggestion-item.active { background-color: var(--nh-color-danger); }
+body.nh-shift-pressed .nh-helper-suggestion-item:hover::after { content: " (排除)"; font-size: 10px; margin-left: auto; opacity: 0.8; }
+.nh-helper-loading { padding: 10px; text-align: center; color: var(--nh-color-text-subtle); font-style: italic; }
+.nh-helper-suggestion-item .type-badge { display: inline-block; font-size: 10px; font-weight: bold; padding: 2px 6px; border-radius: var(--nh-radius-sm); background: var(--nh-color-border); color: var(--nh-color-text-muted); margin-right: 10px; width: 70px; text-align: center; text-transform: uppercase; flex-shrink: 0; }
+.nh-helper-suggestion-item:hover .type-badge, .nh-helper-suggestion-item.active .type-badge { background: rgba(0,0,0,0.2); color: #fff; }
+.nh-helper-suggestion-item .content-wrapper { flex-grow: 1; overflow: hidden; text-overflow: ellipsis; }
+.nh-helper-suggestion-item .meta { font-size: var(--nh-font-size-sm); opacity: 0.82; margin-left: 8px; }
+.nh-helper-suggestion-item:hover .meta { opacity: 0.9; color: #eee; }
+
+#nh-helper-quick-tags { display: none; position: absolute; top: 100%; left: 0; right: 0; z-index: 1000; background-color: var(--nh-color-bg); border: 1px solid var(--nh-color-border); border-top: none; box-shadow: var(--nh-shadow-sm); border-radius: 0 0 5px 5px; gap: 8px; flex-wrap: wrap; padding: 8px; animation: fadeIn 0.2s ease-out; }
+@keyframes fadeIn { from { opacity: 0; transform: translateY(-5px); } to { opacity: 1; transform: translateY(0); } }
+/* 仅重置脚本控件，避免覆盖宿主表单。 */
+#nh-settings-overlay button,
+#nh-settings-modal .nh-mode-options input[type="radio"],
+#nh-helper-quick-tags .nh-helper-tag-btn,
+#nh-lang-filter :is(.nh-lang-btn,.nh-lang-item),
+button.nh-tag-blacklist-btn, button.nh-blacklist-filter-btn,
+#nh-infinite-sentinel { appearance: none; }
+#nh-helper-quick-tags .nh-helper-tag-btn { padding: 7px 12px; line-height: 20px; font-size: var(--nh-font-size-sm); background: var(--nh-color-bg-muted); border: 1px solid var(--nh-color-border-strong); border-radius: 6px; cursor: pointer; color: #ddd; transition: all 0.2s; }
+#nh-helper-quick-tags .nh-helper-tag-btn:hover { background: var(--nh-color-accent); border-color: var(--nh-color-accent); color: #fff; }
+body.nh-shift-pressed #nh-helper-quick-tags .nh-helper-tag-btn:hover { background: var(--nh-color-danger); border-color: var(--nh-color-danger); }
+body.nh-shift-pressed #nh-helper-quick-tags .nh-helper-tag-btn:hover::after { content: " (-)"; }
+
+.nh-translated-tag { font-size: 90%; color: var(--nh-color-text-muted); margin-left: 4px; }
+.nh-original-tag { font-size: 90%; color: var(--nh-color-text-muted); margin-left: 4px; }
+.nh-inline-subtag { font-size: 85%; opacity: 0.7; margin-left: 2px; }
+.tag:hover .nh-translated-tag, .tag:hover .nh-original-tag,
+.tagchip:hover .nh-translated-tag, .tagchip:hover .nh-original-tag { color: inherit; opacity: .94; }
+#nh-toast-root { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 10100; display: flex; flex-direction: column; align-items: center; gap: 8px; width: max-content; max-width: calc(100vw - 32px); pointer-events: none; }
+.nh-toast { padding: 9px 16px; border-radius: var(--nh-radius-md); background: rgba(20,20,20,0.94); color: var(--nh-color-text); border: 1px solid var(--nh-color-border-strong); box-shadow: var(--nh-shadow-md); font-family: var(--nh-font-family); font-size: var(--nh-font-size-md); line-height: 1.4; animation: fadeIn 0.2s ease-out; }
+.nh-toast-error { color: #ffd3dd; border-color: rgba(255, 99, 132, 0.55); }
+
+/* ===== Settings modal (preference sheet) ===== */
+.nh-settings-open, .nh-settings-open body { overflow: hidden !important; overscroll-behavior: none; }
+#nh-settings-overlay {
+    position: fixed; inset: 0; z-index: 10100; background: #050507aa;
+    display: grid; place-items: center; color-scheme: dark;
+}
+#nh-settings-modal, #nh-settings-modal * { box-sizing: border-box; }
+#nh-settings-modal {
+    --nh-settings-pad-x: 22px;
+    --nh-line: 1px solid rgba(255,255,255,.08);
+    display: grid; grid-template-columns: 180px minmax(0,1fr); grid-template-rows: auto minmax(0,1fr) auto;
+    width: min(92vw,760px); height: min(88dvh,720px); overflow: hidden;
+    color: #fafafa; font: 14px/1.45 var(--nh-font-family); text-align: left;
+    background: #141417; border: var(--nh-line); border-radius: 16px; box-shadow: 0 18px 70px #0007;
+}
+.nh-modal-header, .nh-settings-actions { grid-column: 1 / -1; }
+.nh-modal-header { display: flex; align-items: center; justify-content: space-between; border-bottom: var(--nh-line); padding: 16px var(--nh-settings-pad-x); }
+#nh-settings-title { font: 700 18px/1.4 var(--nh-font-family); margin: 0; color: #fff; }
+.nh-modal-tools { display: flex; gap: 12px; align-items: center; }
+.nh-modal-tools .version { order: -1; color: #aaaab5; font: 12px monospace; }
+.nh-tabs { display: flex; flex-direction: column; padding: 22px 12px; gap: 4px; border-right: var(--nh-line); overflow: auto; }
+.nh-tab-btn {
+    background: transparent; color: #bcbcc7; border: 0; border-radius: 6px;
+    padding: 0 16px; min-height: 42px; font: 600 14px var(--nh-font-family);
+    flex: none; text-align: left; cursor: pointer; white-space: nowrap;
+}
+.nh-tab-btn:hover { background: #ffffff0a; color: white; }
+.nh-tab-btn.active { background: #29292f; color: white; box-shadow: inset 3px 0 var(--nh-color-accent); }
+#nh-settings-modal:focus, .nh-tab-btn:focus:not(:focus-visible) { outline: none; }
+.nh-tab-btn:focus-visible { outline: 2px solid #ff88a3; outline-offset: 2px; }
+.nh-modal-body { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; padding: 20px var(--nh-settings-pad-x) 24px; }
+.nh-tab-content { display: none; background: #1c1c21; border-radius: 10px; }
+.nh-tab-content.active { display: flow-root; }
+.nh-setting-group-title { padding: 14px 16px; font-weight: 700; font-size: 16px; color: #fff; }
+.nh-tab-content > .nh-setting-group-title:first-child { background: #141417; padding: 0 0 12px; }
+.nh-tab-content > :is(.nh-info-text,.nh-force-update-wrap,.nh-setting-sub-group) { margin: 10px 16px; }
+.nh-setting-item, .nh-mode-group { padding: 13px 16px; border-bottom: var(--nh-line); }
+.nh-setting-item { display: flex; gap: 16px; align-items: center; justify-content: space-between; }
+.nh-setting-item:last-child { border-bottom: none; }
+.nh-mode-options { display: flex; background: #111114; padding: 3px; border-radius: 8px; margin: 10px 0 8px; }
+.nh-mode-options label { position: relative; flex: 1; cursor: pointer; margin: 0; }
+.nh-mode-options input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; margin: 0; }
+.nh-mode-options span { display: grid; place-items: center; min-height: 38px; font-size: 13px; border-radius: 6px; color: #c1c1ca; }
+.nh-mode-options input:checked + span { background: var(--nh-color-accent); color: white; font-weight: bold; }
+.nh-mode-options input:focus-visible + span, .nh-switch input:focus-visible + .nh-slider { outline: 2px solid white; }
+.nh-setting-content {
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 3px;
+    min-width: 0;
+    flex: 1 1 auto;
+    max-width: none;
+}
+.nh-setting-label {
+    font-size: 14px;
+    line-height: 1.35;
+    font-weight: 650;
+    color: #f7f7f8;
+}
+.nh-info-text {
+    color: #b2b2be;
+    font-size: 12px;
+    line-height: 1.45;
+    margin-top: 0;
+}
+
+.nh-setting-sub-group {
+    margin: 0 0 8px;
+    padding: 10px;
+    background: rgba(0, 0, 0, 0.18);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 12px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+.nh-setting-sub-group-3 { display: flex; flex-wrap: wrap; }
+.nh-setting-sub-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 0;
+    margin: 0;
+    padding: 7px 12px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.04);
+    color: #cfcfd6;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+    user-select: none;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.nh-setting-sub-item:hover {
+    border-color: rgba(237, 37, 83, 0.35);
+    color: #fff;
+}
+.nh-setting-sub-item:has(input:checked) {
+    background: rgba(237, 37, 83, 0.18);
+    border-color: rgba(237, 37, 83, 0.45);
+    color: #fff;
+}
+.nh-setting-sub-item input {
+    position: absolute;
+    opacity: 0;
+    width: 0;
+    height: 0;
+    pointer-events: none;
+}
+
+.nh-switch {
+    position: relative;
+    display: inline-block;
+    width: 44px;
+    height: 26px;
+    flex: 0 0 auto;
+}
+.nh-switch input { opacity: 0; width: 0; height: 0; }
+.nh-slider {
+    position: absolute;
+    cursor: pointer;
+    inset: 0;
+    background: #3a3a42;
+    border: 1px solid rgba(255,255,255,0.06);
+    transition: background 0.18s ease, box-shadow 0.18s ease;
+    border-radius: 999px;
+}
+.nh-slider:before {
+    position: absolute;
+    content: "";
+    height: 20px;
+    width: 20px;
+    left: 2px;
+    top: 2px;
+    background: #fff;
+    transition: transform 0.18s ease;
+    border-radius: 50%;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.35);
+}
+input:checked + .nh-slider {
+    background: var(--nh-color-accent);
+    border-color: transparent;
+}
+input:checked + .nh-slider:before { transform: translateX(18px); }
+
+.nh-select[hidden] { display: none !important; }
+.nh-select-trigger {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    width: 100%; min-width: 0; height: 36px; padding: 0 11px; margin: 0;
+    background: #17171c; border: 1px solid #ffffff1a; border-radius: 10px;
+    color: #f4f4f6; font: 600 13px/1.4 var(--nh-font-family); text-align: left;
+    cursor: pointer; outline: none; box-shadow: none; -webkit-tap-highlight-color: transparent;
+    transition: background .15s, border-color .15s, box-shadow .15s;
+}
+.nh-select-trigger span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.nh-select-trigger svg { flex: none; color: #bdbdc8; transition: transform .18s ease; }
+.nh-select-trigger:enabled:hover { background: #24242b; border-color: #ffffff38; }
+.nh-select-trigger:disabled { opacity: .5; cursor: default; }
+.nh-select-trigger:focus-visible { box-shadow: 0 0 0 3px rgba(255,94,131,.38); }
+.nh-select-trigger[aria-expanded=true]:enabled { border-color: rgba(237,37,83,.65); box-shadow: none; }
+.nh-select-trigger[aria-expanded=true] svg { transform: rotate(180deg); color: #ff88a3; }
+
+.nh-select-menu, .nh-lang-menu {
+    box-sizing: border-box; padding: 6px; background: #1e1e24; border: 1px solid #ffffff1f;
+    border-radius: 12px; box-shadow: 0 10px 28px #0006, 0 2px 6px #0003;
+    overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
+}
+.nh-select-menu { position: fixed; z-index: 10101; top: 0; left: 0; width: max-content; }
+.nh-select-option, .nh-lang-item {
+    box-sizing: border-box; display: flex; align-items: center; justify-content: space-between;
+    width: 100%; min-height: 34px; padding: 5px 9px; gap: 12px; margin: 0;
+    background: transparent; border: 0; border-radius: 7px; box-shadow: none;
+    color: #e8e8ef; font: 500 13px/1.4 var(--nh-font-family); text-align: left;
+    white-space: normal; overflow-wrap: anywhere; cursor: pointer; user-select: none;
+}
+.nh-select-option::after, .nh-lang-item::after {
+    content: ""; flex: none; width: 10px; height: 5px; margin: 0 2px 3px;
+    border: solid transparent; border-width: 0 0 2px 2px; transform: rotate(-45deg);
+}
+.nh-select-option[aria-selected=true], .nh-lang-item[aria-checked=true] { color: #ff91aa; }
+.nh-select-option[aria-selected=true]::after, .nh-lang-item[aria-checked=true]::after { border-color: #ff557c; }
+.nh-select-option:disabled { opacity: .45; cursor: default; }
+.nh-select-option.is-active, .nh-select-option:enabled:hover, .nh-lang-item:hover, .nh-lang-item:focus-visible {
+    background: rgba(255,255,255,.07);
+}
+.nh-lang-item:focus-visible { outline: 1px solid #ff88a3; outline-offset: -1px; }
+
+.nh-settings-actions {
+    display: flex;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 10px;
+    flex: 0 0 auto;
+    margin: 0;
+    padding: 14px var(--nh-settings-pad-x) 16px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    padding-bottom: max(16px,env(safe-area-inset-bottom));
+}
+.nh-btn {
+    padding: 9px 16px;
+    border-radius: 10px;
+    border: none;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 700;
+    transition: background 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
+}
+.nh-btn:active { transform: translateY(1px); }
+.nh-btn-primary {
+    background: var(--nh-color-accent);
+    color: white;
+    margin-left: 0;
+}
+.nh-btn-primary:hover { background: var(--nh-color-accent-hover); }
+.nh-btn-secondary {
+    background: rgba(255, 255, 255, 0.06);
+    color: #d8d8de;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+}
+.nh-btn-secondary:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: #fff;
+}
+.nh-force-update-wrap { margin: 12px 0 4px; text-align: center; }
+.nh-btn-block {
+    width: 100%;
+    font-size: 13px;
+    padding: 11px 14px;
+    border-radius: 12px;
+}
+.nh-api-key-card {
+    margin: 0 0 8px;
+    padding: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 14px;
+    background: #1c1c21;
+}
+.nh-api-key-content { max-width: none; margin-bottom: 10px; }
+#nh-settings-modal input.nh-password-input,
+#nh-settings-modal input.nh-password-input:where(:hover,:focus) {
+    appearance: none;
+    width: 100%;
+    box-sizing: border-box;
+    padding: 10px 12px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.28);
+    color: var(--nh-color-text);
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+}
+#nh-settings-modal input.nh-password-input:focus {
+    outline: none;
+    border-color: rgba(237, 37, 83, 0.55);
+}
+.nh-api-key-status {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-top: 10px;
+    color: #9a9aa3;
+    font-size: 12px;
+}
+.nh-api-key-status strong { color: #f0f0f3; font-weight: 700; }
+.nh-api-key-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.nh-api-key-actions .nh-btn { margin-left: 0; }
+.nh-api-key-message {
+    min-height: 16px;
+    margin-top: 10px;
+    color: #8f8f98;
+    font-size: 12px;
+}
+.nh-api-key-message[data-state="success"] { color: #8bdc9b; }
+.nh-api-key-message[data-state="failure"] { color: #ff9a9a; }
+
+.nh-quicktags-list {
+    margin: 0 0 10px;
+    padding: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-left: 3px solid rgba(237, 37, 83, 0.55);
+    border-radius: 12px;
+    background: rgba(0, 0, 0, 0.16);
+}
+.nh-quicktags-list.is-hidden { display: none; }
+.nh-quicktags-label {
+    font-size: 12px;
+    color: #8f8f98;
+    margin-bottom: 8px;
+    font-weight: 600;
+}
+.nh-preview-popup-settings {
+    margin: 0 0 10px;
+    padding: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-left: 3px solid rgba(237, 37, 83, 0.45);
+    background: rgba(0, 0, 0, 0.16);
+    border-radius: 12px;
+}
+.nh-preview-popup-settings.is-hidden { display: none; }
+
+.nh-setting-control {
+    display: inline-flex;
+    align-items: center;
+    justify-content: flex-end;
+    min-width: 108px;
+    min-height: 36px;
+    padding: 0 10px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.22);
+    box-shadow: inset 0 1px 0 rgba(255,255,255,0.03);
+    flex: 0 0 auto;
+}
+.nh-setting-control-select {
+    min-width: 148px; max-width: 200px;
+    padding: 0; border: 0; background: none; box-shadow: none;
+}
+.nh-setting-unit {
+    margin-left: 6px;
+    color: #8f8f98;
+    font-size: 12px;
+    font-weight: 700;
+}
+#nh-settings-modal input.nh-number-input,
+#nh-settings-modal input.nh-number-input:hover {
+    width: 56px;
+    padding: 2px 0;
+    border: none;
+    background: transparent;
+    color: #fff;
+    font-size: 16px;
+    line-height: 1;
+    font-weight: 700;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    appearance: textfield;
+    -moz-appearance: textfield;
+}
+#nh-settings-modal input.nh-number-input:focus { outline: none; }
+.nh-number-input::-webkit-outer-spin-button,
+.nh-number-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.nh-setting-control:not(.nh-setting-control-select):focus-within {
+    border-color: rgba(237, 37, 83, 0.55);
+}
+
+#nh-web-settings-btn { display: inline-block; vertical-align: middle; }
+ul.menu.left { display: flex !important; flex-wrap: nowrap !important; align-items: center !important; float: left; height: 50px; }
+ul.menu.left > li:not(.dropdown) { display: flex; align-items: center; height: 100%; }
+ul.menu.left > li.dropdown { display: none !important; }
+#nh-web-settings-btn a { display: flex; align-items: center; height: 100%; color: inherit; text-decoration: none; font-weight: bold; padding: 0 15px; transition: color 0.2s; }
+#nh-web-settings-btn a:hover { background: #80808026; }
+#nh-web-settings-btn i { margin-right: 5px; font-size: var(--nh-font-size-lg); }
+
+.nh-lang-container { position: relative; margin-left: 10px; margin-right: 5px; z-index: 1002; }
+.nh-lang-btn { background: rgba(20,22,28,.80); color: #fafafa; border: 1px solid rgba(255,255,255,.14); min-height: 34px; border-radius: var(--nh-radius-sm); padding: 5px 10px; font-size: var(--nh-font-size-md); font-weight: bold; cursor: pointer; display: flex; align-items: center; justify-content: space-between; min-width: 90px; transition: all 0.2s; }
+.nh-lang-btn:hover, .nh-lang-btn.active { background-color: var(--nh-color-bg-hover); border-color: var(--nh-color-accent); color: #fff; }
+.nh-lang-arrow { margin-left: 8px; font-size: 10px; color: var(--nh-color-accent); }
+.nh-lang-menu {
+    position: absolute; top: calc(100% + 6px); right: 0; display: none;
+    min-width: 144px; max-width: calc(100vw - 16px); max-height: calc(100dvh - 64px);
+}
+.nh-lang-menu.show { display: block; }
+.nh-lang-short { display: none; }
+.nh-helper-hidden { display: none !important; }
+.ad-slot, .ad-wrapper, .advertisement { display: none !important; }
+.gallery.blacklisted,
+.gallery.nh-site-blacklisted {
+    display: none !important;
+}
+.nh-page-number { position: absolute; top: 5px; right: 5px; background-color: rgba(0,0,0,0.6); color: #fff; padding: 2px 6px; border-radius: 3px; font-size: 11px; font-weight: bold; z-index: 10; pointer-events: none; }
+.nh-read-progress { position: absolute; top: 28px; right: 5px; background-color: rgba(237, 37, 83, 0.88); color: #fff; padding: 2px 6px; border-radius: 3px; font-size: 11px; font-weight: bold; z-index: 10; pointer-events: none; }
+.nh-read-progress.is-finished { background-color: rgba(70, 70, 70, 0.88); }
+.nh-scroll-page-marker {
+    width: fit-content;
+    min-width: 96px;
+    margin: 12px auto 14px;
+    padding: 4px 14px;
+    border-radius: 999px;
+    background: linear-gradient(180deg, rgba(35,35,35,0.95), rgba(22,22,22,0.95));
+    color: #fff;
+    border: 1px solid rgba(255,255,255,0.08);
+    box-shadow: 0 6px 14px rgba(0,0,0,0.35);
+    font-size: 12px;
+    font-weight: bold;
+    text-align: center;
+    letter-spacing: 0.4px;
+}
+#nh-infinite-sentinel {
+    margin: 16px auto 10px;
+    padding: 10px 14px;
+    width: min(100%, 420px);
+    text-align: center;
+    color: var(--nh-color-text-soft);
+    font-size: var(--nh-font-size-md);
+    background: linear-gradient(180deg, #24272e, #191b21);
+    border: 1px solid var(--nh-color-border);
+    border-radius: var(--nh-radius-md);
+    box-shadow: var(--nh-shadow-sm);
+}
+#nh-infinite-sentinel.is-loading {
+    color: #fff;
+    border-color: rgba(237, 37, 83, 0.45);
+}
+#nh-infinite-sentinel.is-loading::after {
+    content: "";
+    display: block;
+    width: 24px;
+    height: 24px;
+    margin: 10px auto 0;
+    border-radius: 999px;
+    border: 2px solid rgba(255,255,255,0.15);
+    border-top-color: var(--nh-color-accent);
+    animation: nh-infinite-spin 0.8s linear infinite;
+}
+#nh-infinite-sentinel.is-error {
+    color: #ffd3dd;
+    border-color: rgba(255, 99, 132, 0.4);
+}
+#nh-infinite-sentinel.is-actionable {
+    cursor: pointer;
+    color: #fff;
+    border-color: var(--nh-color-accent);
+}
+#nh-infinite-sentinel.is-actionable:hover {
+    background: #48212e;
+}
+[data-nh-infinite-appended="1"].index-container,
+[data-nh-infinite-appended="1"].gallery-grid {
+    contain-intrinsic-size: auto 1200px;
+}
+.nh-offscreen-page {
+    content-visibility: auto;
+}
+#nh-infinite-sentinel.is-done {
+    color: var(--nh-color-text-muted);
+    opacity: 0.85;
+}
+@keyframes nh-infinite-spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+}
+
+/* detail / blacklist tools (settings modal styles defined above) */
+.nh-detail-tag-tools { display: inline-flex; align-items: center; gap: 4px; margin-left: 4px; }
+.nh-tag-blacklist-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    width: 18px;
+    height: 18px;
+    margin-left: 4px;
+    border: none;
+    border-radius: 999px;
+    background: #34343c;
+    color: #eeeef3;
+    cursor: pointer;
+    vertical-align: middle;
+    transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+.nh-tag-blacklist-btn:hover {
+    background: #532336;
+    color: #ff9fb4;
+}
+.nh-tag-blacklist-btn.is-blacklisted {
+    background: #532336;
+    color: #ff9fb4;
+}
+.nh-tag-blacklist-btn.is-loading,
+.nh-tag-blacklist-btn:disabled {
+    opacity: 0.7;
+    cursor: wait;
+}
+.nh-tag-blacklist-btn i {
+    font-size: 10px;
+    line-height: 1;
+    pointer-events: none;
+}
+.nh-blacklist-filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin: 12px 0 10px;
+}
+.nh-blacklist-filter-btn {
+    padding: 4px 10px;
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 999px;
+    background: #292930;
+    color: var(--nh-color-text-soft);
+    cursor: pointer;
+    font-size: 12px;
+    line-height: 1.2;
+    transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+.nh-blacklist-filter-btn:hover {
+    background: #383841;
+    color: #fff;
+}
+.nh-blacklist-filter-btn.is-active {
+    background: #532336;
+    border-color: rgba(237, 37, 83, 0.45);
+    color: #ff9fb4;
+}
+.nh-blacklist-filter-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    margin-left: 6px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.08);
+    color: inherit;
+    font-size: 11px;
+    line-height: 1;
+}
+.nh-blacklist-filter-empty {
+    margin: 8px 0 0;
+    color: var(--nh-color-text-subtle);
+    font-size: 12px;
+}
+.nh-btn:focus-visible,
+.nh-lang-btn:focus-visible,
+.nh-helper-tag-btn:focus-visible,
+.nh-preview-hotzone:focus-visible,
+#nh-web-settings-btn a:focus-visible,
+.tag-trigger:focus-visible {
+    outline: 2px solid var(--nh-color-accent);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 3px var(--nh-focus-ring);
+}
+.nh-setting-sub-item input:focus-visible,
+.nh-switch input:focus-visible + .nh-slider {
+    outline: 2px solid var(--nh-color-accent);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 3px var(--nh-focus-ring);
+}
+
+@media (max-width: 900px) {
+    ul.menu.left > li:not(.dropdown) { height: auto; min-height: 36px; }
+    #nh-web-settings-btn a { padding: 0 8px; }
+    #nh-lang-filter { margin-left: auto; }
+    .nh-lang-container { margin-left: 4px; margin-right: 0; }
+    .nh-lang-btn { min-width: auto; padding: 5px 8px; }
+    .nh-preview-popup { display: none !important; }
+}
+@media (max-width: 768px) {
+    #nh-settings-overlay { align-items: end; }
+    #nh-settings-modal {
+        width: 100vw; height: 96dvh; border-radius: 16px 16px 0 0;
+        grid-template-columns: minmax(0,1fr); grid-template-rows: auto auto minmax(0,1fr) auto;
+        --nh-settings-pad-x: 14px;
+    }
+    .nh-tabs { flex-direction: row; border-bottom: var(--nh-line); padding: 4px 10px; scrollbar-width: none; }
+    .nh-tab-btn { padding-inline: 10px; font-size: 13px; }
+    .nh-tab-btn.active { box-shadow: inset 0 -2px var(--nh-color-accent); }
+    .nh-setting-item, .nh-mode-group { padding: 12px; gap: 10px; }
+    .nh-mode-options span { font-size: 12px; min-height: 42px; }
+    .nh-helper-suggestion-item .content-wrapper { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; }
+    .nh-helper-tag-btn { min-height: 40px; }
+    .nh-helper-suggestion-item .type-badge { width: auto; min-width: 36px; }
+    .nh-setting-control-select { min-width: 128px; max-width: 160px; }
+    .nh-select-trigger { height: 44px; }
+    .nh-select-option, .nh-lang-item { min-height: 40px; }
+    .nh-api-key-status { grid-template-columns: 1fr; }
+    .nh-settings-actions { gap: 8px; }
+    .nh-settings-actions .nh-btn { flex: 1 1 auto; text-align: center; }
+    .hotzone { width: 34%; }
+    .tag-popup { width: min(70vw, 220px); max-height: 180px; right: 5px; left: auto; top: 22px; }
+}
+@media (max-width: 520px) {
+    #nh-lang-label { display: none; }
+    .nh-lang-short { display: inline; }
+    .nh-helper-suggestion-box, #nh-helper-quick-tags { animation: none; }
+    .nh-lang-arrow { margin-left: 4px; }
+    .seek-container { height: 16px; }
+    .seek-bg { height: 2px; }
+    .seek-container:hover .seek-bg { height: 10px; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .nh-helper-suggestion-item,
+    .nh-helper-tag-btn,
+    .nh-slider,
+    .nh-slider:before,
+    .nh-tab-btn,
+    .seek-bg,
+    .seek-fill,
+    .seek-tooltip,
+    .tag-trigger,
+    .tag-pill,
+    .nh-select-trigger,
+    .nh-select-trigger svg,
+    .nh-lang-btn,
+    .nh-lang-item,
+    #nh-helper-quick-tags,
+    .nh-toast,
+    .nh-tab-content {
+        transition: none !important;
+        animation: none !important;
+    }
+}
+`;
+    const readerCss = `
+#nh-reading-mode-btn.nh-reading-mode-entry {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    box-sizing: border-box;
+    height: var(--nh-entry-btn-height, 40px);
+    padding: 0 var(--nh-entry-btn-pad-x, 14px);
+    margin: 0;
+    border: 0;
+    border-radius: var(--nh-entry-btn-radius, 3px);
+    background: var(--nh-entry-btn-bg, #4d4d4d);
+    color: var(--nh-entry-btn-color, #ffffff);
+    font-family: var(--nh-font-family);
+    font-size: var(--nh-entry-btn-font-size, 14px);
+    font-weight: var(--nh-entry-btn-font-weight, 700);
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    appearance: none;
+    text-decoration: none;
+    vertical-align: middle;
+    transition: filter 0.15s ease, background-color 0.15s ease, opacity 0.15s ease;
+}
+#nh-reading-mode-btn.nh-reading-mode-entry:hover { filter: brightness(1.12); }
+#nh-reading-mode-btn.nh-reading-mode-entry:active { filter: brightness(0.96); }
+#nh-reading-mode-btn.nh-reading-mode-entry:focus-visible {
+    outline: 2px solid #ff5c83;
+    outline-offset: 3px;
+}
+#nh-reading-mode-btn.nh-reading-mode-entry > i { margin: 0; line-height: 1; }
+.nh-reading-mode-entry.is-loading {
+    opacity: 0.75;
+    pointer-events: none;
+}
+.nh-reading-open,
+.nh-reading-open body {
+    overflow: hidden !important;
+    overscroll-behavior: none;
+}
+#nh-reading-overlay {
+    position: fixed;
+    inset: 0;
+    height: 100%;
+    height: 100dvh;
+    z-index: 10060;
+    background: var(--nh-cinema);
+    color: #fafafa;
+    font: 14px/1.35 var(--nh-font-family);
+    font-variant-numeric: tabular-nums;
+    color-scheme: dark;
+    outline: none;
+    --nh-reading-edge: clamp(10px, 2vw, 24px);
+    --nh-reading-bottom: max(12px, env(safe-area-inset-bottom));
+    --nh-reading-top: max(10px, env(safe-area-inset-top));
+}
+#nh-reading-overlay *,
+#nh-reading-overlay *::before,
+#nh-reading-overlay *::after { box-sizing: border-box; }
+#nh-reading-overlay [hidden] { display: none !important; }
+.nh-reading-scroller {
+    position: relative;
+    height: 100%;
+    overflow: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: none;
+    outline: none;
+}
+.nh-reading-scroller::-webkit-scrollbar { display: none; }
+.nh-reading-pages {
+    width: min(var(--nh-reading-scale, 100%), var(--nh-reading-max-width, 1360px));
+    margin: 0 auto;
+}
+.nh-reading-page {
+    position: relative;
+    margin: 0 0 var(--nh-reading-gap, 10px);
+}
+.nh-reading-page:last-child { margin-bottom: 0; }
+.nh-reading-page img {
+    display: block;
+    width: 100%;
+    height: auto;
+    margin: 0 auto;
+    background: #18181b;
+    border-radius: 0;
+    box-shadow: none;
+}
+.nh-reading-page:not(.is-loaded) img { min-height: 120px; }
+#nh-reading-overlay[data-fit="height"] .nh-reading-pages { width: 100%; }
+#nh-reading-overlay[data-fit="height"] .nh-reading-page img {
+    /* 横页按实际高度连续排版，不强制补齐一屏。 */
+    max-height: 100vh;
+    max-height: 100dvh;
+    object-fit: contain;
+    background: transparent;
+}
+
+/* 工具栏叠放，不占用漫画的排版高度。 */
+.nh-reading-topbar,
+.nh-reading-dock {
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity .18s ease, visibility .18s;
+}
+.is-tools-visible .nh-reading-topbar,
+.is-tools-visible .nh-reading-dock {
+    visibility: visible;
+    opacity: 1;
+}
+.nh-reading-topbar {
+    position: absolute;
+    z-index: 5;
+    top: max(14px, env(safe-area-inset-top));
+    left: max(16px, env(safe-area-inset-left));
+    max-width: min(460px, calc(100vw - 72px));
+    height: 44px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px;
+    background: var(--nh-cinema-bar);
+    border: 1px solid #ffffff24;
+    border-radius: 14px;
+    box-shadow: 0 4px 18px #0003;
+    backdrop-filter: blur(16px);
+}
+.nh-reading-title {
+    flex: 1;
+    min-width: 0;
+    margin: 0 14px 0 4px;
+    font-size: 14px;
+    font-weight: 600;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    overflow: hidden;
+    text-align: left;
+}
+#nh-reading-overlay .nh-reading-action { appearance: none; }
+.nh-reading-action {
+    display: inline-flex;
+    justify-content: center;
+    align-items: center;
+    flex: none;
+    gap: 7px;
+    min-width: 42px;
+    height: 42px;
+    padding: 0 12px;
+    background: transparent;
+    color: #f5f5f7;
+    border: none;
+    border-radius: 10px;
+    font: 500 14px/1 var(--nh-font-family);
+    white-space: nowrap;
+    cursor: pointer;
+}
+.nh-reading-action svg {
+    width: 20px;
+    height: 20px;
+    fill: none;
+    stroke: currentColor;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    stroke-width: 1.85;
+}
+[data-fit="height"] .nh-reading-fit svg { transform: rotate(90deg); }
+.nh-reading-autoscroll svg { width: 17px; height: 17px; fill: currentColor; }
+.nh-reading-close,
+.nh-reading-prev,
+.nh-reading-next { padding: 0; }
+:where(.nh-reading-topbar) .nh-reading-close { background: rgba(255,255,255,.09); }
+#nh-reading-overlay .nh-reading-counter input.nh-reading-tool-input { color: #ff89a3; }
+.nh-reading-action:disabled { opacity: .35; cursor: default; }
+@media (hover: hover) {
+    .nh-reading-action:enabled:hover { background: rgba(255,255,255,.12); }
+    .nh-reading-close:hover { background: var(--nh-color-accent); }
+}
+.nh-reading-action.is-active,
+.nh-reading-action:enabled:active {
+    color: #ff88a3;
+    background: rgba(237,37,83,.18);
+}
+.nh-reading-action:focus-visible,
+.nh-reading-range:focus-visible,
+.nh-reading-tool-input-wrap:focus-within,
+.nh-reading-counter:focus-within {
+    outline: 2px solid #ff7797;
+    outline-offset: 1px;
+}
+.nh-reading-dock {
+    position: absolute;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    bottom: calc(var(--nh-reading-bottom) + var(--nh-reading-kb-offset, 0px));
+    left: calc(50% + (env(safe-area-inset-left) - env(safe-area-inset-right)) / 2);
+    transform: translateX(-50%);
+    width: min(820px, calc(100% - 2 * var(--nh-reading-edge) - env(safe-area-inset-left) - env(safe-area-inset-right) - 24px));
+    border-radius: 18px;
+    border: 1px solid rgba(255,255,255,.16);
+    background: var(--nh-cinema-bar);
+    box-shadow: 0 5px 24px #0004;
+    backdrop-filter: blur(18px);
+}
+.nh-reading-navigation,
+.nh-reading-counter,
+.nh-reading-tool-input-wrap {
+    display: flex;
+    align-items: center;
+}
+.nh-reading-navigation { flex: 1; min-width: 0; padding: 7px; gap: 4px; }
+.nh-reading-actions {
+    display: flex;
+    align-items: center;
+    flex: none;
+    padding: 0 7px;
+    border-left: 1px solid #ffffff24;
+    gap: 2px;
+}
+.nh-reading-topbar .nh-reading-close { height: 38px; min-width: 38px; }
+.nh-reading-topbar span, .nh-reading-short { display: none; }
+@media (max-width: 960px) {
+    .nh-reading-actions .nh-reading-long { display: none; }
+    .nh-reading-actions .nh-reading-action { padding: 0; }
+}
+.nh-reading-counter,
+.nh-reading-tool-input-wrap {
+    height: 40px;
+    gap: 6px;
+    border-radius: 9px;
+    padding: 0 12px 0 6px;
+    color: #ceced5;
+    background: rgba(255,255,255,.075);
+    font-size: 14px;
+    font-weight: 500;
+    margin: 0;
+}
+.nh-reading-counter span { color: #96969f; }
+#nh-reading-overlay input.nh-reading-tool-input,
+#nh-reading-overlay input.nh-reading-tool-input:where(:hover, :focus) {
+    display: block;
+    width: 4ch;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: #fff;
+    font: 600 16px/1 var(--nh-font-family);
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+    appearance: textfield;
+}
+.nh-reading-tool-input::-webkit-outer-spin-button,
+.nh-reading-tool-input::-webkit-inner-spin-button { appearance: none; margin: 0; }
+#nh-reading-overlay input[type="range"].nh-reading-range,
+#nh-reading-overlay input[type="range"].nh-reading-range:where(:hover, :focus) {
+    min-width: 0; flex: 1; height: 40px; margin: 0 10px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    appearance: none;
+    cursor: pointer;
+    touch-action: pan-y;
+    --nh-track: linear-gradient(to right, var(--nh-color-accent) var(--nh-reading-fill, 0%), rgba(255,255,255,.30) var(--nh-reading-fill, 0%));
+}
+#nh-reading-overlay input[type="range"].nh-reading-range:hover { --nh-thumb-scale: 1.1; }
+#nh-reading-overlay input[type="range"].nh-reading-range:active { --nh-thumb-scale: 1.16; }
+#nh-reading-overlay input[type="range"].nh-reading-range::-webkit-slider-runnable-track {
+    height: 6px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--nh-track);
+}
+#nh-reading-overlay input[type="range"].nh-reading-range::-webkit-slider-thumb {
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    margin-top: -5px;
+    border: 0;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: var(--nh-range-shadow);
+    transform: scale(var(--nh-thumb-scale, 1));
+}
+#nh-reading-overlay input[type="range"].nh-reading-range::-moz-range-track {
+    height: 6px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--nh-track);
+}
+#nh-reading-overlay input[type="range"].nh-reading-range::-moz-range-thumb {
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    border: 0;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: var(--nh-range-shadow);
+    transform: scale(var(--nh-thumb-scale, 1));
+}
+#nh-reading-overlay input[type="range"].nh-reading-range:disabled { opacity: .4; cursor: default; }
+.nh-reading-adjustments {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    left: 50%;
+    transform: translateX(-50%);
+    width: min(390px, 100%);
+    box-sizing: border-box;
+    padding: 10px 14px;
+    border: 1px solid #ffffff24;
+    border-radius: 16px;
+    background: #1c1d21f7;
+    box-shadow: 0 8px 26px #0005;
+    max-height: calc(100vh - 150px);
+    max-height: calc(100dvh - 128px - var(--nh-reading-top) - var(--nh-reading-bottom) - var(--nh-reading-kb-offset, 0px));
+    overflow: auto;
+    overscroll-behavior: contain;
+}
+.nh-reading-tool-field {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 0;
+}
+#nh-reading-overlay.is-tools-visible .nh-reading-corner { display: none !important; }
+.nh-reading-corner {
+    position: absolute;
+    left: max(12px, env(safe-area-inset-left));
+    bottom: var(--nh-reading-bottom);
+    padding: 4px 10px;
+    border-radius: 999px;
+    color: #ffffffcf;
+    background: #08080a80;
+    font-size: 12px;
+    user-select: none;
+    pointer-events: none;
+}
+.nh-reading-group {
+    display: flex;
+    flex: 1;
+    gap: 3px;
+    min-width: 0;
+    padding: 3px;
+    background: #101114;
+    border-radius: 11px;
+}
+#nh-reading-overlay button.nh-reading-choice {
+    appearance: none;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 4px;
+    flex: 1;
+    min-width: 0;
+    min-height: 34px;
+    margin: 0;
+    padding: 0;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: #bfc0ca;
+    font: 500 13px/1.2 var(--nh-font-family);
+    cursor: pointer;
+    touch-action: manipulation;
+}
+#nh-reading-overlay .nh-reading-choice:hover { background: #ffffff12; }
+#nh-reading-overlay .nh-reading-choice[aria-pressed="true"] { background: #40424a; color: white; }
+#nh-reading-overlay .nh-reading-choice:focus-visible { outline: 2px solid #c9e2ff; }
+#nh-reading-overlay .nh-reading-choice[data-choice="concurrency"][data-value="0"] { flex: 1.65; }
+.nh-reading-choice i { width: 11px; height: 11px; border: 1px solid #ffffff70; border-radius: 50%; }
+.nh-reading-tool-field > span { flex: 0 0 5em; font-size: 13px; }
+.nh-reading-tool-field:has([data-choice="corner"]) .nh-reading-group { flex: 0 0 60px; margin-left: auto; }
+.nh-reading-tool-input-wrap { width: 86px; }
+.nh-reading-tool-input-wrap span { font-size: 12px; white-space: nowrap; }
+@media (max-width: 720px), (max-height: 460px) {
+    .nh-reading-topbar { display: none; }
+    .nh-reading-dock {
+        width: min(680px, calc(100% - 24px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+    }
+    .nh-reading-adjustments {
+        max-height: calc(100dvh - 70px - var(--nh-reading-top) - var(--nh-reading-bottom) - var(--nh-reading-kb-offset, 0px));
+    }
+    .nh-reading-adjustments .nh-reading-title {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 2;
+        white-space: normal;
+        overflow-wrap: anywhere;
+        margin: 0 2px 8px;
+        line-height: 1.4;
+    }
+    .nh-reading-action { min-width: 44px; height: 44px; padding: 0; }
+    .nh-reading-actions .nh-reading-long { display: none; }
+    .nh-reading-actions .nh-reading-action { padding: 0; }
+    .nh-reading-navigation { gap: 0; padding: 5px; }
+    .nh-reading-counter { padding: 0 9px 0 3px; gap: 4px; }
+    #nh-reading-overlay input[type="range"].nh-reading-range { margin: 0 6px; }
+}
+@media (max-width: 720px) and (height > 460px) {
+    .nh-reading-dock { display: block; padding: 4px; }
+    .nh-reading-navigation { padding: 0 0 4px; border-bottom: 1px solid #ffffff24; }
+    .nh-reading-dock.is-adjusting .nh-reading-navigation { display: none; }
+    .nh-reading-actions { padding: 0; border: 0; }
+    .nh-reading-actions .nh-reading-action {
+        flex: 1 1 0;
+        flex-direction: column;
+        gap: 4px;
+        height: 52px;
+        font-size: 12px;
+    }
+    .nh-reading-actions .nh-reading-short { display: block; }
+    .nh-reading-actions .nh-reading-autoscroll svg { height: 20px; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .nh-reading-topbar, .nh-reading-dock { transition: none; }
+}
+.nh-reading-page.is-loading img {
+    opacity: 0.82;
+    filter: saturate(0.9);
+}
+.nh-reading-page.is-error img {
+    opacity: 0.45;
+}
+.nh-reading-page.is-error {
+    cursor: pointer;
+}
+.nh-reading-page.is-error::after {
+    content: attr(data-retry-text);
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    transform: translate(-50%, -50%);
+    padding: 13px 18px;
+    border-radius: var(--nh-radius-md);
+    background: var(--nh-cinema-bar);
+    border: 1px solid rgba(255, 99, 132, 0.45);
+    color: #ffd3dd;
+    font-size: var(--nh-font-size-md);
+    white-space: nowrap;
+    pointer-events: none;
+}
+.nh-reading-scrollbar {
+    position: absolute;
+    top: max(10px, env(safe-area-inset-top));
+    bottom: max(10px, env(safe-area-inset-bottom));
+    right: max(0px, env(safe-area-inset-right));
+    width: 20px;
+    padding: 0 4px 0 8px;
+    display: flex;
+    justify-content: flex-end;
+    cursor: ns-resize;
+    z-index: 2;
+    touch-action: none;
+    user-select: none;
+}
+.nh-reading-scrollbar-track {
+    position: relative;
+    flex: none;
+    width: 8px;
+    height: 100%;
+    border-radius: 999px;
+    background: rgba(15,15,19,.9);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: 0 0 0 1px #ffffff18, 0 0 4px #0006;
+}
+.nh-reading-scrollbar-popper {
+    position: absolute;
+    top: 0;
+    right: 24px;
+    padding: 6px 10px;
+    border-radius: 7px;
+    background: #222229f7;
+    color: #fafafa;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.35;
+    white-space: nowrap;
+    box-shadow: 0 5px 16px #0006;
+    border: 1px solid #ffffff24;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(var(--nh-reading-scrollbar-popper-y, 0px));
+}
+.nh-reading-scrollbar:is(.is-hovering,.is-dragging) .nh-reading-scrollbar-popper { opacity: 1; }
+.nh-reading-scrollbar-thumb {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    border-radius: 999px;
+    background: #ffffff;
+    box-shadow: 0 1px 5px #0009;
+    pointer-events: none;
+    z-index: 3;
+}
+.nh-reading-scrollbar-item {
+    flex: 1 1 0;
+    min-height: 0;
+    background: rgba(255,255,255,.12);
+    pointer-events: none;
+}
+.nh-reading-scrollbar-item[data-state="wait"] {
+    background-image: linear-gradient(rgba(255,255,255,.36), rgba(255,255,255,.36));
+    background-size: 100% 0;
+    background-repeat: no-repeat;
+}
+.nh-reading-scrollbar-item[data-state="loading"] { background: rgba(56,189,248,.78); }
+.nh-reading-scrollbar-item[data-state="loaded"] { background: rgba(255,255,255,.36); }
+.nh-reading-scrollbar-track .nh-reading-scrollbar-item[data-state="error"] { background: #ef4444; }
+
+@media (max-width: 720px), (max-height: 460px) {
+    .nh-reading-scrollbar { display: none; }
+}
+
+@media (max-height: 460px) {
+    .nh-reading-dock { padding-block: 3px; }
+    .nh-reading-adjustments { padding: 6px 10px; }
+    .nh-reading-tool-field { padding: 0; }
+    .nh-reading-navigation {
+        padding-block: 0;
+        overflow-x: auto;
+        overscroll-behavior-x: contain;
+        scrollbar-width: none;
+    }
+    .nh-reading-navigation .nh-reading-counter { flex: none; }
+    #nh-reading-overlay input[type="range"].nh-reading-seek { min-width: 56px; }
+    .nh-reading-actions { gap: 0; padding: 0 3px 0 11px; }
+}
+.nh-reading-page.is-error:hover::after { background: #46232e; border-color: var(--nh-color-accent); }
+`;
+    const previewCss = `
+/* Preview Feature Styles */
+.gallery.is-previewing .cover { padding-bottom: 0 !important; height: auto !important; display: flex; flex-direction: column; }
+.gallery.is-previewing .cover img { position: relative !important; height: auto !important; width: 100% !important; max-height: none !important; object-fit: contain; }
+.inline-preview-ui { display: none; position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10; }
+.gallery:hover .inline-preview-ui, .gallery.is-previewing .inline-preview-ui { display: block; }
+.gallery { vertical-align: top !important; }
+.hotzone { position: absolute; top: 0; height: calc(100% - 15px); width: 40%; cursor: default; z-index: 20; }
+.hotzone-left { left: 0; } .hotzone-right { right: 0; }
+.seek-container { position: absolute; bottom: 0; left: 0; width: 100%; height: 20px; z-index: 40; cursor: pointer; display: flex; align-items: flex-end; }
+.seek-bg { width: 100%; height: 3px; background: rgba(255,255,255,0.2); transition: height 0.1s; position: relative; backdrop-filter: blur(2px); }
+.seek-container:hover .seek-bg { height: 15px; background: rgba(255,255,255,0.3); }
+.seek-fill { height: 100%; background: var(--nh-color-accent); width: 0%; transition: width 0.1s; }
+.seek-tooltip { position: absolute; bottom: 17px; transform: translateX(-50%); background: var(--nh-color-accent); color: #fff; font-size: 10px; padding: 2px 4px; border-radius: .3em; opacity: 0; pointer-events: none; white-space: nowrap; font-weight: bold; transition: opacity 0.1s; }
+.seek-container:hover .seek-tooltip { opacity: 1; }
+.tag-trigger { position: absolute; top: 5px; left: 5px; background: rgba(0,0,0,0.6); color: #fff; font-size: 10px; padding: 2px 6px; border-radius: .3em; cursor: help; z-index: 50; font-family: var(--nh-font-family); opacity: 0.7; border: 1px solid rgba(255,255,255,0.2); transition: all 0.2s; }
+.tag-trigger:hover { opacity: 1; background: var(--nh-color-accent); border-color: var(--nh-color-accent); }
+.tag-popup { display: none; position: absolute; top: 25px; left: 5px; width: 215px; max-height: 250px; overflow-y: auto; background: rgba(15,15,15,0.95); color: #ddd; border: 1px solid var(--nh-color-border); border-radius: .3em; padding: 8px; font-size: 11px; z-index: 60; box-shadow: var(--nh-shadow-sm); text-align: left; line-height: 1.4; }
+.tag-trigger:hover + .tag-popup, .tag-popup:hover { display: block; }
+.tag-category { color: var(--nh-color-accent); font-weight: bold; margin-bottom: 2px; margin-top: 6px; font-size: 10px; text-transform: uppercase; }
+.tag-category:first-child { margin-top: 0; }
+.tag-pill { display: inline-block; transition: all 0.2s; background: var(--nh-color-border); padding: 1px 4px; margin: 1px; border-radius: .3em; color: var(--nh-color-text-soft); }
+.nh-tag-popup-state { padding: 10px; text-align: center; color: var(--nh-color-text-subtle); font-style: italic; }
+.nh-empty-state { padding: 5px; color: var(--nh-color-text-subtle); }
+.nh-preview-popup {
+    --nh-preview-popup-width: 34vw;
+    --nh-preview-popup-max-height: 70vh;
+    --nh-preview-popup-media-width: auto;
+    --nh-preview-popup-media-height: var(--nh-preview-popup-max-height);
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: min(var(--nh-preview-popup-width), calc(100vw - 24px));
+    padding: 10px 10px 12px;
+    border-radius: 14px;
+    background: var(--nh-cinema-bar);
+    border: 1px solid rgba(255,255,255,0.08);
+    box-shadow: 0 18px 44px rgba(0,0,0,0.42);
+    z-index: 10020;
+    opacity: 0;
+    pointer-events: none;
+    transform: translate3d(0, 8px, 0) scale(0.98);
+    transition: opacity 0.16s ease, transform 0.16s ease;
+    visibility: hidden;
+}
+.nh-preview-popup.is-visible {
+    visibility: visible;
+    opacity: 1;
+    pointer-events: auto;
+    transform: translate3d(0, 0, 0) scale(1);
+}
+.nh-preview-media {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    width: min(100%, var(--nh-preview-popup-media-width));
+    height: var(--nh-preview-popup-media-height);
+    margin: 0 auto;
+    border-radius: 10px;
+    background: var(--nh-cinema);
+}
+.nh-preview-image {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #101010;
+}
+.nh-preview-image.is-empty {
+    visibility: hidden;
+}
+.nh-preview-hotzone {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    width: 24%;
+    border: none;
+    padding: 0;
+    background: transparent;
+    cursor: pointer;
+    z-index: 2;
+}
+.nh-preview-hotzone::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    transition: opacity 0.18s ease;
+}
+.nh-preview-hotzone:hover::before,
+.nh-preview-hotzone:focus-visible::before {
+    opacity: 1;
+}
+.nh-preview-hotzone-left { left: 0; }
+.nh-preview-hotzone-left::before { background: linear-gradient(90deg, rgba(0,0,0,0.34), transparent); }
+.nh-preview-hotzone-right { right: 0; }
+.nh-preview-hotzone-right::before { background: linear-gradient(270deg, rgba(0,0,0,0.34), transparent); }
+.nh-preview-popup .tag-trigger {
+    top: 8px;
+    left: 8px;
+    z-index: 4;
+}
+.nh-preview-popup .tag-popup {
+    top: 34px;
+    left: 8px;
+    width: min(320px, calc(100vw - 48px));
+    max-height: 240px;
+    z-index: 5;
+}
+.nh-preview-popup .seek-container {
+    position: relative;
+    left: auto;
+    bottom: auto;
+    width: 100%;
+    height: 24px;
+    margin-top: 10px;
+    align-items: center;
+}
+.nh-preview-popup .seek-bg {
+    height: 4px;
+    border-radius: 999px;
+    overflow: hidden;
+}
+.nh-preview-popup .seek-container:hover .seek-bg,
+.nh-preview-popup.is-dragging .seek-bg {
+    height: 12px;
+}
+.nh-preview-popup .seek-tooltip {
+    bottom: 18px;
+}
+
+.gallery:has(> .nh-preview-launch-btn) { position: relative; }
+/* 收藏页移除键可能仅在悬停时出现，覆盖尺寸观察器写入的右侧偏移。 */
+.gallery:has(.remove-button) > .nh-preview-launch-btn { left: 8px; right: auto !important; }
+.gallery > .nh-preview-launch-btn { appearance: none; }
+.nh-preview-launch-btn {
+    position: absolute; bottom: 8px; right: 8px; z-index: 12;
+    display: grid; place-items: center; width: 40px; height: 40px; padding: 0;
+    background: #101014de; border: 1px solid #ffffff55; color: white;
+    border-radius: 9px; cursor: pointer; transition: opacity .16s, background .16s;
+    opacity: 0; pointer-events: none;
+}
+.gallery:hover .nh-preview-launch-btn, .gallery:focus-within .nh-preview-launch-btn {
+    opacity: 1; pointer-events: auto;
+}
+.nh-preview-launch-btn:is(:hover,:focus-visible) { background: var(--nh-color-accent); }
+@media (hover: none), (pointer: coarse), (max-width: 900px) {
+    .nh-preview-launch-btn { opacity: .88; pointer-events: auto; }
+}
+@media (prefers-reduced-motion: reduce) { .nh-preview-launch-btn { transition: none; } }
+.nh-preview-open, .nh-preview-open body { overflow: hidden !important; overscroll-behavior: none; }
+#nh-preview-modal {
+    position: fixed; inset: 0; margin: 0; padding: 0; border: 0;
+    max-width: none; max-height: none; width: 100%; height: 100dvh;
+    display: grid; grid-template-columns: minmax(0,1fr); grid-template-rows: auto minmax(0,1fr) auto;
+    background: var(--nh-cinema); color: #fafafa; overflow: hidden;
+    font: 14px/1.4 var(--nh-font-family); font-variant-numeric: tabular-nums; color-scheme: dark;
+}
+#nh-preview-modal [hidden] { display: none !important; }
+#nh-preview-modal :is(button,a) {
+    display: inline-flex; align-items: center; justify-content: center; flex: none;
+    min-height: 36px; min-width: 36px; border-radius: 7px; padding: 0 12px;
+    appearance: none; background: #ffffff0d; color: #fafafa; font: inherit; font-weight: 600;
+    border: none; text-decoration: none; cursor: pointer;
+}
+#nh-preview-modal :disabled { opacity: .4; cursor: default; }
+#nh-preview-modal :is(button:enabled,a):hover { background: #ffffff24; }
+#nh-preview-modal .nh-light-read:enabled { background: var(--nh-color-accent); }
+#nh-preview-modal button.nh-light-tags[aria-expanded=true]:enabled {
+    background: rgba(237,37,83,.18);
+    box-shadow: inset 0 0 0 1px rgba(237,37,83,.48);
+    color: #ff88a3;
+}
+#nh-preview-modal .nh-light-read:enabled:hover { background: var(--nh-color-accent-hover); }
+#nh-preview-modal :focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
+.nh-light-top, .nh-light-bottom {
+    display: flex; align-items: center; gap: 8px; min-width: 0;
+    background: var(--nh-cinema-bar); padding: 6px max(14px,env(safe-area-inset-right)) 6px max(14px,env(safe-area-inset-left));
+}
+.nh-light-top { padding-top: max(6px,env(safe-area-inset-top)); }
+#nh-preview-title { flex: 1; margin: 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 15px; }
+#nh-preview-modal .nh-light-close { font-size: 25px; padding: 0; font-weight: 400; }
+.nh-light-stage { display: grid; place-items: center; min-height: 0; grid-template: 100% / 100%; touch-action: pan-y pinch-zoom; }
+.nh-light-stage img { width: auto; height: auto; max-height: 100%; max-width: 100%; object-fit: contain; }
+.nh-light-wait { display: grid; place-items: center; height: 85%; width: min(80%,54vh); background: #18181b; color: #bfbfc6; }
+#nh-preview-modal .nh-light-retry { color: #ffb8c7; border: 1px solid #ed255380; }
+#nh-preview-modal :is(.nh-light-prev,.nh-light-next) { font: 32px/1 Arial; padding: 0; width: 44px; height: 44px; }
+@media (min-width: 901px) and (hover: hover) and (pointer: fine) {
+    #nh-preview-modal :is(.nh-light-prev,.nh-light-next) { position: absolute; top: calc(50% - 22px); background: #252529e8; }
+    #nh-preview-modal .nh-light-prev { left: 3vw; }
+    #nh-preview-modal .nh-light-next { right: 3vw; }
+}
+.nh-light-bottom { justify-self: center; width: min(100%,740px); box-sizing: border-box; border-radius: 10px 10px 0 0; gap: 12px; }
+.nh-light-bottom output { color: inherit; font: inherit; min-width: 5.5em; text-align: center; }
+.nh-light-slider { position: relative; flex: 1; min-width: 0; }
+#nh-preview-modal .nh-light-slider input[type="range"],
+#nh-preview-modal .nh-light-slider input[type="range"]:hover,
+#nh-preview-modal .nh-light-slider input[type="range"]:focus {
+    display: block; width: 100%; height: 34px; margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    appearance: none;
+    cursor: pointer;
+    touch-action: none;
+    --nh-track: linear-gradient(to right, var(--nh-color-accent) var(--nh-fill, 0%), rgba(255,255,255,.30) var(--nh-fill, 0%));
+}
+#nh-preview-modal .nh-light-slider input[type="range"]:hover { --nh-thumb-scale: 1.1; }
+#nh-preview-modal .nh-light-slider input[type="range"]:active { --nh-thumb-scale: 1.16; }
+#nh-preview-modal .nh-light-slider input[type="range"]::-webkit-slider-runnable-track {
+    height: 6px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--nh-track);
+}
+#nh-preview-modal .nh-light-slider input[type="range"]::-webkit-slider-thumb {
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    margin-top: -5px;
+    border: 0;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: var(--nh-range-shadow);
+    transform: scale(var(--nh-thumb-scale, 1));
+}
+#nh-preview-modal .nh-light-slider input[type="range"]::-moz-range-track {
+    height: 6px;
+    border: 0;
+    border-radius: 999px;
+    background: var(--nh-track);
+}
+#nh-preview-modal .nh-light-slider input[type="range"]::-moz-range-thumb {
+    appearance: none;
+    width: 16px;
+    height: 16px;
+    border: 0;
+    border-radius: 50%;
+    background: #fff;
+    box-shadow: var(--nh-range-shadow);
+    transform: scale(var(--nh-thumb-scale, 1));
+}
+.nh-light-slider span { position: absolute; bottom: 100%; transform: translateX(-50%); background: var(--nh-color-accent); padding: 4px 8px; border-radius: 5px; pointer-events: none; }
+#nh-light-drawer {
+    position: absolute; top: calc(54px + env(safe-area-inset-top)); right: 12px;
+    box-sizing: border-box; width: min(330px,100% - 24px); max-height: 60%;
+    overflow: auto; overscroll-behavior: contain; background: #1c1c21;
+    border: 1px solid #ffffff24; border-radius: 10px; padding: 16px; box-shadow: var(--nh-shadow-md);
+}
+#nh-light-drawer .tag-category { font-size: 13px; margin: 14px 0 5px; color: #ff809c; }
+#nh-light-drawer .tag-category:first-child { margin-top: 0; }
+#nh-light-drawer .tag-pill { padding: 4px 7px; margin: 2px; color: #fafafa; background: #313137; overflow-wrap: anywhere; }
+:is(#nh-light-drawer, .nh-preview-popup, .inline-preview-ui) .tag-pill :is(.nh-inline-subtag, .nh-translated-tag, .nh-original-tag) {
+    color: #d4d4dc;
+    opacity: .92;
+}
+@media (max-width: 900px), (hover: none), (pointer: coarse) {
+    .nh-light-top, .nh-light-bottom { gap: 4px; padding-inline: 8px; }
+    #nh-preview-modal :is(button,a) { padding-inline: 8px; min-height: 40px; }
+    #nh-preview-title { margin: 0 4px; font-size: 14px; }
+    .nh-light-bottom { display: grid; grid-template-columns: auto auto auto 1fr; padding: 0 12px max(8px,env(safe-area-inset-bottom)); }
+    .nh-light-slider { grid-area: 1 / 1 / 2 / -1; margin-inline: 10px; }
+    .nh-light-read { justify-self: end; }
+    .nh-light-top, .nh-light-bottom { padding-left: max(8px,env(safe-area-inset-left)); padding-right: max(8px,env(safe-area-inset-right)); }
+}
+`;
+    const diagnosticsCss = `
+#nh-dev-panel { position: fixed; right: 12px; bottom: 12px; width: min(300px, calc(100vw - 24px)); background: rgba(20,20,20,0.92); border: 1px solid var(--nh-color-border); border-radius: var(--nh-radius-md); z-index: 10050; color: #ddd; font-size: 11px; line-height: 1.35; font-family: Consolas, monospace; box-shadow: 0 8px 20px rgba(0,0,0,0.45); pointer-events: none; }
+#nh-dev-panel .hd { padding: 6px 8px; border-bottom: 1px solid var(--nh-color-border); color: var(--nh-color-accent); font-weight: bold; }
+#nh-dev-panel .groups { padding: 6px; display: flex; flex-direction: column; gap: 6px; }
+#nh-dev-panel .group { border: 1px solid var(--nh-color-border); border-radius: var(--nh-radius-sm); background: rgba(255,255,255,0.02); overflow: hidden; }
+#nh-dev-panel .gh { padding: 4px 6px; border-bottom: 1px solid var(--nh-color-border); color: var(--nh-color-accent); font-weight: bold; background: rgba(255,255,255,0.03); }
+#nh-dev-panel .gsh { padding: 4px 6px; color: var(--nh-color-text-subtle); font-size: 10px; text-transform: uppercase; letter-spacing: 0.3px; border-top: 1px solid rgba(255,255,255,0.04); background: rgba(255,255,255,0.015); }
+#nh-dev-panel .gsh:first-of-type { border-top: none; }
+#nh-dev-panel .gsb { padding: 4px 6px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 6px; }
+#nh-dev-panel .gb { padding: 5px 6px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 6px; }
+#nh-dev-panel .gsb .k { color: var(--nh-color-text-muted); }
+#nh-dev-panel .gsb .v { color: var(--nh-color-text); text-align: right; max-width: 132px; word-break: break-all; }
+#nh-dev-panel .gb .k { color: var(--nh-color-text-muted); }
+#nh-dev-panel .gb .v { color: var(--nh-color-text); text-align: right; max-width: 132px; word-break: break-all; }
+`;
     // ===== 3.6 标签命名空间辅助与样式注入 =====
     function detectTagNamespaceFromText(text = '') {
         const normalizedText = String(text).toLowerCase();
@@ -1187,1489 +2758,10 @@
         return fallbackNs || 'tag';
     }
 
+    // 由构建清单显式绑定样式，选择器改名不会影响模块边界。
     const Styles = {
-        base: `
-        :root {
-            --nh-color-bg: #1f1f1f;
-            --nh-color-bg-elevated: #252525;
-            --nh-color-bg-muted: #2b2b2b;
-            --nh-color-bg-strong: #222;
-            --nh-color-bg-hover: #2f2f2f;
-            --nh-color-border: #333;
-            --nh-color-border-strong: #3e3e3e;
-            --nh-color-text: #f1f1f1;
-            --nh-color-text-soft: #ccc;
-            --nh-color-text-muted: #aaa;
-            --nh-color-text-subtle: #888;
-            --nh-color-accent: #ed2553;
-            --nh-color-accent-hover: #c01c42;
-            --nh-color-accent-soft: rgba(237, 37, 83, 0.1);
-            --nh-color-danger: #d92020;
-            --nh-focus-ring: rgba(237, 37, 83, 0.45);
-            --nh-shadow-sm: 0 4px 8px rgba(0,0,0,0.5);
-            --nh-shadow-md: 0 5px 15px rgba(0,0,0,0.5);
-            --nh-shadow-lg: 0 10px 25px rgba(0,0,0,0.8);
-            --nh-radius-sm: 4px;
-            --nh-radius-md: 6px;
-            --nh-radius-lg: 8px;
-            --nh-font-size-sm: 12px;
-            --nh-font-size-md: 13px;
-            --nh-font-size-lg: 14px;
-            --nh-font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-        }
-
-        .nh-helper-suggestion-box { position: absolute; top: 100%; left: 0; right: 0; background: var(--nh-color-bg); border: 1px solid var(--nh-color-border); border-top: none; font-size: var(--nh-font-size-lg); color: var(--nh-color-text); z-index: 1001; width: 100%; max-height: 300px; overflow-y: auto; box-shadow: 0 8px 16px rgba(0,0,0,0.6); border-radius: 0 0 5px 5px; }
-        .nh-helper-suggestion-box::-webkit-scrollbar { width: 6px; }
-        .nh-helper-suggestion-box::-webkit-scrollbar-thumb { background: var(--nh-color-border); border-radius: 3px; }
-        form[action="/search/"].nh-helper-cn-suggestion-active > [role="listbox"] { display: none !important; }
-        form[action="/search/"]:has(.nh-helper-suggestion-box) #nh-helper-quick-tags { display: none !important; }
-        .nh-helper-suggestion-item { padding: 6px 12px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--nh-color-bg-elevated); display: flex; align-items: center; transition: background-color 0.1s; }
-        .nh-helper-suggestion-item:hover, .nh-helper-suggestion-item.active { background-color: var(--nh-color-accent); color: #fff; }
-        body.nh-shift-pressed .nh-helper-suggestion-item:hover, body.nh-shift-pressed .nh-helper-suggestion-item.active { background-color: var(--nh-color-danger); }
-        body.nh-shift-pressed .nh-helper-suggestion-item:hover::after { content: " (排除)"; font-size: 10px; margin-left: auto; opacity: 0.8; }
-        .nh-helper-loading { padding: 10px; text-align: center; color: var(--nh-color-text-subtle); font-style: italic; }
-        .nh-helper-suggestion-item .type-badge { display: inline-block; font-size: 10px; font-weight: bold; padding: 2px 6px; border-radius: var(--nh-radius-sm); background: var(--nh-color-border); color: var(--nh-color-text-muted); margin-right: 10px; width: 70px; text-align: center; text-transform: uppercase; flex-shrink: 0; }
-        .nh-helper-suggestion-item:hover .type-badge, .nh-helper-suggestion-item.active .type-badge { background: rgba(0,0,0,0.2); color: #fff; }
-        .nh-helper-suggestion-item .content-wrapper { flex-grow: 1; overflow: hidden; text-overflow: ellipsis; }
-        .nh-helper-suggestion-item .meta { font-size: var(--nh-font-size-sm); opacity: 0.6; margin-left: 8px; }
-        .nh-helper-suggestion-item:hover .meta { opacity: 0.9; color: #eee; }
-
-        #nh-helper-quick-tags { display: none; position: absolute; top: 100%; left: 0; right: 0; z-index: 1000; background-color: var(--nh-color-bg); border: 1px solid var(--nh-color-border); border-top: none; box-shadow: var(--nh-shadow-sm); border-radius: 0 0 5px 5px; gap: 8px; flex-wrap: wrap; padding: 8px; animation: fadeIn 0.2s ease-out; }
-        @keyframes fadeIn { from { opacity: 0; transform: translateY(-5px); } to { opacity: 1; transform: translateY(0); } }
-        .nh-helper-tag-btn { padding: 5px 12px; font-size: var(--nh-font-size-sm); background: var(--nh-color-bg-muted); border: 1px solid var(--nh-color-border-strong); border-radius: 15px; cursor: pointer; color: #bbb; transition: all 0.2s; }
-        .nh-helper-tag-btn:hover { background: var(--nh-color-accent); border-color: var(--nh-color-accent); color: #fff; }
-        body.nh-shift-pressed .nh-helper-tag-btn:hover { background: var(--nh-color-danger); border-color: var(--nh-color-danger); }
-        body.nh-shift-pressed .nh-helper-tag-btn:hover::after { content: " (-)"; }
-
-        .nh-translated-tag { font-size: 90%; color: var(--nh-color-text-muted); margin-left: 4px; }
-        .nh-original-tag { font-size: 90%; color: var(--nh-color-text-muted); margin-left: 4px; }
-        .nh-inline-subtag { font-size: 85%; opacity: 0.7; margin-left: 2px; }
-        .tag:hover .nh-translated-tag, .tag:hover .nh-original-tag { color: rgba(255,255,255,0.8); }
-        #nh-toast-root { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 10100; display: flex; flex-direction: column; align-items: center; gap: 8px; width: max-content; max-width: calc(100vw - 32px); pointer-events: none; }
-        .nh-toast { padding: 9px 16px; border-radius: var(--nh-radius-md); background: rgba(20,20,20,0.94); color: var(--nh-color-text); border: 1px solid var(--nh-color-border-strong); box-shadow: var(--nh-shadow-md); font-family: var(--nh-font-family); font-size: var(--nh-font-size-md); line-height: 1.4; animation: fadeIn 0.2s ease-out; }
-        .nh-toast-error { color: #ffd3dd; border-color: rgba(255, 99, 132, 0.55); }
-
-        /* ===== Settings modal (preference sheet) ===== */
-        #nh-settings-overlay {
-            position: fixed; inset: 0; z-index: 9999;
-            display: flex; justify-content: center; align-items: center;
-            padding: 20px 12px;
-            background:
-                radial-gradient(1200px 500px at 50% -10%, rgba(237, 37, 83, 0.18), transparent 55%),
-                rgba(8, 8, 10, 0.72);
-            backdrop-filter: blur(8px);
-            -webkit-backdrop-filter: blur(8px);
-            animation: nh-settings-fade-in 0.16s ease-out;
-        }
-        @keyframes nh-settings-fade-in {
-            from { opacity: 0; }
-            to { opacity: 1; }
-        }
-        #nh-settings-modal {
-            --nh-settings-pad-x: 20px;
-            width: min(96vw, 560px);
-            max-height: min(88vh, 760px);
-            display: flex;
-            flex-direction: column;
-            overflow: hidden;
-            box-sizing: border-box;
-            color: var(--nh-color-text);
-            font-family: var(--nh-font-family);
-            border-radius: 18px;
-            border: 1px solid rgba(255, 255, 255, 0.08);
-            background:
-                linear-gradient(180deg, rgba(42, 28, 34, 0.55) 0%, rgba(24, 24, 26, 0) 120px),
-                linear-gradient(180deg, #1c1c1f 0%, #161618 100%);
-            box-shadow:
-                0 0 0 1px rgba(237, 37, 83, 0.08),
-                0 28px 80px rgba(0, 0, 0, 0.55),
-                0 2px 0 rgba(255, 255, 255, 0.04) inset;
-            animation: nh-settings-pop-in 0.18s ease-out;
-        }
-        @keyframes nh-settings-pop-in {
-            from { opacity: 0; transform: translateY(10px) scale(0.98); }
-            to { opacity: 1; transform: translateY(0) scale(1); }
-        }
-        @media (prefers-reduced-motion: reduce) {
-            #nh-settings-overlay,
-            #nh-settings-modal { animation: none; }
-            .nh-tab-content { animation: none !important; }
-        }
-        #nh-settings-modal h3 {
-            margin: 0;
-            border: none;
-            color: #fff;
-            font-size: 18px;
-            font-weight: 700;
-            letter-spacing: 0.01em;
-            line-height: 1.25;
-        }
-        .nh-modal-header {
-            display: flex;
-            justify-content: space-between;
-            align-items: flex-start;
-            gap: 12px;
-            flex: 0 0 auto;
-            padding: 18px var(--nh-settings-pad-x) 12px;
-            border-bottom: 1px solid rgba(255, 255, 255, 0.06);
-            background: linear-gradient(180deg, rgba(255,255,255,0.02), transparent);
-        }
-        .nh-modal-header-main {
-            display: flex;
-            flex-direction: column;
-            gap: 4px;
-            min-width: 0;
-        }
-        .nh-modal-eyebrow {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            color: #ff7a9a;
-            font-size: 11px;
-            font-weight: 700;
-            letter-spacing: 0.08em;
-            text-transform: uppercase;
-        }
-        .nh-modal-eyebrow::before {
-            content: "";
-            width: 7px;
-            height: 7px;
-            border-radius: 50%;
-            background: var(--nh-color-accent);
-            box-shadow: 0 0 0 3px rgba(237, 37, 83, 0.22);
-        }
-        .nh-modal-header .version {
-            font-size: 11px;
-            font-weight: 600;
-            color: #8a8a92;
-            font-variant-numeric: tabular-nums;
-            padding: 3px 8px;
-            border-radius: 999px;
-            background: rgba(255, 255, 255, 0.04);
-            border: 1px solid rgba(255, 255, 255, 0.06);
-        }
-        .nh-modal-tools { display: flex; align-items: center; gap: 8px; flex: 0 0 auto; }
-        .nh-lang-switch-btn {
-            padding: 5px 10px !important;
-            font-size: 11px !important;
-            font-weight: 700 !important;
-            border-radius: 999px !important;
-            border: 1px solid rgba(255, 255, 255, 0.1) !important;
-            background: rgba(255, 255, 255, 0.05) !important;
-            color: #ddd !important;
-        }
-        .nh-lang-switch-btn:hover {
-            background: rgba(237, 37, 83, 0.16) !important;
-            border-color: rgba(237, 37, 83, 0.35) !important;
-            color: #fff !important;
-        }
-
-        .nh-tabs {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 6px;
-            flex: 0 0 auto;
-            margin: 0;
-            padding: 12px var(--nh-settings-pad-x) 10px;
-            overflow: visible;
-            border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-            background: rgba(0, 0, 0, 0.12);
-        }
-        .nh-tab-btn {
-            flex: 1 1 calc(33.333% - 6px);
-            min-width: 0;
-            max-width: 100%;
-            padding: 7px 8px;
-            border: 1px solid transparent;
-            border-radius: 999px;
-            background: transparent;
-            color: #9a9aa3;
-            cursor: pointer;
-            font-size: 12px;
-            font-weight: 700;
-            line-height: 1.2;
-            text-align: center;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
-        }
-        .nh-tab-btn:hover {
-            color: #f0f0f3;
-            background: rgba(255, 255, 255, 0.05);
-        }
-        .nh-tab-btn.active {
-            color: #fff;
-            background: linear-gradient(180deg, rgba(237, 37, 83, 0.95), rgba(196, 24, 64, 0.95));
-            border-color: rgba(255, 255, 255, 0.08);
-            box-shadow: 0 6px 16px rgba(237, 37, 83, 0.28);
-        }
-        .nh-tab-btn:focus-visible {
-            outline: 2px solid var(--nh-color-accent);
-            outline-offset: 2px;
-        }
-
-        .nh-modal-body {
-            flex: 1 1 auto;
-            min-height: 0;
-            overflow-y: auto;
-            overflow-x: hidden;
-            padding: 14px var(--nh-settings-pad-x) 8px;
-            scrollbar-width: thin;
-            scrollbar-color: rgba(255,255,255,0.14) transparent;
-        }
-        .nh-modal-body::-webkit-scrollbar { width: 8px; }
-        .nh-modal-body::-webkit-scrollbar-thumb {
-            background: rgba(255, 255, 255, 0.12);
-            border-radius: 999px;
-            border: 2px solid transparent;
-            background-clip: padding-box;
-        }
-        .nh-tab-content { display: none; animation: fadeIn 0.16s ease-out; }
-        .nh-tab-content.active { display: block; }
-
-        .nh-setting-group-title {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            margin: 16px 0 10px;
-            padding: 0 2px;
-            border: none;
-            background: none;
-            color: #ff8aaa;
-            font-size: 11px;
-            font-weight: 800;
-            letter-spacing: 0.08em;
-            text-transform: uppercase;
-            text-align: left;
-        }
-        .nh-setting-group-title:first-child { margin-top: 2px; }
-        .nh-setting-group-title::before {
-            content: "";
-            width: 3px;
-            height: 12px;
-            border-radius: 999px;
-            background: var(--nh-color-accent);
-            box-shadow: 0 0 0 3px rgba(237, 37, 83, 0.16);
-        }
-
-        .nh-setting-item {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            gap: 14px;
-            margin: 0 0 8px;
-            padding: 12px 14px;
-            border: 1px solid rgba(255, 255, 255, 0.06);
-            border-radius: 12px;
-            background: linear-gradient(180deg, rgba(255,255,255,0.035), rgba(255,255,255,0.015));
-            transition: border-color 0.15s ease, background 0.15s ease;
-        }
-        .nh-setting-item:hover {
-            border-color: rgba(237, 37, 83, 0.22);
-            background: linear-gradient(180deg, rgba(237, 37, 83, 0.08), rgba(255,255,255,0.02));
-        }
-        .nh-setting-item-compact {
-            margin: 0 0 8px;
-            padding: 10px 12px;
-            background: rgba(0, 0, 0, 0.16);
-        }
-        .nh-setting-content {
-            text-align: left;
-            display: flex;
-            flex-direction: column;
-            align-items: flex-start;
-            gap: 3px;
-            min-width: 0;
-            flex: 1 1 auto;
-            max-width: none;
-        }
-        .nh-setting-label {
-            font-size: 14px;
-            line-height: 1.35;
-            font-weight: 650;
-            color: #f7f7f8;
-        }
-        .nh-info-text {
-            color: #8f8f98;
-            font-size: 12px;
-            line-height: 1.45;
-            margin-top: 0;
-        }
-
-        .nh-setting-sub-group {
-            margin: 0 0 8px;
-            padding: 10px;
-            background: rgba(0, 0, 0, 0.18);
-            border: 1px solid rgba(255, 255, 255, 0.06);
-            border-radius: 12px;
-            display: flex;
-            flex-wrap: wrap;
-            gap: 8px;
-        }
-        .nh-setting-sub-group-3 { display: flex; flex-wrap: wrap; }
-        .nh-setting-sub-item {
-            display: inline-flex;
-            align-items: center;
-            gap: 0;
-            margin: 0;
-            padding: 7px 12px;
-            border-radius: 999px;
-            border: 1px solid rgba(255, 255, 255, 0.08);
-            background: rgba(255, 255, 255, 0.04);
-            color: #cfcfd6;
-            font-size: 12px;
-            font-weight: 700;
-            cursor: pointer;
-            user-select: none;
-            transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-        }
-        .nh-setting-sub-item:hover {
-            border-color: rgba(237, 37, 83, 0.35);
-            color: #fff;
-        }
-        .nh-setting-sub-item:has(input:checked) {
-            background: rgba(237, 37, 83, 0.18);
-            border-color: rgba(237, 37, 83, 0.45);
-            color: #fff;
-        }
-        .nh-setting-sub-item input {
-            position: absolute;
-            opacity: 0;
-            width: 0;
-            height: 0;
-            pointer-events: none;
-        }
-
-        .nh-switch {
-            position: relative;
-            display: inline-block;
-            width: 44px;
-            height: 26px;
-            flex: 0 0 auto;
-        }
-        .nh-switch input { opacity: 0; width: 0; height: 0; }
-        .nh-slider {
-            position: absolute;
-            cursor: pointer;
-            inset: 0;
-            background: #3a3a42;
-            border: 1px solid rgba(255,255,255,0.06);
-            transition: background 0.18s ease, box-shadow 0.18s ease;
-            border-radius: 999px;
-        }
-        .nh-slider:before {
-            position: absolute;
-            content: "";
-            height: 20px;
-            width: 20px;
-            left: 2px;
-            top: 2px;
-            background: #fff;
-            transition: transform 0.18s ease;
-            border-radius: 50%;
-            box-shadow: 0 1px 3px rgba(0,0,0,0.35);
-        }
-        input:checked + .nh-slider {
-            background: linear-gradient(180deg, #f03a64, #d61d4e);
-            border-color: transparent;
-            box-shadow: 0 0 0 3px rgba(237, 37, 83, 0.14);
-        }
-        input:checked + .nh-slider:before { transform: translateX(18px); }
-
-        .nh-select {
-            background: var(--nh-color-bg-muted);
-            color: #f4f4f4;
-            border: 1px solid var(--nh-color-border);
-            padding: 4px 10px;
-            border-radius: var(--nh-radius-sm);
-            outline: none;
-            font-size: var(--nh-font-size-md);
-            color-scheme: dark;
-        }
-        .nh-select:focus { border-color: var(--nh-color-accent); }
-        .nh-select option { background: #2a2a2a; color: #f4f4f4; }
-
-        .nh-settings-actions {
-            display: flex;
-            justify-content: flex-end;
-            align-items: center;
-            gap: 10px;
-            flex: 0 0 auto;
-            margin: 0;
-            padding: 14px var(--nh-settings-pad-x) 16px;
-            border-top: 1px solid rgba(255, 255, 255, 0.06);
-            background: linear-gradient(180deg, rgba(0,0,0,0.08), rgba(0,0,0,0.22));
-        }
-        .nh-btn {
-            padding: 9px 16px;
-            border-radius: 10px;
-            border: none;
-            cursor: pointer;
-            font-size: 13px;
-            font-weight: 700;
-            transition: background 0.15s ease, transform 0.12s ease, box-shadow 0.15s ease;
-        }
-        .nh-btn:active { transform: translateY(1px); }
-        .nh-btn-primary {
-            background: linear-gradient(180deg, #f03a64, #d61d4e);
-            color: white;
-            margin-left: 0;
-            box-shadow: 0 8px 18px rgba(237, 37, 83, 0.28);
-        }
-        .nh-btn-primary:hover { background: linear-gradient(180deg, #ff4b72, #e02055); }
-        .nh-btn-secondary {
-            background: rgba(255, 255, 255, 0.06);
-            color: #d8d8de;
-            border: 1px solid rgba(255, 255, 255, 0.08);
-        }
-        .nh-btn-secondary:hover {
-            background: rgba(255, 255, 255, 0.1);
-            color: #fff;
-        }
-        .nh-force-update-wrap { margin: 12px 0 4px; text-align: center; }
-        .nh-btn-block {
-            width: 100%;
-            font-size: 13px;
-            padding: 11px 14px;
-            border-radius: 12px;
-        }
-        .nh-api-key-card {
-            margin: 0 0 8px;
-            padding: 14px;
-            border: 1px solid rgba(255, 255, 255, 0.07);
-            border-radius: 14px;
-            background:
-                linear-gradient(180deg, rgba(237, 37, 83, 0.08), transparent 48%),
-                rgba(0, 0, 0, 0.18);
-        }
-        .nh-api-key-content { max-width: none; margin-bottom: 10px; }
-        .nh-password-input {
-            width: 100%;
-            box-sizing: border-box;
-            padding: 10px 12px;
-            border: 1px solid rgba(255, 255, 255, 0.08);
-            border-radius: 10px;
-            background: rgba(0, 0, 0, 0.28);
-            color: var(--nh-color-text);
-            font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-            font-size: 13px;
-        }
-        .nh-password-input:focus {
-            outline: none;
-            border-color: rgba(237, 37, 83, 0.55);
-            box-shadow: 0 0 0 3px rgba(237, 37, 83, 0.16);
-        }
-        .nh-api-key-status {
-            display: grid;
-            grid-template-columns: 1fr 1fr;
-            gap: 8px;
-            margin-top: 10px;
-            color: #9a9aa3;
-            font-size: 12px;
-        }
-        .nh-api-key-status strong { color: #f0f0f3; font-weight: 700; }
-        .nh-api-key-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-        .nh-api-key-actions .nh-btn { margin-left: 0; }
-        .nh-api-key-message {
-            min-height: 16px;
-            margin-top: 10px;
-            color: #8f8f98;
-            font-size: 12px;
-        }
-        .nh-api-key-message[data-state="success"] { color: #8bdc9b; }
-        .nh-api-key-message[data-state="failure"] { color: #ff9a9a; }
-
-        .nh-quicktags-list {
-            margin: 0 0 10px;
-            padding: 12px;
-            border: 1px solid rgba(255, 255, 255, 0.06);
-            border-left: 3px solid rgba(237, 37, 83, 0.55);
-            border-radius: 12px;
-            background: rgba(0, 0, 0, 0.16);
-        }
-        .nh-quicktags-list.is-hidden { display: none; }
-        .nh-quicktags-label {
-            font-size: 12px;
-            color: #8f8f98;
-            margin-bottom: 8px;
-            font-weight: 600;
-        }
-        .nh-preview-popup-settings {
-            margin: 0 0 10px;
-            padding: 12px;
-            border: 1px solid rgba(255, 255, 255, 0.06);
-            border-left: 3px solid rgba(237, 37, 83, 0.45);
-            background: rgba(0, 0, 0, 0.16);
-            border-radius: 12px;
-        }
-        .nh-preview-popup-settings.is-hidden { display: none; }
-
-        .nh-setting-control {
-            display: inline-flex;
-            align-items: center;
-            justify-content: flex-end;
-            min-width: 108px;
-            min-height: 36px;
-            padding: 0 10px;
-            border: 1px solid rgba(255, 255, 255, 0.08);
-            border-radius: 10px;
-            background: rgba(0, 0, 0, 0.22);
-            box-shadow: inset 0 1px 0 rgba(255,255,255,0.03);
-            flex: 0 0 auto;
-        }
-        .nh-setting-control-select {
-            position: relative;
-            min-width: 148px;
-            max-width: 200px;
-            padding-right: 30px;
-        }
-        .nh-setting-control-select::after {
-            content: "";
-            position: absolute;
-            right: 12px;
-            top: 50%;
-            width: 7px;
-            height: 7px;
-            border-right: 2px solid rgba(255,255,255,0.55);
-            border-bottom: 2px solid rgba(255,255,255,0.55);
-            transform: translateY(-62%) rotate(45deg);
-            pointer-events: none;
-        }
-        .nh-setting-unit {
-            margin-left: 6px;
-            color: #8f8f98;
-            font-size: 12px;
-            font-weight: 700;
-        }
-        .nh-number-input {
-            width: 56px;
-            padding: 2px 0;
-            border: none;
-            background: transparent;
-            color: #fff;
-            font-size: 16px;
-            line-height: 1;
-            font-weight: 700;
-            text-align: right;
-            font-variant-numeric: tabular-nums;
-            appearance: textfield;
-            -moz-appearance: textfield;
-        }
-        .nh-number-input:focus { outline: none; }
-        .nh-number-input::-webkit-outer-spin-button,
-        .nh-number-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
-        .nh-setting-control:focus-within {
-            border-color: rgba(237, 37, 83, 0.55);
-            box-shadow: 0 0 0 3px rgba(237, 37, 83, 0.14), inset 0 1px 0 rgba(255,255,255,0.03);
-        }
-        .nh-setting-control .nh-select {
-            width: 100%;
-            border: none;
-            background: transparent;
-            padding: 2px 0;
-            min-width: 100px;
-            text-align: right;
-            color: #fff;
-            -webkit-text-fill-color: #fff;
-            appearance: none;
-            font-weight: 650;
-            font-size: 13px;
-        }
-        .nh-setting-control .nh-select:focus { border-color: transparent; }
-
-        #nh-web-settings-btn { display: inline-block; vertical-align: middle; }
-        ul.menu.left { display: flex !important; flex-wrap: nowrap !important; align-items: center !important; float: left; height: 45px; }
-        ul.menu.left > li:not(.dropdown) { display: flex; align-items: center; height: 100%; }
-        ul.menu.left > li.dropdown { display: none !important; }
-        #nh-web-settings-btn a { display: flex; align-items: center; height: 100%; color: rgb(217, 217, 217); text-decoration: none; font-weight: bold; padding: 0 15px; transition: color 0.2s; }
-        #nh-web-settings-btn a:hover { color: var(--nh-color-text); }
-        #nh-web-settings-btn i { margin-right: 5px; font-size: var(--nh-font-size-lg); }
-
-        .nh-lang-container { position: relative; margin-left: 10px; margin-right: 5px; z-index: 1002; }
-        .nh-lang-btn { background-color: var(--nh-color-bg-strong); color: rgb(217, 217, 217); border: 1px solid var(--nh-color-border); border-radius: var(--nh-radius-sm); padding: 5px 10px; font-size: var(--nh-font-size-md); font-weight: bold; cursor: pointer; display: flex; align-items: center; justify-content: space-between; min-width: 90px; transition: all 0.2s; }
-        .nh-lang-btn:hover, .nh-lang-btn.active { background-color: var(--nh-color-bg-hover); border-color: var(--nh-color-accent); color: #fff; }
-        .nh-lang-arrow { margin-left: 8px; font-size: 10px; color: var(--nh-color-accent); }
-        .nh-lang-menu { position: absolute; top: 100%; right: 0; margin-top: 5px; background-color: var(--nh-color-bg); border: 1px solid var(--nh-color-border); border-radius: var(--nh-radius-sm); box-shadow: var(--nh-shadow-md); display: none; flex-direction: column; min-width: 120px; overflow: hidden; }
-        .nh-lang-menu.show { display: flex; }
-        .nh-lang-item { padding: 8px 12px; cursor: pointer; display: flex; align-items: center; color: var(--nh-color-text-soft); font-size: var(--nh-font-size-md); transition: background 0.1s; user-select: none; }
-        .nh-lang-item:hover { background-color: var(--nh-color-bg-hover); color: #fff; }
-        .nh-lang-item.selected { color: var(--nh-color-accent); font-weight: bold; background-color: var(--nh-color-accent-soft); }
-        .nh-lang-checkbox { width: 14px; height: 14px; border: 1px solid #555; border-radius: 2px; margin-right: 8px; display: flex; align-items: center; justify-content: center; transition: all 0.1s; }
-        .nh-lang-item.selected .nh-lang-checkbox { background-color: var(--nh-color-accent); border-color: var(--nh-color-accent); }
-        .nh-lang-item.selected .nh-lang-checkbox::after { content: "✓"; color: #fff; font-size: 10px; line-height: 1; }
-        .nh-helper-hidden { display: none !important; }
-        .ad-wrapper, .advertisement { display: none !important; }
-        .gallery.blacklisted,
-        .gallery.nh-site-blacklisted {
-            display: none !important;
-        }
-        .nh-page-number { position: absolute; top: 5px; right: 5px; background-color: rgba(0,0,0,0.6); color: #fff; padding: 2px 6px; border-radius: 3px; font-size: 11px; font-weight: bold; z-index: 10; pointer-events: none; }
-        .nh-read-progress { position: absolute; top: 28px; right: 5px; background-color: rgba(237, 37, 83, 0.88); color: #fff; padding: 2px 6px; border-radius: 3px; font-size: 11px; font-weight: bold; z-index: 10; pointer-events: none; }
-        .nh-read-progress.is-finished { background-color: rgba(70, 70, 70, 0.88); }
-        .nh-scroll-page-marker {
-            width: fit-content;
-            min-width: 96px;
-            margin: 12px auto 14px;
-            padding: 4px 14px;
-            border-radius: 999px;
-            background: linear-gradient(180deg, rgba(35,35,35,0.95), rgba(22,22,22,0.95));
-            color: #fff;
-            border: 1px solid rgba(255,255,255,0.08);
-            box-shadow: 0 6px 14px rgba(0,0,0,0.35);
-            font-size: 12px;
-            font-weight: bold;
-            text-align: center;
-            letter-spacing: 0.4px;
-        }
-        #nh-infinite-sentinel {
-            margin: 16px auto 10px;
-            padding: 10px 14px;
-            width: min(100%, 420px);
-            text-align: center;
-            color: var(--nh-color-text-soft);
-            font-size: var(--nh-font-size-md);
-            background: linear-gradient(180deg, rgba(255,255,255,0.03), rgba(255,255,255,0.015));
-            border: 1px solid var(--nh-color-border);
-            border-radius: var(--nh-radius-md);
-            box-shadow: var(--nh-shadow-sm);
-        }
-        #nh-infinite-sentinel.is-loading {
-            color: #fff;
-            border-color: rgba(237, 37, 83, 0.45);
-        }
-        #nh-infinite-sentinel.is-loading::after {
-            content: "";
-            display: block;
-            width: 24px;
-            height: 24px;
-            margin: 10px auto 0;
-            border-radius: 999px;
-            border: 2px solid rgba(255,255,255,0.15);
-            border-top-color: var(--nh-color-accent);
-            animation: nh-infinite-spin 0.8s linear infinite;
-        }
-        #nh-infinite-sentinel.is-error {
-            color: #ffd3dd;
-            border-color: rgba(255, 99, 132, 0.4);
-        }
-        #nh-infinite-sentinel.is-actionable {
-            cursor: pointer;
-            color: #fff;
-            border-color: var(--nh-color-accent);
-        }
-        #nh-infinite-sentinel.is-actionable:hover {
-            background: rgba(237, 37, 83, 0.16);
-        }
-        [data-nh-infinite-appended="1"].index-container,
-        [data-nh-infinite-appended="1"].gallery-grid {
-            contain-intrinsic-size: auto 1200px;
-        }
-        .nh-offscreen-page {
-            content-visibility: auto;
-        }
-        #nh-infinite-sentinel.is-done {
-            color: var(--nh-color-text-muted);
-            opacity: 0.85;
-        }
-        @keyframes nh-infinite-spin {
-            from { transform: rotate(0deg); }
-            to { transform: rotate(360deg); }
-        }
-
-        /* detail / blacklist tools (settings modal styles defined above) */
-        .nh-detail-tag-tools { display: inline-flex; align-items: center; gap: 4px; margin-left: 4px; }
-        .nh-tag-blacklist-btn {
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            width: 18px;
-            height: 18px;
-            margin-left: 4px;
-            border: none;
-            border-radius: 999px;
-            background: rgba(255,255,255,0.06);
-            color: var(--nh-color-text-subtle);
-            cursor: pointer;
-            vertical-align: middle;
-            transition: background-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
-        }
-        .nh-tag-blacklist-btn:hover {
-            background: rgba(237, 37, 83, 0.15);
-            color: var(--nh-color-accent);
-        }
-        .nh-tag-blacklist-btn.is-blacklisted {
-            background: rgba(237, 37, 83, 0.16);
-            color: var(--nh-color-accent);
-        }
-        .nh-tag-blacklist-btn.is-loading,
-        .nh-tag-blacklist-btn:disabled {
-            opacity: 0.7;
-            cursor: wait;
-        }
-        .nh-tag-blacklist-btn i {
-            font-size: 10px;
-            line-height: 1;
-            pointer-events: none;
-        }
-        .nh-blacklist-filter-bar {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 8px;
-            margin: 12px 0 10px;
-        }
-        .nh-blacklist-filter-btn {
-            padding: 4px 10px;
-            border: 1px solid rgba(255,255,255,0.08);
-            border-radius: 999px;
-            background: rgba(255,255,255,0.04);
-            color: var(--nh-color-text-soft);
-            cursor: pointer;
-            font-size: 12px;
-            line-height: 1.2;
-            transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-        }
-        .nh-blacklist-filter-btn:hover {
-            background: rgba(255,255,255,0.08);
-            color: #fff;
-        }
-        .nh-blacklist-filter-btn.is-active {
-            background: rgba(237, 37, 83, 0.14);
-            border-color: rgba(237, 37, 83, 0.45);
-            color: var(--nh-color-accent);
-        }
-        .nh-blacklist-filter-count {
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            min-width: 18px;
-            height: 18px;
-            margin-left: 6px;
-            padding: 0 5px;
-            border-radius: 999px;
-            background: rgba(255,255,255,0.08);
-            color: inherit;
-            font-size: 11px;
-            line-height: 1;
-        }
-        .nh-blacklist-filter-empty {
-            margin: 8px 0 0;
-            color: var(--nh-color-text-subtle);
-            font-size: 12px;
-        }
-        .nh-reading-mode-entry {
-            position: relative;
-        }
-        .nh-reading-mode-entry.is-loading {
-            opacity: 0.75;
-            pointer-events: none;
-        }
-        .nh-number-input {
-            width: 96px;
-            padding: 5px 8px;
-            background: var(--nh-color-bg-muted);
-            color: var(--nh-color-text);
-            border: 1px solid var(--nh-color-border);
-            border-radius: var(--nh-radius-sm);
-            outline: none;
-            font-size: var(--nh-font-size-md);
-            text-align: right;
-            box-sizing: border-box;
-        }
-        .nh-number-input:focus {
-            border-color: var(--nh-color-accent);
-        }
-        .nh-reading-open,
-        .nh-reading-open body {
-            overflow: hidden !important;
-        }
-        #nh-reading-overlay {
-            position: fixed;
-            inset: 0;
-            z-index: 10060;
-            background: rgba(10, 10, 10, 0.96);
-            color: var(--nh-color-text);
-            font-family: var(--nh-font-family);
-        }
-        .nh-reading-shell {
-            position: relative;
-            width: 100%;
-            height: 100%;
-        }
-        .nh-reading-main {
-            position: relative;
-            width: 100%;
-            height: 100%;
-        }
-        .nh-reading-topbar {
-            position: absolute;
-            top: 10px;
-            left: 12px;
-            right: 18px;
-            z-index: 6;
-            display: flex;
-            align-items: flex-start;
-            justify-content: space-between;
-            gap: 12px;
-            pointer-events: none;
-        }
-        .nh-reading-meta {
-            min-width: 0;
-            max-width: min(58vw, 560px);
-            padding: 0;
-            border: none;
-            background: none;
-            box-shadow: none;
-            backdrop-filter: none;
-        }
-        .nh-reading-title {
-            font-size: 13px;
-            font-weight: 600;
-            color: #fff;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            line-height: 1.2;
-            text-shadow: 0 2px 10px rgba(0,0,0,0.75);
-        }
-        .nh-reading-status {
-            margin-top: 3px;
-            color: rgba(255,255,255,0.78);
-            font-size: 10px;
-            line-height: 1.2;
-            text-shadow: 0 2px 10px rgba(0,0,0,0.75);
-        }
-        .nh-reading-actions {
-            display: flex;
-            align-items: center;
-            gap: 8px;
-            flex: 0 0 auto;
-            pointer-events: auto;
-        }
-        .nh-reading-close {
-            padding: 6px 11px;
-            border: 1px solid rgba(255,255,255,0.12);
-            border-radius: 999px;
-            background: rgba(18,18,18,0.72);
-            color: #fff;
-            cursor: pointer;
-            font-size: 11px;
-            line-height: 1;
-            box-shadow: 0 8px 20px rgba(0,0,0,0.16);
-            backdrop-filter: blur(8px);
-            transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
-        }
-        .nh-reading-close:hover {
-            background: rgba(255,255,255,0.10);
-            border-color: rgba(255,255,255,0.18);
-            transform: translateY(-1px);
-        }
-        .nh-reading-action {
-            padding: 6px 11px;
-            border: 1px solid rgba(255,255,255,0.12);
-            border-radius: 999px;
-            background: rgba(18,18,18,0.72);
-            color: #fff;
-            cursor: pointer;
-            font-size: 11px;
-            line-height: 1;
-            backdrop-filter: blur(8px);
-            transition: background-color 0.15s ease, border-color 0.15s ease;
-        }
-        .nh-reading-action:hover {
-            background: rgba(255,255,255,0.10);
-            border-color: rgba(255,255,255,0.18);
-        }
-        .nh-reading-action.is-active {
-            background: rgba(237, 37, 83, 0.78);
-            border-color: rgba(237, 37, 83, 0.9);
-        }
-        #nh-reading-overlay[data-fit="height"] .nh-reading-page img {
-            width: auto;
-            max-width: 100%;
-            height: 100vh;
-            min-height: 0;
-            object-fit: contain;
-        }
-        @media (max-width: 520px) {
-            .nh-reading-action { padding: 6px 8px; }
-            .nh-reading-meta { max-width: 34vw; }
-        }
-        .nh-reading-scroller {
-            height: 100%;
-            overflow-y: auto;
-            overscroll-behavior: contain;
-            padding: 12px 0 24px;
-            scrollbar-width: none;
-            -ms-overflow-style: none;
-        }
-        .nh-reading-scroller::-webkit-scrollbar {
-            width: 0;
-            height: 0;
-        }
-        .nh-reading-pages {
-            width: min(100%, var(--nh-reading-max-width, 1360px));
-            margin: 0 auto;
-            padding: 0 clamp(8px, 1vw, 14px);
-            box-sizing: border-box;
-        }
-        .nh-reading-page {
-            position: relative;
-            margin: 0 0 var(--nh-reading-gap, 10px);
-        }
-        .nh-reading-page:last-child {
-            margin-bottom: 0;
-        }
-        .nh-reading-page img {
-            display: block;
-            width: 100%;
-            height: auto;
-            min-height: 120px;
-            margin: 0 auto;
-            border-radius: 2px;
-            background: rgba(255,255,255,0.015);
-            box-shadow: none;
-        }
-        .nh-reading-tools {
-            position: absolute;
-            left: 0;
-            top: 50%;
-            z-index: 5;
-            display: flex;
-            flex-direction: column;
-            gap: 10px;
-            width: 86px;
-            padding: 10px 10px 10px 8px;
-            border-radius: 0 14px 14px 0;
-            background: rgba(18,18,18,0.58);
-            border: 1px solid rgba(255,255,255,0.08);
-            border-left: none;
-            box-shadow: 0 10px 24px rgba(0,0,0,0.12);
-            backdrop-filter: blur(8px);
-            transform: translateY(-50%) translateX(-8px);
-            opacity: 0;
-            pointer-events: none;
-            transition: opacity 0.15s ease, transform 0.15s ease, background-color 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
-        }
-        #nh-reading-overlay.is-tools-visible .nh-reading-tools,
-        .nh-reading-tools:focus-within,
-        .nh-reading-tools:hover {
-            opacity: 1;
-            pointer-events: auto;
-            transform: translateY(-50%);
-            background: rgba(18,18,18,0.82);
-            border-color: rgba(255,255,255,0.12);
-            box-shadow: 0 12px 28px rgba(0,0,0,0.18);
-        }
-        .nh-reading-tool-field {
-            display: flex;
-            flex-direction: column;
-            gap: 5px;
-        }
-        .nh-reading-tool-caption {
-            color: rgba(255,255,255,0.72);
-            font-size: 10px;
-            font-weight: 700;
-            letter-spacing: 0.08em;
-            text-transform: uppercase;
-        }
-        .nh-reading-tool-input-wrap {
-            display: flex;
-            align-items: center;
-            gap: 4px;
-            padding: 0 8px;
-            height: 30px;
-            border-radius: 999px;
-            background: rgba(255,255,255,0.06);
-            border: 1px solid rgba(255,255,255,0.08);
-        }
-        .nh-reading-tool-input-wrap:focus-within {
-            border-color: rgba(237, 37, 83, 0.65);
-            background: rgba(255,255,255,0.1);
-            box-shadow: 0 0 0 2px rgba(237, 37, 83, 0.16);
-        }
-        .nh-reading-tool-input {
-            width: 100%;
-            min-width: 0;
-            padding: 0;
-            border: none;
-            background: transparent;
-            color: #fff;
-            font-size: 12px;
-            line-height: 1;
-            text-align: right;
-            font-variant-numeric: tabular-nums;
-            outline: none;
-            appearance: textfield;
-        }
-        .nh-reading-tool-input::-webkit-outer-spin-button,
-        .nh-reading-tool-input::-webkit-inner-spin-button {
-            -webkit-appearance: none;
-            margin: 0;
-        }
-        .nh-reading-tool-unit {
-            color: rgba(255,255,255,0.62);
-            font-size: 11px;
-            flex: 0 0 auto;
-        }
-        .nh-reading-page.is-loading img {
-            opacity: 0.82;
-            filter: saturate(0.9);
-        }
-        .nh-reading-page.is-error img {
-            opacity: 0.45;
-        }
-        .nh-reading-page.is-error {
-            cursor: pointer;
-        }
-        .nh-reading-page.is-error::after {
-            content: attr(data-retry-text);
-            position: absolute;
-            left: 50%;
-            top: 50%;
-            transform: translate(-50%, -50%);
-            padding: 8px 14px;
-            border-radius: var(--nh-radius-md);
-            background: rgba(20,20,20,0.88);
-            border: 1px solid rgba(255, 99, 132, 0.45);
-            color: #ffd3dd;
-            font-size: var(--nh-font-size-md);
-            white-space: nowrap;
-            pointer-events: none;
-        }
-        .nh-reading-scrollbar {
-            position: absolute;
-            top: 42px;
-            right: 9px;
-            bottom: 14px;
-            width: 6px;
-            padding: 0;
-            overflow: visible;
-            z-index: 2;
-            touch-action: none;
-            user-select: none;
-        }
-        .nh-reading-scrollbar-track {
-            position: relative;
-            width: 100%;
-            height: 100%;
-            padding: 0;
-            border-radius: 999px;
-            background: rgba(255,255,255,0.08);
-            display: flex;
-            flex-direction: column;
-            gap: 0;
-            overflow: hidden;
-            box-shadow: inset 0 0 0 1px rgba(255,255,255,0.05);
-            backdrop-filter: blur(2px);
-        }
-        .nh-reading-scrollbar.is-dragging .nh-reading-scrollbar-track {
-            box-shadow: inset 0 0 0 1px rgba(237, 37, 83, 0.45);
-        }
-        .nh-reading-scrollbar-popper {
-            --nh-reading-scrollbar-popper-y: 0px;
-            position: absolute;
-            top: 0;
-            right: 15px;
-            min-width: 48px;
-            padding: 4px 10px;
-            border-radius: 6px;
-            background: rgba(34,34,34,0.94);
-            color: #fff;
-            font-size: 11px;
-            font-weight: 600;
-            line-height: 1.3;
-            text-align: center;
-            white-space: nowrap;
-            box-shadow: 0 8px 18px rgba(0,0,0,0.32);
-            border: 1px solid rgba(255,255,255,0.08);
-            opacity: 0;
-            pointer-events: none;
-            transform: translate3d(0, var(--nh-reading-scrollbar-popper-y), 0);
-            transition: opacity 0.15s ease;
-            z-index: 4;
-        }
-        .nh-reading-scrollbar-popper::after {
-            content: "";
-            position: absolute;
-            top: 50%;
-            right: -6px;
-            width: 0;
-            height: 0;
-            border-top: 6px solid transparent;
-            border-bottom: 6px solid transparent;
-            border-left: 6px solid rgba(34,34,34,0.94);
-            transform: translateY(-50%);
-        }
-        .nh-reading-scrollbar:hover .nh-reading-scrollbar-popper,
-        .nh-reading-scrollbar.is-dragging .nh-reading-scrollbar-popper {
-            opacity: 1;
-        }
-        .nh-reading-scrollbar-thumb {
-            position: absolute;
-            top: 0;
-            left: -1px;
-            width: 8px;
-            min-height: 18px;
-            border-radius: 999px;
-            background: rgba(255,255,255,0.75);
-            box-shadow: 0 2px 10px rgba(0,0,0,0.28);
-            pointer-events: none;
-            opacity: 0.28;
-            transition: box-shadow 0.15s ease, background-color 0.15s ease, opacity 0.15s ease;
-            z-index: 3;
-        }
-        .nh-reading-scrollbar:hover .nh-reading-scrollbar-thumb {
-            opacity: 0.92;
-        }
-        .nh-reading-scrollbar.is-dragging .nh-reading-scrollbar-thumb {
-            background: #fff;
-            box-shadow: 0 2px 14px rgba(237, 37, 83, 0.45);
-            opacity: 1;
-        }
-        .nh-reading-scrollbar-item {
-            flex: 1 1 0;
-            min-height: 0;
-            padding: 0;
-            border: none;
-            border-radius: 0;
-            background: rgba(255,255,255,0.15);
-            cursor: ns-resize;
-            transition: background-color 0.15s ease, opacity 0.15s ease;
-            appearance: none;
-        }
-        .nh-reading-scrollbar-item:hover {
-            opacity: 0.95;
-        }
-        .nh-reading-scrollbar-item.is-active {
-            background: var(--nh-color-accent);
-            box-shadow: inset 0 0 0 1px rgba(255,255,255,0.55);
-        }
-        .nh-reading-scrollbar-item[data-state="wait"] {
-            background: rgba(255,255,255,0.12);
-        }
-        .nh-reading-scrollbar-item[data-state="loading"] {
-            background: rgba(237, 37, 83, 0.5);
-        }
-        .nh-reading-scrollbar-item[data-state="loaded"] {
-            background: rgba(255,255,255,0.28);
-        }
-        .nh-reading-scrollbar-item[data-state="error"] {
-            background: rgba(217, 32, 32, 0.75);
-        }
-
-        /* Preview Feature Styles */
-        .gallery.is-previewing .cover { padding-bottom: 0 !important; height: auto !important; display: flex; flex-direction: column; }
-        .gallery.is-previewing .cover img { position: relative !important; height: auto !important; width: 100% !important; max-height: none !important; object-fit: contain; }
-        .inline-preview-ui { display: none; position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10; }
-        .gallery:hover .inline-preview-ui, .gallery.is-previewing .inline-preview-ui { display: block; }
-        .gallery { vertical-align: top !important; }
-        .hotzone { position: absolute; top: 0; height: calc(100% - 15px); width: 40%; cursor: default; z-index: 20; }
-        .hotzone-left { left: 0; } .hotzone-right { right: 0; }
-        .seek-container { position: absolute; bottom: 0; left: 0; width: 100%; height: 20px; z-index: 40; cursor: pointer; display: flex; align-items: flex-end; }
-        .seek-bg { width: 100%; height: 3px; background: rgba(255,255,255,0.2); transition: height 0.1s; position: relative; backdrop-filter: blur(2px); }
-        .seek-container:hover .seek-bg { height: 15px; background: rgba(255,255,255,0.3); }
-        .seek-fill { height: 100%; background: var(--nh-color-accent); width: 0%; transition: width 0.1s; }
-        .seek-tooltip { position: absolute; bottom: 17px; transform: translateX(-50%); background: var(--nh-color-accent); color: #fff; font-size: 10px; padding: 2px 4px; border-radius: .3em; opacity: 0; pointer-events: none; white-space: nowrap; font-weight: bold; transition: opacity 0.1s; }
-        .seek-container:hover .seek-tooltip { opacity: 1; }
-        .tag-trigger { position: absolute; top: 5px; left: 5px; background: rgba(0,0,0,0.6); color: #fff; font-size: 10px; padding: 2px 6px; border-radius: .3em; cursor: help; z-index: 50; font-family: var(--nh-font-family); opacity: 0.7; border: 1px solid rgba(255,255,255,0.2); transition: all 0.2s; }
-        .tag-trigger:hover { opacity: 1; background: var(--nh-color-accent); border-color: var(--nh-color-accent); }
-        .tag-popup { display: none; position: absolute; top: 25px; left: 5px; width: 215px; max-height: 250px; overflow-y: auto; background: rgba(15,15,15,0.95); color: #ddd; border: 1px solid var(--nh-color-border); border-radius: .3em; padding: 8px; font-size: 11px; z-index: 60; box-shadow: var(--nh-shadow-sm); text-align: left; line-height: 1.4; }
-        .tag-trigger:hover + .tag-popup, .tag-popup:hover { display: block; }
-        .tag-category { color: var(--nh-color-accent); font-weight: bold; margin-bottom: 2px; margin-top: 6px; font-size: 10px; text-transform: uppercase; }
-        .tag-category:first-child { margin-top: 0; }
-        .tag-pill { display: inline-block; transition: all 0.2s; background: var(--nh-color-border); padding: 1px 4px; margin: 1px; border-radius: .3em; color: var(--nh-color-text-soft); }
-        .nh-tag-popup-state { padding: 10px; text-align: center; color: var(--nh-color-text-subtle); font-style: italic; }
-        .nh-empty-state { padding: 5px; color: var(--nh-color-text-subtle); }
-        .nh-preview-popup {
-            --nh-preview-popup-width: 34vw;
-            --nh-preview-popup-max-height: 70vh;
-            --nh-preview-popup-media-width: auto;
-            --nh-preview-popup-media-height: var(--nh-preview-popup-max-height);
-            position: fixed;
-            top: 0;
-            left: 0;
-            width: min(var(--nh-preview-popup-width), calc(100vw - 24px));
-            padding: 10px 10px 12px;
-            border-radius: 14px;
-            background: rgba(16,16,16,0.96);
-            border: 1px solid rgba(255,255,255,0.08);
-            box-shadow: 0 18px 44px rgba(0,0,0,0.42);
-            z-index: 10020;
-            opacity: 0;
-            pointer-events: none;
-            transform: translate3d(0, 8px, 0) scale(0.98);
-            transition: opacity 0.16s ease, transform 0.16s ease;
-            backdrop-filter: blur(10px);
-        }
-        .nh-preview-popup.is-visible {
-            opacity: 1;
-            pointer-events: auto;
-            transform: translate3d(0, 0, 0) scale(1);
-        }
-        .nh-preview-media {
-            position: relative;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            overflow: hidden;
-            width: min(100%, var(--nh-preview-popup-media-width));
-            height: var(--nh-preview-popup-media-height);
-            margin: 0 auto;
-            border-radius: 10px;
-            background: linear-gradient(180deg, rgba(24,24,24,0.96), rgba(8,8,8,0.98));
-        }
-        .nh-preview-image {
-            display: block;
-            width: 100%;
-            height: 100%;
-            object-fit: contain;
-            background: #101010;
-        }
-        .nh-preview-image.is-empty {
-            visibility: hidden;
-        }
-        .nh-preview-hotzone {
-            position: absolute;
-            top: 0;
-            bottom: 0;
-            width: 24%;
-            border: none;
-            padding: 0;
-            background: transparent;
-            cursor: pointer;
-            z-index: 2;
-        }
-        .nh-preview-hotzone::before {
-            content: "";
-            position: absolute;
-            inset: 0;
-            opacity: 0;
-            transition: opacity 0.18s ease;
-        }
-        .nh-preview-hotzone:hover::before,
-        .nh-preview-hotzone:focus-visible::before {
-            opacity: 1;
-        }
-        .nh-preview-hotzone-left { left: 0; }
-        .nh-preview-hotzone-left::before { background: linear-gradient(90deg, rgba(0,0,0,0.34), transparent); }
-        .nh-preview-hotzone-right { right: 0; }
-        .nh-preview-hotzone-right::before { background: linear-gradient(270deg, rgba(0,0,0,0.34), transparent); }
-        .nh-preview-popup .tag-trigger {
-            top: 8px;
-            left: 8px;
-            z-index: 4;
-        }
-        .nh-preview-popup .tag-popup {
-            top: 34px;
-            left: 8px;
-            width: min(320px, calc(100vw - 48px));
-            max-height: 240px;
-            z-index: 5;
-        }
-        .nh-preview-popup .seek-container {
-            position: relative;
-            left: auto;
-            bottom: auto;
-            width: 100%;
-            height: 24px;
-            margin-top: 10px;
-            align-items: center;
-        }
-        .nh-preview-popup .seek-bg {
-            height: 4px;
-            border-radius: 999px;
-            overflow: hidden;
-        }
-        .nh-preview-popup .seek-container:hover .seek-bg,
-        .nh-preview-popup.is-dragging .seek-bg {
-            height: 12px;
-        }
-        .nh-preview-popup .seek-tooltip {
-            bottom: 18px;
-        }
-        #nh-dev-panel { position: fixed; right: 12px; bottom: 12px; width: min(300px, calc(100vw - 24px)); background: rgba(20,20,20,0.92); border: 1px solid var(--nh-color-border); border-radius: var(--nh-radius-md); z-index: 10050; color: #ddd; font-size: 11px; line-height: 1.35; font-family: Consolas, monospace; box-shadow: 0 8px 20px rgba(0,0,0,0.45); pointer-events: none; }
-        #nh-dev-panel .hd { padding: 6px 8px; border-bottom: 1px solid var(--nh-color-border); color: var(--nh-color-accent); font-weight: bold; }
-        #nh-dev-panel .groups { padding: 6px; display: flex; flex-direction: column; gap: 6px; }
-        #nh-dev-panel .group { border: 1px solid var(--nh-color-border); border-radius: var(--nh-radius-sm); background: rgba(255,255,255,0.02); overflow: hidden; }
-        #nh-dev-panel .gh { padding: 4px 6px; border-bottom: 1px solid var(--nh-color-border); color: var(--nh-color-accent); font-weight: bold; background: rgba(255,255,255,0.03); }
-        #nh-dev-panel .gsh { padding: 4px 6px; color: var(--nh-color-text-subtle); font-size: 10px; text-transform: uppercase; letter-spacing: 0.3px; border-top: 1px solid rgba(255,255,255,0.04); background: rgba(255,255,255,0.015); }
-        #nh-dev-panel .gsh:first-of-type { border-top: none; }
-        #nh-dev-panel .gsb { padding: 4px 6px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 6px; }
-        #nh-dev-panel .gb { padding: 5px 6px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 6px; }
-        #nh-dev-panel .gsb .k { color: var(--nh-color-text-muted); }
-        #nh-dev-panel .gsb .v { color: var(--nh-color-text); text-align: right; max-width: 132px; word-break: break-all; }
-        #nh-dev-panel .gb .k { color: var(--nh-color-text-muted); }
-        #nh-dev-panel .gb .v { color: var(--nh-color-text); text-align: right; max-width: 132px; word-break: break-all; }
-
-        .nh-btn:focus-visible,
-        .nh-tab-btn:focus-visible,
-        .nh-select:focus-visible,
-        .nh-lang-btn:focus-visible,
-        .nh-helper-tag-btn:focus-visible,
-        .nh-preview-hotzone:focus-visible,
-        #nh-web-settings-btn a:focus-visible,
-        .tag-trigger:focus-visible {
-            outline: 2px solid var(--nh-color-accent);
-            outline-offset: 2px;
-            box-shadow: 0 0 0 3px var(--nh-focus-ring);
-        }
-        .nh-setting-sub-item input:focus-visible,
-        .nh-switch input:focus-visible + .nh-slider,
-        .nh-lang-item:focus-visible {
-            outline: 2px solid var(--nh-color-accent);
-            outline-offset: 2px;
-            box-shadow: 0 0 0 3px var(--nh-focus-ring);
-        }
-
-        @media (max-width: 900px) {
-            ul.menu.left { flex-wrap: wrap !important; height: auto !important; justify-content: flex-start; row-gap: 4px; }
-            ul.menu.left > li:not(.dropdown) { height: auto; min-height: 36px; }
-            #nh-web-settings-btn a { padding: 0 8px; }
-            #nh-lang-filter { margin-left: auto; }
-            .nh-lang-container { margin-left: 4px; margin-right: 0; }
-            .nh-lang-btn { min-width: auto; padding: 5px 8px; }
-            .nh-preview-popup { display: none !important; }
-        }
-        @media (max-width: 768px) {
-            #nh-settings-overlay { padding: 10px 8px; align-items: flex-end; }
-            #nh-settings-modal {
-                width: min(100vw - 16px, 560px);
-                max-height: min(92vh, 820px);
-                border-radius: 16px 16px 12px 12px;
-                --nh-settings-pad-x: 14px;
-            }
-            .nh-modal-header { padding-top: 14px; }
-            .nh-tab-btn { padding: 7px 12px; font-size: 12px; }
-            .nh-setting-item { padding: 11px 12px; gap: 10px; }
-            .nh-setting-control-select { min-width: 128px; max-width: 160px; }
-            .nh-api-key-status { grid-template-columns: 1fr; }
-            .nh-settings-actions { gap: 8px; }
-            .nh-settings-actions .nh-btn { flex: 1 1 auto; text-align: center; }
-            .nh-reading-topbar {
-                top: 10px;
-                left: 10px;
-                right: 12px;
-                gap: 8px;
-            }
-            .nh-reading-meta {
-                max-width: calc(100vw - 104px);
-            }
-            .nh-reading-title { font-size: 12px; }
-            .nh-reading-status { font-size: 10px; }
-            .nh-reading-close {
-                padding: 6px 10px;
-                font-size: 11px;
-            }
-            .nh-reading-tools {
-                width: 74px;
-                padding: 8px 8px 8px 6px;
-                gap: 8px;
-            }
-            .nh-reading-tool-caption,
-            .nh-reading-tool-unit,
-            .nh-reading-tool-input {
-                font-size: 10px;
-            }
-            .nh-reading-tool-input-wrap {
-                height: 28px;
-                padding: 0 7px;
-            }
-            .nh-reading-pages { padding: 0 8px; }
-            .nh-reading-scroller { padding-top: 10px; }
-            .nh-reading-scrollbar {
-                top: 40px;
-                right: 4px;
-                bottom: 12px;
-                width: 5px;
-            }
-            .nh-reading-scrollbar-popper {
-                right: 13px;
-                min-width: 42px;
-                padding: 3px 8px;
-                font-size: 10px;
-            }
-            .nh-reading-scrollbar-thumb {
-                width: 7px;
-                left: -1px;
-            }
-            .hotzone { width: 34%; }
-            .tag-popup { width: min(70vw, 220px); max-height: 180px; right: 5px; left: auto; top: 22px; }
-        }
-        @media (max-width: 520px) {
-            #nh-lang-label { display: none; }
-            .nh-lang-arrow { margin-left: 0; }
-            .seek-container { height: 16px; }
-            .seek-bg { height: 2px; }
-            .seek-container:hover .seek-bg { height: 10px; }
-        }
-        @media (prefers-reduced-motion: reduce) {
-            .nh-helper-suggestion-item,
-            .nh-helper-tag-btn,
-            .nh-slider,
-            .nh-slider:before,
-            .nh-tab-btn,
-            .seek-bg,
-            .seek-fill,
-            .seek-tooltip,
-            .tag-trigger,
-            .tag-pill,
-            .nh-lang-btn,
-            .nh-lang-item,
-            #nh-helper-quick-tags,
-            .nh-toast,
-            .nh-tab-content {
-                transition: none !important;
-                animation: none !important;
-            }
-        }
-    `,
+        featureCss: { readingMode: readerCss, preview: previewCss, diagnostics: diagnosticsCss },
         styleElements: new Map(),
-        criticalCss: '',
-        featureCss: null,
-        deferredScheduled: false,
-        buildCssBundles() {
-            if (this.featureCss && this.criticalCss) {
-                return {
-                    criticalCss: this.criticalCss,
-                    featureCss: this.featureCss
-                };
-            }
-
-            const source = this.base;
-            const readingStart = source.indexOf('.nh-reading-mode-entry {');
-            const previewStart = source.indexOf('/* Preview Feature Styles */');
-            const diagnosticsStart = source.indexOf('#nh-dev-panel {');
-            const diagnosticsEnd = source.indexOf('.nh-btn:focus-visible,');
-
-            const featureCss = {
-                readingMode: '',
-                preview: '',
-                diagnostics: ''
-            };
-
-            if (readingStart === -1 || previewStart === -1 || diagnosticsStart === -1 || diagnosticsEnd === -1) {
-                this.criticalCss = source;
-                this.featureCss = featureCss;
-                return {
-                    criticalCss: this.criticalCss,
-                    featureCss: this.featureCss
-                };
-            }
-
-            featureCss.readingMode = source.slice(readingStart, previewStart).trim();
-            featureCss.preview = source.slice(previewStart, diagnosticsStart).trim();
-            featureCss.diagnostics = source.slice(diagnosticsStart, diagnosticsEnd).trim();
-            this.criticalCss = [
-                source.slice(0, readingStart),
-                source.slice(diagnosticsEnd)
-            ].join('').replace(/\n{3,}/g, '\n\n');
-            this.featureCss = featureCss;
-            return {
-                criticalCss: this.criticalCss,
-                featureCss: this.featureCss
-            };
-        },
         appendStyleText(key, cssText) {
             if (!cssText || this.styleElements.has(key)) return;
             const styleEl = document.createElement('style');
@@ -2679,27 +2771,10 @@
             this.styleElements.set(key, styleEl);
         },
         ensureFeatureStyles(featureName) {
-            const { featureCss } = this.buildCssBundles();
-            this.appendStyleText(`feature-${featureName}`, featureCss[featureName] || '');
-        },
-        scheduleDeferredStyles() {
-            if (this.deferredScheduled) return;
-            this.deferredScheduled = true;
-            const injectDeferred = () => {
-                this.ensureFeatureStyles('readingMode');
-                this.ensureFeatureStyles('preview');
-                this.ensureFeatureStyles('diagnostics');
-            };
-            if (typeof requestIdleCallback === 'function') {
-                requestIdleCallback(injectDeferred, { timeout: 1200 });
-            } else {
-                setTimeout(injectDeferred, 800);
-            }
+            this.appendStyleText(`feature-${featureName}`, this.featureCss[featureName]);
         },
         inject() {
-            const { criticalCss } = this.buildCssBundles();
-            this.appendStyleText('critical-base', criticalCss);
-            this.scheduleDeferredStyles();
+            this.appendStyleText('critical-base', baseCss);
         }
     };
 
@@ -2708,51 +2783,92 @@
         dbName: 'nh_helper_db',
         storeName: 'keyval',
         dbPromise: null,
+        memory: new Map(),
         open() {
             if (this.dbPromise) return this.dbPromise;
-            this.dbPromise = new Promise((resolve, reject) => {
-                const request = indexedDB.open(this.dbName, 1);
-                request.onupgradeneeded = (e) => {
-                    const db = e.target.result;
-                    if (!db.objectStoreNames.contains(this.storeName)) db.createObjectStore(this.storeName);
+            this.dbPromise = new Promise(resolve => {
+                let settled = false;
+                const finish = db => {
+                    if (settled) return db?.close();
+                    settled = true;
+                    clearTimeout(timer);
+                    if (!db) console.warn('[nHentai Pro] 词库存储不可用，改用内存');
+                    resolve(db);
                 };
-                request.onsuccess = (e) => resolve(e.target.result);
-                request.onerror = (e) => reject(e);
+                const timer = setTimeout(() => finish(null), 3000);
+                try {
+                    const request = indexedDB.open(this.dbName, 1);
+                    request.onupgradeneeded = () => {
+                        const db = request.result;
+                        if (!db.objectStoreNames.contains(this.storeName)) db.createObjectStore(this.storeName);
+                    };
+                    request.onsuccess = () => finish(request.result);
+                    request.onerror = request.onblocked = () => finish(null);
+                } catch {
+                    finish(null);
+                }
             });
             return this.dbPromise;
         },
-        async get(key) {
+        async access(method, key, value) {
             const db = await this.open();
-            return new Promise((resolve, reject) => {
-                const tx = db.transaction(this.storeName, 'readonly');
-                const req = tx.objectStore(this.storeName).get(key);
-                req.onsuccess = () => resolve(req.result);
-                req.onerror = () => reject(req.error);
-            });
+            if (db) {
+                try {
+                    const result = await new Promise((resolve, reject) => {
+                        const tx = db.transaction(this.storeName, method === 'get' ? 'readonly' : 'readwrite');
+                        const store = tx.objectStore(this.storeName);
+                        const request = method === 'put' ? store.put(value, key) : store[method](key);
+                        tx.oncomplete = () => resolve(request.result);
+                        tx.onabort = tx.onerror = () => reject(tx.error);
+                    });
+                    if (method === 'get') this.memory.set(key, result);
+                } catch (error) {
+                    console.warn('[nHentai Pro] 词库读写失败，改用内存', error);
+                    db.close();
+                    this.dbPromise = Promise.resolve(null);
+                }
+            }
+            if (method === 'get') return this.memory.get(key);
+            if (method === 'put') this.memory.set(key, value);
+            else this.memory.delete(key);
         },
-        async set(key, value) {
+        // 多标签页同时启动时，用同一个读写事务领取探测机会。
+        async claimPrimaryProbe(now) {
+            const eligible = meta => meta && (meta.sourceProvider !== 'ehtag' || !meta.sha)
+                && now - (Number(meta.lastPrimaryProbeAt) || 0) >= 86400000;
             const db = await this.open();
+            if (!db) {
+                const meta = this.memory.get('db_meta');
+                if (!eligible(meta)) return false;
+                this.memory.set('db_meta', { ...meta, lastPrimaryProbeAt: now });
+                return true;
+            }
             return new Promise((resolve, reject) => {
                 const tx = db.transaction(this.storeName, 'readwrite');
-                const req = tx.objectStore(this.storeName).put(value, key);
-                req.onsuccess = () => resolve();
-                req.onerror = () => reject(req.error);
+                const store = tx.objectStore(this.storeName);
+                const request = store.get('db_meta');
+                let claimed = null;
+                request.onsuccess = () => {
+                    if (!eligible(request.result)) return;
+                    claimed = { ...request.result, lastPrimaryProbeAt: now };
+                    store.put(claimed, 'db_meta');
+                };
+                tx.oncomplete = () => {
+                    if (claimed) this.memory.set('db_meta', claimed);
+                    resolve(Boolean(claimed));
+                };
+                tx.onabort = tx.onerror = () => reject(tx.error);
             });
         },
-        async delete(key) {
-            const db = await this.open();
-            return new Promise((resolve, reject) => {
-                const tx = db.transaction(this.storeName, 'readwrite');
-                const req = tx.objectStore(this.storeName).delete(key);
-                req.onsuccess = () => resolve();
-                req.onerror = () => reject(req.error);
-            });
-        }
+        get(key) { return this.access('get', key); },
+        set(key, value) { return this.access('put', key, value); },
+        delete(key) { return this.access('delete', key); }
     };
 
     // 数据库模块负责本地缓存、远端同步和搜索索引三件事。
     const DB = {
         data: {},
+        revision: 0,
         cnToItem: {},
         cnByNs: {},
         indexReady: false,
@@ -2793,7 +2909,7 @@
                             version: GM_getValue('db_version', DB_VERSION)
                         };
                         await IDB_Helper.set('db_meta', dbMeta);
-                        GM_deleteValue('tag_db');
+                        if (await IDB_Helper.open()) GM_deleteValue('tag_db');
                     } catch (e) {}
                 }
             }
@@ -2813,10 +2929,19 @@
             this.rebuildCnIndex();
             runContentTranslation();
             this.syncWorker();
-            if (shouldAutoIntervalUpdate || needsVersionUpdate || needsIntegrityUpdate) {
+            const needsPrimary = dbMeta.sourceProvider !== 'ehtag' || !dbMeta.sha;
+            if (needsPrimary && !needsVersionUpdate && !needsIntegrityUpdate) {
+                void this.probePrimary(now).catch(error => console.warn('[nHentai Pro] 主源探测失败', error));
+            } else if (shouldAutoIntervalUpdate || needsVersionUpdate || needsIntegrityUpdate) {
                 // 本地已有词库时先启用再后台更新，远端慢或不可达都不阻塞汉化与搜索联想。
                 this.update().catch(error => console.error('[nHentai Pro] 词库后台更新失败:', error));
             }
+        },
+        async probePrimary(now) {
+            if (!await IDB_Helper.claimPrimaryProbe(now)) return;
+            const revision = this.revision;
+            const sha = await this.fetchReleaseSha();
+            if (sha && revision === this.revision) await this.update(false, true);
         },
         statusToast: null,
         statusHideTimer: null,
@@ -2839,7 +2964,7 @@
                 }, hideAfterMs);
             }
         },
-        async update(force = false) {
+        async update(force = false, primaryOnly = false) {
             this.setStatus('db_status_downloading');
             const currentMeta = (await IDB_Helper.get('db_meta')) || {
                 lastUpdate: 0,
@@ -2851,7 +2976,7 @@
                 ? this.data
                 : await IDB_Helper.get('tag_db');
 
-            if (!force && this.hasRequiredNamespaces(currentData) && currentMeta.version >= DB_VERSION) {
+            if (!primaryOnly && !force && this.hasRequiredNamespaces(currentData) && currentMeta.version >= DB_VERSION) {
                 this.setStatus('db_status_checking');
                 // 只比对 40 字节的 sha；取不到 sha 或本地来自备用源（无 sha）时按有更新处理。
                 const remoteSha = await this.fetchReleaseSha();
@@ -2876,6 +3001,7 @@
             try {
                 let download = await this.downloadReleaseDatabase();
                 if (!this.hasRequiredNamespaces(download.data)) {
+                    if (primaryOnly) throw new Error('EhTag database incomplete');
                     console.warn('[nHentai Pro] EhTag 词库不完整，尝试兜底镜像...');
                     this.setStatus('db_status_fallback');
                     download = await this.downloadTagDatabase(LEGACY_TAG_DB_SOURCES, 'legacy');
@@ -2889,12 +3015,16 @@
                     lastUpdate: Date.now(),
                     version: DB_VERSION,
                     sha: download.sha,
-                    sourceProvider: download.provider
+                    sourceProvider: download.provider,
+                    lastPrimaryProbeAt: Date.now()
                 });
                 this.data = download.data;
                 this.rebuildCnIndex();
                 this.setStatus(download.provider === 'ehtag' ? 'db_status_done' : 'db_status_done_fallback', { hideAfterMs: 2000 });
-                runContentTranslation();
+                this.revision++;
+                resetTagTranslationState(document);
+                previewStates.forEach(state => { state.tagsHtml = ''; });
+                runContentTranslation(document);
                 this.terminateWorker();
                 this.syncWorker();
                 if (force) location.reload();
@@ -3169,6 +3299,7 @@
             return this.slugIndex[ns][slug] || '';
         },
         terminateWorker() {
+            clearTimeout(this.workerInitTimer);
             if (this.worker) {
                 this.worker.terminate();
                 this.worker = null;
@@ -3189,7 +3320,14 @@
         // 需要索引、词库已加载且尚无 Worker 时才启动；其余情况不做事。
         syncWorker() {
             if (!this.workerWanted || this.worker || !this.data?.tag) return;
-            this.initWorker();
+            this.workerFailed = false;
+            try {
+                this.initWorker();
+            } catch (error) {
+                this.workerFailed = true;
+                this.terminateWorker();
+                console.warn('[nHentai Pro] 搜索索引启动失败', error);
+            }
         },
         // Worker 只负责搜索索引匹配，避免大词库检索阻塞主线程。
         initWorker() {
@@ -3424,9 +3562,21 @@
             });
             this.workerUrl = URL.createObjectURL(blob);
             this.worker = new Worker(this.workerUrl);
-            this.worker.onmessage = (e) => {
+            const worker = this.worker;
+            const fail = () => {
+                if (worker !== this.worker) return;
+                this.workerFailed = true;
+                this.terminateWorker();
+            };
+            worker.onerror = worker.onmessageerror = fail;
+            this.workerInitTimer = setTimeout(fail, 15000);
+            worker.onmessage = (e) => {
+                if (worker !== this.worker) return;
                 const msg = e.data;
                 if (msg.type === 'initReady') {
+                    clearTimeout(this.workerInitTimer);
+                    URL.revokeObjectURL(this.workerUrl);
+                    this.workerUrl = null;
                     this.indexReady = true;
                 } else if (msg.type === 'searchResult') {
                     const { id, results } = msg;
@@ -3465,7 +3615,19 @@
     // ===== 5. 搜索、翻译、语言筛选、设置 UI =====
     const SettingsUIDict = {
         'zh': {
-            "title": "nHentai Pro 设置 v2.8.2.20",
+            "preview_mode": "封面预览",
+            "preview_off": "关闭",
+            "preview_inline": "封面内联",
+            "preview_hover": "悬停弹窗",
+            "preview_click": "点击大图",
+            "hint_click": "点击封面右下角放大预览，点封面仍打开详情。预览不记录阅读进度。",
+            "hint_hover": "鼠标悬停时弹出大图。窄屏或触屏设备改用封面内联。",
+            "hint_inline": "直接在封面上翻页，拖动底部进度条跳页。",
+            "hint_off": "封面只保留原有链接。",
+            "preview_close": "关闭预览",
+            "preview_detail": "详情",
+            "desc_mirror": "主源不可用时会尝试备用词库。启动时每隔至少 24 小时重试主源，期间保留本地译名。",
+            "title": "nHentai Pro 设置",
             "tab_browse": "浏览",
             "tab_translate": "翻译",
             "tab_search": "搜索与筛选",
@@ -3476,10 +3638,6 @@
             "desc_btn": "在左侧导航栏添加齿轮图标",
             "lbl_pg": "显示页数",
             "desc_pg": "在封面图右上角显示总页数",
-            "lbl_hover": "启用悬停预览",
-            "desc_hover": "鼠标悬停封面可滑动预览全书",
-            "lbl_hover_popup": "桌面端弹窗预览模式",
-            "desc_hover_popup": "开启后在桌面端使用独立放大弹窗预览，进度条移至弹窗下方，移动端仍保留旧模式",
             "grp_hover_popup": "弹窗预览设置",
             "lbl_hover_popup_scale": "图片显示比例",
             "desc_hover_popup_scale": "设置桌面端弹窗预览的整体显示比例（百分比）",
@@ -3501,6 +3659,30 @@
             "opt_reading_fit_height": "适应高度",
             "lbl_reading_mode_autoscroll_speed": "自动滚动速度",
             "desc_reading_mode_autoscroll_speed": "阅读模式中按 A 或点击“自动滚动”时的滚动速度",
+            "reading_mode_display": "显示",
+            "reading_mode_behavior": "行为",
+            "reading_mode_background": "阅读背景",
+            "reading_mode_corner": "常驻页码",
+            "reading_mode_preload": "预加载页数",
+            "reading_mode_concurrency": "加载并发",
+            "reading_mode_step": "按键翻屏幅度",
+            "reading_mode_dark": "深炭",
+            "reading_mode_black": "纯黑",
+            "reading_mode_warm": "暖暗",
+            "reading_mode_gray": "柔灰",
+            "reading_mode_auto": "自动",
+            "reading_mode_pages": "页",
+            "reading_mode_on": "开",
+            "reading_mode_off": "关",
+            "reading_mode_desc_background": "选择图片周围的底色",
+            "reading_mode_desc_corner": "收起工具栏后在左下角显示当前页码",
+            "reading_mode_desc_preload": "留空自动选择（桌面 3 页，移动 2 页），填 0 关闭预取",
+            "reading_mode_desc_concurrency": "仅限阅读器，自动为桌面 4 张、移动 2 张",
+            "reading_mode_desc_step": "适宽时每次按键滚动的屏幕比例",
+            "reading_mode_tool_step_label": "翻屏",
+            "reading_mode_tool_step_tip": "适宽模式下按键翻屏幅度",
+            "reading_mode_tool_preload_label": "预加载",
+            "reading_mode_tool_preload_tip": "设为 0 关闭预取",
             "lbl_infinite": "启用无限滚动",
             "desc_infinite": "滚动到底部时自动加载下一页列表",
             "lbl_blacklist_hide": "彻底屏蔽黑名单",
@@ -3609,12 +3791,14 @@
             "reading_mode_continue": "继续阅读",
             "reading_mode_retry": "加载失败，点击重试",
             "reading_mode_close": "退出阅读",
+            "reading_mode_short_close": "退出",
+            "reading_mode_short_width": "适宽",
+            "reading_mode_short_height": "适高",
+            "reading_mode_short_fullscreen": "全屏",
+            "reading_mode_prev": "上一页",
+            "reading_mode_next": "下一页",
+            "reading_mode_adjust": "调整",
             "reading_mode_open_failed": "阅读模式加载失败，请稍后重试",
-            "reading_mode_page_prefix": "第 ",
-            "reading_mode_state_wait": "等待加载",
-            "reading_mode_state_loading": "加载中",
-            "reading_mode_state_loaded": "已加载",
-            "reading_mode_state_error": "加载失败",
             "reading_mode_tool_scale_label": "缩放",
             "reading_mode_tool_gap_label": "间距",
             "reading_mode_tool_scale_tip": "可直接输入百分比，或按住 Ctrl 使用滚轮实时缩放",
@@ -3650,7 +3834,19 @@
             "db_status_failed": "更新失败"
         },
         'en': {
-            "title": "nHentai Pro Settings v2.8.2.20",
+            "preview_mode": "Cover preview",
+            "preview_off": "Off",
+            "preview_inline": "Inline",
+            "preview_hover": "Hover",
+            "preview_click": "Lightbox",
+            "hint_click": "Use the lower-right button to preview without saving progress. The cover opens details.",
+            "hint_hover": "Hover to enlarge. Narrow screens and touch devices use inline previews.",
+            "hint_inline": "Page through the cover or drag its seek bar.",
+            "hint_off": "Keep the original cover link only.",
+            "preview_close": "Close preview",
+            "preview_detail": "Details",
+            "desc_mirror": "If the primary database is unavailable, a mirror is tried. The script checks the primary again on a later launch (at most daily) and keeps local translations.",
+            "title": "nHentai Pro Settings",
             "tab_browse": "Browse",
             "tab_translate": "Translate",
             "tab_search": "Search",
@@ -3661,10 +3857,6 @@
             "desc_btn": "Add gear icon to nav bar",
             "lbl_pg": "Show Page Numbers",
             "desc_pg": "Show page count on cover",
-            "lbl_hover": "Enable Hover Preview",
-            "desc_hover": "Preview gallery on hover",
-            "lbl_hover_popup": "Desktop Popup Preview",
-            "desc_hover_popup": "Use a separate enlarged preview popup with the seek bar below on desktop, while mobile keeps the legacy mode",
             "grp_hover_popup": "Popup Preview Settings",
             "lbl_hover_popup_scale": "Image Scale",
             "desc_hover_popup_scale": "Set the overall desktop popup preview display scale in percent",
@@ -3686,6 +3878,30 @@
             "opt_reading_fit_height": "Fit height",
             "lbl_reading_mode_autoscroll_speed": "Auto-scroll speed",
             "desc_reading_mode_autoscroll_speed": "Scroll speed used when you press A or click Auto scroll in the reader",
+            "reading_mode_display": "Display",
+            "reading_mode_behavior": "Behavior",
+            "reading_mode_background": "Background",
+            "reading_mode_corner": "Page badge",
+            "reading_mode_preload": "Preload",
+            "reading_mode_concurrency": "Parallel loads",
+            "reading_mode_step": "Keyboard scroll",
+            "reading_mode_dark": "Dark",
+            "reading_mode_black": "Black",
+            "reading_mode_warm": "Warm",
+            "reading_mode_gray": "Gray",
+            "reading_mode_auto": "Auto",
+            "reading_mode_pages": "pages",
+            "reading_mode_on": "On",
+            "reading_mode_off": "Off",
+            "reading_mode_desc_background": "Choose the color around the pages",
+            "reading_mode_desc_corner": "Show the page number when the toolbar is hidden",
+            "reading_mode_desc_preload": "Leave blank for auto (desktop 3, mobile 2). Use 0 to disable preloading",
+            "reading_mode_desc_concurrency": "Reader only. Auto loads 4 images on desktop or 2 on mobile",
+            "reading_mode_desc_step": "Percentage of the viewport per keypress in fit width mode",
+            "reading_mode_tool_step_label": "Scroll",
+            "reading_mode_tool_step_tip": "Keyboard scroll in fit width mode",
+            "reading_mode_tool_preload_label": "Preload",
+            "reading_mode_tool_preload_tip": "Set to 0 to disable preloading",
             "lbl_infinite": "Enable Infinite Scroll",
             "desc_infinite": "Automatically load the next list page at the bottom",
             "lbl_blacklist_hide": "Fully Hide Blacklisted",
@@ -3794,12 +4010,14 @@
             "reading_mode_continue": "Continue",
             "reading_mode_retry": "Failed to load. Click to retry",
             "reading_mode_close": "Exit Reader",
+            "reading_mode_short_close": "Exit",
+            "reading_mode_short_width": "Width",
+            "reading_mode_short_height": "Height",
+            "reading_mode_short_fullscreen": "Full",
+            "reading_mode_prev": "Previous page",
+            "reading_mode_next": "Next page",
+            "reading_mode_adjust": "Adjust",
             "reading_mode_open_failed": "Failed to open reading mode. Please try again later",
-            "reading_mode_page_prefix": "Page ",
-            "reading_mode_state_wait": "Waiting",
-            "reading_mode_state_loading": "Loading",
-            "reading_mode_state_loaded": "Loaded",
-            "reading_mode_state_error": "Failed",
             "reading_mode_tool_scale_label": "Scale",
             "reading_mode_tool_gap_label": "Gap",
             "reading_mode_tool_scale_tip": "Type a percent, or hold Ctrl and use the wheel to scale live",
@@ -3914,7 +4132,7 @@
         const li = document.createElement('li');
         li.id = 'nh-lang-filter';
         li.className = 'desktop';
-        li.style.display = 'flex';
+        li.style.setProperty('display', 'flex', 'important');
         li.style.alignItems = 'center';
         li.style.order = '9999';
         li.style.marginLeft = 'auto';
@@ -3924,12 +4142,19 @@
         const wrapper = document.createElement('div');
         wrapper.className = 'nh-lang-container';
 
-        const btn = document.createElement('div');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.setAttribute('aria-haspopup', 'menu');
+        btn.setAttribute('aria-controls', 'nh-lang-menu');
+        btn.setAttribute('aria-expanded', 'false');
         btn.className = 'nh-lang-btn';
-        btn.innerHTML = `<span id="nh-lang-label">${getUIText('lbl_all_lang')}</span><i class="fa fa-chevron-down nh-lang-arrow"></i>`;
+        btn.innerHTML = `<span id="nh-lang-label">${getUIText('lbl_all_lang')}</span><span class="nh-lang-short"></span><span class="nh-lang-arrow" aria-hidden="true">▾</span>`;
 
         const menu = document.createElement('div');
         menu.className = 'nh-lang-menu';
+        menu.id = 'nh-lang-menu';
+        menu.setAttribute('role', 'menu');
+        menu.setAttribute('aria-label', getUIText('lbl_all_lang'));
 
         const options = [{
             val: LANG_IDS.CHINESE,
@@ -3948,13 +4173,17 @@
             menu.innerHTML = '';
             options.forEach(opt => {
                 const isSelected = currentSelection.includes(opt.val);
-                const item = document.createElement('div');
-                item.className = 'nh-lang-item' + (isSelected ? ' selected' : '');
-                item.innerHTML = `<div class="nh-lang-checkbox"></div>${opt.label}`;
+                const item = document.createElement('button');
+                item.type = 'button';
+                item.setAttribute('role', 'menuitemcheckbox');
+                item.setAttribute('aria-checked', String(isSelected));
+                item.className = 'nh-lang-item';
+                item.textContent = opt.label;
 
                 item.onclick = (e) => {
                     e.stopPropagation();
                     handleSelection(opt.val);
+                    menu.children[options.indexOf(opt)].focus();
                 };
                 menu.appendChild(item);
             });
@@ -3975,6 +4204,8 @@
         };
 
         const updateButtonText = () => {
+            const count = currentSelection.length;
+            btn.querySelector('.nh-lang-short').textContent = count === 1 ? LANG_LABELS[currentSelection[0]] : count === 2 ? '2' : 'ALL';
             const labelEl = btn.querySelector('#nh-lang-label');
             if (currentSelection.length === 0 || currentSelection.length === 3) {
                 labelEl.textContent = getUIText('lbl_all_lang');
@@ -3988,8 +4219,27 @@
 
         btn.onclick = (e) => {
             e.stopPropagation();
-            menu.classList.toggle('show');
-            btn.classList.toggle('active');
+            setOpen(!menu.classList.contains('show'));
+        };
+        function setOpen(open) {
+            menu.classList.toggle('show', open);
+            btn.classList.toggle('active', open);
+            btn.setAttribute('aria-expanded', String(open));
+        }
+        wrapper.onkeydown = event => {
+            if (event.key === 'Escape') {
+                setOpen(false);
+                btn.focus();
+            } else if (['ArrowDown','ArrowUp'].includes(event.key)) {
+                event.preventDefault();
+                setOpen(true);
+                const index = [...menu.children].indexOf(event.target);
+                const step = event.key === 'ArrowDown' ? 1 : -1;
+                menu.children[((index < 0 && step < 0 ? 0 : index) + step + options.length) % options.length].focus();
+            }
+        };
+        wrapper.onfocusout = event => {
+            if (event.relatedTarget && !wrapper.contains(event.relatedTarget)) setOpen(false);
         };
 
         // 导航栏重建时筛选器会被重新创建，外部点击关闭只绑定一次，避免监听与旧节点累积。
@@ -4000,6 +4250,7 @@
                 if (!container || container.contains(e.target)) return;
                 container.querySelector('.nh-lang-menu')?.classList.remove('show');
                 container.querySelector('.nh-lang-btn')?.classList.remove('active');
+                container.querySelector('.nh-lang-btn')?.setAttribute('aria-expanded','false');
             });
         }
 
@@ -4030,6 +4281,217 @@
         return Object.keys(patch).some(key => !isSettingValueEqual(Config.get(key), patch[key]));
     }
 
+    function setupSettingsSelects(overlay, modal) {
+        const body = modal.querySelector('.nh-modal-body');
+        let active = null;
+
+        function close(restore = false) {
+            if (!active) return;
+            const { trigger, menu, events } = active;
+            active = null;
+            events.abort();
+            menu.remove();
+            modal.removeAttribute('aria-owns');
+            trigger.setAttribute('aria-expanded', 'false');
+            trigger.removeAttribute('aria-controls');
+            trigger.removeAttribute('aria-activedescendant');
+            if (restore) trigger.focus({ preventScroll: true });
+        }
+
+        function place(trigger, menu) {
+            const rect = trigger.getBoundingClientRect();
+            const edge = 8, gap = 6;
+            const width = document.documentElement.clientWidth || window.innerWidth;
+            const height = document.documentElement.clientHeight || window.innerHeight;
+            const available = Math.max(0, width - edge * 2);
+            menu.style.maxWidth = available + 'px';
+            menu.style.minWidth = Math.min(rect.width, available) + 'px';
+            const size = menu.getBoundingClientRect();
+            const below = height - edge - rect.bottom - gap;
+            const above = rect.top - edge - gap;
+            const up = size.height > below && above > below;
+            const room = Math.max(0, up ? above : below);
+            menu.style.maxHeight = room + 'px';
+            menu.style.left = Math.max(edge, Math.min(rect.left, width - edge - size.width)) + 'px';
+            const shown = Math.min(room, size.height);
+            const top = up ? rect.top - gap - shown : rect.bottom + gap;
+            menu.style.top = Math.max(edge, Math.min(top, height - edge - shown)) + 'px';
+        }
+
+        // 焦点留在触发器，方向键只移动高亮，确认后才改原生值。
+        function highlight(index) {
+            const { trigger, menu } = active;
+            const item = menu.children[index];
+            if (!item || item.disabled) return;
+            menu.querySelector('.is-active')?.classList.remove('is-active');
+            item.classList.add('is-active');
+            trigger.setAttribute('aria-activedescendant', item.id);
+            active.index = index;
+            if (item.offsetTop < menu.scrollTop) menu.scrollTop = item.offsetTop;
+            if (item.offsetTop + item.offsetHeight > menu.scrollTop + menu.clientHeight) {
+                menu.scrollTop = item.offsetTop + item.offsetHeight - menu.clientHeight;
+            }
+        }
+
+        function commit(index) {
+            const { select } = active;
+            const option = select.options[index];
+            if (!option || option.disabled || select.disabled) return;
+            close(true);
+            if (select.value === option.value) return;
+            select.value = option.value;
+            select.dispatchEvent(new Event('input', { bubbles: true }));
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+
+        function open(select, trigger) {
+            close();
+            if (select.disabled) return;
+            trigger.focus({ preventScroll: true });
+            const menu = document.createElement('div');
+            menu.id = select.id + '-list';
+            menu.className = 'nh-select-menu';
+            menu.setAttribute('role', 'listbox');
+            menu.setAttribute('aria-label', select.getAttribute('aria-label'));
+            for (const option of select.options) {
+                const item = document.createElement('button');
+                const index = menu.children.length;
+                item.id = menu.id + '-' + index;
+                item.type = 'button';
+                item.className = 'nh-select-option';
+                item.tabIndex = -1;
+                item.disabled = option.disabled;
+                item.setAttribute('role', 'option');
+                item.setAttribute('aria-selected', String(option.selected));
+                item.textContent = option.textContent;
+                item.onmousedown = event => event.preventDefault();
+                item.onclick = () => commit(index);
+                menu.appendChild(item);
+            }
+            const events = new AbortController();
+            const { signal } = events;
+            active = { select, trigger, menu, events, index: -1 };
+            overlay.appendChild(menu);
+            modal.setAttribute('aria-owns', menu.id);
+            trigger.setAttribute('aria-controls', menu.id);
+            trigger.setAttribute('aria-expanded', 'true');
+            place(trigger, menu);
+            highlight(select.selectedIndex);
+            if (active.index < 0) highlight([...menu.children].findIndex(item => !item.disabled));
+            const dismiss = () => close();
+            const outside = event => {
+                if (!trigger.contains(event.target) && !menu.contains(event.target)) close();
+            };
+            document.addEventListener('pointerdown', outside, { capture: true, signal });
+            document.addEventListener('click', outside, { capture: true, signal });
+            document.addEventListener('focusin', outside, { signal });
+            body.addEventListener('scroll', dismiss, { signal });
+            window.addEventListener('resize', dismiss, { signal });
+        }
+
+        function keydown(event) {
+            if (!active || event.isComposing) return false;
+            const { key } = event;
+            if (key === 'Tab') {
+                close();
+                return false;
+            }
+            const { menu, index } = active;
+            if (key === 'Escape') close(true);
+            else if (key === 'Enter' || key === ' ') commit(index);
+            else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(key)) {
+                const step = key === 'ArrowUp' || key === 'End' ? -1 : 1;
+                let next = key === 'Home' ? 0 : key === 'End' ? menu.children.length - 1 : index + step;
+                while (menu.children[next]?.disabled) next += step;
+                highlight(next);
+            } else return false;
+            event.preventDefault();
+            event.stopPropagation();
+            return true;
+        }
+
+        const observers = [];
+        modal.querySelectorAll('.nh-setting-control-select select').forEach(select => {
+            const trigger = document.createElement('button');
+            trigger.type = 'button';
+            trigger.className = 'nh-select-trigger';
+            trigger.setAttribute('role', 'combobox');
+            trigger.setAttribute('aria-haspopup', 'listbox');
+            trigger.setAttribute('aria-expanded', 'false');
+            trigger.setAttribute('aria-label', select.getAttribute('aria-label'));
+            trigger.innerHTML = '<span></span><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+            select.hidden = true;
+            select.tabIndex = -1;
+            select.after(trigger);
+            function sync() {
+                if (active?.select === select) close();
+                const text = select.options[select.selectedIndex]?.textContent || '';
+                trigger.firstElementChild.textContent = text;
+                trigger.title = text;
+                if (trigger.disabled !== select.disabled) trigger.disabled = select.disabled;
+            }
+            // 直接给 value 赋值不会产生 change，只代理本弹窗内的实例。
+            const value = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(select), 'value');
+            Object.defineProperty(select, 'value', {
+                configurable: true, get: value.get,
+                set(next) { value.set.call(this, next); sync(); }
+            });
+            select.addEventListener('change', sync);
+            const observer = new MutationObserver(records => {
+                if (records.at(-1).target === trigger && trigger.disabled !== select.disabled) {
+                    select.disabled = trigger.disabled;
+                }
+                sync();
+            });
+            observer.observe(select, { attributeFilter: ['disabled'] });
+            observer.observe(trigger, { attributeFilter: ['disabled'] });
+            observers.push(observer);
+            trigger.onclick = () => active?.trigger === trigger ? close() : open(select, trigger);
+            trigger.onkeydown = event => {
+                if (active || event.isComposing || !['ArrowDown','ArrowUp','Home','End','Enter',' '].includes(event.key)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                open(select, trigger);
+                if (event.key === 'Home' || event.key === 'End') keydown(event);
+            };
+            sync();
+        });
+        return { close, keydown, destroy() { close(); observers.forEach(observer => observer.disconnect()); } };
+    }
+
+    // 凭据不进入备份，恢复默认时也保留。
+    const SETTINGS_BACKUP_EXCLUDED_KEYS = ['apiKey', 'apiKeyTestStatus', 'apiKeyTestedAt'];
+
+    function exportableSettings() {
+        const settings = { ...Config.settings };
+        SETTINGS_BACKUP_EXCLUDED_KEYS.forEach(key => delete settings[key]);
+        return settings;
+    }
+
+    // 只接受 DEFAULT_CONFIG 里存在且类型一致的键；取值范围由刷新后的 Config.load 统一规整。
+    const pickImportedSettings = (imported) => {
+        const patch = {};
+        Object.keys(DEFAULT_CONFIG).forEach(key => {
+            if (SETTINGS_BACKUP_EXCLUDED_KEYS.includes(key) || !(key in imported)) return;
+            const value = imported[key];
+            const fallback = DEFAULT_CONFIG[key];
+            if (key === 'readingModePreloadAhead') {
+                if (value === null || Number.isFinite(value)) patch[key] = value;
+                return;
+            }
+            if (Array.isArray(fallback) !== Array.isArray(value)) return;
+            if (typeof fallback !== typeof value || value === null) return;
+            patch[key] = value;
+        });
+        if (!('previewMode' in patch) && ('enableHoverPreview' in patch || 'enablePopupHoverPreview' in patch)) {
+            patch.previewMode = normalizePreviewMode(patch);
+        }
+        if (!('popupHoverPreviewImageScalePercent' in patch) && Number(imported.popupHoverPreviewWidth) > 0) {
+            patch.popupHoverPreviewImageScalePercent = Config.normalize(imported).popupHoverPreviewImageScalePercent;
+        }
+        return patch;
+    };
+
     // draft：切换界面语言时带上尚未保存的表单值；activeTab：重建后停留的标签页。
     function showSettingsModal({ draft = null, activeTab = 'browse', apiKeyDraft = '' } = {}) {
         if (document.getElementById('nh-settings-overlay')) return;
@@ -4049,8 +4511,7 @@
             pageBtn: pick('showPageSettingsButton'),
             langDrop: pick('showLangDropDown'),
             pageNum: pick('showPageNumbers'),
-            hover: pick('enableHoverPreview'),
-            popupHover: pick('enablePopupHoverPreview'),
+            previewMode: pick('previewMode'),
             popupHoverScale: pick('popupHoverPreviewImageScalePercent'),
             popupHoverPosition: pick('popupHoverPreviewPosition'),
             readingMode: pick('enableReadingMode'),
@@ -4087,16 +4548,39 @@
         });
         qtHtml += '</div>';
 
+        const readingRow = (name, control) => `
+            <div class="nh-setting-item">
+                <div class="nh-setting-content">
+                    <span class="nh-setting-label">${t('reading_mode_' + name)}</span>
+                    <div class="nh-info-text">${t('reading_mode_desc_' + name)}</div>
+                </div>
+                ${control}
+            </div>`;
+        const readingSelect = (name, key, values) => readingRow(name, `
+            <div class="nh-setting-control nh-setting-control-select">
+                <select class="nh-select" id="cfg-reading-mode-${name}">
+                    ${values.map(value => `<option value="${value}" ${pick(key) === value ? 'selected' : ''}>${
+                        typeof value === 'number' && value ? value : t('reading_mode_' + (value || 'auto'))}</option>`).join('')}
+                </select>
+            </div>`);
+        const readingNumber = (name, key, unit) => {
+            const { min, max, step = 1 } = ReaderSettings[name];
+            return readingRow(name, `<div class="nh-setting-control">
+                <input type="number" id="cfg-reading-mode-${name}" class="nh-number-input" min="${min}" max="${max}" step="${step}"
+                    value="${pick(key) ?? ''}" placeholder="${t('reading_mode_auto')}">
+                <span class="nh-setting-unit">${unit}</span>
+            </div>`);
+        };
+
         overlay.innerHTML = `
-        <div id="nh-settings-modal" role="dialog" aria-modal="true" aria-labelledby="nh-settings-title">
+        <div id="nh-settings-modal" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="nh-settings-title">
             <div class="nh-modal-header">
                 <div class="nh-modal-header-main">
-                    <span class="nh-modal-eyebrow">nHentai Pro</span>
                     <h3 id="nh-settings-title">${t('title')}</h3>
                 </div>
                 <div class="nh-modal-tools">
                     <button type="button" id="nh-lang-switch" class="nh-btn nh-btn-secondary nh-lang-switch-btn">${lang === 'zh' ? 'English' : '中文'}</button>
-                    <span class="version">v2.8.2.20</span>
+                    <span class="version">v3.0.0</span>
                 </div>
             </div>
 
@@ -4126,21 +4610,16 @@
                         </div>
                         <label class="nh-switch"><input type="checkbox" id="cfg-page-numbers" ${config.pageNum ? 'checked' : ''}><span class="nh-slider"></span></label>
                     </div>
-                    <div class="nh-setting-item">
-                        <div class="nh-setting-content">
-                            <span class="nh-setting-label">${t('lbl_hover')}</span>
-                            <div class="nh-info-text">${t('desc_hover')}</div>
+                    <div class="nh-mode-group" role="radiogroup" aria-label="${t('preview_mode')}">
+                        <span class="nh-setting-label">${t('preview_mode')}</span>
+                        <div class="nh-mode-options">
+                            ${['off','inline','hover','click'].map(mode => `
+                                <label><input type="radio" name="nh-preview-mode" value="${mode}" ${config.previewMode === mode ? 'checked' : ''}>
+                                    <span>${t('preview_' + mode)}</span></label>`).join('')}
                         </div>
-                        <label class="nh-switch"><input type="checkbox" id="cfg-hover-preview" ${config.hover ? 'checked' : ''}><span class="nh-slider"></span></label>
+                        <div class="nh-info-text" aria-live="polite">${t('hint_' + config.previewMode)}</div>
                     </div>
-                    <div class="nh-setting-item">
-                        <div class="nh-setting-content">
-                            <span class="nh-setting-label">${t('lbl_hover_popup')}</span>
-                            <div class="nh-info-text">${t('desc_hover_popup')}</div>
-                        </div>
-                        <label class="nh-switch"><input type="checkbox" id="cfg-hover-popup-preview" ${config.popupHover ? 'checked' : ''}><span class="nh-slider"></span></label>
-                    </div>
-                    <div id="cfg-hover-popup-settings" class="nh-preview-popup-settings${config.popupHover ? '' : ' is-hidden'}">
+                    <div id="cfg-hover-popup-settings" class="nh-preview-popup-settings${config.previewMode === 'hover' ? '' : ' is-hidden'}">
                         <div class="nh-quicktags-label">${t('grp_hover_popup')}</div>
                         <div class="nh-setting-item nh-setting-item-compact">
                             <div class="nh-setting-content">
@@ -4167,6 +4646,11 @@
                             </div>
                         </div>
                     </div>
+                    ${readingSelect('background', 'readingModeBackground', Object.keys(ReaderSettings.backgrounds))}
+                    ${readingRow('corner', `<label class="nh-switch"><input type="checkbox" id="cfg-reading-mode-corner" ${pick('readingModeShowCornerPage') ? 'checked' : ''}><span class="nh-slider"></span></label>`)}
+                    ${readingNumber('preload', 'readingModePreloadAhead', t('reading_mode_pages'))}
+                    ${readingSelect('concurrency', 'readingModeImageConcurrency', [0, 1, 2, 3, 4, 5, 6])}
+                    ${readingNumber('step', 'readingModeScrollStepPercent', '%')}
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
                             <span class="nh-setting-label">${t('lbl_reading_mode')}</span>
@@ -4180,7 +4664,7 @@
                             <div class="nh-info-text">${t('desc_reading_mode_width')}</div>
                         </div>
                         <div class="nh-setting-control">
-                            <input type="number" id="cfg-reading-mode-width" class="nh-number-input" min="40" max="160" step="1" value="${config.readingModeWidth}">
+                            <input type="number" id="cfg-reading-mode-width" class="nh-number-input" min="${ReaderSettings.scale.min}" max="${ReaderSettings.scale.max}" step="1" value="${config.readingModeWidth}">
                             <span class="nh-setting-unit">%</span>
                         </div>
                     </div>
@@ -4190,7 +4674,7 @@
                             <div class="nh-info-text">${t('desc_reading_mode_gap')}</div>
                         </div>
                         <div class="nh-setting-control">
-                            <input type="number" id="cfg-reading-mode-gap" class="nh-number-input" min="0" max="80" step="2" value="${config.readingModeGap}">
+                            <input type="number" id="cfg-reading-mode-gap" class="nh-number-input" min="${ReaderSettings.gap.min}" max="${ReaderSettings.gap.max}" step="1" value="${config.readingModeGap}">
                             <span class="nh-setting-unit">px</span>
                         </div>
                     </div>
@@ -4212,7 +4696,7 @@
                             <div class="nh-info-text">${t('desc_reading_mode_autoscroll_speed')}</div>
                         </div>
                         <div class="nh-setting-control">
-                            <input type="number" id="cfg-reading-mode-autoscroll-speed" class="nh-number-input" min="10" max="600" step="10" value="${config.readingModeAutoScrollSpeed}">
+                            <input type="number" id="cfg-reading-mode-autoscroll-speed" class="nh-number-input" min="${ReaderSettings.speed.min}" max="${ReaderSettings.speed.max}" step="1" value="${config.readingModeAutoScrollSpeed}">
                             <span class="nh-setting-unit">px/s</span>
                         </div>
                     </div>
@@ -4350,6 +4834,7 @@
                         </div>
                         <label class="nh-switch"><input type="checkbox" id="cfg-meta-cache" ${config.metaCache ? 'checked' : ''}><span class="nh-slider"></span></label>
                     </div>
+                    <div class="nh-info-text">${t('desc_mirror')}</div>
                     <div class="nh-force-update-wrap">
                         <button type="button" class="nh-btn nh-btn-secondary nh-btn-block" id="nh-force-update"><i class="fa fa-refresh"></i> ${t('btn_update')}</button>
                     </div>
@@ -4391,16 +4876,40 @@
             </div>
         </div>`;
 
+        const trigger = document.activeElement;
+        const confirmTimers = new Set();
+        document.documentElement.classList.add('nh-settings-open');
         document.body.appendChild(overlay);
+        overlay.querySelectorAll('.nh-switch input, .nh-setting-control input, .nh-setting-control select').forEach(input => {
+            const label = input.closest('.nh-setting-item')?.querySelector('.nh-setting-label');
+            if (label) input.setAttribute('aria-label', label.textContent);
+        });
 
+        const modal = overlay.querySelector('#nh-settings-modal');
+        const selects = setupSettingsSelects(overlay, modal);
         const handleModalKeydown = (event) => {
+            if (selects.keydown(event)) return;
+            trapModalTab(event, overlay);
+            const currentTab = event.target === modal ? modal.querySelector('.nh-tab-btn.active') : event.target;
+            if (currentTab.matches?.('.nh-tab-btn') && ['ArrowRight','ArrowLeft','ArrowUp','ArrowDown'].includes(event.key)) {
+                event.preventDefault();
+                const delta = ['ArrowRight','ArrowDown'].includes(event.key) ? 1 : -1;
+                const next = tabs[([...tabs].indexOf(currentTab) + delta + tabs.length) % tabs.length];
+                activateTab(next.dataset.tab);
+                next.focus();
+                return;
+            }
             if (event.key !== 'Escape' || event.isComposing) return;
             event.preventDefault();
             closeModal();
         };
         const closeModal = () => {
+            selects.destroy();
             document.removeEventListener('keydown', handleModalKeydown);
+            confirmTimers.forEach(clearTimeout);
             overlay.remove();
+            document.documentElement.classList.remove('nh-settings-open');
+            if (trigger?.isConnected) trigger.focus({ preventScroll: true });
         };
         document.addEventListener('keydown', handleModalKeydown);
 
@@ -4408,43 +4917,52 @@
         const tabs = overlay.querySelectorAll('.nh-tab-btn');
         const contents = overlay.querySelectorAll('.nh-tab-content');
         const activateTab = (name) => {
+            selects.close();
             const target = Array.from(tabs).find(tab => tab.dataset.tab === name);
             if (!target) return;
             tabs.forEach(btn => {
+                btn.tabIndex = -1;
                 btn.classList.remove('active');
                 btn.setAttribute('aria-selected', 'false');
             });
             contents.forEach(c => c.classList.remove('active'));
 
+            target.tabIndex = 0;
+            overlay.querySelector('.nh-modal-body').scrollTop = 0;
             target.classList.add('active');
             target.setAttribute('aria-selected', 'true');
             document.getElementById(`tab-${name}`).classList.add('active');
         };
 
         tabs.forEach(tab => {
+            const panel = overlay.querySelector('#tab-' + tab.dataset.tab);
+            tab.id = 'nh-tab-' + tab.dataset.tab;
+            tab.setAttribute('aria-controls', panel.id);
+            panel.setAttribute('role', 'tabpanel');
+            panel.setAttribute('aria-labelledby', tab.id);
             tab.onclick = () => activateTab(tab.dataset.tab);
         });
         activateTab(activeTab);
+        modal.focus({ preventScroll: true });
 
         // Quick Tags Toggle Logic
         const qtSwitch = document.getElementById('cfg-quicktags');
         const qtList = document.getElementById('cfg-quicktags-list');
-        const popupPreviewSwitch = document.getElementById('cfg-hover-popup-preview');
+        const modeGroup = overlay.querySelector('.nh-mode-group');
+        const selectedMode = () => modeGroup.querySelector(':checked').value;
         const popupPreviewSettings = document.getElementById('cfg-hover-popup-settings');
         qtSwitch.addEventListener('change', () => {
             qtList.classList.toggle('is-hidden', !qtSwitch.checked);
         });
-        popupPreviewSwitch.addEventListener('change', () => {
-            popupPreviewSettings.classList.toggle('is-hidden', !popupPreviewSwitch.checked);
+        modeGroup.addEventListener('change', () => {
+            popupPreviewSettings.classList.toggle('is-hidden', selectedMode() !== 'hover');
+            modeGroup.querySelector('.nh-info-text').textContent = t('hint_' + selectedMode());
         });
 
         // 读取表单当前值并按设置项规则规整；保存与切换语言共用。
         const readSettingsForm = () => {
             const newQt = {};
             overlay.querySelectorAll('input[data-qt-key]').forEach(inp => newQt[inp.dataset.qtKey] = inp.checked);
-
-            const rawReadingGap = document.getElementById('cfg-reading-mode-gap').value.trim();
-            const readingGap = rawReadingGap === '' ? NaN : Number(rawReadingGap);
 
             const newFilters = [];
             if(document.getElementById('lf-cn').checked) newFilters.push('29963');
@@ -4461,15 +4979,21 @@
                 showPageSettingsButton: document.getElementById('cfg-page-btn').checked,
                 showLangDropDown: document.getElementById('cfg-show-lang-dropdown').checked,
                 showPageNumbers: document.getElementById('cfg-page-numbers').checked,
-                enableHoverPreview: document.getElementById('cfg-hover-preview').checked,
-                enablePopupHoverPreview: popupPreviewSwitch.checked,
+                previewMode: selectedMode(),
                 popupHoverPreviewImageScalePercent: Math.max(60, Math.min(160, Number(document.getElementById('cfg-hover-popup-scale').value) || 100)),
                 popupHoverPreviewPosition: document.getElementById('cfg-hover-popup-position').value,
                 enableReadingMode: document.getElementById('cfg-reading-mode').checked,
-                readingModeImageScalePercent: Math.max(40, Math.min(160, Number(document.getElementById('cfg-reading-mode-width').value) || 100)),
-                readingModeImageGap: Math.max(0, Math.min(80, Number.isFinite(readingGap) ? readingGap : 10)),
-                readingModeFitMode: document.getElementById('cfg-reading-mode-fit').value === 'height' ? 'height' : 'width',
-                readingModeAutoScrollSpeed: Math.max(10, Math.min(600, Math.round(Number(document.getElementById('cfg-reading-mode-autoscroll-speed').value) || 80))),
+                ...ReaderSettings.normalize({
+                    readingModeBackground: document.getElementById('cfg-reading-mode-background').value,
+                    readingModeShowCornerPage: document.getElementById('cfg-reading-mode-corner').checked,
+                    readingModePreloadAhead: document.getElementById('cfg-reading-mode-preload').value,
+                    readingModeImageConcurrency: document.getElementById('cfg-reading-mode-concurrency').value,
+                    readingModeScrollStepPercent: document.getElementById('cfg-reading-mode-step').value,
+                    readingModeImageScalePercent: document.getElementById('cfg-reading-mode-width').value,
+                    readingModeImageGap: document.getElementById('cfg-reading-mode-gap').value,
+                    readingModeFitMode: document.getElementById('cfg-reading-mode-fit').value,
+                    readingModeAutoScrollSpeed: document.getElementById('cfg-reading-mode-autoscroll-speed').value
+                }),
                 enableInfiniteScroll: document.getElementById('cfg-infinite-scroll').checked,
                 enableFullBlacklistHide: document.getElementById('cfg-blacklist-hide').checked,
                 enableDetailQuickBlacklist: document.getElementById('cfg-detail-quick-blacklist').checked,
@@ -4506,6 +5030,7 @@
                     button.innerHTML = idleHtml;
                     setDataMessage('');
                 }, 5000);
+                confirmTimers.add(timer);
             };
         };
 
@@ -4514,16 +5039,13 @@
             DB.update(true);
         });
 
-        // API Key 属于凭据，不进备份文件，恢复默认时也保留。
-        const SETTINGS_BACKUP_EXCLUDED_KEYS = ['apiKey', 'apiKeyTestStatus', 'apiKeyTestedAt'];
         const SETTINGS_BACKUP_APP_ID = 'nhentai-pro';
 
         document.getElementById('nh-settings-export').onclick = () => {
-            const settings = { ...Config.settings };
-            SETTINGS_BACKUP_EXCLUDED_KEYS.forEach(key => delete settings[key]);
+            const settings = exportableSettings();
             const payload = {
                 app: SETTINGS_BACKUP_APP_ID,
-                version: '2.8.2.20',
+                version: '3.0.0',
                 exportedAt: new Date().toISOString(),
                 settings,
                 readingProgress: ReadingModeStorage.readAll()
@@ -4537,20 +5059,6 @@
             link.remove();
             setTimeout(() => URL.revokeObjectURL(url), 1000);
             setDataMessage(t('msg_export_done'), 'success');
-        };
-
-        // 只接受 DEFAULT_CONFIG 里存在且类型一致的键；取值范围由刷新后的 Config.load 统一规整。
-        const pickImportedSettings = (imported) => {
-            const patch = {};
-            Object.keys(DEFAULT_CONFIG).forEach(key => {
-                if (SETTINGS_BACKUP_EXCLUDED_KEYS.includes(key) || !(key in imported)) return;
-                const value = imported[key];
-                const fallback = DEFAULT_CONFIG[key];
-                if (Array.isArray(fallback) !== Array.isArray(value)) return;
-                if (typeof fallback !== typeof value || value === null) return;
-                patch[key] = value;
-            });
-            return patch;
         };
 
         const importFileInput = document.getElementById('nh-settings-import-file');
@@ -4679,8 +5187,6 @@
 
         const RELOAD_REQUIRED_KEYS = new Set([
             'enableTranslation',
-            'enableHoverPreview',
-            'enablePopupHoverPreview',
             'enableInfiniteScroll'
         ]);
 
@@ -4702,6 +5208,7 @@
             }
 
             // 非结构性开关/参数热更新：保留当前页面、无限滚动已追加内容与滚动位置。
+            if (changedKeys.includes('previewMode')) remountPreviews();
             if (changedKeys.includes('showPageSettingsButton')) updatePageSettingsButton();
             if (changedKeys.includes('showLangDropDown') || changedKeys.includes('langFilter')) {
                 document.getElementById('nh-lang-filter')?.remove();
@@ -4712,7 +5219,7 @@
                 SiteBlacklist.apply(document);
             }
             if (changedKeys.includes('translationMode')) {
-                states.forEach(state => { state.tagsHtml = ''; });
+                previewStates.forEach(state => { state.tagsHtml = ''; });
                 resetTagTranslationState(document);
                 runContentTranslation(document);
             }
@@ -4731,11 +5238,7 @@
                     GalleryMeta.refresh(document);
                 }
             }
-            if (changedKeys.includes('enableSuggestions') || changedKeys.includes('searchSuggestionMode')) {
-                clearSearchSuggestionBox();
-            }
-            if (changedKeys.includes('enableQuickTags') || changedKeys.includes('quickTagsSettings')) {
-                document.getElementById('nh-helper-quick-tags')?.remove();
+            if (changedKeys.some(key => ['enableSuggestions', 'searchSuggestionMode', 'enableQuickTags', 'quickTagsSettings'].includes(key))) {
                 setupSearchUI();
             }
             if (changedKeys.includes('popupHoverPreviewImageScalePercent') || changedKeys.includes('popupHoverPreviewPosition')) {
@@ -4749,7 +5252,7 @@
                 void refreshDetailQuickBlacklistButtons(document);
             }
             if (changedKeys.includes('enableUserSettingsBlacklistFilter')) {
-                UserSettingsBlacklistFilter.apply(document);
+                void UserSettingsBlacklistFilter.init(document);
             }
             if (changedKeys.includes('showDevPanel')) {
                 Diagnostics.sync();
@@ -4792,7 +5295,13 @@
         if (!galleryId) return Promise.resolve(null);
         if (DetailQuickBlacklistState.galleryId !== galleryId || !DetailQuickBlacklistState.metaPromise) {
             DetailQuickBlacklistState.galleryId = galleryId;
-            DetailQuickBlacklistState.metaPromise = GalleryMeta.get(galleryId);
+            const request = GalleryMeta.get(galleryId).catch(() => null).then(meta => {
+                if (!meta?.tags?.length && DetailQuickBlacklistState.metaPromise === request) {
+                    DetailQuickBlacklistState.metaPromise = null;
+                }
+                return meta;
+            });
+            DetailQuickBlacklistState.metaPromise = request;
         }
         return DetailQuickBlacklistState.metaPromise;
     }
@@ -4893,7 +5402,9 @@
         }
         if (!response.ok) {
             const message = payload?.detail || payload?.error || `${response.status} ${response.statusText}`.trim();
-            throw new Error(message || 'Request failed');
+            const error = new Error(message || 'Request failed');
+            error.status = response.status;
+            throw error;
         }
         return payload;
     }
@@ -4930,11 +5441,14 @@
 
     function renderQuickBlacklistButton(button, tagId) {
         const state = getBlacklistButtonState(tagId);
+        const title = getUIText(state.isBlacklisted ? 'quick_blacklist_remove' : 'quick_blacklist_add');
+        if (button.disabled === state.isLoading && button.dataset.blacklisted === String(state.isBlacklisted)
+            && button.title === title) return;
         button.classList.toggle('is-blacklisted', state.isBlacklisted);
         button.classList.toggle('is-loading', state.isLoading);
         button.disabled = state.isLoading;
         button.dataset.blacklisted = state.isBlacklisted ? 'true' : 'false';
-        button.title = getUIText(state.isBlacklisted ? 'quick_blacklist_remove' : 'quick_blacklist_add');
+        button.title = title;
         button.setAttribute('aria-label', button.title);
 
         if (state.isLoading) {
@@ -5033,12 +5547,16 @@
             return;
         }
 
+        const galleryId = getCurrentGalleryIdFromLocation();
         await ensureBlacklistReady();
-        const meta = await getDetailBlacklistMeta();
-        if (!meta?.tags?.length) return;
+        if (galleryId !== getCurrentGalleryIdFromLocation()) return;
+        const meta = await getDetailBlacklistMeta(galleryId);
+        if (!meta?.tags?.length || galleryId !== getCurrentGalleryIdFromLocation()
+            || !Config.get('enableDetailQuickBlacklist') || !isUserLoggedIn()) return;
         const tagMap = createDetailBlacklistTagMap(meta);
 
         containers.forEach(container => {
+            if (!container.isConnected) return;
             if (shouldSkipQuickBlacklistContainer(container)) {
                 queryAll(container, '.nh-tag-blacklist-btn').forEach(button => button.remove());
                 return;
@@ -5062,6 +5580,7 @@
         pendingLoad: null,
         pathTypeCache: new Map(),
         nameTypeCache: new Map(),
+        idTypeCache: new Map(),
 
         getSection(context = document) {
             const root = context.matches?.('.acc-page') ? context : queryOne(context, '.acc-page');
@@ -5133,11 +5652,11 @@
         cacheEntry(tag) {
             const normalizedType = this.normalizeType(tag?.type);
             if (!normalizedType) return;
-            const pathKey = normalizeTagUrlPath(tag?.url || '');
-            if (pathKey) this.pathTypeCache.set(pathKey, normalizedType);
-            const nameKey = this.normalizeNameKey(tag?.name || '');
-            if (nameKey && !this.nameTypeCache.has(nameKey)) {
-                this.nameTypeCache.set(nameKey, normalizedType);
+            if (tag.id) this.idTypeCache.set(String(tag.id), normalizedType);
+            if (tag.url) this.pathTypeCache.set(normalizeTagUrlPath(tag.url), normalizedType);
+            for (const key of [tag.name, tag.slug, tag.slug?.replace(/-/g, ' ')]) {
+                const name = this.normalizeNameKey(key);
+                if (name) this.nameTypeCache.set(name, normalizedType);
             }
         },
 
@@ -5152,6 +5671,7 @@
                             ? data.result
                             : (Array.isArray(data?.tags) ? data.tags : []));
                     entries.forEach(tag => this.cacheEntry(tag));
+                    return true;
                 })
                 .catch(() => null)
                 .finally(() => {
@@ -5160,33 +5680,26 @@
             return this.pendingLoad;
         },
 
-        resolveChipType(chip) {
-            if (!chip) return '';
-            if (chip.dataset.nhBlacklistType) return chip.dataset.nhBlacklistType;
+        getRows(section) {
+            const rows = queryAll(section, '.tag-list .bl-row');
+            return rows.length ? rows : queryAll(section, '.tag-list .tag');
+        },
 
-            const link = queryOne(chip, 'a.tag-name');
-            const hrefType = this.detectTypeFromHref(link?.getAttribute('href') || link?.href || '');
-            if (hrefType) {
-                chip.dataset.nhBlacklistType = hrefType;
-                return hrefType;
-            }
-
-            const badge = queryOne(chip, '.tag-type-badge');
-            const badgeType = this.normalizeType(badge?.textContent || '');
-            if (badgeType) {
-                chip.dataset.nhBlacklistType = badgeType;
-                return badgeType;
-            }
-
-            const nameNode = queryOne(chip, '.tag-name, .tag-name-struck');
-            const nameKey = this.normalizeNameKey(nameNode?.textContent || '');
-            const cachedType = this.nameTypeCache.get(nameKey) || '';
-            if (cachedType) {
-                chip.dataset.nhBlacklistType = cachedType;
-                return cachedType;
-            }
-
-            return '';
+        resolveChipType(row) {
+            if (!row) return '';
+            const chip = queryOne(row, '.tagchip') || row;
+            const name = queryOne(chip, '.name, .tag-name, .tag-name-struck') || chip;
+            const link = queryOne(row, 'a[href]');
+            const href = link?.getAttribute('href') || '';
+            const id = chip.dataset.tagId || row.dataset.tagId || chip.dataset.id || row.dataset.id;
+            const slug = chip.dataset.slug || row.dataset.slug;
+            const raw = name.dataset.nhBlacklistRaw || (name.dataset.nhTranslated && name.title) || name.textContent;
+            return this.idTypeCache.get(id)
+                || (href && this.pathTypeCache.get(normalizeTagUrlPath(href)))
+                || this.nameTypeCache.get(this.normalizeNameKey(slug))
+                || this.nameTypeCache.get(this.normalizeNameKey(raw))
+                || (href && this.detectTypeFromHref(href))
+                || this.normalizeType(queryOne(row, '.tag-type-badge')?.textContent);
         },
 
         ensureFilterBar(section) {
@@ -5236,7 +5749,7 @@
         apply(section = this.getSection(document)) {
             if (!section) return;
             if (!Config.get('enableUserSettingsBlacklistFilter')) {
-                queryAll(section, '.tag-list .tag').forEach(chip => chip.classList.remove('nh-helper-hidden'));
+                this.getRows(section).forEach(chip => chip.classList.remove('nh-helper-hidden'));
                 queryAll(section, '.nh-blacklist-filter-bar, .nh-blacklist-filter-empty').forEach(node => node.remove());
                 return;
             }
@@ -5257,7 +5770,7 @@
                 language: 0,
                 category: 0
             };
-            queryAll(tagList, '.tag').forEach(chip => {
+            this.getRows(section).forEach(chip => {
                 const type = this.resolveChipType(chip);
                 typeCounts.all += 1;
                 if (type && typeCounts[type] !== undefined) {
@@ -5282,15 +5795,22 @@
             if (!window.location.href.includes('/user/settings')) return;
             const section = this.getSection(context);
             if (!section) return;
+            if (!Config.get('enableUserSettingsBlacklistFilter')) return this.apply(section);
             this.ensureFilterBar(section);
-            await this.loadBlacklistMeta();
+            if (!section.dataset.nhBlacklistReady) {
+                const loaded = await this.loadBlacklistMeta();
+                if (!section.isConnected || !window.location.pathname.startsWith('/user/settings')) return;
+                if (loaded) section.dataset.nhBlacklistReady = '1';
+            }
             this.apply(section);
+            runContentTranslation(section);
         },
 
         teardown(context = document) {
             const section = this.getSection(context);
             if (!section) return;
-            queryAll(section, '.tag-list .tag').forEach(chip => chip.classList.remove('nh-helper-hidden'));
+            delete section.dataset.nhBlacklistReady;
+            this.getRows(section).forEach(chip => chip.classList.remove('nh-helper-hidden'));
             queryAll(section, '.nh-blacklist-filter-bar, .nh-blacklist-filter-empty').forEach(node => node.remove());
         }
     };
@@ -5377,12 +5897,32 @@
         return !isOfficialSearchAutocompleteVisible(form);
     }
 
+    let searchBinding = null;
+    // 搜索框在窄屏导航中未必居中。以宿主实际坐标约束菜单两侧的留白。
+    function fitSearchMenu(node) {
+        if (!node?.parentElement) return;
+        const compact = window.innerWidth <= 520;
+        const host = node.parentElement.getBoundingClientRect();
+        const width = Math.min(window.innerWidth - 16, Math.max(280, host.width));
+        const left = Math.max(8, Math.min(host.left, window.innerWidth - width - 8));
+        node.style.width = compact ? width + 'px' : '';
+        node.style.left = compact ? (left - host.left) + 'px' : '';
+        node.style.right = compact ? 'auto' : '';
+    }
+
     function setupSearchUI() {
         const form = document.querySelector('form[action="/search/"]');
-        if (!form) return;
-        form.style.position = 'relative';
-        const input = form.querySelector('input[name="q"]');
+        const input = form?.querySelector('input[name="q"]');
+        const signature = JSON.stringify([Config.get('enableQuickTags'), Config.get('quickTagsSettings'),
+            Config.get('enableSuggestions'), getSearchSuggestionMode(), getSettingsLanguage()]);
+        if (input && searchBinding?.input === input && searchBinding.form === form
+            && searchBinding.signature === signature && (!searchUiActiveQuickTags || searchUiActiveQuickTags.isConnected)) return;
+        searchBinding?.dispose();
+        searchBinding = null;
         if (!input) return;
+        const controller = new AbortController();
+        const { signal } = controller;
+        form.style.position = 'relative';
         searchUiActiveForm = form;
         searchUiActiveInput = input;
         let lastSuggestions = [];
@@ -5483,7 +6023,6 @@
         const qtContainer = createQuickTags();
         searchUiActiveQuickTags = qtContainer;
         searchUiActiveSuggestionHost = input.parentNode;
-        if (input.dataset.nhSearchEnhanced === '1') return;
         input.dataset.nhSearchEnhanced = '1';
         form.addEventListener('submit', (e) => {
             // 中文转英文语法只依赖 cnToItem，不需要等搜索索引（Worker）就绪。
@@ -5527,20 +6066,23 @@
                 }
             }
             input.value = merged.join(' ');
-        });
-        const handleInput = debounce(async () => {
+        }, { signal });
+        const handleInput = () => scheduleSearch(++activeSearchToken);
+        const scheduleSearch = debounce(async searchToken => {
+            if (signal.aborted || searchToken !== activeSearchToken || document.activeElement !== input) return;
             if (!DB.indexReady || !Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') {
                 clearSearchSuggestionBox();
                 lastSuggestions = [];
                 return;
             }
             form.classList.remove('nh-helper-cn-suggestion-active');
-            const searchToken = ++activeSearchToken;
+            const revision = DB.revision;
             const fullValue = input.value;
             // 只对光标之前的内容做联想，在已有查询中间编辑时也能命中正在输入的词。
             const query = fullValue.slice(0, getInputCaret());
             const suggestions = await DB.search(query);
-            if (searchToken !== activeSearchToken || input.value !== fullValue) return;
+            if (signal.aborted || searchToken !== activeSearchToken || input.value !== fullValue
+                || !input.isConnected || document.activeElement !== input || revision !== DB.revision) return;
             const helperState = resolveHelperSuggestions(form, suggestions);
             lastSuggestions = helperState.items;
             clearSearchSuggestionBox();
@@ -5563,6 +6105,7 @@
             });
             input.parentNode.style.position = 'relative';
             input.parentNode.appendChild(box);
+            fitSearchMenu(box);
             searchUiActiveSuggestionHost = input.parentNode;
         }, 200);
 
@@ -5596,7 +6139,7 @@
             input.focus();
             input.setSelectionRange(nextHead.length, nextHead.length);
         }
-        input.addEventListener('input', handleInput);
+        input.addEventListener('input', handleInput, { signal });
         const clearLoadingWatcher = () => {
             if (loadingCheckInterval) {
                 clearInterval(loadingCheckInterval);
@@ -5607,7 +6150,19 @@
             }
             loadingBox = null;
         };
-        input.addEventListener('focus', () => {
+        searchBinding = {
+            form, input, signature,
+            dispose() {
+                controller.abort();
+                activeSearchToken++;
+                clearLoadingWatcher();
+                clearSearchSuggestionBox();
+                qtContainer?.remove();
+                delete input.dataset.nhSearchEnhanced;
+                searchUiActiveForm = searchUiActiveInput = searchUiActiveQuickTags = searchUiActiveSuggestionHost = null;
+            }
+        };
+        const onFocus = () => {
             searchUiActiveForm = form;
             searchUiActiveInput = input;
             searchUiActiveQuickTags = qtContainer;
@@ -5619,6 +6174,7 @@
                 return;
             }
             // 搜索索引懒加载：第一次聚焦搜索框时才启动 Worker 建索引。
+            fitSearchMenu(qtContainer);
             DB.ensureWorker();
             if (!DB.indexReady) {
                 if (shouldShowSuggestionLoading(form) && (!loadingBox || !loadingBox.isConnected)) {
@@ -5629,6 +6185,8 @@
                 }
                 if (!loadingCheckInterval) {
                     loadingCheckInterval = setInterval(() => {
+                        if (!input.isConnected) return searchBinding?.dispose();
+                        if (DB.workerFailed || DB.initialized && !DB.data?.tag) return clearLoadingWatcher();
                         if (DB.indexReady) {
                             clearLoadingWatcher();
                             if (document.activeElement === input) {
@@ -5639,17 +6197,21 @@
                 }
             } else handleInput();
             if (searchUiActiveQuickTags) searchUiActiveQuickTags.style.display = 'flex';
-        });
+        };
+        input.addEventListener('focus', onFocus, { signal });
+        if (document.activeElement === input) onFocus();
         input.addEventListener('blur', () => {
-            if (document.activeElement !== input) {
-                clearLoadingWatcher();
-            }
-        });
+            activeSearchToken++;
+            clearLoadingWatcher();
+            clearSearchSuggestionBox();
+        }, { signal });
         input.addEventListener('keydown', (e) => {
             // 输入法组字中的 Enter/方向键属于输入法，不能当作选择联想项。
             if (e.isComposing || e.keyCode === 229) return;
             const box = document.querySelector('.nh-helper-suggestion-box');
             if (e.key === 'Escape') {
+                activeSearchToken++;
+                clearLoadingWatcher();
                 if (box) clearSearchSuggestionBox();
                 if (searchUiActiveQuickTags) searchUiActiveQuickTags.style.display = 'none';
                 return;
@@ -5695,7 +6257,7 @@
                     });
                 }
             }
-        });
+        }, { signal });
     }
 
     function replaceDirectTextNodes(el, mapper) {
@@ -5717,6 +6279,7 @@
         let node;
         while(node = walker.nextNode()) {
             if (node.nodeType === Node.TEXT_NODE) {
+                if (node.parentElement?.closest('.bl-row')) continue;
                 let text = node.nodeValue.trim();
                 if (!text) continue;
                 const translated = getUITranslation(text, node.parentElement);
@@ -5983,8 +6546,6 @@
                 }
             });
         });
-
-        refreshDetailQuickBlacklistButtons(context);
     }
 
     function translateUserSettingsPage(context = document) {
@@ -6015,6 +6576,7 @@
         });
 
         queryAll(settingsRoot, 'label, button, .btn, a.btn, [role="button"], .acc-page h2, .acc-page h3, .acc-page h4').forEach(el => {
+            if (el.closest('.bl-row')) return;
             const text = el.textContent.replace(/\s+/g, ' ').trim();
             if (!text) return;
             if (/^Blacklist Tags\b/i.test(text)) {
@@ -6280,6 +6842,7 @@
                  if (ph && uiTranslations[ph]) inp.setAttribute('placeholder', uiTranslations[ph]);
              });
             queryAll(context, 'button, .btn, a.btn, [role="button"]').forEach(el => {
+                if (el.closest('.bl-row')) return;
                 const text = el.textContent.replace(/\s+/g, ' ').trim();
                 if (!text) return;
                 if (/^Blacklist Tags\b/i.test(text)) {
@@ -6588,8 +7151,28 @@
         });
     }
 
+    // 只改原生文本节点，保留图标、计数及相邻按钮的事件绑定。
+    function translateBlacklistChip(chip, reset = false) {
+        const name = queryOne(chip, '.name') || chip;
+        const node = Array.from(name.childNodes).find(child => child.nodeType === Node.TEXT_NODE && child.data.trim());
+        if (!node) return;
+        const saved = name.dataset;
+        const raw = node.data === saved.nhBlacklistRendered ? saved.nhBlacklistRaw : node.data;
+        saved.nhBlacklistRaw = raw;
+        const ns = UserSettingsBlacklistFilter.resolveChipType(chip.closest('.bl-row')) || 'tag';
+        const cn = !reset && lookupTagTranslation(raw.trim(), ns)?.cnName;
+        const mode = Config.get('translationMode');
+        let label = raw;
+        if (cn && mode !== 'original') {
+            label = mode === 'clean' ? cn : mode === 'replace' ? `${cn} ${raw.trim()}` : `${raw.trim()} ${cn}`;
+        }
+        if (node.data !== label) node.data = label;
+        saved.nhBlacklistRendered = label;
+    }
+
     function resetTagTranslationState(context = document) {
-        queryAll(context, `${TAG_NAME_SELECTOR}[data-nh-translated]`).forEach(element => {
+        queryAll(context, '.bl-row .tagchip').forEach(chip => translateBlacklistChip(chip, true));
+        queryAll(context, `:is(${TAG_NAME_SELECTOR}, a.tag-name)[data-nh-translated]`).forEach(element => {
             const original = element.getAttribute('title');
             if (original) {
                 element.textContent = original;
@@ -6619,6 +7202,7 @@
         else queryAll(context, '.tag-container').forEach(processContainer);
 
         const processTag = (el) => {
+            if (el.closest('.bl-row')) return;
             const link = el.closest('a');
             const href = link ? (link.getAttribute('href') || '') : '';
             const ns = detectTagNamespaceFromHref(href, globalNs);
@@ -6627,6 +7211,7 @@
         queryAll(context, TAG_NAME_SELECTOR).forEach(processTag);
 
         if (window.location.pathname.startsWith('/user/settings')) {
+            queryAll(context, '.bl-row .tagchip').forEach(chip => translateBlacklistChip(chip));
             queryAll(context, 'a.tag-name').forEach(el => {
                 const href = el.getAttribute('href') || '';
                 const ns = detectTagNamespaceFromHref(href);
@@ -6637,7 +7222,7 @@
         }
 
         const titleSpan = queryOne(context, 'span.name');
-        if (titleSpan && !titleSpan.dataset.nhTranslated && DB.data.tag[titleSpan.textContent.toLowerCase()]) {
+        if (titleSpan && !titleSpan.closest('.bl-row') && !titleSpan.dataset.nhTranslated && DB.data.tag[titleSpan.textContent.toLowerCase()]) {
             translateTagElement(titleSpan, 'tag');
         }
     }
@@ -6916,14 +7501,7 @@
     function resetSingleGalleryEnhancementState(gallery) {
         if (!gallery) return;
 
-        if (hoveredGallery === gallery) {
-            hoveredGallery = null;
-        }
-        if (typeof resetPreviewPopupSession === 'function') {
-            resetPreviewPopupSession(true);
-        } else if (typeof hidePreviewPopup === 'function') {
-            hidePreviewPopup(true);
-        }
+        disposeGalleryPreview(gallery);
         gallery.classList.remove(
             GALLERY_STATE_CLASSES.hidden,
             GALLERY_STATE_CLASSES.blacklisted,
@@ -6934,6 +7512,7 @@
         delete gallery.dataset.tagsLoaded;
         delete gallery.dataset.nhTagIds;
         delete gallery.dataset.nhBlacklisted;
+        delete gallery.dataset.nhThumbOrigin;
 
         const cover = gallery.querySelector(GALLERY_SELECTORS.coverLink);
         if (cover) {
@@ -6947,15 +7526,7 @@
 
     function resetGalleryEnhancementState(context = document) {
         const galleries = getGalleryNodes(context);
-        if (!galleries.length) return;
-
-        hoveredGallery = null;
-        if (hoverTimeout) {
-            clearTimeout(hoverTimeout);
-            hoverTimeout = null;
-        }
-        states.clear();
-
+        resetPreviewSessions();
         galleries.forEach(gallery => {
             resetSingleGalleryEnhancementState(gallery);
         });
@@ -6992,17 +7563,13 @@
 
     function runRouteRefreshPass(generation, { resetGalleryState = false } = {}) {
         if (generation !== routeRefreshGeneration) return;
-        if (typeof resetPreviewPopupSession === 'function') {
-            resetPreviewPopupSession(true);
-        } else if (typeof hidePreviewPopup === 'function') {
-            hidePreviewPopup(true);
-        }
         if (resetGalleryState) {
             resetGalleryEnhancementState(document);
             resetTagTranslationState(document);
         }
         refreshNavbarUI();
         runUITranslation(document);
+        void refreshDetailQuickBlacklistButtons(document);
         refreshGalleryEnhancements(document, { translate: true });
         InfiniteScroll.init();
         ReadingMode.refresh();
@@ -7077,11 +7644,7 @@
         }
     }
 
-    // ===== 6. 无限滚动与预览共享状态 =====
-    const MAX_PREVIEW_STATES = 600;
-    const states = new Map();
-    let hoveredGallery = null;
-    let hoverTimeout = null;
+    // ===== 6. 无限滚动与路由同步 =====
     let lastObservedUrl = location.href;
     let suppressRouteRefreshUntil = 0;
     let suppressedRouteUrl = '';
@@ -7169,7 +7732,8 @@
         },
 
         getContentRoot() {
-            return document.getElementById('content');
+            const root = document.getElementById('content');
+            return root?.querySelector(':scope > div.container > .gallery-grid')?.parentElement || root;
         },
 
         getListKey() {
@@ -7749,6 +8313,9 @@
             } else if (/^\/search\/?$/.test(pathname)) {
                 const query = parsed.searchParams.get('q') || '';
                 endpoint = `/api/v2/search?query=${encodeURIComponent(query)}&sort=${encodeURIComponent(sort)}&page=${page}`;
+            } else if (/^\/user\/favorites\/?$/.test(pathname)) {
+                const query = parsed.searchParams.get('q') || '';
+                endpoint = `/api/v2/favorites?q=${encodeURIComponent(query)}&sort=${encodeURIComponent(sort)}&page=${page}`;
             } else {
                 const nsMatch = pathname.match(/^\/(tag|artist|group|parody|character|language|category)\/([^/]+)\/?$/);
                 if (!nsMatch) return null;
@@ -7780,7 +8347,7 @@
 
         appendLoadedPage(contentRoot, container, pagination, pageNumber, entries = null) {
             this.removeExistingPagination(contentRoot);
-            const shouldWrapSearchGrid = container.matches?.('.gallery-grid');
+            const shouldWrapSearchGrid = container.matches?.('.gallery-grid') && !contentRoot.matches('.container');
             const pageMarker = this.markInfiniteAppended(this.createPageMarker(pageNumber));
 
             if (shouldWrapSearchGrid) {
@@ -8005,6 +8572,7 @@
                 try {
                     apiResult = await this.fetchNextPageViaApi(requestUrl);
                 } catch (apiError) {
+                    if (apiError?.status === 429) throw apiError;
                     apiResult = null;
                 }
                 if (!this.isRequestTokenActive(requestToken)) return;
@@ -8160,15 +8728,12 @@
     const cache = new LRUCache(500);
     const partialCache = new LRUCache(1500);
 
-    function isCompleteMeta(meta) {
-        return Boolean(
-            meta
-            && meta.mediaId
-            && Number(meta.total || 0) > 0
-            && Array.isArray(meta.pages)
-            && meta.pages.length > 0
-            && meta.pages.every(page => page?.path)
-        );
+    function isCompleteMeta(meta, id = meta?.galleryId) {
+        return /^[1-9]\d*$/.test(String(id)) && String(meta?.galleryId) === String(id)
+            && /^[1-9]\d*$/.test(String(meta.mediaId))
+            && Number.isSafeInteger(meta.total) && meta.total > 0
+            && Array.isArray(meta.pages) && meta.pages.length === meta.total
+            && meta.pages.every(page => typeof page?.path === 'string' && page.path.trim());
     }
 
     // 完整画廊元数据的持久层：新标签页、整页刷新后复用，减少详情 API 请求与 429。
@@ -8182,6 +8747,7 @@
         dbPromise: null,
         unavailable: false,
         pruneScheduled: false,
+        generation: 0,
 
         isEnabled() {
             return !this.unavailable && Config.get('enableMetaPersistentCache') !== false;
@@ -8214,6 +8780,7 @@
                 };
                 request.onsuccess = () => {
                     const db = request.result;
+                    if (this.unavailable) return db.close();
                     // 其它标签页删除/升级数据库时主动让出连接，避免阻塞对方。
                     db.onversionchange = () => {
                         db.close();
@@ -8235,15 +8802,16 @@
 
         async get(id) {
             if (!this.isEnabled()) return null;
+            const generation = this.generation;
             const db = await this.open();
-            if (!db) return null;
+            if (!db || generation !== this.generation || !this.isEnabled()) return null;
             return new Promise(resolve => {
                 try {
                     const request = db.transaction(this.storeName, 'readonly').objectStore(this.storeName).get(String(id));
                     request.onsuccess = () => {
                         const record = request.result;
                         const fresh = record && (Date.now() - Number(record.savedAt || 0)) < this.ttlMs;
-                        resolve(fresh && isCompleteMeta(record.meta) ? record.meta : null);
+                        resolve(generation === this.generation && fresh && isCompleteMeta(record.meta, id) ? record.meta : null);
                     };
                     request.onerror = () => resolve(null);
                 } catch (error) {
@@ -8253,10 +8821,10 @@
             });
         },
 
-        async put(id, meta) {
-            if (!this.isEnabled() || !isCompleteMeta(meta)) return;
+        async put(id, meta, generation = this.generation) {
+            if (generation !== this.generation || !this.isEnabled() || !isCompleteMeta(meta, id)) return;
             const db = await this.open();
-            if (!db) return;
+            if (!db || generation !== this.generation || !this.isEnabled()) return;
             try {
                 db.transaction(this.storeName, 'readwrite').objectStore(this.storeName).put({
                     id: String(id),
@@ -8308,6 +8876,7 @@
 
         // 关闭持久缓存时删除整个数据库，不留下浏览记录相关的数据。
         async clear() {
+            this.generation++;
             const db = this.dbPromise ? await this.dbPromise : null;
             db?.close();
             this.dbPromise = null;
@@ -8468,6 +9037,7 @@
     const PageMetaResolver = {
         activeSignature: '',
         activeEntry: null,
+        generation: 0,
         inFlightSignature: '',
         inFlightPromise: null,
         popularInFlightPromise: null,
@@ -8522,14 +9092,14 @@
             }
 
             if (
-                pathname === '/user/favorites'
+                /^\/user\/favorites\/?$/.test(pathname)
                 || /^\/favorites\/?$/.test(pathname)
                 || /^\/users\/[^/]+\/favorites\/?$/.test(pathname)
             ) {
                 return {
                     type: 'favorites',
-                    signature: `favorites:${pathname}:${page}`,
-                    page
+                    signature: `favorites:${pathname}:${page}:${sort}:${searchParams.get('q') || ''}`,
+                    page, sort, query: searchParams.get('q') || '', pathname
                 };
             }
 
@@ -8570,7 +9140,7 @@
             if (!entry?.byId || !id) return null;
             const record = entry.byId.get(String(id));
             if (!record) return null;
-            if (!allowPartial && !record.complete) return null;
+            if (!allowPartial && (!record.complete || !isCompleteMeta(record.meta, id))) return null;
             return record.meta || null;
         },
 
@@ -8591,7 +9161,7 @@
 
         getUserscriptMeta(id, { allowPartial = false } = {}) {
             const currentGalleryMeta = NhentaiUserscriptBridge.getCurrentGalleryMeta(id);
-            if (currentGalleryMeta && (allowPartial || isCompleteMeta(currentGalleryMeta))) {
+            if (currentGalleryMeta && (allowPartial || isCompleteMeta(currentGalleryMeta, id))) {
                 return currentGalleryMeta;
             }
             return null;
@@ -8636,6 +9206,11 @@
                 const sort = encodeURIComponent(context.sort || 'date');
                 return this.unwrapList(await this.fetchJson(`/api/v2/search?query=${query}&sort=${sort}&page=${context.page}`));
             }
+            if (context.type === 'favorites' && /^\/user\/favorites\/?$/.test(context.pathname)) {
+                const query = encodeURIComponent(context.query);
+                const sort = encodeURIComponent(context.sort);
+                return this.unwrapList(await this.fetchJson(`/api/v2/favorites?q=${query}&sort=${sort}&page=${context.page}`));
+            }
             if (context.type === 'namespace') {
                 const tagId = await this.resolveNamespaceTagId(context);
                 if (!tagId) return [];
@@ -8667,7 +9242,8 @@
             rememberGalleryListEntries(entries);
         },
 
-        storeEntries(signature, entries) {
+        storeEntries(signature, entries, generation = ++this.generation) {
+            if (generation !== this.generation || signature !== this.getContext()?.signature) return null;
             const byId = new Map();
             entries.forEach(entry => {
                 const id = String(entry?.id || '');
@@ -8722,12 +9298,16 @@
             // 当前页列表已就绪时缺失的 id 不属于这一页（如无限滚动后地址栏已切到下一页），重复请求同一页也拿不到。
             if (seededEntry) return seededEntry;
             if (this.isFresh(cachedEntry)) return cachedEntry;
-            if (this.inFlightPromise && this.inFlightSignature === context.signature) return this.inFlightPromise;
+            if (this.inFlightPromise && this.inFlightSignature === context.signature
+                && this.inFlightGeneration === this.generation) return this.inFlightPromise;
 
             RuntimeMetrics.pageListFetch++;
+            const generation = ++this.generation;
+            this.inFlightGeneration = generation;
             const requestPromise = this.fetchPageEntries(context)
-                .then(entries => this.storeEntries(context.signature, entries))
+                .then(entries => this.storeEntries(context.signature, entries, generation))
                 .catch(error => {
+                    if (generation !== this.generation || context.signature !== this.getContext()?.signature) return null;
                     this.rememberFailure(context.signature);
                     if (Config.get('showDevPanel')) {
                         console.debug('[nHentai Pro] Page meta fetch failed:', context.signature, error);
@@ -8735,7 +9315,7 @@
                     return null;
                 })
                 .finally(() => {
-                    if (this.inFlightSignature === context.signature) {
+                    if (this.inFlightPromise === requestPromise) {
                         this.inFlightSignature = '';
                         this.inFlightPromise = null;
                     }
@@ -8753,7 +9333,7 @@
             if (fullCached) return fullCached;
             const userscriptMeta = this.getUserscriptMeta(targetId, { allowPartial });
             if (userscriptMeta) {
-                if (isCompleteMeta(userscriptMeta)) cache.set(targetId, userscriptMeta);
+                if (isCompleteMeta(userscriptMeta, targetId)) cache.set(targetId, userscriptMeta);
                 else partialCache.set(targetId, userscriptMeta);
                 return userscriptMeta;
             }
@@ -8792,9 +9372,9 @@
             return this.ensureContextEntries(missingIds);
         },
 
-        rememberResolvedMeta(id, meta) {
+        rememberResolvedMeta(id, meta, generation = this.generation) {
             const context = this.getContext();
-            if (!context || !meta || !id) return;
+            if (!context || generation !== this.generation || !isCompleteMeta(meta, id)) return;
             const entry = this.getActiveEntry(context.signature);
             if (!entry?.byId) return;
             entry.byId.set(String(id), {
@@ -8850,6 +9430,7 @@
 
         // 发网络请求前先查持久缓存；命中则直接完成该任务，不占用限流额度。
         async resolveFromStore(id) {
+            const generation = PageMetaResolver.generation;
             const stored = await GalleryMetaStore.get(id);
             if (!stored) {
                 if (this.storeMisses.size > 2000) this.storeMisses.clear();
@@ -8861,7 +9442,7 @@
             const queued = this.queuedMap.get(id);
             this.queuedMap.delete(id);
             cache.set(id, stored);
-            PageMetaResolver.rememberResolvedMeta(id, stored);
+            PageMetaResolver.rememberResolvedMeta(id, stored, generation);
             RuntimeMetrics.storeHit++;
             queued?.resolve(stored);
             return true;
@@ -8893,7 +9474,7 @@
             await GalleryMetaTransport.sleep(waitMs);
         },
 
-        enqueue(id) {
+        enqueue(id, storeGeneration = GalleryMetaStore.generation) {
             const decision = GalleryMetaQueuePolicy.decideEnqueue(id, {
                 cached: cache.get(id),
                 pageCached: PageMetaResolver.getStoredMeta(PageMetaResolver.getActiveEntry(), id, false),
@@ -8917,7 +9498,7 @@
                 resolveFn = resolve;
             });
 
-            this.queuedMap.set(id, { promise, resolve: resolveFn });
+            this.queuedMap.set(id, { promise, resolve: resolveFn, storeGeneration });
             this.queue.push({ id });
             this.trimQueue();
             this.process();
@@ -8957,7 +9538,8 @@
             this.logRateLimitWarning(now);
         },
 
-        async fetchMeta(id) {
+        async fetchMeta(id, storeGeneration = GalleryMetaStore.generation) {
+            const generation = PageMetaResolver.generation;
             const controller = GalleryMetaTransport.createAbortController();
             const timeoutId = setTimeout(() => controller.abort(), this.requestTimeoutMs);
             try {
@@ -8990,9 +9572,10 @@
                 }
 
                 const meta = normalizeGalleryMeta(data || {});
+                if (!isCompleteMeta(meta, id)) throw new Error('Incomplete gallery metadata');
                 cache.set(id, meta);
-                PageMetaResolver.rememberResolvedMeta(id, meta);
-                void GalleryMetaStore.put(id, meta);
+                PageMetaResolver.rememberResolvedMeta(id, meta, generation);
+                void GalleryMetaStore.put(id, meta, storeGeneration);
                 RuntimeMetrics.fetchOk++;
                 return meta;
             } catch (e) {
@@ -9055,7 +9638,7 @@
 
                 this.pruneRecentRequests();
                 this.recentRequests.push(GalleryMetaTransport.now());
-                const requestPromise = this.fetchMeta(id);
+                const requestPromise = this.fetchMeta(id, queued.storeGeneration);
                 this.inFlight.set(id, requestPromise);
 
                 try {
@@ -9104,14 +9687,15 @@
             return Promise.resolve(cached);
         }
 
+        const storeGeneration = GalleryMetaStore.generation;
         return PageMetaResolver.resolve(id).then(meta => {
-            if (meta) {
+            if (isCompleteMeta(meta, id)) {
                 RuntimeMetrics.cacheHit++;
                 cache.set(id, meta);
                 return meta;
             }
             RuntimeMetrics.cacheMiss++;
-            const request = RequestQueue.enqueue(id);
+            const request = RequestQueue.enqueue(id, storeGeneration);
             // 调用方入口处的 prioritize 只对已排队的 id 生效；新入队的交互请求在这里提到队首。
             if (priority === 'interactive') {
                 RequestQueue.prioritize(id);
@@ -9163,14 +9747,16 @@
     async function loadPageCount(gallery) {
         const cover = gallery.querySelector('.cover');
         cleanupLegacyPageBadges(gallery);
-        if (!cover || cover.querySelector('.nh-page-number') || cover.dataset.pageProcessed) return;
+        if (!Config.get('showPageNumbers') || !cover || cover.querySelector('.nh-page-number') || cover.dataset.pageProcessed) return;
 
-        cover.dataset.pageProcessed = "true";
         const href = cover.getAttribute('href');
         if (!href) return;
         const match = href.match(/\/g\/(\d+)\//);
         if (!match) return;
 
+        cover.dataset.pageProcessed = 'true';
+        const stillCurrent = () => gallery.isConnected && gallery.contains(cover)
+            && cover.getAttribute('href') === href && Config.get('showPageNumbers');
         const id = match[1];
 
         // Priority feature: Move to front of queue on hover
@@ -9183,7 +9769,7 @@
         try {
             meta = await PageMetaResolver.resolve(id, { allowPartial: true });
             // 不在当前列表上下文里的画廊（如详情页“相似推荐”）回退到详情请求；与预取共享同一排队请求，不会重复发起。
-            if (!meta) meta = await GalleryMeta.get(id);
+            if (!meta && stillCurrent()) meta = await GalleryMeta.get(id);
         } catch (error) {
             console.error(`[nHentai Pro] Failed to resolve page count for ${id}:`, error);
         } finally {
@@ -9191,21 +9777,20 @@
             gallery.removeEventListener('mouseenter', priorityHandler);
         }
 
+        if (!stillCurrent()) return;
         if (!meta || !meta.total) {
             schedulePageCountRetry(gallery, cover, href);
             return;
         }
 
-        if (meta && meta.total) {
-            if (!cover.querySelector('.nh-page-number')) {
-                const badge = document.createElement('div');
-                badge.className = 'nh-page-number';
-                badge.textContent = meta.total + 'P';
-                if (getComputedStyle(cover).position === 'static') {
-                    cover.style.position = 'relative';
-                }
-                cover.appendChild(badge);
+        if (!cover.querySelector('.nh-page-number')) {
+            const badge = document.createElement('div');
+            badge.className = 'nh-page-number';
+            badge.textContent = meta.total + 'P';
+            if (getComputedStyle(cover).position === 'static') {
+                cover.style.position = 'relative';
             }
+            cover.appendChild(badge);
         }
     }
 
@@ -9250,12 +9835,12 @@
                         this.activeGalleries.delete(entry.target);
                     }
                 });
-                this.scheduleScan(40);
+                this.scheduleScan(40, false);
             }, {
                 rootMargin: '320px 0px 900px 0px',
                 threshold: 0
             });
-            this.resizeHandler = debounce(() => this.scheduleScan(80), 120);
+            this.resizeHandler = debounce(() => this.scheduleScan(80, false), 120);
             window.addEventListener('resize', this.resizeHandler, { passive: true });
             this.scheduleScan(30);
         },
@@ -9280,11 +9865,13 @@
             this.initialized = false;
         },
 
-        scheduleScan(delay = 80) {
+        scheduleScan(delay = 80, sync = true) {
+            this.needsSync ||= sync;
             if (this.scanTimer) return;
             this.scanTimer = setTimeout(() => {
                 this.scanTimer = null;
-                this.syncObservedGalleries();
+                if (this.needsSync) this.syncObservedGalleries();
+                this.needsSync = false;
                 void this.dispatchPrefetch();
             }, delay);
         },
@@ -9336,16 +9923,11 @@
 
             try {
                 if (document.hidden) return;
-                if (!Config.get('enableHoverPreview') && !Config.get('showPageNumbers')) return;
+                const allowDetailPrefetch = ['inline', 'hover'].includes(Config.get('previewMode'));
+                if (!allowDetailPrefetch && !Config.get('showPageNumbers')) return;
                 if (RequestQueue.queue.length >= this.pauseQueueThreshold) return;
-                const allowDetailPrefetch = Config.get('enableHoverPreview');
 
-                const galleries = this.observedGalleries.filter(gallery => {
-                    return gallery
-                        && document.contains(gallery)
-                        && !gallery.classList.contains(GALLERY_STATE_CLASSES.hidden)
-                        && gallery.querySelector(GALLERY_SELECTORS.coverLink);
-                });
+                const galleries = this.observedGalleries;
                 if (!galleries.length) return;
 
                 const anchor = this.getAnchorIndex(galleries);
@@ -9356,16 +9938,18 @@
                 const capacity = Math.min(this.batchSize, Math.max(0, this.maxPending - this.pending.size));
                 if (capacity <= 0) return;
                 await PageMetaResolver.prewarm(galleries.slice(start, end + 1).map(gallery => this.getGalleryId(gallery)));
+                if (!allowDetailPrefetch || !['inline', 'hover'].includes(Config.get('previewMode'))) return;
 
                 let dispatched = 0;
                 for (let i = start; i <= end; i++) {
                     if (dispatched >= capacity) break;
+                    if (!galleries[i].isConnected || galleries[i].classList.contains(GALLERY_STATE_CLASSES.hidden)) continue;
                     const id = this.getGalleryId(galleries[i]);
                     if (!id) continue;
 
                     const pageMeta = PageMetaResolver.getStoredMeta(PageMetaResolver.getActiveEntry(), id, true);
                     if (pageMeta) {
-                        if (isCompleteMeta(pageMeta)) {
+                        if (isCompleteMeta(pageMeta, id)) {
                             cache.set(id, pageMeta);
                         }
                         RuntimeMetrics.prefetchSkipped++;
@@ -9373,11 +9957,6 @@
                     }
 
                     if (cache.has(id) || this.pending.has(id) || RequestQueue.inFlight.has(id) || RequestQueue.queuedMap.has(id)) {
-                        RuntimeMetrics.prefetchSkipped++;
-                        continue;
-                    }
-
-                    if (!allowDetailPrefetch) {
                         RuntimeMetrics.prefetchSkipped++;
                         continue;
                     }
@@ -9436,6 +10015,130 @@
         }
     };
 
+    // 同一组 CDN 候选共享请求。每个调用方只释放自己的订阅，最后一个离开才停止下载。
+    const ImageLoader = (() => {
+        const priorities = { current: 4, jump: 3, nearby: 2, preload: 1 };
+        const jobs = new Map();
+        const stats = { shared: 0, fallbacks: 0, failed: 0 };
+        const mobile = () => window.matchMedia('(max-width: 900px), (pointer: coarse)').matches;
+        const limit = () => mobile() ? 2 : 4;
+        let readerLimit = 0;
+        let readerActive = 0;
+        let active = 0;
+
+        function setReaderLimit(value) {
+            const next = ReaderSettings.number('concurrency', value);
+            if (next === readerLimit) return;
+            readerLimit = next;
+            pump();
+        }
+
+        function finish(job, url) {
+            jobs.delete(job.key);
+            if (job.running) active--;
+            if (job.running && job.reader) readerActive--;
+            for (const client of job.clients) client.resolve(url);
+            job.clients.clear();
+            // 批量释放会话时，先让同批排队订阅全部退出，再补位。
+            if (url === null) queueMicrotask(pump);
+            else pump();
+        }
+
+        function attempt(job) {
+            const image = new Image();
+            const url = job.urls[job.index++];
+            image.referrerPolicy = 'no-referrer';
+            image.fetchPriority = job.rank >= priorities.jump ? 'high' : 'low';
+            const cleanup = abort => {
+                clearTimeout(timer);
+                image.onload = image.onerror = null;
+                if (abort) image.removeAttribute('src');
+                job.abort = null;
+            };
+            const fail = () => {
+                cleanup(true);
+                if (job.index < job.urls.length) {
+                    stats.fallbacks++;
+                    attempt(job);
+                } else {
+                    stats.failed++;
+                    finish(job, null);
+                }
+            };
+            const timer = setTimeout(fail, 25000);
+            job.abort = () => cleanup(true);
+            image.onerror = fail;
+            image.onload = () => {
+                cleanup(false);
+                finish(job, url);
+            };
+            image.src = url;
+        }
+
+        function pump() {
+            // 默认共享原总上限。手动指定阅读并发时，预览仍按设备上限调度。
+            while (readerLimit || active < limit()) {
+                let next;
+                for (const job of jobs.values()) {
+                    if (job.running) continue;
+                    if (readerLimit && (job.reader ? readerActive >= readerLimit : active - readerActive >= limit())) continue;
+                    if (!next || job.rank > next.rank) next = job;
+                }
+                if (!next) break;
+                next.running = true;
+                active++;
+                if (next.reader) readerActive++;
+                attempt(next);
+            }
+        }
+
+        function subscribe(pathOrUrls, priority = 'nearby', reader = false) {
+            const urls = Array.isArray(pathOrUrls) ? pathOrUrls : buildImageCandidateUrls(pathOrUrls);
+            const candidates = [...new Set(urls.filter(Boolean))];
+            const key = candidates[0];
+            let job = jobs.get(key);
+            if (job) stats.shared++;
+            else {
+                job = { key, urls: candidates, clients: new Set(), index: 0, rank: 0, reader };
+                jobs.set(key, job);
+            }
+            const client = { rank: priorities[priority] || 1 };
+            const promise = new Promise(resolve => { client.resolve = resolve; });
+            job.clients.add(client);
+            job.rank = Math.max(job.rank, client.rank);
+            if (candidates.length) pump();
+            else finish(job, null);
+            return {
+                promise,
+                get queuedPreload() { return !job.running && client.rank <= priorities.nearby && job.clients.has(client); },
+                promote(name) {
+                    if (!job.clients.has(client)) return;
+                    client.rank = Math.max(client.rank, priorities[name] || 1);
+                    job.rank = Math.max(job.rank, client.rank);
+                },
+                cancel() {
+                    if (!job.clients.delete(client)) return;
+                    client.resolve(null);
+                    if (job.clients.size) {
+                        job.rank = Math.max(...Array.from(job.clients, item => item.rank));
+                        return;
+                    }
+                    job.abort?.();
+                    finish(job, null);
+                }
+            };
+        }
+
+        function snapshot() {
+            let subscribers = 0;
+            for (const job of jobs.values()) subscribers += job.clients.size;
+            return { ...stats, active, limit: limit(), readerLimit: readerLimit || limit(), readerActive, queued: jobs.size - active, subscribers };
+        }
+
+        // 不保留已结束的任务，手动重试会从 attempt 0 重新请求。
+        return { subscribe, mobile, snapshot, setReaderLimit };
+    })();
+
     const READING_MODE_PROGRESS_KEY = 'nh_reading_mode_progress_v1';
 
     const ReadingModeStorage = {
@@ -9443,7 +10146,7 @@
             try {
                 const raw = GM_getValue(READING_MODE_PROGRESS_KEY, '{}');
                 const parsed = JSON.parse(raw);
-                return parsed && typeof parsed === 'object' ? parsed : {};
+                return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
             } catch (error) {
                 return {};
             }
@@ -9461,7 +10164,7 @@
             const record = all[galleryId];
             if (!record || typeof record !== 'object') return null;
             const page = Number(record.page);
-            if (!Number.isFinite(page) || page < 1) return null;
+            if (!Number.isSafeInteger(page) || page < 1) return null;
             return {
                 page,
                 total: Number(record.total) || 0,
@@ -9497,7 +10200,7 @@
             let merged = 0;
             Object.entries(records).forEach(([galleryId, record]) => {
                 const page = Number(record?.page);
-                if (!/^\d+$/.test(galleryId) || !Number.isFinite(page) || page < 1) return;
+                if (!/^\d+$/.test(galleryId) || !Number.isSafeInteger(page) || page < 1) return;
                 const updatedAt = Number(record.updatedAt) || 0;
                 if ((Number(all[galleryId]?.updatedAt) || 0) > updatedAt) return;
                 all[galleryId] = { page, total: Number(record.total) || 0, updatedAt };
@@ -9509,13 +10212,14 @@
     };
 
     // 列表封面上的阅读进度角标：与详情页按钮一致，读到第 2 页及以后才显示。
-    function applyReadingProgressBadges(galleries) {
+    function applyReadingProgressBadges(galleries, targetId = '') {
         if (!galleries.length) return;
         const all = ReadingMode.isEnabled() ? ReadingModeStorage.readAll() : {};
         galleries.forEach(gallery => {
             const cover = gallery.querySelector(GALLERY_SELECTORS.coverLink);
             if (!cover) return;
             const id = (cover.getAttribute('href') || '').match(/\/g\/(\d+)\//)?.[1];
+            if (targetId && targetId !== id) return;
             const record = id ? all[id] : null;
             const page = Number(record?.page) || 0;
             let badge = cover.querySelector('.nh-read-progress');
@@ -9540,24 +10244,405 @@
         });
     }
 
+    class ReaderView {
+        constructor(totalPages) {
+            const overlay = document.createElement('div');
+            overlay.id = 'nh-reading-overlay';
+            const icons = {
+                close: 'M6 6l12 12M18 6L6 18',
+                fit: 'M3 4v16M21 4v16M6 12h12M9 9l-3 3 3 3M15 9l3 3-3 3',
+                autoscroll: 'M6 4l12 8-12 8Z',
+                fullscreen: 'M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5',
+                prev: 'M6 15l6-6 6 6',
+                next: 'M6 9l6 6 6-6',
+                adjust: 'M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0'
+            };
+            const action = (name, label, tip = label, shortLabel = null) => `
+                <button type="button" class="nh-reading-action nh-reading-${name}" title="${getUIText(tip)}" aria-label="${getUIText(label)}">
+                    <svg aria-hidden="true" viewBox="0 0 24 24"><path d="${icons[name]}"/></svg>
+                    ${shortLabel ? `<span class="nh-reading-long">${getUIText(label)}</span>
+                        <span class="nh-reading-short">${getUIText(shortLabel)}</span>` : ''}
+                </button>`;
+            const field = (name, unit) => {
+                const { min, max, step = 1 } = ReaderSettings[name];
+                const label = getUIText(`reading_mode_tool_${name}_label`);
+                return `
+                    <div class="nh-reading-tool-field" title="${getUIText(`reading_mode_tool_${name}_tip`)}">
+                        <span>${label}</span>
+                        <input class="nh-reading-range" type="range" data-tool="${name}" step="${step}" min="${min}" max="${max}" aria-label="${label}">
+                        <label class="nh-reading-tool-input-wrap">
+                            <input type="number" inputmode="numeric" class="nh-reading-tool-input nh-reading-tool-${name}-input" step="${step}" min="${min}" max="${max}" aria-label="${label}">
+                            <span>${unit}</span>
+                        </label>
+                    </div>`;
+            };
+            const label = key => getUIText('reading_mode_' + key);
+            const button = (group, value, content) => `<button type="button" class="nh-reading-choice"
+                data-choice="${group}" data-value="${value}" aria-pressed="false">${content}</button>`;
+            const choices = (name, buttons) => `<div class="nh-reading-tool-field">
+                <span>${label(name)}</span>
+                <div class="nh-reading-group" role="group" aria-label="${label(name)}">${buttons}</div>
+            </div>`;
+            overlay.tabIndex = -1;
+            overlay.setAttribute('role', 'dialog');
+            overlay.setAttribute('aria-modal', 'true');
+            overlay.setAttribute('aria-label', getUIText('reading_mode_enter'));
+            overlay.innerHTML = `
+                <div class="nh-reading-scroller" tabindex="-1">
+                    <div class="nh-reading-pages"></div>
+                </div>
+                <div class="nh-reading-corner" hidden></div>
+                <div class="nh-reading-scrollbar">
+                    <div class="nh-reading-scrollbar-popper"></div>
+                    <div class="nh-reading-scrollbar-track">
+                        <div class="nh-reading-scrollbar-thumb"></div>
+                    </div>
+                </div>
+                <div class="nh-reading-tools">
+                    <div class="nh-reading-topbar">
+                        ${action('close', 'reading_mode_close', 'reading_mode_close', 'reading_mode_short_close')}
+                        <div class="nh-reading-title"></div>
+                    </div>
+                    <div class="nh-reading-dock">
+                        <div class="nh-reading-adjustments" id="nh-reading-adjustments" hidden>
+                            <div class="nh-reading-group nh-reading-tabs">
+                                ${button('panel', 'display', label('display'))}
+                                ${button('panel', 'behavior', label('behavior'))}
+                            </div>
+                            <div data-panel="display">
+                                ${field('scale', '%')}
+                                ${field('gap', 'px')}
+                                ${choices('background', Object.entries(ReaderSettings.backgrounds).map(([key, color]) =>
+                                    button('background', key, `<i style="background:${color}"></i>${label(key)}`)).join(''))}
+                                ${choices('corner', button('corner', 'toggle', ''))}
+                            </div>
+                            <div data-panel="behavior" hidden>
+                                ${field('speed', 'px/s')}
+                                ${field('step', '%')}
+                                ${field('preload', label('pages'))}
+                                ${choices('concurrency', [0, 1, 2, 3, 4, 5, 6].map(n =>
+                                    button('concurrency', n, n || label('auto'))).join(''))}
+                            </div>
+                        </div>
+                        <div class="nh-reading-navigation">
+                            ${action('prev', 'reading_mode_prev')}
+                            <label class="nh-reading-counter" title="${getUIText('reading_mode_tool_page_tip')}">
+                                <input type="number" inputmode="numeric" enterkeyhint="go" class="nh-reading-tool-input nh-reading-tool-page-input" min="1" max="${totalPages}" aria-label="${getUIText('reading_mode_tool_page_label')}">
+                                <span>/</span> ${totalPages}
+                            </label>
+                            ${action('next', 'reading_mode_next')}
+                            <input class="nh-reading-range nh-reading-seek" type="range" min="1" max="${totalPages}" value="1" aria-label="${getUIText('reading_mode_tool_page_label')}">
+                        </div>
+                        <div class="nh-reading-actions">
+                            ${action('fit', 'reading_mode_fit_width', 'reading_mode_fit_tip', 'reading_mode_short_width')}
+                            ${action('autoscroll', 'reading_mode_autoscroll', 'reading_mode_autoscroll_tip', 'reading_mode_auto')}
+                            ${action('fullscreen', 'reading_mode_fullscreen', 'reading_mode_fullscreen_tip', 'reading_mode_short_fullscreen')}
+                            ${action('adjust', 'reading_mode_adjust', 'reading_mode_adjust', 'reading_mode_adjust')}
+                        </div>
+                    </div>
+                </div>
+            `;
+
+            this.overlay = overlay;
+            this.corner = queryOne(overlay, '.nh-reading-corner');
+            this.panel = 'display';
+            this.scrollContainer = queryOne(overlay, '.nh-reading-scroller');
+            this.pagesRoot = queryOne(overlay, '.nh-reading-pages');
+            this.seekNode = queryOne(overlay, '.nh-reading-seek');
+            this.adjustButtonNode = queryOne(overlay, '.nh-reading-adjust');
+            this.adjustmentsNode = queryOne(overlay, '.nh-reading-adjustments');
+            this.titleNode = queryOne(overlay, '.nh-reading-title');
+            this.scrollbarRoot = queryOne(overlay, '.nh-reading-scrollbar');
+            this.scrollbarTrack = queryOne(overlay, '.nh-reading-scrollbar-track');
+            this.scrollbarThumb = queryOne(overlay, '.nh-reading-scrollbar-thumb');
+            this.scrollbarPopper = queryOne(overlay, '.nh-reading-scrollbar-popper');
+            this.toolRoot = queryOne(overlay, '.nh-reading-tools');
+            this.toolPageInputNode = queryOne(overlay, '.nh-reading-tool-page-input');
+            this.fitButtonNode = queryOne(overlay, '.nh-reading-fit');
+            this.autoScrollButtonNode = queryOne(overlay, '.nh-reading-autoscroll');
+            this.fullscreenButtonNode = queryOne(overlay, '.nh-reading-fullscreen');
+            this.closeButtonNode = queryOne(overlay, '.nh-reading-close');
+            this.topbar = queryOne(overlay, '.nh-reading-topbar');
+            this.actions = queryOne(overlay, '.nh-reading-actions');
+            this.compact = window.matchMedia('(max-width: 720px), (max-height: 460px)');
+            this.totalPages = totalPages;
+            this.scrollbarItems = new Map();
+            this.pageStates = new Map();
+            this.syncScrollbarItems();
+        }
+
+        // 移动原节点，确保焦点顺序、快捷键与点击监听在横竖屏间保持一致。
+        syncToolLayout() {
+            const compact = this.compact.matches;
+            const host = compact ? this.actions : this.topbar;
+            if (this.closeButtonNode.parentElement === host) return;
+            const focused = document.activeElement === this.closeButtonNode;
+            host.prepend(this.closeButtonNode);
+            if (compact) this.adjustmentsNode.prepend(this.titleNode);
+            else this.topbar.appendChild(this.titleNode);
+            if (focused) this.closeButtonNode.focus({ preventScroll: true });
+        }
+
+        syncScrollbarItems() {
+            const compact = (this.compact ?? window.matchMedia('(max-width: 720px), (max-height: 460px)')).matches;
+            if (compact) {
+                this.scrollbarItems.forEach(item => item.remove());
+                this.scrollbarItems.clear();
+                return;
+            }
+            if (this.scrollbarItems.size) return;
+            const count = Math.min(100, this.totalPages);
+            for (let i = 0; i < count; i++) {
+                const first = Math.floor(i * this.totalPages / count) + 1;
+                const last = Math.floor((i + 1) * this.totalPages / count);
+                const item = this.createScrollbarItem(first);
+                item.dataset.lastPage = String(last);
+                item.style.flexGrow = String(last - first + 1);
+                this.scrollbarTrack.appendChild(item);
+                this.paintSegment(item);
+            }
+            this.updateActiveScrollbarItem(this.activePage);
+        }
+
+        segmentFor(page) {
+            if (!this.scrollbarItems.size || !page) return null;
+            const count = this.scrollbarItems.size;
+            const index = Math.ceil(page * count / this.totalPages) - 1;
+            return this.scrollbarItems.get(Math.floor(index * this.totalPages / count) + 1);
+        }
+
+        updateScrollbarItem(pageNumber, loadState) {
+            this.pageStates.set(Number(pageNumber), loadState);
+            const item = this.segmentFor(Number(pageNumber));
+            if (item) this.paintSegment(item);
+        }
+
+        paintSegment(item) {
+            const first = Number(item.dataset.pageNumber);
+            const last = Number(item.dataset.lastPage);
+            let loaded = 0;
+            let loading = false;
+            let error = false;
+            for (let i = first; i <= last; i++) {
+                const state = this.pageStates.get(i);
+                if (state === 'loaded') loaded++;
+                if (state === 'loading') loading = true;
+                if (state === 'error') error = true;
+            }
+            // 部分加载、没有在途请求时按比例着色，避免一直显示加载中。
+            const size = last - first + 1;
+            item.dataset.state = error ? 'error' : loading ? 'loading' : loaded === size ? 'loaded' : 'wait';
+            item.style.backgroundSize = loaded && loaded < size ? '100% ' + (loaded / size * 100) + '%' : '';
+        }
+
+        updateActiveScrollbarItem(pageNumber) {
+            this.segmentFor(this.activePage)?.classList.remove('is-active');
+            this.activePage = pageNumber;
+            this.segmentFor(pageNumber)?.classList.add('is-active');
+        }
+
+        createScrollbarItem(pageNumber) {
+            // 轨道统一处理拖动，键盘跳页由底栏的原生滑块负责。
+            const item = document.createElement('div');
+            item.className = 'nh-reading-scrollbar-item';
+            item.dataset.pageNumber = String(pageNumber);
+            item.dataset.state = 'wait';
+            this.scrollbarItems.set(pageNumber, item);
+            return item;
+        }
+    }
+
+    // 每个阅读会话持有独立订阅。页面占位与已经挂载的图片保留到关闭。
+    class ReaderImages {
+        constructor(meta, view) {
+            this.pagesRoot = view.pagesRoot;
+            this.scrollContainer = view.scrollContainer;
+            this.view = view;
+            this.pending = new Map();
+            this.paused = false;
+            this.preload = Config.get('readingModePreloadAhead');
+            this.events = new AbortController();
+            const { signal } = this.events;
+            this.pagesRoot.addEventListener('load', event => this.handleImageLoad(event), { capture: true, signal });
+            this.pagesRoot.addEventListener('error', event => this.handleImageError(event), { capture: true, signal });
+            this.pagesRoot.addEventListener('click', event => {
+                this.retryFigure(event.target.closest('.nh-reading-page.is-error'));
+            }, { signal });
+            meta.pages.forEach((page, index) => {
+                this.pagesRoot.appendChild(this.buildPageFigure(page, index, meta));
+            });
+        }
+
+        dispose() {
+            this.events.abort();
+            this.lazyObserver?.disconnect();
+            this.lazyObserver = null;
+            this.releasePending();
+            ImageLoader.setReaderLimit(0);
+        }
+
+        releasePending() {
+            for (const request of this.pending.values()) request.cancel();
+            this.pending.clear();
+        }
+
+        setPaused(paused) {
+            if (this.paused === paused) return;
+            this.paused = paused;
+            if (paused) {
+                this.lazyObserver?.disconnect();
+                this.lazyObserver = null;
+            } else {
+                this.setupLazyObserver();
+            }
+        }
+
+        setFigureLoadState(figure, loadState) {
+            if (!figure) return;
+            figure.dataset.loadState = loadState;
+            figure.classList.toggle('is-loading', loadState === 'loading');
+            figure.classList.toggle('is-loaded', loadState === 'loaded');
+            figure.classList.toggle('is-error', loadState === 'error');
+            this.view.updateScrollbarItem(figure.dataset.pageNumber, loadState);
+        }
+
+        handleImageLoad(event) {
+            const img = event.target;
+            if (!img.matches('img[data-page-number]')) return;
+            const figure = img.closest('.nh-reading-page');
+            if (!img.style.aspectRatio && img.naturalWidth && img.naturalHeight) {
+                img.style.aspectRatio = `${img.naturalWidth}/${img.naturalHeight}`;
+            }
+            img.dataset.loadState = 'loaded';
+            img.dataset.loaded = 'true';
+            this.setFigureLoadState(figure, 'loaded');
+        }
+
+        handleImageError(event) {
+            const img = event.target;
+            if (!img.matches('img[data-page-number]')) return;
+            const figure = img.closest('.nh-reading-page');
+            img.dataset.loadState = 'error';
+            img.dataset.loaded = 'error';
+            this.setFigureLoadState(figure, 'error');
+        }
+
+        // 所有图片服务器都失败后，点击该页从第一个服务器重新加载。
+        retryFigure(figure) {
+            if (figure?.dataset.loadState !== 'error') return;
+            const img = queryOne(figure, 'img');
+            if (!img) return;
+            // 先清空 src，确保同一地址会重新发起请求。
+            img.removeAttribute('src');
+            img.dataset.loadState = 'wait';
+            this.loadImage(img, 'current');
+        }
+
+        loadImage(img, priority = 'nearby') {
+            if (!img || this.paused || this.events.signal.aborted) return;
+            if (this.pending.has(img)) return this.pending.get(img).promote(priority);
+            if (img.dataset.loadState !== 'wait') return;
+            const request = ImageLoader.subscribe(img.dataset.path || [img.dataset.src], priority, true);
+            this.pending.set(img, request);
+            img.dataset.loadState = 'loading';
+            img.dataset.loaded = 'loading';
+            this.setFigureLoadState(img.closest('.nh-reading-page'), 'loading');
+            request.promise.then(url => {
+                if (this.pending.get(img) !== request) return;
+                this.pending.delete(img);
+                if (url) img.src = url;
+                else this.handleImageError({ target: img });
+            });
+        }
+
+        updatePreload(pageIndex) {
+            const preload = Config.get('readingModePreloadAhead');
+            if (preload === this.preload) return;
+            this.preload = preload;
+            // 缩小窗口时撤掉尚未发出的预取，保留在途下载，重新观察可见页。
+            for (const [img, request] of this.pending) {
+                if (!request.queuedPreload) continue;
+                request.cancel();
+                this.pending.delete(img);
+                img.dataset.loadState = 'wait';
+                delete img.dataset.loaded;
+                this.setFigureLoadState(img.closest('.nh-reading-page'), 'wait');
+                this.lazyObserver?.observe(img);
+            }
+            this.primeNearbyImages(pageIndex);
+        }
+
+        primeNearbyImages(pageIndex, priority = 'current') {
+            if (this.paused) return;
+            const figures = this.pagesRoot.children;
+            const offsets = nearbyReadingOffsets(ImageLoader.mobile(), Config.get('readingModePreloadAhead'));
+            for (const offset of offsets) {
+                const img = figures[pageIndex + offset]?.querySelector('img');
+                this.loadImage(img, offset === 0 ? priority : 'nearby');
+            }
+        }
+
+        setupLazyObserver() {
+            this.lazyObserver?.disconnect();
+            if (!this.scrollContainer) return;
+
+            this.lazyObserver = new IntersectionObserver((entries, observer) => {
+                if (this.paused || observer !== this.lazyObserver) return;
+                entries.forEach(entry => {
+                    if (!entry.isIntersecting || entry.intersectionRatio <= 0) return;
+                    const img = entry.target;
+                    this.loadImage(img, 'current');
+                    this.lazyObserver?.unobserve(img);
+                });
+            }, {
+                root: this.scrollContainer,
+                rootMargin: '0px',
+                threshold: [0, 0.000001]
+            });
+
+            queryAll(this.pagesRoot, 'img').forEach(img => {
+                if (img.dataset.loadState === 'wait') this.lazyObserver.observe(img);
+            });
+        }
+
+        buildPageFigure(pageData, index, meta) {
+            const figure = document.createElement('figure');
+            figure.className = 'nh-reading-page';
+            figure.dataset.pageNumber = String(index + 1);
+            figure.dataset.loadState = 'wait';
+            figure.dataset.retryText = getUIText('reading_mode_retry');
+
+            const img = document.createElement('img');
+            img.alt = `Page ${index + 1}`;
+            img.loading = 'eager';
+            img.decoding = 'async';
+            img.referrerPolicy = 'no-referrer';
+            img.dataset.pageNumber = String(index + 1);
+            img.dataset.loadState = 'wait';
+
+            const primaryPath = String(pageData?.path || '').trim();
+            if (primaryPath) {
+                img.dataset.path = primaryPath;
+            } else {
+                const fallbackSrc = resolvePreviewImageUrl(meta, pageData);
+                if (fallbackSrc) img.dataset.src = fallbackSrc;
+            }
+
+            if (pageData.width && pageData.height) {
+                img.style.aspectRatio = `${pageData.width}/${pageData.height}`;
+            }
+
+            figure.appendChild(img);
+            return figure;
+        }
+    }
+
     const ReadingMode = {
-        overlay: null,
-        scrollContainer: null,
-        pagesRoot: null,
-        pageStatus: null,
-        titleNode: null,
-        scrollbarRoot: null,
-        scrollbarTrack: null,
-        scrollbarThumb: null,
-        scrollbarPopper: null,
-        toolRoot: null,
-        toolScaleInputNode: null,
-        toolGapInputNode: null,
-        toolPageInputNode: null,
-        toolSpeedInputNode: null,
-        fitButtonNode: null,
-        autoScrollButtonNode: null,
-        fullscreenButtonNode: null,
+        view: null,
+        images: null,
+        get overlay() { return this.view?.overlay; },
+        get scrollContainer() { return this.view?.scrollContainer; },
+        get pagesRoot() { return this.view?.pagesRoot; },
         toolAutoHideTimer: null,
         autoScrolling: false,
         autoScrollFrame: 0,
@@ -9565,26 +10650,28 @@
         pinchState: null,
         fullscreenChangeHandler: null,
         // 打开阅读时压入一条同地址的历史记录，让返回键/返回手势先退出阅读而不是离开详情页。
-        historyEntryActive: false,
-        ignoreNextPopstate: false,
-        ignorePopstateTimer: null,
+        sessionId: null,
+        source: '',
+        route: '',
+        returnFocus: null,
+        pointerStart: null,
+        pinchEndedAt: 0,
+        rangePointer: null,
+        resizeAnchor: null,
         popstateHandler: null,
         lastReaderScrollAt: 0,
-        lazyObserver: null,
-        pageObserver: null,
+        resizeObserver: null,
+        layoutScrollTop: null,
         keydownHandler: null,
         scrollbarPointerId: null,
         isDraggingScrollbar: false,
         currentGalleryId: '',
-        currentGalleryMeta: null,
         currentPage: 1,
         totalPages: 0,
-        isOpening: false,
+        pendingOpen: null,
         saveTimer: null,
         scrollbarRaf: 0,
         dragPrimeTimer: null,
-        lastDragApproximatePage: 1,
-        scrollbarItems: new Map(),
 
         isEnabled() {
             return Config.get('enableReadingMode') !== false;
@@ -9595,7 +10682,7 @@
         },
 
         getImageScalePercent() {
-            return Math.max(40, Math.min(160, Number(Config.get('readingModeImageScalePercent')) || 100));
+            return ReaderSettings.number('scale', Config.get('readingModeImageScalePercent'));
         },
 
         getImageMaxWidth() {
@@ -9603,9 +10690,7 @@
         },
 
         getImageGap() {
-            // 0 是合法间距，不能用 `|| 10` 兜底。
-            const gap = Number(Config.get('readingModeImageGap'));
-            return Math.max(0, Math.min(80, Number.isFinite(gap) ? gap : 10));
+            return ReaderSettings.number('gap', Config.get('readingModeImageGap'));
         },
 
         getFitMode() {
@@ -9613,8 +10698,7 @@
         },
 
         getAutoScrollSpeed() {
-            const speed = Number(Config.get('readingModeAutoScrollSpeed'));
-            return Math.max(10, Math.min(600, Number.isFinite(speed) ? speed : 80));
+            return ReaderSettings.number('speed', Config.get('readingModeAutoScrollSpeed'));
         },
 
         getDetailTitle() {
@@ -9634,22 +10718,6 @@
         updateEntryButtonText() {
             const text = queryOne(document.getElementById('nh-reading-mode-btn'), '.text');
             if (text) text.textContent = this.getEntryButtonText();
-        },
-
-        getStatusText() {
-            return `${getUIText('reading_mode_page_prefix')}${this.currentPage} / ${this.totalPages}`;
-        },
-
-        getScrollbarPopperText(pageNumber = this.currentPage) {
-            const normalizedPage = Math.max(1, Math.min(this.totalPages || 1, Number(pageNumber) || 1));
-            return `${normalizedPage} / ${this.totalPages || 1}`;
-        },
-
-        getLoadStateText(state) {
-            if (state === 'loading') return getUIText('reading_mode_state_loading');
-            if (state === 'loaded') return getUIText('reading_mode_state_loaded');
-            if (state === 'error') return getUIText('reading_mode_state_error');
-            return getUIText('reading_mode_state_wait');
         },
 
         clearSaveTimer() {
@@ -9674,41 +10742,80 @@
             });
         },
 
-        updateStatus() {
-            if (this.pageStatus) {
-                this.pageStatus.textContent = this.getStatusText();
-            }
-            // 正在输入页码时不覆盖输入框。
-            if (this.toolPageInputNode && document.activeElement !== this.toolPageInputNode) {
-                this.toolPageInputNode.value = `${this.currentPage}`;
-            }
-            this.updateScrollbarPopper(this.currentPage);
+        paintRange(input) {
+            const percent = (input.valueAsNumber - input.min) / Math.max(1, input.max - input.min);
+            input.style.setProperty('--nh-reading-fill', `${percent * 100}%`);
         },
 
-        updateScrollbarPopper(pageNumber = this.currentPage) {
-            if (!this.scrollbarPopper) return;
-            this.scrollbarPopper.textContent = this.getScrollbarPopperText(pageNumber);
+        updateStatus() {
+            this.view.corner.textContent = this.pageLabel();
+            if (document.activeElement !== this.view.toolPageInputNode) {
+                this.view.toolPageInputNode.value = this.currentPage;
+            }
+            this.view.seekNode.value = this.currentPage;
+            this.paintRange(this.view.seekNode);
+            queryOne(this.view.toolRoot, '.nh-reading-prev').disabled = this.currentPage === 1;
+            queryOne(this.view.toolRoot, '.nh-reading-next').disabled = this.currentPage === this.totalPages;
         },
 
         positionScrollbarPopper(midpoint) {
-            if (!this.scrollbarPopper || !this.scrollbarTrack) return;
-            const trackHeight = this.scrollbarTrack.clientHeight;
+            if (!this.view.scrollbarPopper || !this.view.scrollbarTrack) return;
+            const trackHeight = this.view.scrollbarTrack.clientHeight;
             if (!trackHeight) return;
-            const bubbleHeight = this.scrollbarPopper.offsetHeight || 28;
+            const bubbleHeight = this.view.scrollbarPopper.offsetHeight || 28;
             const clampedTop = Math.max(0, Math.min(trackHeight - bubbleHeight, midpoint - (bubbleHeight / 2)));
-            this.scrollbarPopper.style.setProperty('--nh-reading-scrollbar-popper-y', `${clampedTop}px`);
+            this.view.scrollbarPopper.style.setProperty('--nh-reading-scrollbar-popper-y', `${clampedTop}px`);
+        },
+
+        pageLabel() {
+            return this.currentPage + ' / ' + this.totalPages;
+        },
+
+        chooseAdjustment(button) {
+            const { choice, value } = button.dataset;
+            if (choice === 'panel') this.view.panel = value;
+            if (choice === 'corner') Config.set('readingModeShowCornerPage', !Config.get('readingModeShowCornerPage'));
+            if (choice === 'background') Config.set('readingModeBackground', value);
+            if (choice === 'concurrency') Config.set('readingModeImageConcurrency', Number(value));
+            this.updateToolValues();
         },
 
         updateToolValues() {
-            if (this.toolScaleInputNode) {
-                this.toolScaleInputNode.value = `${this.getImageScalePercent()}`;
-            }
-            if (this.toolGapInputNode) {
-                this.toolGapInputNode.value = `${this.getImageGap()}`;
-            }
-            if (this.toolSpeedInputNode) {
-                this.toolSpeedInputNode.value = `${this.getAutoScrollSpeed()}`;
-            }
+            const background = Config.get('readingModeBackground');
+            const corner = Config.get('readingModeShowCornerPage');
+            const concurrency = Config.get('readingModeImageConcurrency');
+            this.overlay.style.setProperty('--nh-cinema', ReaderSettings.backgrounds[background]);
+            this.view.corner.hidden = !corner;
+            ImageLoader.setReaderLimit(concurrency);
+            const choices = { panel: this.view.panel, background, concurrency };
+            queryAll(this.view.adjustmentsNode, '[data-panel]').forEach(node => {
+                node.hidden = node.dataset.panel !== this.view.panel;
+            });
+            queryAll(this.view.adjustmentsNode, '[data-choice]').forEach(node => {
+                const { choice, value } = node.dataset;
+                const toggle = choice === 'corner';
+                if (toggle) node.textContent = getUIText(corner ? 'reading_mode_on' : 'reading_mode_off');
+                node.setAttribute('aria-pressed', String(toggle ? corner : value === String(choices[choice])));
+            });
+            const values = {
+                scale: this.getImageScalePercent(), gap: this.getImageGap(), speed: this.getAutoScrollSpeed(),
+                step: Config.get('readingModeScrollStepPercent'),
+                preload: readingPreloadCount(ImageLoader.mobile(), Config.get('readingModePreloadAhead'))
+            };
+            queryAll(this.view.toolRoot, '[data-tool]').forEach(range => {
+                const name = range.dataset.tool;
+                range.value = values[name];
+                this.paintRange(range);
+                const field = queryOne(this.view.toolRoot, `.nh-reading-tool-${name}-input`);
+                if (field !== document.activeElement) field.value = values[name];
+            });
+        },
+
+        setAdjustmentsVisible(visible) {
+            this.view.adjustmentsNode.parentElement.classList.toggle('is-adjusting', visible);
+            this.view.adjustmentsNode.hidden = !visible;
+            this.view.adjustButtonNode.setAttribute('aria-expanded', String(visible));
+            this.view.adjustButtonNode.classList.toggle('is-active', visible);
         },
 
         clearToolAutoHideTimer() {
@@ -9719,15 +10826,14 @@
         },
 
         setToolsVisible(isVisible) {
-            if (!this.toolRoot || !this.overlay) return;
+            if (!this.view) return;
             this.overlay.classList.toggle('is-tools-visible', isVisible);
-            this.toolRoot.setAttribute('aria-hidden', isVisible ? 'false' : 'true');
-            queryAll(this.toolRoot, 'input, button, select, textarea').forEach(control => {
-                control.tabIndex = isVisible ? 0 : -1;
-            });
+            this.view.toolRoot.setAttribute('aria-hidden', isVisible ? 'false' : 'true');
+            this.view.toolRoot.inert = !isVisible;
+            if (!isVisible) this.setAdjustmentsVisible(false);
         },
 
-        scheduleToolsAutoHide(delay = 2600) {
+        scheduleToolsAutoHide(delay = 3500) {
             this.clearToolAutoHideTimer();
             if (!this.isOpen()) return;
             this.toolAutoHideTimer = setTimeout(() => {
@@ -9735,19 +10841,24 @@
             }, delay);
         },
 
-        showTools(delay = 2600) {
+        showTools(delay = 3500) {
             this.setToolsVisible(true);
             this.scheduleToolsAutoHide(delay);
         },
 
         hideTools(options = {}) {
             const force = options.force === true;
-            if (this.toolRoot?.contains(document.activeElement)) {
-                if (!force) {
+            if (!force && !this.view.adjustmentsNode?.hidden) return;
+            if (!force && (this.isDraggingScrollbar || this.view.toolRoot?.matches(':active'))) {
+                this.scheduleToolsAutoHide();
+                return;
+            }
+            if (this.view.toolRoot?.contains(document.activeElement)) {
+                if (!force && document.activeElement.matches('input, :focus-visible')) {
                     this.scheduleToolsAutoHide();
                     return;
                 }
-                document.activeElement?.blur?.();
+                this.overlay.focus({ preventScroll: true });
             }
             this.clearToolAutoHideTimer();
             this.setToolsVisible(false);
@@ -9757,10 +10868,16 @@
             if (!this.overlay) return;
             this.overlay.style.setProperty('--nh-reading-max-width', `${this.getImageMaxWidth()}px`);
             this.overlay.style.setProperty('--nh-reading-gap', `${this.getImageGap()}px`);
+            this.overlay.style.setProperty('--nh-reading-scale', `${this.getImageScalePercent()}%`);
             this.overlay.dataset.fit = this.getFitMode();
-            if (this.fitButtonNode) {
+            if (this.view.fitButtonNode) {
                 // 按钮显示当前模式。
-                this.fitButtonNode.textContent = getUIText(this.getFitMode() === 'height' ? 'reading_mode_fit_height' : 'reading_mode_fit_width');
+                const height = this.getFitMode() === 'height';
+                const label = getUIText(height ? 'reading_mode_fit_height' : 'reading_mode_fit_width');
+                queryOne(this.view.fitButtonNode, '.nh-reading-long').textContent = label;
+                queryOne(this.view.fitButtonNode, '.nh-reading-short').textContent =
+                    getUIText(height ? 'reading_mode_short_height' : 'reading_mode_short_width');
+                this.view.fitButtonNode.setAttribute('aria-label', label);
             }
             this.updateToolValues();
             requestAnimationFrame(() => {
@@ -9768,35 +10885,95 @@
             });
         },
 
-        setImageScalePercent(value) {
-            const nextValue = Math.max(40, Math.min(160, Number(value) || 100));
-            Config.setDeferred('readingModeImageScalePercent', nextValue);
+        // 拖动时没有空闲计时器，停在中途也不会启动加载。滚轮缩放则在布局稳定后恢复。
+        pauseImages() {
+            clearTimeout(this.dragPrimeTimer);
+            this.images?.setPaused(true);
+        },
+
+        resumeImages(delay = 0) {
+            clearTimeout(this.dragPrimeTimer);
+            this.dragPrimeTimer = null;
+            if (this.isDraggingScrollbar || this.pinchState || this.rangePointer != null) return;
+            if (delay) {
+                this.dragPrimeTimer = setTimeout(() => this.resumeImages(), delay);
+                return;
+            }
+            if (!this.isOpen()) return;
+            this.syncCurrentPage();
+            this.images.setPaused(false);
+            this.images.primeNearbyImages(this.currentPage - 1, 'jump');
+        },
+
+        rememberResizeAnchor() {
+            if (this.viewportChanged()) return;
+            const page = this.pagesRoot?.children[this.currentPage - 1];
+            if (!page?.offsetHeight) return;
+            const ratio = (this.scrollContainer.scrollTop - page.offsetTop) / page.offsetHeight;
+            this.resizeAnchor = { page, ratio: Math.max(0, Math.min(1, ratio)) };
+        },
+
+        viewportChanged() {
+            return this.viewport && (this.scrollContainer.clientWidth !== this.viewport.width
+                || this.scrollContainer.clientHeight !== this.viewport.height);
+        },
+        // 优先锚定指针所在页，避免横页或短页相邻时锚点跳动。
+        changeLayout(update, x, y) {
+            const scroller = this.scrollContainer;
+            const hit = x != null && y != null ? document.elementFromPoint(x, y)?.closest('.nh-reading-page') : null;
+            const page = hit && this.pagesRoot.contains(hit) ? hit : this.pagesRoot.children[this.currentPage - 1];
+            if (!page) return;
+            this.pauseImages();
+            const anchorX = x ?? scroller.clientWidth / 2;
+            const anchorY = y ?? scroller.clientHeight / 2;
+            const before = page.getBoundingClientRect();
+            if (before.width <= 0 || before.height <= 0) {
+                update();
+                this.applyOverlayPreferences();
+                this.resumeImages(140);
+                return;
+            }
+            const rx = (anchorX - before.left) / before.width;
+            const ry = (anchorY - before.top) / before.height;
+            update();
             this.applyOverlayPreferences();
+            const rect = page.getBoundingClientRect();
+            scroller.scrollLeft += rect.left + rx * rect.width - anchorX;
+            scroller.scrollTop += rect.top + ry * rect.height - anchorY;
+            this.layoutScrollTop = scroller.scrollTop;
+            this.rememberResizeAnchor();
+            this.resumeImages(140);
+        },
+
+        setImageScalePercent(value, x, y) {
+            const scale = ReaderSettings.number('scale', value);
+            this.changeLayout(() => {
+                Config.setDeferred('readingModeFitMode', 'width');
+                Config.setDeferred('readingModeImageScalePercent', scale);
+            }, x, y);
         },
 
         setImageGap(value) {
-            const nextValue = Math.max(0, Math.min(80, Number(value) || 0));
-            Config.setDeferred('readingModeImageGap', nextValue);
-            this.applyOverlayPreferences();
+            const gap = ReaderSettings.number('gap', value);
+            this.changeLayout(() => Config.setDeferred('readingModeImageGap', gap));
         },
 
         toggleFitMode() {
-            const page = this.currentPage;
             Config.set('readingModeFitMode', this.getFitMode() === 'height' ? 'width' : 'height');
             this.applyOverlayPreferences();
-            // 切换后各页高度都变了，回到切换前所在的页。
-            requestAnimationFrame(() => this.scrollToPage(page));
+            this.scrollToPage(this.currentPage);
+            this.scrollContainer.scrollLeft = (this.scrollContainer.scrollWidth - this.scrollContainer.clientWidth) / 2;
         },
 
         setAutoScrollSpeed(value) {
-            const speed = Number(value);
-            Config.set('readingModeAutoScrollSpeed', Math.max(10, Math.min(600, Number.isFinite(speed) ? Math.round(speed) : 80)));
+            Config.setDeferred('readingModeAutoScrollSpeed', ReaderSettings.number('speed', value));
             this.updateToolValues();
         },
 
         updateAutoScrollButton() {
-            this.autoScrollButtonNode?.classList.toggle('is-active', this.autoScrolling);
-            this.autoScrollButtonNode?.setAttribute('aria-pressed', this.autoScrolling ? 'true' : 'false');
+            this.view.autoScrollButtonNode?.classList.toggle('is-active', this.autoScrolling);
+            queryOne(this.view.autoScrollButtonNode, 'path')?.setAttribute('d', this.autoScrolling ? 'M6 5h3v14H6ZM15 5h3v14h-3Z' : 'M6 4l12 8-12 8Z');
+            this.view.autoScrollButtonNode?.setAttribute('aria-pressed', this.autoScrolling ? 'true' : 'false');
         },
 
         startAutoScroll() {
@@ -9844,12 +11021,12 @@
 
         updateFullscreenButton() {
             const active = Boolean(this.overlay) && document.fullscreenElement === this.overlay;
-            this.fullscreenButtonNode?.classList.toggle('is-active', active);
-            this.fullscreenButtonNode?.setAttribute('aria-pressed', active ? 'true' : 'false');
+            this.view.fullscreenButtonNode?.classList.toggle('is-active', active);
+            this.view.fullscreenButtonNode?.setAttribute('aria-pressed', active ? 'true' : 'false');
         },
 
         async toggleFullscreen() {
-            if (!this.overlay) return;
+            if (!this.overlay || this.view.fullscreenButtonNode.hidden) return;
             try {
                 if (document.fullscreenElement) {
                     await document.exitFullscreen();
@@ -9871,6 +11048,7 @@
         // 触屏双指缩放：对应桌面的 Ctrl+滚轮。
         handleTouchStart(event) {
             if (event.touches.length !== 2) return;
+            this.pauseImages();
             this.pinchState = {
                 distance: this.getTouchDistance(event.touches),
                 scale: this.getImageScalePercent()
@@ -9882,21 +11060,30 @@
             event.preventDefault();
             if (this.pinchState.distance <= 0) return;
             const ratio = this.getTouchDistance(event.touches) / this.pinchState.distance;
-            this.setImageScalePercent(Math.round(this.pinchState.scale * ratio));
+            const [first, second] = event.touches;
+            this.setImageScalePercent(this.pinchState.scale * ratio,
+                (first.clientX + second.clientX) / 2, (first.clientY + second.clientY) / 2);
         },
 
         handleTouchEnd(event) {
-            if (event.touches.length < 2) this.pinchState = null;
+            if (this.pinchState && event.touches.length < 2) {
+                this.pinchState = null;
+                this.pinchEndedAt = Date.now();
+                this.resumeImages(140);
+            }
         },
 
-        pushHistoryEntry() {
+        pushHistoryEntry(reuseHistory) {
             try {
-                const baseState = history.state && typeof history.state === 'object' ? history.state : {};
+                const baseState = { ...history.state };
+                if (reuseHistory) delete baseState.nhPreviewSessionId;
                 // 走原型上的原生方法：不触发站点或本脚本对 history.pushState 的包装（地址没变，不是路由切换）。
-                History.prototype.pushState.call(history, { ...baseState, nhReadingMode: true }, '', location.href);
-                this.historyEntryActive = true;
+                const nhReaderSessionId = crypto.randomUUID();
+                const method = reuseHistory ? 'replaceState' : 'pushState';
+                History.prototype[method].call(history, { ...baseState, nhReadingMode: true, nhReaderSessionId }, '', location.href);
+                this.sessionId = nhReaderSessionId;
             } catch (error) {
-                this.historyEntryActive = false;
+                this.sessionId = null;
                 console.error('[nHentai Pro] Failed to push reading mode history entry:', error);
             }
         },
@@ -9904,17 +11091,9 @@
         bindPopstate() {
             if (this.popstateHandler) return;
             this.popstateHandler = (event) => {
-                if (this.ignoreNextPopstate) {
-                    // close() 主动回退掉自己压入的那条记录，不是真正的导航。
-                    this.ignoreNextPopstate = false;
-                    clearTimeout(this.ignorePopstateTimer);
-                    event.stopImmediatePropagation();
-                    return;
-                }
-                if (!this.isOpen() || !this.historyEntryActive) return;
-                // 用户按了返回：地址未变，只需退出阅读，不让站点路由再处理一次。
-                this.historyEntryActive = false;
-                event.stopImmediatePropagation();
+                if (!this.sessionId || !this.isOpen()) return;
+                if (event.state?.nhReaderSessionId === this.sessionId && location.href === this.route) return;
+                // popstate 描述到达的记录，不拦截其它会话或站点的导航事件。
                 this.close({ fromHistory: true });
             };
             // 捕获阶段注册，先于站点自己的 popstate 监听。
@@ -9922,40 +11101,42 @@
         },
 
         releaseHistoryEntry(fromHistory) {
-            if (!this.historyEntryActive) return;
-            this.historyEntryActive = false;
-            if (fromHistory || !history.state?.nhReadingMode) return;
-            this.ignoreNextPopstate = true;
-            // back() 没有产生 popstate 时及时撤销标记，避免吞掉之后真正的返回。
-            clearTimeout(this.ignorePopstateTimer);
-            this.ignorePopstateTimer = setTimeout(() => {
-                this.ignoreNextPopstate = false;
-            }, 800);
-            history.back();
+            const id = this.sessionId;
+            this.sessionId = null;
+            if (this.popstateHandler) window.removeEventListener('popstate', this.popstateHandler, true);
+            this.popstateHandler = null;
+            if (!fromHistory && id && history.state?.nhReaderSessionId === id && location.href === this.route) {
+                history.back();
+            }
         },
 
         handleToolInput(event) {
             event?.stopPropagation?.();
             const input = event?.target;
             if (!input?.matches) return;
-            if (input.matches('.nh-reading-tool-page-input')) {
-                const value = Number(input.value);
-                if (Number.isFinite(value) && value >= 1) {
-                    this.scrollToPage(Math.round(value));
+            if (input.value === '') {
+                if (input === this.view.toolPageInputNode) input.value = this.currentPage;
+                else input.value = queryOne(input.closest('.nh-reading-tool-field'), '[data-tool]').value;
+                return;
+            }
+            if (input === this.view.toolPageInputNode || input === this.view.seekNode) {
+                this.scrollToPage(Math.round(input.valueAsNumber));
+                this.view.toolPageInputNode.value = this.currentPage;
+            } else {
+                const range = queryOne(input.closest('.nh-reading-tool-field'), '[data-tool]');
+                if (range.dataset.tool === 'speed') this.setAutoScrollSpeed(input.value);
+                if (range.dataset.tool === 'scale') this.setImageScalePercent(input.value);
+                if (range.dataset.tool === 'gap') this.setImageGap(input.value);
+                if (range.dataset.tool === 'step') {
+                    Config.setDeferred('readingModeScrollStepPercent', ReaderSettings.number('step', input.value));
+                    this.updateToolValues();
                 }
-                input.value = `${this.currentPage}`;
-            } else if (input.matches('.nh-reading-tool-speed-input')) {
-                this.setAutoScrollSpeed(input.value);
-            } else if (input.matches('.nh-reading-tool-scale-input')) {
-                const value = Number(input.value);
-                if (Number.isFinite(value)) {
-                    this.setImageScalePercent(value);
+                if (range.dataset.tool === 'preload') {
+                    Config.setDeferred('readingModePreloadAhead', ReaderSettings.number('preload', input.value));
+                    this.updateToolValues();
+                    this.images.updatePreload(this.currentPage - 1);
                 }
-            } else if (input.matches('.nh-reading-tool-gap-input')) {
-                const value = Number(input.value);
-                if (Number.isFinite(value)) {
-                    this.setImageGap(value);
-                }
+                input.value = range.value;
             }
             this.showTools();
         },
@@ -9966,47 +11147,59 @@
             const delta = Math.abs(Number(event.deltaY) || 0) >= 50 ? 5 : 2;
             const direction = Number(event.deltaY) < 0 ? 1 : -1;
             const nextScale = this.getImageScalePercent() + (direction * delta);
-            const scrollerRect = this.scrollContainer.getBoundingClientRect();
-            const anchorOffset = Math.max(0, Math.min(this.scrollContainer.clientHeight, event.clientY - scrollerRect.top));
-            const beforeScrollTop = this.scrollContainer.scrollTop;
-            const beforeScrollHeight = Math.max(1, this.scrollContainer.scrollHeight);
-            const anchorRatio = (beforeScrollTop + anchorOffset) / beforeScrollHeight;
-
-            this.setImageScalePercent(nextScale);
+            this.setImageScalePercent(nextScale, event.clientX, event.clientY);
             this.showTools();
+        },
 
-            requestAnimationFrame(() => {
-                if (!this.scrollContainer) return;
-                const afterScrollHeight = Math.max(1, this.scrollContainer.scrollHeight);
-                this.scrollContainer.scrollTop = Math.max(0, (anchorRatio * afterScrollHeight) - anchorOffset);
-                this.updateScrollbarThumb();
-            });
+        handleReaderPointerDown(event) {
+            const downAt = Date.now();
+            this.pointerStart = {
+                x: event.clientX, y: event.clientY, id: event.pointerId,
+                downAt, scrollTop: this.scrollContainer.scrollTop,
+                wasScrolling: downAt - this.lastReaderScrollAt < 220
+            };
         },
 
         handleReaderPointerUp(event) {
-            if (!this.scrollContainer) return;
+            const start = this.pointerStart;
+            this.pointerStart = null;
+            if (!this.scrollContainer || !start || start.id !== event.pointerId || start.moved
+                || Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8
+                || Date.now() - this.pinchEndedAt < 250) return;
             if (event?.pointerType === 'mouse' && event.button !== 0) return;
             // 自动滚动时点击画面即停止。
             if (this.autoScrolling) {
                 this.stopAutoScroll();
                 return;
             }
-            if (Date.now() - this.lastReaderScrollAt < 180) return;
-            this.showTools();
+            if (this.pinchState || event.target.closest('.nh-reading-page.is-error')) return;
+            if (start.wasScrolling || Date.now() - start.downAt > 320
+                || Math.abs(this.scrollContainer.scrollTop - start.scrollTop) > 2
+                || Date.now() - this.lastReaderScrollAt < 180) return;
+            if (!this.view.adjustmentsNode.hidden) {
+                this.setAdjustmentsVisible(false);
+                this.scheduleToolsAutoHide();
+                return;
+            }
+            if (this.overlay.classList.contains('is-tools-visible')) this.hideTools({ force: true });
+            else this.showTools();
         },
 
         handleReaderScroll() {
-            this.lastReaderScrollAt = Date.now();
             this.scheduleScrollbarThumbUpdate();
             // 自动滚动每帧都会触发 scroll，工具栏已在开始时收起，不必每帧再处理。
-            if (this.autoScrolling) return;
-            this.hideTools({ force: true });
+            if (this.autoScrolling || this.isDraggingScrollbar || this.scrollContainer.scrollTop === this.layoutScrollTop) return;
+            this.lastReaderScrollAt = Date.now();
+            this.layoutScrollTop = null;
+            if (this.overlay.classList.contains('is-tools-visible')) this.hideTools({ force: true });
         },
 
         scheduleScrollbarThumbUpdate() {
             if (this.scrollbarRaf) return;
             this.scrollbarRaf = requestAnimationFrame(() => {
                 this.scrollbarRaf = 0;
+                this.syncCurrentPage();
+                this.rememberResizeAnchor();
                 this.updateScrollbarThumb();
             });
         },
@@ -10017,18 +11210,51 @@
         },
 
         handleToolPanelFocusOut() {
-            this.scheduleToolsAutoHide(1200);
+            this.scheduleToolsAutoHide();
+        },
+
+        syncEntryButtonTheme(button, buttonGroup) {
+            // 分组查找，避免排在 Download 前面的第三方按钮抢先匹配。
+            let theme;
+            for (const selector of ['.download-wrapper button, .download-wrapper a', '.btn.secondary, button.secondary']) {
+                for (const candidate of buttonGroup.querySelectorAll(selector)) {
+                    if (candidate === button) continue;
+                    const style = getComputedStyle(candidate);
+                    const bg = style.backgroundColor;
+                    if (!bg || bg === 'transparent' || /^rgb\(239,\s*239,\s*239\)$/.test(bg)
+                        || /^rgba\(.*?,\s*0\)$/.test(bg) || /\/\s*0%?\)$/.test(bg)
+                        || style.display === 'none' || style.visibility === 'hidden') continue;
+                    theme = style;
+                    break;
+                }
+                if (theme) break;
+            }
+            const properties = {
+                bg: 'backgroundColor', color: 'color', radius: 'borderRadius', height: 'height',
+                'font-size': 'fontSize', 'font-weight': 'fontWeight', 'pad-x': 'paddingLeft'
+            };
+            for (const [suffix, property] of Object.entries(properties)) {
+                const key = '--nh-entry-btn-' + suffix;
+                const value = theme?.[property];
+                if (!value || value === 'auto') button.style.removeProperty(key);
+                else if (button.style.getPropertyValue(key) !== value) button.style.setProperty(key, value);
+            }
         },
 
         ensureEntryButton() {
             const existing = document.getElementById('nh-reading-mode-btn');
+            if (this.pendingOpen && (this.pendingOpen.route !== location.href || !this.isEnabled())) this.cancelOpen();
             if (!isGalleryDetailRoute() || !this.isEnabled()) {
                 existing?.remove();
-                if (!isGalleryDetailRoute()) this.close();
+                if (!this.isEnabled() || (this.view && this.source !== 'preview')) this.close();
                 return;
             }
 
-            const buttonGroup = queryOne(document, '#bigcontainer .buttons.btn-group');
+            Styles.ensureFeatureStyles('readingMode');
+            // 新版详情页的 .buttons 只带 Svelte 生成的类名。
+            const buttonGroup = queryOne(document, '#bigcontainer .buttons.btn-group')
+                || queryOne(document, '#bigcontainer .buttons')
+                || queryOne(document, '#info .buttons');
             if (!buttonGroup) return;
 
             let button = existing;
@@ -10036,245 +11262,138 @@
                 button = document.createElement('button');
                 button.type = 'button';
                 button.id = 'nh-reading-mode-btn';
-                button.className = 'btn btn-secondary nh-reading-mode-entry';
-                button.innerHTML = `<i class="fa fa-book"></i> <span class="text">${this.getEntryButtonText()}</span>`;
+                button.className = 'nh-reading-mode-entry';
+                button.innerHTML = `<i class="fa fa-book" aria-hidden="true"></i><span class="text">${this.getEntryButtonText()}</span>`;
                 button.addEventListener('click', () => {
                     this.open();
                 });
-                buttonGroup.appendChild(button);
             } else {
                 this.updateEntryButtonText();
             }
+            if (button.parentElement !== buttonGroup) {
+                buttonGroup.appendChild(button);
+                this.syncEntryButtonTheme(button, buttonGroup);
+            }
+            button.classList.toggle('is-loading', !!this.pendingOpen);
         },
 
         mountGalleryDetail() {
-            Styles.ensureFeatureStyles('readingMode');
             this.ensureEntryButton();
         },
 
         unmountGalleryDetail() {
             document.getElementById('nh-reading-mode-btn')?.remove();
-            this.close();
+            if ((this.pendingOpen?.source || this.source) !== 'preview') this.close();
         },
 
-        buildServerImageUrl(path, serverIndex = 0) {
-            return buildImageCandidateUrls(path)[serverIndex] || '';
-        },
-
-        updateScrollbarItem(pageNumber, loadState) {
-            const item = this.scrollbarItems.get(Number(pageNumber));
-            if (!item) return;
-            item.dataset.state = loadState;
-            item.title = `${getUIText('reading_mode_page_prefix')}${pageNumber} · ${this.getLoadStateText(loadState)}`;
-        },
-
-        updateActiveScrollbarItem(pageNumber) {
-            this.scrollbarItems.forEach((item, key) => {
-                item.classList.toggle('is-active', key === Number(pageNumber));
-            });
+        scrollbarGeometry() {
+            const track = this.view.scrollbarTrack.clientHeight;
+            const { scrollTop, scrollHeight, clientHeight } = this.scrollContainer;
+            const max = Math.max(0, scrollHeight - clientHeight);
+            const ratio = max ? Math.max(0, Math.min(1, scrollTop / max)) : 0;
+            const height = max ? Math.min(track, Math.max(20, track * clientHeight / scrollHeight)) : track;
+            const travel = track - height;
+            return { height, travel, max, top: travel * ratio };
         },
 
         updateScrollbarThumb() {
-            if (!this.scrollbarTrack || !this.scrollbarThumb || !this.scrollContainer) return;
-            const trackHeight = this.scrollbarTrack.clientHeight;
-            if (!trackHeight) return;
-
-            const scrollHeight = Math.max(0, this.scrollContainer.scrollHeight);
-            const clientHeight = Math.max(0, this.scrollContainer.clientHeight);
-            const maxScrollTop = Math.max(0, scrollHeight - clientHeight);
-            const ratio = maxScrollTop > 0 ? (this.scrollContainer.scrollTop / maxScrollTop) : 0;
-            const visibleRatio = scrollHeight > 0 ? Math.min(1, clientHeight / scrollHeight) : 1;
-            const thumbHeight = maxScrollTop > 0
-                ? Math.max(18, Math.min(trackHeight, trackHeight * visibleRatio))
-                : trackHeight;
-            const maxOffset = Math.max(0, trackHeight - thumbHeight);
-            const offset = maxOffset * ratio;
-
-            this.scrollbarThumb.style.height = `${thumbHeight}px`;
-            this.scrollbarThumb.style.transform = `translateY(${offset}px)`;
-            this.positionScrollbarPopper(offset + (thumbHeight / 2));
-        },
-
-        getScrollbarRatioFromClientY(clientY) {
-            if (!this.scrollbarTrack) return 0;
-            const rect = this.scrollbarTrack.getBoundingClientRect();
-            if (!rect.height) return 0;
-            return Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
-        },
-
-        scrollToPage(pageNumber, behavior = 'auto') {
-            const normalized = Math.max(1, Math.min(this.totalPages, Number(pageNumber) || 1));
-            const target = queryOne(this.pagesRoot, `.nh-reading-page[data-page-number="${normalized}"]`);
-            if (!target) return;
-            this.currentPage = normalized;
-            this.updateStatus();
-            this.updateActiveScrollbarItem(normalized);
-            this.primeNearbyImages(normalized - 1);
-            this.scheduleSaveProgress();
-            target.scrollIntoView({ block: 'start', behavior });
-        },
-
-        scrollToRatio(ratio) {
-            if (!this.scrollContainer) return;
-            const normalized = Math.max(0, Math.min(1, Number(ratio) || 0));
-            const maxScrollTop = Math.max(0, this.scrollContainer.scrollHeight - this.scrollContainer.clientHeight);
-            this.scrollContainer.scrollTop = normalized * maxScrollTop;
-            this.updateScrollbarThumb();
-
-            const approximatePage = Math.max(1, Math.min(this.totalPages, Math.round(normalized * Math.max(0, this.totalPages - 1)) + 1));
-            this.lastDragApproximatePage = approximatePage;
-            this.updateActiveScrollbarItem(approximatePage);
-            this.updateScrollbarPopper(approximatePage);
-            if (this.isDraggingScrollbar) {
-                clearTimeout(this.dragPrimeTimer);
-                this.dragPrimeTimer = setTimeout(() => {
-                    this.dragPrimeTimer = null;
-                    if (this.isOpen()) this.primeNearbyImages(Math.max(0, approximatePage - 1));
-                }, 80);
-            } else {
-                this.primeNearbyImages(Math.max(0, approximatePage - 1));
+            const view = this.view;
+            if (!view?.scrollbarTrack.clientHeight) return;
+            const { height, top } = this.scrollbarGeometry();
+            view.scrollbarThumb.style.height = height + 'px';
+            view.scrollbarThumb.style.transform = 'translateY(' + top + 'px)';
+            // 指针静止时也随滚动重新判断命中范围。
+            const y = view.pointerY == null ? -1 : view.pointerY - view.scrollbarTrack.getBoundingClientRect().top;
+            const hit = y >= top && y <= top + height;
+            view.scrollbarRoot.classList.toggle('is-hovering', hit);
+            if (hit || this.isDraggingScrollbar) {
+                const label = this.pageLabel();
+                if (view.scrollbarPopper.textContent !== label) view.scrollbarPopper.textContent = label;
+                this.positionScrollbarPopper(top + height / 2);
             }
         },
 
+        pointAtScrollbar(clientY, jump = false) {
+            const view = this.view;
+            const rect = view.scrollbarTrack.getBoundingClientRect();
+            if (!rect.height) return;
+            view.pointerY = clientY;
+            if (jump) {
+                const { height, travel, max, top } = this.scrollbarGeometry();
+                const y = clientY - rect.top;
+                // 抓住滑块时保留按下点，点击空轨道则让滑块中心对准指针。
+                view.grabOffset ??= y >= top && y <= top + height ? y - top : height / 2;
+                const ratio = travel ? Math.max(0, Math.min(1, (y - view.grabOffset) / travel)) : 0;
+                this.layoutScrollTop = null;
+                this.scrollContainer.scrollTop = ratio * max;
+                this.syncCurrentPage();
+            }
+            this.updateScrollbarThumb();
+        },
+
+        clearScrollbarHover() {
+            this.view.scrollbarRoot.classList.remove('is-hovering');
+            this.view.pointerY = null;
+        },
+
+        scrollToPage(pageNumber, behavior = 'auto') {
+            const normalized = Math.max(1, Math.min(this.totalPages, Math.round(Number(pageNumber)) || 1));
+            const target = this.pagesRoot.children[normalized - 1];
+            if (!target) return;
+            this.currentPage = normalized;
+            this.updateStatus();
+            this.view.updateActiveScrollbarItem(normalized);
+            if (!this.isDraggingScrollbar) this.images.primeNearbyImages(normalized - 1, 'jump');
+            this.scheduleSaveProgress();
+            const scroller = this.scrollContainer;
+            scroller.scrollTo({ top: target.offsetTop, behavior });
+            this.updateScrollbarThumb();
+            this.layoutScrollTop = behavior === 'auto' ? scroller.scrollTop : null;
+            this.rememberResizeAnchor();
+        },
+
         beginScrollbarDrag(pointerId) {
+            this.pauseImages();
             this.scrollbarPointerId = pointerId;
             this.isDraggingScrollbar = true;
-            this.scrollbarRoot?.classList.add('is-dragging');
+            this.view.scrollbarRoot?.classList.add('is-dragging');
         },
 
         endScrollbarDrag(pointerId = null) {
             if (pointerId != null && this.scrollbarPointerId !== pointerId) return;
             this.scrollbarPointerId = null;
             this.isDraggingScrollbar = false;
-            this.scrollbarRoot?.classList.remove('is-dragging');
-            if (this.dragPrimeTimer) {
-                clearTimeout(this.dragPrimeTimer);
-                this.dragPrimeTimer = null;
-                if (this.isOpen()) {
-                    this.primeNearbyImages(Math.max(0, (this.lastDragApproximatePage || this.currentPage) - 1));
-                }
-            }
+            this.view.grabOffset = null;
+            this.view.scrollbarRoot?.classList.remove('is-dragging');
+            this.resumeImages();
         },
 
         handleScrollbarPointerDown(event) {
-            if (!this.scrollbarTrack || event.button !== 0) return;
+            if (this.isDraggingScrollbar || event.button !== 0 || !event.isPrimary) return;
             event.preventDefault();
+            event.stopPropagation();
+            this.stopAutoScroll();
+            const root = this.view.scrollbarRoot;
+            root.setPointerCapture(event.pointerId);
             this.beginScrollbarDrag(event.pointerId);
-            try {
-                this.scrollbarTrack.setPointerCapture(event.pointerId);
-            } catch (error) {}
-            this.scrollToRatio(this.getScrollbarRatioFromClientY(event.clientY));
+            this.pointAtScrollbar(event.clientY, true);
         },
 
         handleScrollbarPointerMove(event) {
-            if (!this.isDraggingScrollbar || this.scrollbarPointerId !== event.pointerId) return;
-            event.preventDefault();
-            this.scrollToRatio(this.getScrollbarRatioFromClientY(event.clientY));
+            if (this.isDraggingScrollbar && this.scrollbarPointerId !== event.pointerId) return;
+            if (!event.isPrimary) return;
+            event.stopPropagation();
+            if (!this.isDraggingScrollbar && event.pointerType !== 'mouse') return;
+            this.pointAtScrollbar(event.clientY, this.isDraggingScrollbar);
         },
 
-        handleScrollbarPointerUp(event) {
+        finishScrollbarPointer(event) {
             if (this.scrollbarPointerId !== event.pointerId) return;
-            event.preventDefault();
+            event.stopPropagation();
+            if (event.type === 'pointerup') this.pointAtScrollbar(event.clientY, true);
             this.endScrollbarDrag(event.pointerId);
-        },
-
-        handleScrollbarPointerCancel(event) {
-            if (this.scrollbarPointerId !== event.pointerId) return;
-            this.endScrollbarDrag(event.pointerId);
-        },
-
-        setFigureLoadState(figure, loadState) {
-            if (!figure) return;
-            figure.dataset.loadState = loadState;
-            figure.classList.toggle('is-loading', loadState === 'loading');
-            figure.classList.toggle('is-loaded', loadState === 'loaded');
-            figure.classList.toggle('is-error', loadState === 'error');
-            this.updateScrollbarItem(figure.dataset.pageNumber, loadState);
-        },
-
-        handleImageLoad(event) {
-            const img = event.currentTarget;
-            const figure = img.closest('.nh-reading-page');
-            img.dataset.loadState = 'loaded';
-            img.dataset.loaded = 'true';
-            this.setFigureLoadState(figure, 'loaded');
-        },
-
-        handleImageError(event) {
-            const img = event.currentTarget;
-            const figure = img.closest('.nh-reading-page');
-            const path = img.dataset.path || '';
-            const nextIndex = Number(img.dataset.serverIndex || 0) + 1;
-
-            if (path && nextIndex < buildImageCandidateUrls(path).length) {
-                img.dataset.serverIndex = String(nextIndex);
-                img.src = this.buildServerImageUrl(path, nextIndex);
-                this.setFigureLoadState(figure, 'loading');
-                return;
-            }
-
-            img.dataset.loadState = 'error';
-            img.dataset.loaded = 'error';
-            this.setFigureLoadState(figure, 'error');
-        },
-
-        // 所有图片服务器都失败后，点击该页从第一个服务器重新加载。
-        retryFigure(figure) {
-            if (figure?.dataset.loadState !== 'error') return;
-            const img = queryOne(figure, 'img');
-            if (!img) return;
-            img.dataset.serverIndex = '0';
-            // 先清空 src，确保同一地址会重新发起请求。
-            img.removeAttribute('src');
-            this.loadImage(img);
-        },
-
-        loadImage(img) {
-            if (!img) return;
-            const state = img.dataset.loadState || 'wait';
-            if (state === 'loaded' || state === 'loading') return;
-
-            const path = img.dataset.path || '';
-            const fallbackSrc = img.dataset.src || '';
-            const source = path ? this.buildServerImageUrl(path, Number(img.dataset.serverIndex || 0)) : fallbackSrc;
-            if (!source) return;
-
-            img.dataset.loadState = 'loading';
-            img.dataset.loaded = 'loading';
-            this.setFigureLoadState(img.closest('.nh-reading-page'), 'loading');
-            img.src = source;
-        },
-
-        primeNearbyImages(pageIndex) {
-            if (!this.pagesRoot) return;
-            const figures = queryAll(this.pagesRoot, '.nh-reading-page');
-            for (let offset = 0; offset <= 3; offset++) {
-                const figure = figures[pageIndex + offset];
-                const img = queryOne(figure, 'img[data-src], img[data-path]');
-                if (img) this.loadImage(img);
-            }
-        },
-
-        setupLazyObserver() {
-            this.lazyObserver?.disconnect();
-            if (!this.scrollContainer) return;
-
-            this.lazyObserver = new IntersectionObserver((entries) => {
-                entries.forEach(entry => {
-                    if (!entry.isIntersecting) return;
-                    const img = entry.target;
-                    this.loadImage(img);
-                    this.lazyObserver?.unobserve(img);
-                });
-            }, {
-                root: this.scrollContainer,
-                rootMargin: '1200px 0px',
-                threshold: 0.01
-            });
-
-            queryAll(this.pagesRoot, 'img[data-path], img[data-src]').forEach(img => {
-                this.lazyObserver.observe(img);
-            });
+            if (event.type !== 'pointerup' || event.pointerType !== 'mouse'
+                || !this.view.scrollbarRoot.matches(':hover')) this.clearScrollbarHover();
         },
 
         updateCurrentPageByFigure(figure) {
@@ -10283,61 +11402,34 @@
             if (this.currentPage === nextPage) return;
             this.currentPage = nextPage;
             this.updateStatus();
-            this.updateActiveScrollbarItem(nextPage);
+            this.view.updateActiveScrollbarItem(nextPage);
             this.scheduleSaveProgress();
-            this.primeNearbyImages(nextPage - 1);
+            if (!this.isDraggingScrollbar) this.images.primeNearbyImages(nextPage - 1);
         },
 
-        setupPageObserver() {
-            this.pageObserver?.disconnect();
-            if (!this.scrollContainer) return;
-
-            this.pageObserver = new IntersectionObserver((entries) => {
-                const visible = entries
-                    .filter(entry => entry.isIntersecting)
-                    .sort((a, b) => b.intersectionRatio - a.intersectionRatio);
-                if (!visible.length) return;
-                this.updateCurrentPageByFigure(visible[0].target);
-            }, {
-                root: this.scrollContainer,
-                threshold: [0.25, 0.5, 0.75]
-            });
-
-            queryAll(this.pagesRoot, '.nh-reading-page').forEach(figure => {
-                this.pageObserver.observe(figure);
-            });
+        // IntersectionObserver 只上报跨过阈值的页。按视口上部的实际位置定位，
+        // 避免横页、长页混排时将刚露出一点的下一页记为进度。
+        syncCurrentPage() {
+            const scroller = this.scrollContainer;
+            if (!scroller || this.viewportChanged() || scroller.scrollTop === this.layoutScrollTop) return;
+            const page = findReadingPage(this.pagesRoot.children, scroller.scrollTop, scroller.clientHeight, scroller.scrollHeight);
+            this.updateCurrentPageByFigure(this.pagesRoot.children[page - 1]);
         },
 
-        restoreProgress() {
+        restoreProgress(startPage) {
             const saved = ReadingModeStorage.get(this.currentGalleryId);
-            if (!saved || saved.page <= 1 || saved.page > this.totalPages) {
-                this.currentPage = 1;
-                this.updateStatus();
-                this.updateActiveScrollbarItem(1);
-                this.primeNearbyImages(0);
-                this.updateScrollbarThumb();
-                return;
-            }
-
-            this.currentPage = saved.page;
-            this.updateStatus();
-            this.updateActiveScrollbarItem(saved.page);
-            this.primeNearbyImages(Math.max(0, saved.page - 1));
-
-            const target = queryOne(this.pagesRoot, `.nh-reading-page[data-page-number="${saved.page}"]`);
-            if (target) {
-                requestAnimationFrame(() => {
-                    target.scrollIntoView({ block: 'start' });
-                    this.updateScrollbarThumb();
-                });
-            }
+            this.scrollToPage(startPage ?? (saved && saved.page <= this.totalPages ? Math.round(saved.page) : 1));
+            // 仅打开不改写旧进度。
+            this.clearSaveTimer();
+            this.scrollContainer.scrollLeft = (this.scrollContainer.scrollWidth - this.scrollContainer.clientWidth) / 2;
+            this.updateScrollbarThumb();
+            this.showTools(3000);
         },
 
         teardownObservers() {
-            this.lazyObserver?.disconnect();
-            this.pageObserver?.disconnect();
-            this.lazyObserver = null;
-            this.pageObserver = null;
+            this.images?.dispose();
+            this.resizeObserver?.disconnect();
+            this.resizeObserver = null;
         },
 
         handleKeydown(event) {
@@ -10345,22 +11437,47 @@
 
             if (event.key === 'Escape') {
                 event.preventDefault();
-                ReadingMode.close();
+                if (!this.view.adjustmentsNode.hidden) {
+                    this.setAdjustmentsVisible(false);
+                    this.view.adjustButtonNode.focus({ preventScroll: true });
+                    this.scheduleToolsAutoHide();
+                } else {
+                    ReadingMode.close();
+                }
                 return;
             }
 
-            // 工具栏输入框里的方向键、Home/End 用于编辑数值，不能拿来滚动阅读器。
-            if (isEditableKeyTarget(event.target)) return;
+            if (event.key === 'Tab') {
+                this.showTools();
+                const controls = queryAll(this.view.toolRoot, 'button:enabled, input:enabled').filter(node => node.getClientRects().length);
+                const index = controls.indexOf(document.activeElement);
+                if (index < 0 || (event.shiftKey ? index === 0 : index === controls.length - 1)) {
+                    event.preventDefault();
+                    controls[event.shiftKey ? controls.length - 1 : 0]?.focus();
+                }
+                return;
+            }
+            if (event.key === ' ' && event.target.closest?.('button')) return;
 
-            const step = Math.round(ReadingMode.scrollContainer.clientHeight * 0.9);
+            // 工具栏输入框里的方向键、Home/End 用于编辑数值，不能拿来滚动阅读器。
+            if (isEditableKeyTarget(event.target) || event.target.closest?.('input')) return;
+            if (this.getFitMode() === 'height' && !event.altKey && !event.ctrlKey && !event.metaKey
+                && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+                event.preventDefault();
+                this.scrollToPage(this.currentPage + (event.key === 'ArrowRight' ? 1 : -1));
+                return;
+            }
+
+            const step = Math.round(this.scrollContainer.clientHeight * Config.get('readingModeScrollStepPercent') / 100);
             const isSpace = event.key === ' ';
+            const behavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
             if ((isSpace && !event.shiftKey) || event.key === 'PageDown' || event.key === 'ArrowDown') {
                 event.preventDefault();
                 ReadingMode.hideTools({ force: true });
                 if (ReadingMode.getFitMode() === 'height') {
-                    ReadingMode.scrollToPage(ReadingMode.currentPage + 1, 'smooth');
+                    ReadingMode.scrollToPage(ReadingMode.currentPage + 1, behavior);
                 } else {
-                    ReadingMode.scrollContainer.scrollBy({ top: step, behavior: 'smooth' });
+                    ReadingMode.scrollContainer.scrollBy({ top: step, behavior });
                 }
                 return;
             }
@@ -10369,9 +11486,9 @@
                 event.preventDefault();
                 ReadingMode.hideTools({ force: true });
                 if (ReadingMode.getFitMode() === 'height') {
-                    ReadingMode.scrollToPage(ReadingMode.currentPage - 1, 'smooth');
+                    ReadingMode.scrollToPage(ReadingMode.currentPage - 1, behavior);
                 } else {
-                    ReadingMode.scrollContainer.scrollBy({ top: -step, behavior: 'smooth' });
+                    ReadingMode.scrollContainer.scrollBy({ top: -step, behavior });
                 }
                 return;
             }
@@ -10379,14 +11496,14 @@
             if (event.key === 'Home') {
                 event.preventDefault();
                 ReadingMode.hideTools({ force: true });
-                ReadingMode.scrollContainer.scrollTo({ top: 0, behavior: 'smooth' });
+                ReadingMode.scrollContainer.scrollTo({ top: 0, behavior });
                 return;
             }
 
             if (event.key === 'End') {
                 event.preventDefault();
                 ReadingMode.hideTools({ force: true });
-                ReadingMode.scrollContainer.scrollTo({ top: ReadingMode.scrollContainer.scrollHeight, behavior: 'smooth' });
+                ReadingMode.scrollContainer.scrollTo({ top: ReadingMode.scrollContainer.scrollHeight, behavior });
                 return;
             }
 
@@ -10395,7 +11512,7 @@
             if (key === 'a') {
                 event.preventDefault();
                 ReadingMode.toggleAutoScroll();
-            } else if (key === 'f') {
+            } else if (key === 'f' && !this.view.fullscreenButtonNode.hidden) {
                 event.preventDefault();
                 void ReadingMode.toggleFullscreen();
             }
@@ -10412,235 +11529,236 @@
             this.keydownHandler = null;
         },
 
-        buildPageFigure(pageData, index) {
-            const figure = document.createElement('figure');
-            figure.className = 'nh-reading-page';
-            figure.dataset.pageNumber = String(index + 1);
-            figure.dataset.loadState = 'wait';
-            figure.dataset.retryText = getUIText('reading_mode_retry');
-            figure.addEventListener('click', () => this.retryFigure(figure));
-
-            const img = document.createElement('img');
-            img.alt = `Page ${index + 1}`;
-            img.loading = 'lazy';
-            img.decoding = 'async';
-            img.referrerPolicy = 'no-referrer';
-            img.dataset.pageNumber = String(index + 1);
-            img.dataset.serverIndex = '0';
-            img.dataset.loadState = 'wait';
-
-            const primaryPath = String(pageData?.path || '').trim();
-            if (primaryPath) {
-                img.dataset.path = primaryPath;
-            } else {
-                const fallbackSrc = resolvePreviewImageUrl(this.currentGalleryMeta, pageData);
-                if (fallbackSrc) img.dataset.src = fallbackSrc;
-            }
-
-            if (pageData.width && pageData.height) {
-                img.style.aspectRatio = `${pageData.width}/${pageData.height}`;
-            }
-
-            img.addEventListener('load', (event) => this.handleImageLoad(event));
-            img.addEventListener('error', (event) => this.handleImageError(event));
-
-            figure.appendChild(img);
-            return figure;
-        },
-
-        createScrollbarItem(pageNumber) {
-            const item = document.createElement('button');
-            item.type = 'button';
-            item.className = 'nh-reading-scrollbar-item';
-            item.dataset.pageNumber = String(pageNumber);
-            item.dataset.state = 'wait';
-            item.title = `${getUIText('reading_mode_page_prefix')}${pageNumber} · ${this.getLoadStateText('wait')}`;
-            item.addEventListener('click', () => {
-                const target = queryOne(this.pagesRoot, `.nh-reading-page[data-page-number="${pageNumber}"]`);
-                if (target) {
-                    target.scrollIntoView({ block: 'start', behavior: 'smooth' });
-                }
-            });
-            this.scrollbarItems.set(pageNumber, item);
-            return item;
+        bindToolLayout() {
+            const view = this.view;
+            const viewport = window.visualViewport;
+            const updateOffset = () => {
+                const editing = view.compact.matches && view.toolRoot.contains(document.activeElement)
+                    && document.activeElement.matches('input[type=number]');
+                const offset = editing && viewport
+                    ? Math.max(0, view.overlay.getBoundingClientRect().bottom - viewport.offsetTop - viewport.height)
+                    : 0;
+                view.overlay.style.setProperty('--nh-reading-kb-offset', offset + 'px');
+            };
+            const updateLayout = () => {
+                view.syncToolLayout();
+                updateOffset();
+            };
+            const clearOffset = () => view.overlay.style.removeProperty('--nh-reading-kb-offset');
+            view.compact.addEventListener('change', updateLayout);
+            viewport?.addEventListener('resize', updateOffset);
+            viewport?.addEventListener('scroll', updateOffset);
+            view.toolRoot.addEventListener('focusin', updateOffset);
+            view.toolRoot.addEventListener('focusout', clearOffset);
+            this.unbindToolLayout = () => {
+                view.compact.removeEventListener('change', updateLayout);
+                viewport?.removeEventListener('resize', updateOffset);
+                viewport?.removeEventListener('scroll', updateOffset);
+                view.toolRoot.removeEventListener('focusin', updateOffset);
+                view.toolRoot.removeEventListener('focusout', clearOffset);
+                this.unbindToolLayout = null;
+            };
+            updateLayout();
         },
 
         buildOverlay(meta) {
-            const overlay = document.createElement('div');
-            overlay.id = 'nh-reading-overlay';
-            overlay.innerHTML = `
-                <div class="nh-reading-shell">
-                    <div class="nh-reading-topbar">
-                        <div class="nh-reading-meta">
-                            <div class="nh-reading-title"></div>
-                            <div class="nh-reading-status"></div>
-                        </div>
-                        <div class="nh-reading-actions">
-                            <button type="button" class="nh-reading-action nh-reading-fit" title="${getUIText('reading_mode_fit_tip')}"></button>
-                            <button type="button" class="nh-reading-action nh-reading-autoscroll" aria-pressed="false" title="${getUIText('reading_mode_autoscroll_tip')}">${getUIText('reading_mode_autoscroll')}</button>
-                            <button type="button" class="nh-reading-action nh-reading-fullscreen" aria-pressed="false" title="${getUIText('reading_mode_fullscreen_tip')}">${getUIText('reading_mode_fullscreen')}</button>
-                            <button type="button" class="nh-reading-close">${getUIText('reading_mode_close')}</button>
-                        </div>
-                    </div>
-                    <div class="nh-reading-main">
-                        <div class="nh-reading-tools">
-                            <label class="nh-reading-tool-field" title="${getUIText('reading_mode_tool_page_tip')}">
-                                <span class="nh-reading-tool-caption">${getUIText('reading_mode_tool_page_label')}</span>
-                                <div class="nh-reading-tool-input-wrap">
-                                    <input type="number" class="nh-reading-tool-input nh-reading-tool-page-input" min="1" max="${Number(meta.total) || meta.pages.length}" step="1">
-                                </div>
-                            </label>
-                            <label class="nh-reading-tool-field" title="${getUIText('reading_mode_tool_scale_tip')}">
-                                <span class="nh-reading-tool-caption">${getUIText('reading_mode_tool_scale_label')}</span>
-                                <div class="nh-reading-tool-input-wrap">
-                                    <input type="number" class="nh-reading-tool-input nh-reading-tool-scale-input" min="40" max="160" step="1">
-                                    <span class="nh-reading-tool-unit">%</span>
-                                </div>
-                            </label>
-                            <label class="nh-reading-tool-field" title="${getUIText('reading_mode_tool_gap_tip')}">
-                                <span class="nh-reading-tool-caption">${getUIText('reading_mode_tool_gap_label')}</span>
-                                <div class="nh-reading-tool-input-wrap">
-                                    <input type="number" class="nh-reading-tool-input nh-reading-tool-gap-input" min="0" max="80" step="1">
-                                    <span class="nh-reading-tool-unit">px</span>
-                                </div>
-                            </label>
-                            <label class="nh-reading-tool-field" title="${getUIText('reading_mode_tool_speed_tip')}">
-                                <span class="nh-reading-tool-caption">${getUIText('reading_mode_tool_speed_label')}</span>
-                                <div class="nh-reading-tool-input-wrap">
-                                    <input type="number" class="nh-reading-tool-input nh-reading-tool-speed-input" min="10" max="600" step="10">
-                                </div>
-                            </label>
-                        </div>
-                        <div class="nh-reading-scroller">
-                            <div class="nh-reading-pages"></div>
-                        </div>
-                        <div class="nh-reading-scrollbar">
-                            <div class="nh-reading-scrollbar-popper"></div>
-                            <div class="nh-reading-scrollbar-track">
-                                <div class="nh-reading-scrollbar-thumb"></div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            `;
-
-            this.overlay = overlay;
-            this.scrollContainer = queryOne(overlay, '.nh-reading-scroller');
-            this.pagesRoot = queryOne(overlay, '.nh-reading-pages');
-            this.pageStatus = queryOne(overlay, '.nh-reading-status');
-            this.titleNode = queryOne(overlay, '.nh-reading-title');
-            this.scrollbarRoot = queryOne(overlay, '.nh-reading-scrollbar');
-            this.scrollbarTrack = queryOne(overlay, '.nh-reading-scrollbar-track');
-            this.scrollbarThumb = queryOne(overlay, '.nh-reading-scrollbar-thumb');
-            this.scrollbarPopper = queryOne(overlay, '.nh-reading-scrollbar-popper');
-            this.toolRoot = queryOne(overlay, '.nh-reading-tools');
-            this.toolScaleInputNode = queryOne(overlay, '.nh-reading-tool-scale-input');
-            this.toolGapInputNode = queryOne(overlay, '.nh-reading-tool-gap-input');
-            this.toolPageInputNode = queryOne(overlay, '.nh-reading-tool-page-input');
-            this.toolSpeedInputNode = queryOne(overlay, '.nh-reading-tool-speed-input');
-            this.fitButtonNode = queryOne(overlay, '.nh-reading-fit');
-            this.autoScrollButtonNode = queryOne(overlay, '.nh-reading-autoscroll');
-            this.fullscreenButtonNode = queryOne(overlay, '.nh-reading-fullscreen');
-            this.scrollbarItems = new Map();
-
+            this.view = new ReaderView(this.totalPages);
+            const overlay = this.overlay;
+            this.images = new ReaderImages(meta, this.view);
             this.setToolsVisible(false);
             this.applyOverlayPreferences();
-            this.titleNode.textContent = meta.title || this.getDetailTitle() || document.title;
-            this.pageStatus.textContent = '';
-            this.updateScrollbarPopper(1);
-
-            this.toolRoot?.addEventListener('pointerdown', (event) => this.handleToolPanelActivity(event));
-            this.toolRoot?.addEventListener('click', (event) => this.handleToolPanelActivity(event));
-            this.toolRoot?.addEventListener('focusin', (event) => this.handleToolPanelActivity(event));
-            this.toolRoot?.addEventListener('focusout', () => this.handleToolPanelFocusOut());
-            this.toolRoot?.addEventListener('change', (event) => this.handleToolInput(event));
-            this.toolRoot?.addEventListener('keydown', (event) => {
-                this.handleToolPanelActivity(event);
-                if (event.key !== 'Enter') return;
-                const input = event.target;
-                if (input?.blur) input.blur();
+            this.view.titleNode.textContent = meta.title || this.getDetailTitle() || document.title;
+            this.view.titleNode.title = this.view.titleNode.textContent;
+            this.bindToolLayout();
+            this.view.seekNode.disabled = this.totalPages <= 1;
+            this.view.adjustButtonNode.setAttribute('aria-controls', this.view.adjustmentsNode.id);
+            this.view.adjustButtonNode.addEventListener('click', () => this.setAdjustmentsVisible(this.view.adjustmentsNode.hidden));
+            this.view.adjustmentsNode.addEventListener('click', event => {
+                const button = event.target.closest('[data-choice]');
+                if (button) this.chooseAdjustment(button);
             });
-            this.scrollbarTrack?.addEventListener('pointerdown', (event) => this.handleScrollbarPointerDown(event));
-            this.scrollbarTrack?.addEventListener('pointermove', (event) => this.handleScrollbarPointerMove(event));
-            this.scrollbarTrack?.addEventListener('pointerup', (event) => this.handleScrollbarPointerUp(event));
-            this.scrollbarTrack?.addEventListener('pointercancel', (event) => this.handleScrollbarPointerCancel(event));
-            this.scrollContainer?.addEventListener('scroll', () => this.handleReaderScroll(), { passive: true });
+            queryOne(overlay, '.nh-reading-prev').addEventListener('click', () => this.scrollToPage(this.currentPage - 1));
+            queryOne(overlay, '.nh-reading-next').addEventListener('click', () => this.scrollToPage(this.currentPage + 1));
+            this.view.fullscreenButtonNode.hidden = !document.fullscreenEnabled || typeof overlay.requestFullscreen !== 'function';
+            this.updateFullscreenButton();
+            this.updateAutoScrollButton();
+
+            this.view.toolRoot?.addEventListener('pointerdown', (event) => this.handleToolPanelActivity(event));
+            this.view.toolRoot.addEventListener('click', event => event.stopPropagation());
+            this.view.toolRoot.addEventListener('focusin', event => {
+                this.handleToolPanelActivity(event);
+                if (event.target.matches('input[type=number]')) event.target.select();
+            });
+            this.view.toolRoot.addEventListener('focusout', () => this.handleToolPanelFocusOut());
+            this.view.toolRoot.addEventListener('pointerdown', event => {
+                if (!event.target.matches('.nh-reading-seek, [data-tool="scale"], [data-tool="gap"]')) return;
+                this.rangePointer = event.pointerId;
+                this.pauseImages();
+                event.target.setPointerCapture(event.pointerId);
+            });
+            const releaseRange = event => {
+                if (this.rangePointer !== event.pointerId) return;
+                this.rangePointer = null;
+                if (event.type === 'pointercancel') this.updateStatus();
+                this.resumeImages(60);
+            };
+            for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+                this.view.toolRoot.addEventListener(type, releaseRange);
+            }
+            this.view.toolRoot.addEventListener('input', event => {
+                const input = event.target;
+                if (input === this.view.seekNode) {
+                    // 拖动只预览页码，松开时再跳页和加载图片。
+                    this.view.toolPageInputNode.value = input.value;
+                    this.paintRange(input);
+                } else if (input.dataset.tool) {
+                    this.handleToolInput(event);
+                }
+            });
+            this.view.toolRoot.addEventListener('change', event => {
+                if (!event.target.dataset.tool) this.handleToolInput(event);
+            });
+            this.view.toolRoot.addEventListener('keydown', event => {
+                this.handleToolPanelActivity(event);
+                if (event.key === 'Enter' && event.target.matches('input')) event.target.blur();
+            });
+            const bar = this.view.scrollbarRoot;
+            bar.addEventListener('pointerdown', event => this.handleScrollbarPointerDown(event));
+            for (const type of ['pointerenter', 'pointermove']) {
+                bar.addEventListener(type, event => this.handleScrollbarPointerMove(event));
+            }
+            bar.addEventListener('pointerleave', () => {
+                if (!this.isDraggingScrollbar) this.clearScrollbarHover();
+            });
+            for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+                bar.addEventListener(type, event => this.finishScrollbarPointer(event));
+            }
+            bar.addEventListener('click', event => event.stopPropagation());
+            this.scrollContainer.addEventListener('pointerdown', event => this.handleReaderPointerDown(event));
+            this.scrollContainer.addEventListener('pointermove', event => {
+                const start = this.pointerStart;
+                if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8) start.moved = true;
+            });
+            this.scrollContainer.addEventListener('pointercancel', () => { this.pointerStart = null; });
+            this.scrollContainer.addEventListener('scroll', () => this.handleReaderScroll(), { passive: true });
             this.scrollContainer?.addEventListener('pointerup', (event) => this.handleReaderPointerUp(event));
             this.scrollContainer?.addEventListener('wheel', (event) => this.handleReaderWheel(event), { passive: false });
             this.scrollContainer?.addEventListener('touchstart', (event) => this.handleTouchStart(event), { passive: true });
             this.scrollContainer?.addEventListener('touchmove', (event) => this.handleTouchMove(event), { passive: false });
             this.scrollContainer?.addEventListener('touchend', (event) => this.handleTouchEnd(event), { passive: true });
             this.scrollContainer?.addEventListener('touchcancel', (event) => this.handleTouchEnd(event), { passive: true });
-            this.fitButtonNode?.addEventListener('click', () => this.toggleFitMode());
-            this.autoScrollButtonNode?.addEventListener('click', () => this.toggleAutoScroll());
-            this.fullscreenButtonNode?.addEventListener('click', () => void this.toggleFullscreen());
+            this.view.fitButtonNode?.addEventListener('click', () => this.toggleFitMode());
+            this.view.autoScrollButtonNode?.addEventListener('click', () => this.toggleAutoScroll());
+            this.view.fullscreenButtonNode?.addEventListener('click', () => void this.toggleFullscreen());
             this.fullscreenChangeHandler = () => this.updateFullscreenButton();
             document.addEventListener('fullscreenchange', this.fullscreenChangeHandler);
 
-            queryOne(overlay, '.nh-reading-close')?.addEventListener('click', () => {
+            this.view.closeButtonNode.addEventListener('click', () => {
                 this.close();
-            });
-
-            meta.pages.forEach((pageData, index) => {
-                this.pagesRoot.appendChild(this.buildPageFigure(pageData, index));
-                this.scrollbarTrack?.appendChild(this.createScrollbarItem(index + 1));
             });
 
             document.body.appendChild(overlay);
             document.documentElement.classList.add('nh-reading-open');
             document.body.classList.add('nh-reading-open');
+            overlay.focus({ preventScroll: true });
             this.updateScrollbarThumb();
         },
 
-        async open() {
-            if (this.isOpening || this.isOpen()) return;
-            if (!isGalleryDetailRoute() || !this.isEnabled()) return;
+        cancelOpen() {
+            this.pendingOpen = null;
+            document.getElementById('nh-reading-mode-btn')?.classList.remove('is-loading');
+        },
+
+        open() {
+            return this.openGallery({ galleryId: getCurrentGalleryIdFromLocation(), source: 'detail' });
+        },
+
+        async openGallery({ galleryId, startPage, source = 'detail', returnFocus, reuseHistory = false }) {
+            galleryId = String(galleryId || '');
+            if (!/^\d+$/.test(galleryId) || this.isOpen() || !this.isEnabled()) return;
+            if (source !== 'preview' && galleryId !== getCurrentGalleryIdFromLocation()) return;
+            if (this.pendingOpen?.galleryId === galleryId && this.pendingOpen.route === location.href) return;
             Styles.ensureFeatureStyles('readingMode');
 
-            const galleryId = getCurrentGalleryIdFromLocation();
-            if (!galleryId) return;
-
-            this.isOpening = true;
+            // 对象身份区分 A → B → A 的不同请求，旧请求也不能清掉新按钮的加载态。
+            const previewId = reuseHistory && history.state?.nhPreviewSessionId;
+            const request = { galleryId, source, route: location.href };
+            this.pendingOpen = request;
+            const isCurrent = () => this.pendingOpen === request && this.isEnabled()
+                && request.route === location.href && (!previewId || history.state?.nhPreviewSessionId === previewId);
             const entryButton = document.getElementById('nh-reading-mode-btn');
             entryButton?.classList.add('is-loading');
 
             try {
                 await CDN.ensure();
-                const meta = await GalleryMeta.get(galleryId);
+                if (!isCurrent()) return;
+                const meta = await GalleryMeta.get(galleryId, { priority: 'interactive' });
+                if (!isCurrent()) return;
                 if (!meta?.pages?.length) {
                     showToast(getUIText('reading_mode_open_failed'), { type: 'error' });
                     return;
                 }
 
+                this.source = source;
+                this.route = request.route;
+                this.returnFocus = returnFocus || (source === 'preview' ? document.activeElement : entryButton);
                 this.currentGalleryId = galleryId;
-                this.currentGalleryMeta = meta;
-                this.totalPages = meta.total || meta.pages.length;
+                this.totalPages = meta.pages.length;
                 this.currentPage = 1;
 
                 this.buildOverlay(meta);
-                this.updateStatus();
-                this.updateActiveScrollbarItem(1);
-                this.setupLazyObserver();
-                this.setupPageObserver();
+                this.images.setupLazyObserver();
+                // 横竖屏或全屏切换后，适应高度以滚动区的实际高度为准。
+                this.viewport = { width: this.scrollContainer.clientWidth, height: this.scrollContainer.clientHeight };
+                this.resizeObserver = new ResizeObserver(entries => {
+                    if (!this.view) return;
+                    // 轨道独立于工具栏，仅在视口变化或切换紧凑布局时重新测量。
+                    if (entries.some(entry => entry.target === this.view.scrollbarTrack)) {
+                        if (!this.view.scrollbarTrack.clientHeight) {
+                            if (this.isDraggingScrollbar) this.endScrollbarDrag();
+                            this.clearScrollbarHover();
+                        }
+                        this.updateScrollbarThumb();
+                    }
+                    if (!entries.some(entry => entry.target === this.scrollContainer)) return;
+                    const { clientWidth, clientHeight } = this.scrollContainer;
+                    this.view.syncScrollbarItems();
+                    if (this.viewportChanged()) {
+                        const anchor = this.resizeAnchor;
+                        if (anchor?.page.offsetHeight) {
+                            this.scrollContainer.scrollTop = anchor.page.offsetTop + anchor.ratio * anchor.page.offsetHeight;
+                            this.layoutScrollTop = this.scrollContainer.scrollTop;
+                        }
+                    }
+                    this.viewport = { width: clientWidth, height: clientHeight };
+                    this.updateScrollbarThumb();
+                });
+                this.resizeObserver.observe(this.scrollContainer);
+                this.resizeObserver.observe(this.view.scrollbarTrack);
                 this.bindKeydown();
                 this.bindPopstate();
-                this.pushHistoryEntry();
-                this.restoreProgress();
+                this.pushHistoryEntry(reuseHistory);
+                this.restoreProgress(startPage);
+                return true;
             } catch (error) {
+                if (!isCurrent()) return;
+                if (this.view) this.close({ failed: true });
                 console.error('[nHentai Pro] Failed to open reading mode:', error);
                 showToast(getUIText('reading_mode_open_failed'), { type: 'error' });
             } finally {
-                this.isOpening = false;
-                entryButton?.classList.remove('is-loading');
+                if (this.pendingOpen === request) this.cancelOpen();
             }
         },
 
-        close({ fromHistory = false } = {}) {
-            if (!this.isOpen()) return;
-            this.persistProgress();
+        close({ fromHistory = false, failed = false } = {}) {
+            this.cancelOpen();
+            if (!this.view) return;
+            if (!failed) {
+                this.syncCurrentPage();
+                this.persistProgress();
+            }
             Config.flush();
             this.clearSaveTimer();
-            this.clearToolAutoHideTimer();
             if (this.scrollbarRaf) {
                 cancelAnimationFrame(this.scrollbarRaf);
                 this.scrollbarRaf = 0;
@@ -10652,6 +11770,7 @@
             this.stopAutoScroll();
             this.teardownObservers();
             this.unbindKeydown();
+            this.unbindToolLayout?.();
             if (this.fullscreenChangeHandler) {
                 document.removeEventListener('fullscreenchange', this.fullscreenChangeHandler);
                 this.fullscreenChangeHandler = null;
@@ -10662,29 +11781,25 @@
                 });
             }
             this.overlay?.remove();
+            if (this.returnFocus?.isConnected) this.returnFocus.focus?.({ preventScroll: true });
+            this.returnFocus = null;
+            if (this.source === 'preview' && !failed) {
+                applyReadingProgressBadges(getGalleryNodes(document), this.currentGalleryId);
+            }
             this.releaseHistoryEntry(fromHistory);
 
-            this.overlay = null;
-            this.scrollContainer = null;
-            this.pagesRoot = null;
-            this.pageStatus = null;
-            this.titleNode = null;
-            this.scrollbarRoot = null;
-            this.scrollbarTrack = null;
-            this.scrollbarThumb = null;
-            this.scrollbarPopper = null;
-            this.toolRoot = null;
-            this.toolScaleInputNode = null;
-            this.toolGapInputNode = null;
-            this.toolPageInputNode = null;
-            this.toolSpeedInputNode = null;
-            this.fitButtonNode = null;
-            this.autoScrollButtonNode = null;
-            this.fullscreenButtonNode = null;
+            this.clearToolAutoHideTimer();
+            this.view = null;
+            this.images = null;
+            this.layoutScrollTop = null;
             this.pinchState = null;
+            this.pointerStart = null;
+            this.rangePointer = null;
+            this.resizeAnchor = null;
+            this.viewport = null;
+            this.source = '';
+            this.route = '';
             this.lastReaderScrollAt = 0;
-            this.currentGalleryMeta = null;
-            this.scrollbarItems = new Map();
             this.scrollbarPointerId = null;
             this.isDraggingScrollbar = false;
 
@@ -10694,16 +11809,13 @@
         },
 
         refresh() {
-            Styles.ensureFeatureStyles('readingMode');
-            const routeGalleryId = getCurrentGalleryIdFromLocation();
-            if (this.isOpen() && this.currentGalleryId && routeGalleryId !== this.currentGalleryId) {
-                this.close();
+            if (this.isOpen() && (this.route !== location.href || !this.isEnabled())) {
+                this.close({ fromHistory: this.route !== location.href });
             }
             this.ensureEntryButton();
-            if (!isGalleryDetailRoute()) {
-                this.close();
-            } else if (this.isOpen()) {
+            if (this.isOpen()) {
                 this.applyOverlayPreferences();
+                this.images.updatePreload(this.currentPage - 1);
             }
         }
     };
@@ -10794,6 +11906,7 @@
             const metaSnapshot = GalleryMeta.snapshot();
             const queueStats = metaSnapshot.queue;
             const prefetchStats = metaSnapshot.prefetch;
+            const images = ImageLoader.snapshot();
             const infiniteStats = InfiniteScroll.getStats();
             const groups = [
                 {
@@ -10802,6 +11915,9 @@
                         {
                             title: '基础指标',
                             rows: [
+                                ['图片加载中 / 上限', `${images.active}/${images.limit}`],
+                                ['图片排队 / 订阅', `${images.queued}/${images.subscribers}`],
+                                ['图片复用 / 回退 / 失败', `${images.shared}/${images.fallbacks}/${images.failed}`],
                                 ['队列长度', queueStats.queueLength],
                                 ['进行中请求', queueStats.inFlight],
                                 ['限速间隔(ms)', queueStats.minInterval],
@@ -10916,10 +12032,11 @@
         }
     };
 
-    const PREVIEW_INITIAL_PRELOAD_COUNT = 3;
-    // 后台只预载当前页之后的有限窗口，避免悬停一次就下载整本原图。
-    const PREVIEW_BACKGROUND_PRELOAD_COUNT = 8;
-    const PREVIEW_BACKGROUND_PRELOAD_DELAY = 120;
+    // ===== 6. 封面预览会话 =====
+    const MAX_PREVIEW_STATES = 600;
+    const previewStates = new Map();
+    let hoveredGallery = null;
+    let hoverTimeout = null;
     const PREVIEW_POPUP_SESSION_LOCK_MS = 180;
     const PREVIEW_POPUP_SESSION_TOLERANCE = 24;
     let previewPopupHideTimer = null;
@@ -10945,6 +12062,459 @@
         frozenLeft: null,
         frozenTop: null
     };
+
+    function getPreviewState(id) {
+        const state = previewStates.get(id) || {
+            curr: 1,
+            req: 0,
+            meta: null,
+            tagsHtml: '',
+            preloaded: new Set(),
+            preloads: new Map(),
+            popupFrameRatio: null,
+            popupFrameWidth: null,
+            popupFrameHeight: null
+        };
+        if (previewStates.has(id)) previewStates.delete(id);
+        previewStates.set(id, state);
+        if (previewStates.size > MAX_PREVIEW_STATES) {
+            const oldestKey = previewStates.keys().next().value;
+            const oldestState = previewStates.get(oldestKey);
+            releasePreviewImages(oldestState);
+            previewStates.delete(oldestKey);
+        }
+        return state;
+    }
+
+    function stopPreviewPreload(gallery) {
+        releasePreviewImages(previewStates.get(gallery?.dataset?.gid));
+    }
+
+    function releasePreviewImages(state) {
+        if (!state) return;
+        state.req++;
+        state.generation = (state.generation || 0) + 1;
+        state.currentImage?.cancel();
+        state.currentImage = null;
+        for (const request of state.preloads.values()) request.cancel();
+        state.preloads.clear();
+    }
+
+    function preloadPreviewImages(meta, state) {
+        if (!meta?.pages?.length) return;
+        const wanted = new Map();
+        for (const delta of ImageLoader.mobile() ? [1, -1] : [1, -1, 2]) {
+            const data = meta.pages[state.curr + delta - 1];
+            if (!data) continue;
+            const urls = buildPreviewImageCandidateUrls(meta, data, true);
+            if (urls.length) wanted.set(urls[0], urls);
+        }
+        for (const [key, sub] of state.preloads) {
+            if (wanted.has(key)) continue;
+            sub.cancel();
+            state.preloads.delete(key);
+        }
+        for (const [key, urls] of wanted) {
+            if (state.preloaded.has(key) || state.preloads.has(key)) continue;
+            const sub = ImageLoader.subscribe(urls, 'preload');
+            state.preloads.set(key, sub);
+            sub.promise.then(url => {
+                if (state.preloads.get(key) !== sub) return;
+                state.preloads.delete(key);
+                if (url) state.preloaded.add(key);
+            });
+        }
+    }
+
+    const previewWide = matchMedia('(width > 900px)');
+    const previewPointer = matchMedia('(hover: hover) and (pointer: fine)');
+    const supportsPopupPreview = () => previewWide.matches && previewPointer.matches;
+    function remountPreviews() {
+        resetPreviewSessions();
+        const galleries = getGalleryNodes(document);
+        galleries.forEach(disposeGalleryPreview);
+        galleries.forEach(initPreviewUI);
+    }
+
+    // 站点会复用封面节点。节点的监听生命周期与按作品 ID 缓存的预览数据分开管理。
+    const previewBindings = new WeakMap();
+
+    function disposeGalleryPreview(gallery) {
+        stopPreviewPreload(gallery);
+        previewBindings.get(gallery)?.abort();
+        previewBindings.delete(gallery);
+        gallery.querySelectorAll('.inline-preview-ui, .nh-preview-launch-btn').forEach(node => node.remove());
+        gallery.classList.remove(GALLERY_STATE_CLASSES.previewing);
+        delete gallery.dataset.init;
+        delete gallery.dataset.gid;
+        if (hoveredGallery === gallery) {
+            clearHoverTimeout();
+            hoveredGallery = null;
+        }
+        if (previewPopupState.activeGallery === gallery) {
+            clearPreviewPopupHideTimer();
+            hidePreviewPopup(true);
+        }
+    }
+
+    function resetPreviewSessions() {
+        clearHoverTimeout();
+        clearPreviewPopupHideTimer();
+        hidePreviewPopup(true);
+        hoveredGallery = null;
+        PreviewModal.close();
+        previewPopupState.root?.remove();
+        for (const key of ['root','image','media','tagTrigger','tagPopup','seek','tip','barFill','seekController']) {
+            previewPopupState[key] = null;
+        }
+        previewStates.forEach(releasePreviewImages);
+        previewStates.clear();
+    }
+
+    function isPreviewTargetCurrent(gallery, binding) {
+        return Boolean(binding && !binding.signal.aborted && gallery.isConnected
+            && previewBindings.get(gallery) === binding && gallery.dataset.gid === getGalleryNodeId(gallery));
+    }
+
+    // 滑动时即时显示页码，停留或松开时才加载，慢请求只更新发起拖动的那张封面。
+    function createPreviewSeekController({ seek, tip, getContext, getPagePrefix, requestPreview, onDragStateChange }) {
+        let drag = null;
+        let timer = null;
+
+        function stop() {
+            clearTimeout(timer);
+            drag = null;
+            onDragStateChange?.(false);
+        }
+
+        function pageAt(x, meta) {
+            const { width, left } = seek.getBoundingClientRect();
+            if (!width || !meta?.total) return null;
+            const offset = Math.max(0, Math.min(width, x - left));
+            const page = Math.max(1, Math.ceil(offset / width * meta.total));
+            tip.style.left = `${offset}px`;
+            tip.textContent = `${getPagePrefix()}${page}`;
+            return page;
+        }
+
+        function commit() {
+            if (!drag || !drag.meta) return;
+            const { gallery, id } = drag.context;
+            const current = getContext();
+            if (current?.gallery !== gallery || current.id !== id || !isPreviewTargetCurrent(gallery, drag.binding)) {
+                stop();
+                return;
+            }
+            const page = pageAt(drag.x, drag.meta);
+            if (page && page !== drag.lastPage) {
+                drag.lastPage = page;
+                requestPreview(drag.context, page);
+            }
+            if (drag?.released) stop();
+        }
+
+        return {
+            stop,
+            start(event) {
+                event.preventDefault();
+                event.stopPropagation();
+                stop();
+                const context = getContext();
+                if (!context?.id) return;
+                const binding = previewBindings.get(context.gallery);
+                const state = getPreviewState(context.id);
+                const active = { context, binding, x: event.clientX, meta: state.meta };
+                drag = active;
+                onDragStateChange?.(true);
+                if (active.meta) {
+                    commit();
+                    return;
+                }
+                GalleryMeta.get(context.id, { priority: 'interactive' }).then(meta => {
+                    if (active !== drag) return;
+                    if (!meta || !isPreviewTargetCurrent(context.gallery, binding)) return stop();
+                    active.meta = state.meta = meta;
+                    commit();
+                }).catch(error => {
+                    if (active === drag) stop();
+                    console.error('[nHentai Pro] Preview seek failed:', error);
+                });
+            },
+            move(event) {
+                if (!drag || drag.released) {
+                    const id = getContext()?.id;
+                    if (id) pageAt(event.clientX, previewStates.get(id)?.meta);
+                    return;
+                }
+                drag.x = event.clientX;
+                pageAt(drag.x, drag.meta);
+                clearTimeout(timer);
+                timer = setTimeout(commit, 90);
+            },
+            click(event) {
+                event.preventDefault();
+                event.stopPropagation();
+            },
+            pointerUp(event) {
+                event.preventDefault();
+                event.stopPropagation();
+                if (!drag) return;
+                clearTimeout(timer);
+                drag.x = event.clientX;
+                drag.released = true;
+                onDragStateChange?.(false);
+                commit();
+            },
+            pointerLeave() {
+                if (!drag?.released) stop();
+            }
+        };
+    }
+
+    // 原生 dialog 隔离背景；显式循环 Tab，避免焦点移到浏览器工具栏。
+    function trapModalTab(event, root) {
+        if (event.key !== 'Tab') return;
+        const items = [...root.querySelectorAll('button, a[href], input, select, [tabindex]')]
+            .filter(el => el.tabIndex >= 0 && !el.disabled && el.getClientRects().length
+                && (el.type !== 'radio' || el.checked));
+        const index = items.indexOf(document.activeElement);
+        if (index < 0 || (event.shiftKey ? index === 0 : index === items.length - 1)) {
+            event.preventDefault();
+            (event.shiftKey ? items.at(-1) : items[0])?.focus();
+        }
+    }
+
+    const PreviewModal = (() => {
+        let active = null;
+        const t = key => getUIText(key);
+
+        function mount(gallery, link, id, signal) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'nh-preview-launch-btn';
+            btn.title = t('preview_click');
+            btn.setAttribute('aria-label', btn.title + ' · ' + (gallery.querySelector('.caption')?.textContent || id));
+            btn.setAttribute('aria-haspopup', 'dialog');
+            btn.innerHTML = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 9V4h5m8 0h5v5m0 6v5h-5M8 20H3v-5"/><circle cx="12" cy="12" r="3"/></svg>';
+            gallery.append(btn);
+            const img = link.querySelector('img') || link;
+            const observer = new ResizeObserver(() => {
+                // caption 可能在流内，也可能悬在卡片下方。
+                const rect = gallery.getBoundingClientRect();
+                const cover = img.getBoundingClientRect();
+                const remove = gallery.querySelector('.remove-button')?.getBoundingClientRect();
+                const collision = remove?.width && remove.right > cover.right - 48 && remove.bottom > cover.bottom - 48;
+                btn.style.bottom = Math.max(8, rect.bottom - cover.bottom + 8) + 'px';
+                btn.style.right = Math.max(8, rect.right - (collision ? remove.left : cover.right) + 8) + 'px';
+            });
+            observer.observe(gallery);
+            observer.observe(img);
+            const remove = gallery.querySelector('.remove-button');
+            if (remove) observer.observe(remove);
+            signal.addEventListener('abort', () => {
+                observer.disconnect();
+                if (active?.btn === btn) close();
+            }, { once: true });
+            btn.onclick = event => {
+                event.stopPropagation();
+                if (!signal.aborted && id === getGalleryNodeId(gallery)) open(id, btn, link);
+            };
+        }
+
+        function close(reason) {
+            const s = active;
+            if (!s) return;
+            active = null;
+            s.controller.abort();
+            releasePreviewImages(s);
+            s.root.close();
+            s.root.remove();
+            document.documentElement.classList.remove('nh-preview-open');
+            if (s.btn.isConnected) s.btn.focus({ preventScroll: true });
+            if (!reason && history.state?.nhPreviewSessionId === s.sessionId && location.href === s.route) history.back();
+        }
+
+        function open(id, btn, link) {
+            if (active || ReadingMode.isOpen() || ReadingMode.pendingOpen) return;
+            const root = document.createElement('dialog');
+            root.id = 'nh-preview-modal';
+            root.setAttribute('aria-labelledby', 'nh-preview-title');
+            const button = (name, label, content = t(label)) =>
+                `<button type="button" class="nh-light-${name}" aria-label="${t(label)}">${content}</button>`;
+            root.innerHTML = `
+                <div class="nh-light-top">
+                    ${button('close','preview_close','×')}
+                    <strong id="nh-preview-title"></strong>
+                    ${button('tags','preview_tags')}
+                    <a class="nh-light-detail" target="_blank" rel="noopener">${t('preview_detail')} ↗</a>
+                </div>
+                <div class="nh-light-stage">
+                    <img alt="" referrerpolicy="no-referrer" hidden>
+                    <div class="nh-light-wait" role="status">${t('preview_loading')}</div>
+                    ${button('retry','reading_mode_retry')}
+                </div>
+                <div class="nh-light-bottom">
+                    ${button('prev','reading_mode_prev','‹')}
+                    <output aria-live="polite">—</output>
+                    ${button('next','reading_mode_next','›')}
+                    <div class="nh-light-slider">
+                        <input type="range" min="1" max="1" value="1" aria-label="${t('reading_mode_tool_page_label')}">
+                        <span hidden></span>
+                    </div>
+                </div>
+                ${button('read','reading_mode_enter')}
+                <aside id="nh-light-drawer" tabindex="0" hidden></aside>`;
+            const $ = selector => root.querySelector(selector);
+            const sessionId = crypto.randomUUID();
+            const controller = new AbortController();
+            const { signal } = controller;
+            const s = active = {
+                root, btn, id, controller, sessionId, route: location.href, curr: 1, req: 0,
+                preloads: new Map(), preloaded: new Set()
+            };
+            const title = $('#nh-preview-title'), drawer = $('aside'), tags = $('.nh-light-tags');
+            const read = $('.nh-light-read'), retry = $('.nh-light-retry'), wait = $('.nh-light-wait');
+            const img = $('img'), seek = $('input'), tip = $('.nh-light-slider span');
+            const prev = $('.nh-light-prev'), next = $('.nh-light-next');
+            title.textContent = link.closest('.gallery').querySelector('.caption')?.textContent || '#' + id;
+            $('a').href = link.href;
+            tags.setAttribute('aria-controls', drawer.id);
+            tags.setAttribute('aria-expanded', 'false');
+            read.hidden = !ReadingMode.isEnabled();
+            (supportsPopupPreview() ? $('.nh-light-top') : $('.nh-light-bottom')).append(read);
+            document.body.append(root);
+            document.documentElement.classList.add('nh-preview-open');
+            root.showModal();
+            try {
+                History.prototype.pushState.call(history, { ...history.state, nhPreviewSessionId: sessionId }, '', location.href);
+            } catch (error) {
+                console.warn('[nHentai Pro] Preview history unavailable', error);
+            }
+            window.addEventListener('popstate', () => {
+                if (history.state?.nhPreviewSessionId !== sessionId) close('history');
+            }, { capture: true, signal });
+            const current = () => active?.sessionId === sessionId && active.id === id && s.route === location.href
+                && btn.isConnected && getGalleryNodeId(btn.closest('.gallery')) === id;
+            const setStatus = status => {
+                img.hidden = status !== 'ok';
+                retry.hidden = status !== 'error';
+                wait.hidden = status !== 'loading';
+                root.setAttribute('aria-busy', String(!wait.hidden));
+            };
+            function show(page, force = false) {
+                if (!current() || !s.meta) return;
+                page = clampPreviewPage(page, s.meta.pages.length);
+                if (!force && page === s.curr) return;
+                s.curr = page;
+                const req = ++s.req;
+                setStatus('loading');
+                img.removeAttribute('src');
+                $('output').textContent = page + ' / ' + seek.max;
+                prev.disabled = page === 1;
+                next.disabled = page === Number(seek.max);
+                seek.value = page;
+                seek.style.setProperty('--nh-fill', (page - 1) / Math.max(1, seek.max - 1) * 100 + '%');
+                const urls = buildPreviewImageCandidateUrls(s.meta, s.meta.pages[page - 1], true);
+                // 先获得前台订阅，再释放可能指向同一 URL 的预取订阅。
+                const request = ImageLoader.subscribe(urls, 'current');
+                s.currentImage?.cancel();
+                s.currentImage = request;
+                preloadPreviewImages(s.meta, s);
+                request.promise.then(url => {
+                    if (!current() || s.curr !== page || s.req !== req) return;
+                    s.currentImage = null;
+                    if (url) {
+                        s.preloaded.add(urls[0]);
+                        img.src = url;
+                    }
+                    setStatus(url ? 'ok' : 'error');
+                });
+            }
+            async function load() {
+                setStatus('loading');
+                tags.disabled = read.disabled = seek.disabled = prev.disabled = next.disabled = true;
+                const req = ++s.req;
+                const meta = await GalleryMeta.get(id, { priority: 'interactive' }).catch(() => null);
+                if (!current() || req !== s.req) return;
+                if (!meta?.pages?.length) return setStatus('error');
+                s.meta = meta;
+                title.textContent = meta.title || title.textContent;
+                drawer.innerHTML = buildTagList(meta.tags || []);
+                seek.max = meta.pages.length;
+                tags.disabled = read.disabled = seek.disabled = false;
+                show(1, true);
+            }
+            retry.onclick = () => s.meta ? show(s.curr, true) : load();
+            $('.nh-light-close').onclick = () => close();
+            root.oncancel = event => { event.preventDefault(); close(); };
+            root.onclick = event => {
+                if (event.target === root || event.target.matches('.nh-light-stage')) close();
+            };
+            tags.onclick = () => {
+                drawer.hidden = !drawer.hidden;
+                tags.setAttribute('aria-expanded', String(!drawer.hidden));
+            };
+            read.onclick = async () => {
+                const reuseHistory = history.state?.nhPreviewSessionId === sessionId;
+                close('reader');
+                const ok = await ReadingMode.openGallery({
+                    galleryId: id, startPage: s.curr, source: 'preview', returnFocus: btn, reuseHistory
+                });
+                if (!ok && history.state?.nhPreviewSessionId === sessionId && location.href === s.route) history.back();
+            };
+            const turn = delta => { if (tip.hidden) show(s.curr + delta); };
+            prev.onclick = () => turn(-1);
+            next.onclick = () => turn(1);
+            seek.oninput = () => {
+                tip.hidden = false;
+                tip.textContent = seek.value;
+                tip.style.left = (seek.value - 1) / Math.max(1, seek.max - 1) * 100 + '%';
+            };
+            seek.onchange = () => { tip.hidden = true; show(Number(seek.value)); };
+            seek.onpointercancel = () => { tip.hidden = true; seek.value = s.curr; };
+            seek.onpointerup = () => { tip.hidden = true; };
+            seek.onlostpointercapture = () => { tip.hidden = true; };
+            let sum = 0, last = 0, blocked = 0;
+            root.addEventListener('wheel', event => {
+                event.stopPropagation();
+                if (drawer.contains(event.target)) return;
+                event.preventDefault();
+                const now = performance.now();
+                if (now - last > 150) sum = 0;
+                last = now;
+                if (now < blocked) return;
+                sum += event.deltaY * (event.deltaMode === 1 ? 18 : event.deltaMode === 2 ? 100 : 1);
+                if (Math.abs(sum) < 55) return;
+                turn(Math.sign(sum));
+                blocked = now + 300;
+                sum = 0;
+            }, { passive: false });
+            root.onkeydown = event => {
+                event.stopPropagation();
+                trapModalTab(event, root);
+                if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+                const key = event.key.toLowerCase();
+                if (key === 'escape') { event.preventDefault(); close(); return; }
+                if (isEditableKeyTarget(event.target)) return;
+                if (['arrowleft','arrowright','a','d'].includes(key)) {
+                    event.preventDefault();
+                    turn(key === 'a' || key === 'arrowleft' ? -1 : 1);
+                }
+            };
+            let start;
+            const stage = $('.nh-light-stage');
+            stage.ontouchstart = e => { start = e.touches.length === 1 ? e.touches[0] : null; };
+            stage.ontouchend = e => {
+                if (!start) return;
+                const dx = e.changedTouches[0].clientX - start.clientX;
+                const dy = e.changedTouches[0].clientY - start.clientY;
+                start = null;
+                if (Math.abs(dx) > Math.max(45, Math.abs(dy) * 1.5)) turn(-Math.sign(dx));
+            };
+            void load();
+        }
+        return { mount, close };
+    })();
 
     function buildTagList(tags) {
         const groups = { artist: [], parody: [], character: [], tag: [] };
@@ -10982,30 +12552,6 @@
         addGroup(getUIText('preview_group_characters', uiLang), groups.character);
         addGroup(getUIText('preview_group_tags', uiLang), groups.tag);
         return html || `<div class="nh-empty-state">${getUIText('preview_no_tags', uiLang)}</div>`;
-    }
-
-    function getPreviewState(id) {
-        const state = states.get(id) || {
-            curr: 1,
-            req: 0,
-            meta: null,
-            tagsHtml: '',
-            preloaded: new Set(),
-            preloadTimer: null,
-            popupFrameRatio: null,
-            popupFrameWidth: null,
-            popupFrameHeight: null
-        };
-        if (!state.preloaded) state.preloaded = new Set();
-        if (states.has(id)) states.delete(id);
-        states.set(id, state);
-        if (states.size > MAX_PREVIEW_STATES) {
-            const oldestKey = states.keys().next().value;
-            const oldestState = states.get(oldestKey);
-            if (oldestState?.preloadTimer) clearTimeout(oldestState.preloadTimer);
-            states.delete(oldestKey);
-        }
-        return state;
     }
 
     function resolvePopupFrameRatio(meta, state) {
@@ -11265,9 +12811,7 @@
     }
 
     function isPopupPreviewModeEnabled() {
-        if (!Config.get('enablePopupHoverPreview')) return false;
-        if (window.innerWidth <= 900) return false;
-        return window.matchMedia?.('(hover: hover) and (pointer: fine)').matches ?? false;
+        return Config.get('previewMode') === 'hover' && supportsPopupPreview();
     }
 
     function clampPreviewPage(nextPage, totalPages) {
@@ -11333,88 +12877,41 @@
     }
 
     function applyPreviewImage(img, pageData, sources, state, reqId, gallery = null, popupSessionSerial = 0, usePopupMode = false) {
+        const binding = previewBindings.get(gallery);
         const candidateSources = Array.isArray(sources) ? sources.filter(Boolean) : [sources].filter(Boolean);
         if (!candidateSources.length) return;
 
-        let sourceIndex = 0;
-        const tryLoad = () => {
-            if (sourceIndex >= candidateSources.length) return;
-            const loader = new Image();
-            const currentSrc = candidateSources[sourceIndex++];
-            loader.onload = () => {
-                if (state.req !== reqId) return;
-                if (usePopupMode && !isPopupPreviewSessionCurrent(gallery, popupSessionSerial)) return;
-                if (!usePopupMode && pageData.width && pageData.height) {
-                    img.style.aspectRatio = `${pageData.width}/${pageData.height}`;
-                } else if (usePopupMode) {
-                    img.style.aspectRatio = '';
+        const request = ImageLoader.subscribe(candidateSources, 'current');
+        state.currentImage?.cancel();
+        state.currentImage = request;
+        request.promise.then(currentSrc => {
+            if (state.currentImage === request) state.currentImage = null;
+            if (!currentSrc) return;
+            if (state.req !== reqId || !isPreviewTargetCurrent(gallery, binding)) return;
+            if (usePopupMode && !isPopupPreviewSessionCurrent(gallery, popupSessionSerial)) return;
+            if (!usePopupMode) {
+                const original = img.getAttribute('src');
+                const ratio = img.style.aspectRatio;
+                if (!binding.restore) {
+                    binding.restore = () => {
+                        if (img.getAttribute('src') !== binding.lastSrc) return;
+                        if (original == null) img.removeAttribute('src');
+                        else img.setAttribute('src', original);
+                        img.style.aspectRatio = ratio;
+                    };
+                    binding.signal.addEventListener('abort', binding.restore, { once: true });
                 }
-                img.classList.remove('is-empty');
-                img.src = currentSrc;
-            };
-            loader.onerror = () => {
-                if (state.req !== reqId) return;
-                if (usePopupMode && !isPopupPreviewSessionCurrent(gallery, popupSessionSerial)) return;
-                tryLoad();
-            };
-            loader.src = currentSrc;
-        };
-
-        tryLoad();
-    }
-
-    function stopPreviewPreload(gallery) {
-        const state = states.get(gallery?.dataset?.gid);
-        if (state?.preloadTimer) {
-            clearTimeout(state.preloadTimer);
-            state.preloadTimer = null;
-        }
-    }
-
-    function preloadPreviewImages(meta, state) {
-        if (!meta?.pages?.length) return;
-        if (state.preloadTimer) {
-            clearTimeout(state.preloadTimer);
-            state.preloadTimer = null;
-        }
-
-        const queue = [];
-        const pushPage = (pageNumber) => {
-            const pageData = meta.pages[pageNumber - 1];
-            if (!pageData) return;
-            const sources = buildPreviewImageCandidateUrls(meta, pageData, true);
-            const src = sources[0] || '';
-            if (!src || state.preloaded.has(src)) return;
-            queue.push(src);
-        };
-
-        const preloadEnd = Math.min(meta.total, state.curr + PREVIEW_INITIAL_PRELOAD_COUNT + PREVIEW_BACKGROUND_PRELOAD_COUNT - 1);
-        for (let page = state.curr; page <= preloadEnd; page += 1) {
-            pushPage(page);
-        }
-
-        const preloadSrc = (src) => {
-            if (!src || state.preloaded.has(src)) return;
-            const img = new Image();
-            img.src = src;
-            state.preloaded.add(src);
-        };
-
-        queue.splice(0, PREVIEW_INITIAL_PRELOAD_COUNT).forEach(preloadSrc);
-
-        const runBackground = () => {
-            const nextSrc = queue.shift();
-            if (!nextSrc) {
-                state.preloadTimer = null;
-                return;
             }
-            preloadSrc(nextSrc);
-            state.preloadTimer = setTimeout(runBackground, PREVIEW_BACKGROUND_PRELOAD_DELAY);
-        };
-
-        if (queue.length) {
-            state.preloadTimer = setTimeout(runBackground, PREVIEW_BACKGROUND_PRELOAD_DELAY);
-        }
+            if (!usePopupMode && pageData.width && pageData.height) {
+                img.style.aspectRatio = `${pageData.width}/${pageData.height}`;
+            } else if (usePopupMode) {
+                img.style.aspectRatio = '';
+            }
+            img.classList.remove('is-empty');
+            img.src = currentSrc;
+            if (usePopupMode) state.preloaded.add(candidateSources[0]);
+            else binding.lastSrc = img.getAttribute('src');
+        });
     }
 
     function positionPreviewPopup(gallery) {
@@ -11477,100 +12974,6 @@
         root.style.setProperty('--nh-preview-popup-max-height', `${config.maxHeightVh}vh`);
     }
 
-    function createPreviewSeekController({
-        seek,
-        tip,
-        getContext,
-        getPagePrefix,
-        requestPreview,
-        onDragStateChange
-    }) {
-        let isDragging = false;
-        let seekRaf = 0;
-        let pendingSeekPage = null;
-
-        const stop = () => {
-            isDragging = false;
-            pendingSeekPage = null;
-            if (seekRaf) {
-                cancelAnimationFrame(seekRaf);
-                seekRaf = 0;
-            }
-            onDragStateChange?.(false);
-        };
-
-        const resolvePage = (event) => {
-            const context = getContext?.();
-            const id = context?.id;
-            const meta = id ? getPreviewState(id).meta : null;
-            if (!meta || !seek || !tip) return null;
-            const rect = seek.getBoundingClientRect();
-            const pct = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-            const page = Math.ceil(pct * meta.total) || 1;
-            tip.style.left = `${event.clientX - rect.left}px`;
-            tip.textContent = `${getPagePrefix()}${page}`;
-            return { context, page };
-        };
-
-        const queuePreview = (page) => {
-            pendingSeekPage = page;
-            if (seekRaf) return;
-            seekRaf = requestAnimationFrame(() => {
-                seekRaf = 0;
-                if (!isDragging || pendingSeekPage == null) return;
-                const context = getContext?.();
-                if (!context) return;
-                requestPreview(context, pendingSeekPage);
-            });
-        };
-
-        const runUpdate = (eventRef) => {
-            const resolved = resolvePage(eventRef);
-            if (!resolved) return;
-            requestPreview(resolved.context, resolved.page);
-        };
-
-        return {
-            stop,
-            start(event) {
-                event.preventDefault();
-                event.stopPropagation();
-                isDragging = true;
-                onDragStateChange?.(true);
-                const context = getContext?.();
-                const id = context?.id;
-                if (!id) return;
-                if (getPreviewState(id).meta) {
-                    runUpdate(event);
-                } else {
-                    GalleryMeta.get(id, { priority: 'interactive' }).then(meta => {
-                        if (!meta) return;
-                        getPreviewState(id).meta = meta;
-                        runUpdate(event);
-                    });
-                }
-            },
-            move(event) {
-                const resolved = resolvePage(event);
-                if (isDragging && resolved?.page) {
-                    queuePreview(resolved.page);
-                }
-            },
-            click(event) {
-                event.preventDefault();
-                event.stopPropagation();
-            },
-            pointerUp(event) {
-                event.preventDefault();
-                event.stopPropagation();
-                stop();
-            },
-            pointerLeave() {
-                stop();
-            }
-        };
-    }
-
     function stopPopupSeekDragging() {
         previewPopupState.seekController?.stop?.();
     }
@@ -11588,12 +12991,18 @@
         clearHoverTimeout();
         clearPreviewPopupHideTimer();
         clearPreviewPopupSessionLock();
+        if (!popup.listeners) {
+            popup.listeners = new AbortController();
+            const options = { capture: true, signal: popup.listeners.signal };
+            const sync = () => positionPreviewPopup(popup.activeGallery);
+            document.addEventListener('mousemove', rememberPreviewPointer, options);
+            window.addEventListener('scroll', sync, options);
+            window.addEventListener('resize', sync, options);
+        }
+        if (isSameVisibleSession && !resetToFirstPage) return;
         beginPopupPreviewSession(gallery);
         applyPopupFrameSize(popup.root, state);
         positionPreviewPopup(gallery);
-        if (isSameVisibleSession && !resetToFirstPage) {
-            return;
-        }
         renderPreviewLoadingState(popup.root, gallery);
         if (resetToFirstPage) {
             state.curr = 1;
@@ -11621,6 +13030,8 @@
             if (popup.matches(':hover') || gallery?.matches?.(':hover')) return;
             if (isPopupPreviewSessionLocked() && isPointInsidePopupSession(undefined, undefined, gallery)) return;
         }
+        previewPopupState.listeners?.abort();
+        previewPopupState.listeners = null;
         popup.classList.remove('is-visible', 'is-dragging');
         stopPopupSeekDragging();
         stopPreviewPreload(gallery);
@@ -11698,7 +13109,6 @@
             }
         });
         syncPreviewPopupSettings(root);
-        document.addEventListener('mousemove', rememberPreviewPointer, true);
 
         root.addEventListener('mouseenter', () => {
             clearPreviewPopupHideTimer();
@@ -11748,18 +13158,13 @@
             previewPopupState.seekController.click(event);
         });
 
-        const syncPopupPosition = () => {
-            if (!previewPopupState.root?.classList.contains('is-visible') || !previewPopupState.activeGallery) return;
-            positionPreviewPopup(previewPopupState.activeGallery);
-        };
-        window.addEventListener('scroll', syncPopupPosition, true);
-        window.addEventListener('resize', syncPopupPosition);
         return previewPopupState;
     }
 
     function updatePreview(gallery, val, isJump = false) {
         const id = gallery?.dataset?.gid;
-        if (!id) return Promise.resolve(null);
+        const binding = previewBindings.get(gallery);
+        if (!id || !isPreviewTargetCurrent(gallery, binding)) return Promise.resolve(null);
         const state = getPreviewState(id);
         const usePopupMode = isPopupPreviewModeEnabled();
         const popup = usePopupMode ? ensurePreviewPopup() : null;
@@ -11783,7 +13188,10 @@
             }
         }
 
+        // 仅在离开或卸载时使待返回的元数据失效，连续按键仍按顺序叠加。
+        const revision = state.generation;
         return GalleryMeta.get(id, { priority: 'interactive' }).then(meta => {
+            if (state.generation !== revision || !isPreviewTargetCurrent(gallery, binding)) return null;
             if (usePopupMode && !isPopupPreviewSessionCurrent(gallery, popupSessionSerial)) return null;
             if (!meta) return null;
             state.meta = meta;
@@ -11817,7 +13225,8 @@
     }
 
     function initPreviewUI(gallery) {
-        if (!Config.get('enableHoverPreview')) return;
+        const mode = Config.get('previewMode');
+        if (mode === 'off') return;
         if (gallery.dataset.init) return;
         Styles.ensureFeatureStyles('preview');
         const link = gallery.querySelector(GALLERY_SELECTORS.coverLink);
@@ -11828,6 +13237,13 @@
         const usePopupMode = isPopupPreviewModeEnabled();
         gallery.dataset.gid = id;
         gallery.dataset.init = '1';
+        const binding = new AbortController();
+        previewBindings.set(gallery, binding);
+        const { signal } = binding;
+        if (mode === 'click') {
+            PreviewModal.mount(gallery, link, id, signal);
+            return;
+        }
         let stopInlineSeekDragging = () => {};
 
         if (!usePopupMode) {
@@ -11877,6 +13293,7 @@
                 requestPreview: ({ gallery: currentGallery }, page) => updatePreview(currentGallery, page, true)
             });
             stopInlineSeekDragging = inlineSeekController.stop;
+            signal.addEventListener('abort', stopInlineSeekDragging, { once: true });
 
             seek.onmousedown = (event) => inlineSeekController.start(event);
             seek.onmousemove = (event) => inlineSeekController.move(event);
@@ -11884,6 +13301,8 @@
             seek.onmouseleave = () => inlineSeekController.pointerLeave();
             seek.onclick = (event) => inlineSeekController.click(event);
 
+            const position = link.style.position;
+            signal.addEventListener('abort', () => { link.style.position = position; }, { once: true });
             link.style.position = 'relative';
             link.appendChild(ui);
         } else {
@@ -11906,7 +13325,7 @@
             } else {
                 updatePreview(gallery, 0);
             }
-        });
+        }, { signal });
 
         gallery.addEventListener('mouseleave', (event) => {
             clearHoverTimeout();
@@ -11921,13 +13340,18 @@
                 scheduleHidePreviewPopup();
                 return;
             }
+            stopPreviewPreload(gallery);
             hoveredGallery = null;
             stopInlineSeekDragging();
-        });
+        }, { signal });
     }
 
     // ===== 7. 启动流程与动态观察器 =====
-    function getTopLevelObservedNodes(liveNodes) {
+    const managedObserverSelector = '#nh-reading-overlay, #nh-settings-overlay, #nh-preview-modal, .nh-preview-popup, #nh-dev-panel, #nh-toast-root, .nh-tag-blacklist-btn, #nh-infinite-sentinel, .nh-scroll-page-marker';
+    const isManagedMutation = node => Boolean(node?.closest?.(managedObserverSelector));
+
+    function getTopLevelObservedNodes(nodes) {
+        const liveNodes = [...new Set(nodes)];
         return liveNodes.filter((node, index) => {
             if (!node || !document.contains(node)) return false;
             return !liveNodes.some((candidate, candidateIndex) => {
@@ -11940,6 +13364,7 @@
 
     // 汉化与增强都只处理 context 的后代；新增的是叶子节点（单个标签、时间、标题）时改用父节点作上下文。
     function getObservedNodeContext(node) {
+        if (node.closest?.('.bl-row')) return node.closest('.acc-page') || node;
         if (!node?.matches?.('.tag, .tagchip, .name, .count, a, span, time, h1, h2')) return node;
         return node.parentElement || node;
     }
@@ -11975,16 +13400,21 @@
 
         const isGalleryRelatedNode = (node) => {
             if (!node || node.nodeType !== 1) return false;
+            if (node.matches('#bigcontainer .buttons, #info .buttons') || node.querySelector('#bigcontainer .buttons, #info .buttons')) return true;
             if (node.closest?.('#info-container') || node.querySelector?.('#info-container')) return true;
             if (node.closest?.('#tags, #tag-container') || node.querySelector?.('#tags, #tag-container')) return true;
-            if (node.matches?.('.tag, .sort, h1')) return true;
-            if (node.querySelector?.('.tag, .sort, h1')) return true;
+            if (node.matches?.('.tag, .tagchip, .sort, h1')) return true;
+            if (node.querySelector?.('.tag, .tagchip, .sort, h1')) return true;
             if (node.matches?.(GALLERY_SELECTORS.dynamicRoot)) return true;
             return !!node.querySelector?.(GALLERY_SELECTORS.dynamicRoot);
         };
 
         return new MutationObserver((mutations) => {
             mutations.forEach(mutation => {
+                if (isManagedMutation(mutation.target)) return;
+                if (mutation.type === 'childList' && mutation.target.matches?.('.acc-page .tag-list')) {
+                    pendingNodes.add(mutation.target.closest('.acc-page'));
+                }
                 if (mutation.type === 'attributes') {
                     const target = mutation.target;
                     const isGalleryClassMutation = mutation.attributeName === 'class' && target.classList?.contains('gallery');
@@ -12005,7 +13435,6 @@
                     if (gallery) {
                         resetSingleGalleryEnhancementState(gallery);
                         pendingNodes.add(gallery);
-                        needsFullRefresh = true;
                         return;
                     }
 
@@ -12016,16 +13445,30 @@
                     return;
                 }
 
+                for (const node of mutation.removedNodes) {
+                    if (node.nodeType !== 1 || node.isConnected) continue;
+                    if (node.matches('.gallery')) disposeGalleryPreview(node);
+                    node.querySelectorAll('.gallery[data-init]').forEach(disposeGalleryPreview);
+                }
                 if (mutation.addedNodes.length > 0) mutation.addedNodes.forEach(node => {
+                    if (node.matches?.(GALLERY_SELECTORS.coverLink)) {
+                        const gallery = node.closest(GALLERY_SELECTORS.gallery);
+                        if (gallery) {
+                            disposeGalleryPreview(gallery);
+                            pendingNodes.add(gallery);
+                            return;
+                        }
+                    }
                     // 无限滚动追加的节点已在 appendLoadedPage 中增强过，避免每追加一页都触发整页全量刷新。
                     if (node.dataset?.nhInfiniteAppended === '1') return;
-                    // 新增节点只处理自身子树；属性变化（节点被站点复用）才需要整页重跑。
+                    if (isManagedMutation(node)) return;
                     if (node.nodeType === 1 && isGalleryRelatedNode(node)) {
                         pendingNodes.add(node);
                     }
                 });
             });
 
+            if (!pendingNodes.size) return;
             clearTimeout(observerTimeout);
             observerTimeout = setTimeout(() => {
                 const liveNodes = Array.from(pendingNodes).filter(node => document.contains(node));
@@ -12047,13 +13490,14 @@
         setupLanguageFilterUI();
         runLanguageFilter();
         runUITranslation();
+        void refreshDetailQuickBlacklistButtons(document);
         ReadingMode.refresh();
     }
-
     async function initSearchAndTranslation() {
-        // 保持原有策略：先完成词库初始化，再启用搜索联想与内容翻译。
-        await DB.init();
+        // 搜索表单先绑定，词库就绪后无需重复绑定或等待 Worker。
         setupSearchUI();
+        await DB.init();
+        DB.initialized = true;
         runContentTranslation();
     }
 
@@ -12074,9 +13518,9 @@
     }
 
     function isNavbarRelatedNode(node) {
-        if (!node || node.nodeType !== 1) return false;
-        if (node.matches?.('nav, .collapse, ul.menu.left, ul.menu.right')) return true;
-        return !!node.querySelector?.('nav, .collapse, ul.menu.left, ul.menu.right');
+        if (!node || node.nodeType !== 1 || isManagedMutation(node)) return false;
+        const selector = 'nav, .collapse, ul.menu.left, ul.menu.right, form[action="/search/"], input[name="q"]';
+        return node.matches?.(selector) || Boolean(node.querySelector?.(selector));
     }
 
     function createNavbarObserver() {
@@ -12086,6 +13530,7 @@
         const scheduleNavbarRefresh = () => {
             clearTimeout(navObserverTimer);
             navObserverTimer = setTimeout(() => {
+                setupSearchUI();
                 const nav = document.querySelector('nav');
                 const menuLeft = nav?.querySelector('ul.menu.left');
                 if (!nav || !menuLeft) return;
@@ -12107,6 +13552,7 @@
 
         return new MutationObserver((mutations) => {
             const shouldRefresh = mutations.some(mutation => {
+                if (isManagedMutation(mutation.target)) return false;
                 return Array.from(mutation.addedNodes).some(isNavbarRelatedNode)
                     || Array.from(mutation.removedNodes).some(isNavbarRelatedNode);
             });
@@ -12141,7 +13587,8 @@
         // 输入框里的方向键用于移动光标，组合键留给浏览器/站点。
         if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
         if (isEditableKeyTarget(e.target)) return;
-        if (hoveredGallery && !document.fullscreenElement) {
+        if (document.getElementById('nh-settings-overlay') || document.getElementById('nh-preview-modal')) return;
+        if (hoveredGallery && !ReadingMode.overlay && !document.fullscreenElement) {
             if (e.key === 'ArrowRight') {
                 e.preventDefault();
                 updatePreview(hoveredGallery, 1);
@@ -12153,6 +13600,9 @@
     }
 
     function bindGlobalInteractions() {
+        const refresh = debounce(remountPreviews, 40);
+        previewWide.addEventListener('change', refresh);
+        previewPointer.addEventListener('change', refresh);
         document.addEventListener('keydown', handlePreviewKeyNavigation);
     }
 

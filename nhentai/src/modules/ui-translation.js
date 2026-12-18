@@ -17,6 +17,7 @@
         let node;
         while(node = walker.nextNode()) {
             if (node.nodeType === Node.TEXT_NODE) {
+                if (node.parentElement?.closest('.bl-row')) continue;
                 let text = node.nodeValue.trim();
                 if (!text) continue;
                 const translated = getUITranslation(text, node.parentElement);
@@ -284,8 +285,6 @@
                 }
             });
         });
-
-        refreshDetailQuickBlacklistButtons(context);
     }
 
     function translateUserSettingsPage(context = document) {
@@ -316,6 +315,7 @@
         });
 
         queryAll(settingsRoot, 'label, button, .btn, a.btn, [role="button"], .acc-page h2, .acc-page h3, .acc-page h4').forEach(el => {
+            if (el.closest('.bl-row')) return;
             const text = el.textContent.replace(/\s+/g, ' ').trim();
             if (!text) return;
             if (/^Blacklist Tags\b/i.test(text)) {
@@ -581,6 +581,7 @@
                  if (ph && uiTranslations[ph]) inp.setAttribute('placeholder', uiTranslations[ph]);
              });
             queryAll(context, 'button, .btn, a.btn, [role="button"]').forEach(el => {
+                if (el.closest('.bl-row')) return;
                 const text = el.textContent.replace(/\s+/g, ' ').trim();
                 if (!text) return;
                 if (/^Blacklist Tags\b/i.test(text)) {

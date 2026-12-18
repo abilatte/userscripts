@@ -1,0 +1,836 @@
+// Same local document for Playwright and interactive inspection. No network assets.
+export function fixture() {
+    const names = ['星野列车', '海边的风', '群山之间', '月落之前', '夏日来信', '北岸灯塔', '远行日记', '橘色海湾', '归途', '乘风'];
+    return `<!doctype html><html lang="zh"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; script-src 'self' 'unsafe-inline'; worker-src blob:; style-src 'unsafe-inline'">
+    <title>Wave 2 · Offline</title>
+    <style>
+    input:not([type="file"]):not([type="checkbox"]),textarea,select{background:#1e2833;border:1px solid #3c4f63;color:#111}
+    input:not([type="file"]):not([type="checkbox"]):hover,textarea:hover,select:hover{background:#35485c}
+    button,[type="button"],[type="reset"],[type="submit"]{appearance:button}
+    a{background-color:transparent;color:#111}
+    *{box-sizing:border-box}body{margin:0;background:#10161e;color:#edf1f5;font:14px/1.45 "Microsoft YaHei",sans-serif}
+    nav{display:flex;align-items:center;height:50px;background:#2a3744;padding:0 max(12px,calc((100vw - 1180px)/2));gap:20px}
+    nav b{font:italic 900 24px Arial;letter-spacing:-1px}nav b span{color:#ff3767}
+    .menu{padding:0;margin:0;list-style:none;flex:1}form{position:relative;width:32%}
+    nav form[action] input[name=q]:not([type=file]){font:inherit;width:100%;height:34px;background:#fff;color:#18181b;border:0;border-radius:4px;padding:0 10px}
+    #content{max-width:1200px;margin:auto;padding:12px}
+    .index-container{display:grid;grid-template-columns:repeat(5,1fr);gap:56px 18px;margin-bottom:52px}
+    .gallery{position:relative;aspect-ratio:5/7;background:#1c252e}
+    .cover{position:static;display:block;width:100%;height:100%;color:inherit}
+    .cover img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+    .caption{position:absolute;bottom:-34px;height:34px;line-height:34px;background:#2a3744;width:100%;text-align:center}
+    .remove-button{position:absolute;bottom:5px;right:4px;width:32px;height:32px}
+    .fa-cog:before{content:'⚙'}.tag,.tagchip{display:inline-block;padding:5px}
+    @media(max-width:900px){body{background:#0d0d0d}nav,.caption{background:#242424}nav{gap:6px}nav b{font-size:18px}
+    nav b em{display:none}form{width:43%}.index-container{grid-template-columns:repeat(2,1fr);column-gap:10px}h1{font-size:19px}}
+    </style><body><nav><b><span>n</span>H<em>entai</em></b><form action="/search/"><input name="q" placeholder="搜索"></form><ul class="menu left"></ul></nav>
+    <main id="content"><h1>最新上传</h1><div class="index-container">${names.map((name,i) =>
+        `<div class="gallery lang-cn"><a class="cover" href="/g/${101+i}/"><img alt=""><div class="caption">${name} · Vol. 0${i%9+1}</div></a>${i===4?'<button class="remove-button">×</button>':''}</div>`).join('')}</div></main>
+    <script>(${install.toString()})();</script><script src="/bundle.js"></script></body></html>`;
+}
+
+function install() {
+    const dict = { tag: { sky: '星空', 'star map': '星图', 'starry night over the mountain railway': '星光下的山间铁路' },
+        artist: { north: '北方' }, group: { studio: '画室' }, parody: { train: '星野列车' },
+        character: { luna: '露娜' }, language: { chinese: '中文' } };
+    const tags = Object.entries(dict).flatMap(([type, bucket]) => Object.keys(bucket).map(name => ({ name, type })))
+        .map((tag,i) => ({ ...tag, id: i+1, url: '/' + tag.type + '/' + tag.name + '/', count: 1500 }));
+    const gm = { user_settings: JSON.stringify({ enableMetaPersistentCache:false, langFilter:['29963'] }),
+        tag_db:JSON.stringify(dict) };
+    const stats = window.lab = { gm, requests:[], images:[], errors:[], retry:false, attempts:[] };
+    history.replaceState({ site:'kept' }, '', location.href);
+    addEventListener('error', e => stats.errors.push(e.message));
+    addEventListener('unhandledrejection', e => stats.errors.push(String(e.reason)));
+    const entries = [...document.querySelectorAll('.caption')].map((el,i) => ({
+        id:101+i, media_id:String(101+i), english_title:el.textContent, num_pages:500, tag_ids:[29963], tags
+    }));
+    const landscape = page => page % 7 === 0;
+    const pages = Array.from({length:500},(_,i) => ({
+        t:'p', w:landscape(i+1)?2100:1500, h:landscape(i+1)?1500:2100
+    }));
+    Object.assign(window, {
+        GM_getValue:(k,d) => gm[k] ?? d, GM_setValue:(k,v) => { gm[k]=v; },
+        GM_deleteValue:k => { delete gm[k]; }, GM_registerMenuCommand(){},
+        GM_xmlhttpRequest:r => queueMicrotask(() => r.onerror?.({status:503})),
+        GM_addStyle:css => document.head.appendChild(document.createElement('style')).textContent=css,
+        fetch: async input => {
+            const url = new URL(input.url || input, location.href);
+            const route = url.pathname;
+            stats.requests.push(route + url.search);
+            const match = route.match(/^\/api\/(?:v2\/galleries|gallery)\/(\d+)/);
+            if (match) {
+                const id = Number(match[1]);
+                return Response.json({ ...entries[0], ...entries.find(x=>x.id===id), id, media_id:String(id), images:{pages} });
+            }
+            if (route === '/api/v2/favorites' && url.searchParams.get('page') === '2') {
+                stats.attempts.push(performance.now());
+                if (stats.attempts.length === 1) return Response.json({}, { status:429 });
+                return Response.json({ result:[{ ...entries[0], id:777 }], num_pages:2 });
+            }
+            if (route.endsWith('/blacklist')) return Response.json(tags);
+            if (route.endsWith('/ids')) return Response.json([]);
+            if (route.endsWith('/cdn')) return Response.json({});
+            return Response.json({ result:entries, num_pages:1 });
+        }
+    });
+
+    // Original, deterministic illustrated panels. Encode real lossless bitmaps for both orientations.
+    function draw(seed, w, h, cover) {
+        const canvas = document.createElement('canvas');
+        canvas.width = w; canvas.height = h;
+        const c = canvas.getContext('2d');
+        c.scale(w/500,h/700);
+        const palette = [['#19335e','#fa9781'],['#145466','#f6d9a1'],['#513765','#ec8669'],['#364567','#8aafbe'],['#78372d','#f0b860']];
+        const [dark,light] = palette[seed%palette.length];
+        const rect = (x,y,width,height,color) => { c.fillStyle=color; c.fillRect(x,y,width,height); };
+        rect(0,0,500,700,'#fffdf4');
+        function scene(y,height,n) {
+            c.save(); c.translate(0,y);
+            c.beginPath(); c.rect(10,0,480,height); c.clip();
+            const sky = c.createLinearGradient(0,0,0,height*.78);
+            sky.addColorStop(0,dark); sky.addColorStop(1,light);
+            rect(0,0,500,height,sky);
+            let r = seed*127+n+17;
+            const rand = () => (r = r*16807%2147483647)/2147483647;
+            for (let i=0;i<220;i++) rect(rand()*500,rand()*height*.56,rand()*2,1.6,'#ffffffba');
+            c.fillStyle='#fff3cc'; c.beginPath(); c.arc(100+rand()*300,height*.37,height*.16,0,Math.PI*2); c.fill();
+            for(let j=0;j<4;j++) {
+                c.beginPath(); c.moveTo(0,height);
+                for(let x=0;x<=500;x+=5) c.lineTo(x,height*(.52+.095*j+.08*Math.sin(x/59+seed+j*2)+.04*Math.cos(x/31+n)+rand()*.025));
+                c.lineTo(500,height); c.fillStyle=[dark+'72',dark+'ba',dark,'#10172a'][j]; c.fill();
+            }
+            const base=height*.8;
+            for(let i=0;i<5;i++) {
+                const x=-90+140*i+seed%4*20;
+                rect(x,base-43,138,43,'#182338');rect(x,base-37,137,3,light);
+                for(let j=0;j<6;j++) rect(x+6+j*22,base-29,15,17,rand()>.3?'#ffe6a4':'#344563');
+                rect(x,base-8,137,4,light);
+            }
+            for(let x=40;x<500;x+=290) {
+                rect(x,base-137,5,160,'#10172a');rect(x-14,base-127,35,4,'#10172a');
+                c.beginPath();c.moveTo(x-290,base-125);c.quadraticCurveTo(x-110,base-45,x,base-125);c.strokeStyle='#10172a';c.lineWidth=2;c.stroke();
+            }
+            c.restore();
+        }
+        if (cover) {
+            scene(10,680,0);
+            c.fillStyle='white'; c.font='bold 45px Microsoft YaHei';
+            c.fillText(entries[seed].english_title.split(' ')[0],38,108);
+            c.font='16px Arial'; c.fillText('N O R T H    L I N E     /     '+ String(seed+1).padStart(2,'0'),40,144);
+        } else {
+            scene(10,400,0); scene(420,270,3);
+            c.fillStyle='white'; c.font='bold 14px monospace'; c.fillText('NORTH LINE    /    '+seed,29,670);
+        }
+        return canvas;
+    }
+    document.querySelectorAll('.cover img').forEach((img,i) => { img.src=draw(i,500,700,true).toDataURL(); });
+    const bitmaps = new Map();
+    const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'src');
+    // Record every original candidate before redirecting it to a local PNG (including retry attempts).
+    Object.defineProperty(HTMLImageElement.prototype,'src',{ ...src, set(value) {
+        const match = String(value).match(/galleries\/(\d+)\/(\d+)\.png/);
+        if (!match) return src.set.call(this,value);
+        const page = Number(match[2]);
+        const attempt = !this.isConnected;
+        // 仅延迟指定请求的完成，滚动条状态由实际阅读会话生成。
+        if (attempt && stats.holdPage===page) {
+            stats.releasePage=()=>{ stats.holdPage=null; this.src=value; delete stats.releasePage; };
+            return;
+        }
+        if (attempt) stats.images.push({page,url:value,at:performance.now()});
+        if ((page === 500 && !stats.retry) || (page === 499 && stats.images.filter(x=>x.page===499).length===1 && attempt)) {
+            return src.set.call(this,'data:image/png;base64,AA==');
+        }
+        if (!bitmaps.has(page)) {
+            const {w,h}=pages[page-1];
+            const data=draw(page,w,h,false).toDataURL('image/png');
+            bitmaps.set(page,data);
+        }
+        src.set.call(this,bitmaps.get(page));
+    }});
+}
+
+// Runs in the browser. The optional driver supplies real pointer drags, PNG capture and CDP GC.
+export async function exercise() {
+    const $ = s => document.querySelector(s);
+    const all = s => [...document.querySelectorAll(s)];
+    const sleep = ms => new Promise(resolve => setTimeout(resolve,ms));
+    const result = window.result = { width:innerWidth, passed:[], cycles:[], errors:lab.errors };
+    const check = (condition, message) => {
+        if (!condition) throw Error(message);
+        result.passed.push(message);
+    };
+    const wait = async (predicate,label) => {
+        const start = performance.now();
+        while (!predicate()) {
+            if (performance.now()-start>6500) throw Error(label+' timeout '+JSON.stringify(lab.errors));
+            await sleep(40);
+        }
+    };
+    const driver = window.driver;
+    const mobile = innerWidth <= 900;
+    const click = selector => $(selector).click();
+    const key = (k,target=document.activeElement,shiftKey=false) =>
+        target.dispatchEvent(new KeyboardEvent('keydown',{key:k,shiftKey,bubbles:true,cancelable:true}));
+    const shot = async name => {
+        await sleep(210);
+        if (driver) await driver('shot',name);
+        else if (location.hash === '#'+name) await new Promise(()=>{});
+    };
+    // Chromium 无法可靠读取原生轨道伪元素的计算样式，直接采样实际绘制的未填充区。
+    const checkTrack = async selector => {
+        const input=$(selector);
+        for (const hover of driver && !mobile ? [false,true] : [false]) {
+            const png=driver && await driver('rangePixels',{selector,hover});
+            const state=selector+(hover?' hover':' normal');
+            const css=getComputedStyle(input);
+            check((!driver || input.matches(':hover')===hover) && css.backgroundColor==='rgba(0, 0, 0, 0)'
+                && css.backgroundImage==='none' && css.borderTopWidth==='0px',state+' transparent');
+            if (!png) continue;
+            const bytes=Uint8Array.from(atob(png),c=>c.charCodeAt(0));
+            const image=await createImageBitmap(new Blob([bytes],{type:'image/png'}));
+            const canvas=document.createElement('canvas');
+            canvas.width=image.width;
+            canvas.height=image.height;
+            const ctx=canvas.getContext('2d');
+            ctx.drawImage(image,0,0);
+            image.close();
+            const x=Math.floor(canvas.width*.75), y=Math.floor(canvas.height/2);
+            const brightness=row=>{
+                const [r,g,b]=ctx.getImageData(x,row,1,1).data;
+                return (r+g+b)/3;
+            };
+            const base=Math.max(brightness(y-8),brightness(y+8));
+            const rows=Array.from({length:15},(_,i)=>brightness(y+i-7)-base);
+            check(rows[7]>40 && Math.abs(rows.filter(v=>v>32).length-6)<=1,state+' visible 6px track');
+        }
+    };
+    const seek = async (selector,value) => {
+        const input = $(selector);
+        const count = lab.images.length;
+        if (driver) await driver('drag',{selector,value});
+        else {
+            for (let i=1;i<=value;i++) {
+                input.value=i;
+                input.dispatchEvent(new Event('input',{bubbles:true}));
+            }
+            await sleep(120);
+        }
+        const during = lab.images.length-count;
+        if (driver) await driver('release');
+        else input.dispatchEvent(new Event('change',{bubbles:true}));
+        return during;
+    };
+    const launch = '.nh-preview-launch-btn';
+    const modal = '#nh-preview-modal';
+    const page = () => Number($('.nh-light-slider input')?.value);
+    const loaded = () => $('.nh-light-stage img:not([hidden])')?.naturalWidth;
+    const reader = '#nh-reading-overlay';
+    const readPage = () => Number($('.nh-reading-tool-page-input')?.value);
+    const close = async () => {
+        key('Escape',$(reader) || $(modal));
+        await wait(()=>!history.state?.nhPreviewSessionId && !history.state?.nhReaderSessionId,'history');
+    };
+    const open = async (trusted=false) => {
+        if (trusted && driver) await driver('launch');
+        else click(launch);
+        await wait(loaded,'preview PNG');
+    };
+    await wait(()=>$(launch),'startup');
+    await sleep(450);
+    const first = $('.gallery');
+    const original = $('.cover img').src;
+    const cfg = '#nh-web-settings-btn a';
+    $(cfg).focus();
+    click(cfg);
+    await shot('settings');
+    const bounds=$('#nh-settings-modal').getBoundingClientRect();
+    check(bounds.width<=(mobile?390:761) && bounds.bottom<=innerHeight+1 && bounds.top>=0,'settings bounds');
+    check($('#nh-settings-modal .version').textContent==='v3.0.0','version');
+    check(all('.nh-tab-btn').every(tab=>mobile ? tab.offsetTop===$('.nh-tab-btn').offsetTop : tab.offsetLeft===$('.nh-tab-btn').offsetLeft),'tab alignment');
+    const fit = '#cfg-reading-mode-fit';
+    const fitButton = fit + ' + .nh-select-trigger';
+    const popover = '.nh-select-menu';
+    const aligned = button => {
+        const anchor = button.getBoundingClientRect();
+        const box = $(popover).getBoundingClientRect();
+        return box.width >= anchor.width - .5 && box.left >= 7.5 && box.top >= 7.5
+            && box.right <= innerWidth - 7.5 && box.bottom <= innerHeight - 7.5
+            && Math.abs(box.left - Math.min(anchor.left, innerWidth - 8 - box.width)) < 1
+            && Math.min(Math.abs(box.top-anchor.bottom-6), Math.abs(anchor.top-box.bottom-6)) < 1;
+    };
+    check(all('.nh-select-trigger').length===7 && all('select.nh-select').every(el=>el.hidden && el.tabIndex===-1),
+        'seven enhanced selects');
+    for (const id of ['background','concurrency']) {
+        check(!!$('#cfg-reading-mode-'+id+' + .nh-select-trigger'),'custom reader select '+id);
+    }
+    for (const id of ['preload','step']) {
+        const input=$('#cfg-reading-mode-'+id);
+        check(input.matches('.nh-number-input') && getComputedStyle(input).color!=='rgb(17, 17, 17)','reader numeric style '+id);
+    }
+    check(!!$('.nh-switch #cfg-reading-mode-corner'),'reader switch');
+    $(fitButton).scrollIntoView({block:'center',behavior:'instant'});
+    await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    click(fitButton);
+    await shot('settings-select');
+    check($(fitButton).offsetHeight===(mobile?44:36) && aligned($(fitButton))
+        && $(popover).parentNode.id==='nh-settings-overlay' && all('.nh-select-option').every(el=>el.offsetHeight===(mobile?40:34)),
+        'select anchored and within viewport');
+    key('ArrowDown');
+    key('Escape');
+    check(!$(popover) && $('#nh-settings-modal') && document.activeElement===$(fitButton)
+        && $(fit).value==='width' && $(fitButton).getAttribute('aria-expanded')==='false','select Escape restores focus');
+    // 将真实按钮临时移到视口底边，两个视口都强制走上弹路径。
+    $(fitButton).style.cssText='position:fixed;right:12px;bottom:12px;width:148px';
+    click(fitButton);
+    check(aligned($(fitButton)) && $(popover).getBoundingClientRect().bottom < $(fitButton).getBoundingClientRect().top,
+        'select flips above');
+    key('Tab');
+    $(fitButton).removeAttribute('style');
+    check(!$(popover),'select Tab dismisses');
+    for (const [node,type] of [[$('.nh-modal-body'),'scroll'],[window,'resize'],[$('#nh-settings-title'),'click']]) {
+        click(fitButton);
+        node.dispatchEvent(new Event(type,{bubbles:true}));
+        check(!$(popover),'select dismiss '+type);
+    }
+    let changes=0;
+    $(fit).addEventListener('change',()=>changes++);
+    key(' ', $(fitButton));
+    key('End');
+    key('Enter');
+    check(changes===1 && $(fit).value==='height' && $(fitButton).textContent===$(fit).options[1].textContent,
+        'keyboard commits native select once');
+    click('#nh-settings-cancel');
+    click(cfg);
+    check($(fit).value==='width','select cancel discards draft');
+    click(fitButton);
+    all('.nh-select-option')[1].click();
+    $('#cfg-reading-mode-background').value='warm';
+    $('#cfg-reading-mode-concurrency').value='6';
+    $('#cfg-reading-mode-preload').value='0';
+    $('#cfg-reading-mode-step').value='55';
+    $('#cfg-reading-mode-corner').checked=true;
+    click('#nh-settings-save');
+    click(cfg);
+    check($(fit).value==='height' && JSON.parse(lab.gm.user_settings).readingModeFitMode==='height',
+        'select save persists');
+    check($('#cfg-reading-mode-background').value==='warm' && $('#cfg-reading-mode-concurrency').value==='6'
+        && $('#cfg-reading-mode-preload').value==='0' && $('#cfg-reading-mode-step').value==='55'
+        && $('#cfg-reading-mode-corner').checked,'global reader settings round trip');
+    $('#cfg-reading-mode-background').value='dark';
+    $('#cfg-reading-mode-concurrency').value='0';
+    $('#cfg-reading-mode-preload').value='';
+    $('#cfg-reading-mode-step').value='90';
+    $('#cfg-reading-mode-corner').checked=false;
+    click(fitButton);
+    key('Home');
+    key(' ');
+    click('#nh-settings-save');
+    click(cfg);
+    check($(fit).value==='width','restore fit after save');
+    key('ArrowRight');
+    check($('.nh-tab-btn.active').dataset.tab==='translate','settings arrow');
+    click('#nh-lang-switch');
+    check($('#nh-settings-title').textContent.endsWith('Settings'),'English');
+    click('#nh-tab-search');
+    const english=$('#cfg-suggestion-mode + .nh-select-trigger');
+    english.click();
+    check(aligned(english) && $(popover).textContent.includes('Disable Helper Suggestions')
+        && $(popover).scrollWidth <= $(popover).clientWidth
+        && all('.nh-select-option').every(item=>item.scrollWidth<=item.clientWidth),'English select fits');
+    click('#nh-tab-translate');
+    check(!$(popover),'tab switch closes select');
+    click('#nh-lang-switch');
+    check($('#nh-settings-title').textContent.endsWith('设置'),'Chinese');
+    check(all('#nh-settings-modal button').every(btn=>getComputedStyle(btn).appearance==='none'),'settings button reset');
+    click('#nh-tab-data');
+    const secret=$('#cfg-api-key');
+    const protectedField=()=>{
+        const css=getComputedStyle(secret);
+        return css.appearance==='none' && css.backgroundColor==='rgba(0, 0, 0, 0.28)'
+            && css.color==='rgb(241, 241, 241)' && css.borderTopColor!=='rgb(60, 79, 99)';
+    };
+    check(protectedField(),'password style');
+    if(driver && !mobile){
+        await driver('hoverControl','#cfg-api-key');
+        check(secret.matches(':hover') && protectedField(),'password hover');
+    }
+    secret.focus();
+    check(protectedField(),'password focus');
+    key('Escape');
+    check(document.activeElement===$(cfg),'restore settings focus');
+    $('.nh-lang-btn').focus();
+    key('ArrowDown');
+    check(document.activeElement.matches('.nh-lang-item'),'filter keyboard');
+    const englishFilter=all('.nh-lang-item')[1];
+    englishFilter.click();
+    check(all('.nh-lang-item[aria-checked=true]').length===2 && document.activeElement===all('.nh-lang-item')[1],
+        'filter retains multiselect and focus');
+    all('.nh-lang-item')[1].click();
+    key('Escape');
+    const input = $('[name=q]');
+    const search = q => {
+        input.focus(); input.value=q; input.setSelectionRange(q.length,q.length);
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+    };
+    input.focus();
+    const quick=getComputedStyle($('#nh-helper-quick-tags .nh-helper-tag-btn'));
+    check(quick.appearance==='none' && quick.color==='rgb(221, 221, 221)' && quick.backgroundColor==='rgb(43, 43, 43)',
+        'quick tag contrast');
+    check(all('#nh-lang-filter button').every(btn=>getComputedStyle(btn).appearance==='none'),'language button reset');
+    search('星');
+    await wait(()=>$('.nh-helper-suggestion-item'),'suggestions');
+    const counts = () => [lab.requests.filter(r=>/\/(galleries|gallery)\/\d+/.test(r)).length,lab.images.length].join('/');
+    const before = counts();
+    if (driver) await driver('hover');
+    first.dispatchEvent(new MouseEvent('mouseenter'));
+    await shot('list-click-entry');
+    await sleep(300);
+    check(before===counts(),'hover 0 requests');
+    check($('.nh-lang-btn').getBoundingClientRect().width>30 && $('.menu.left').offsetHeight===50,'navbar geometry');
+    const menuBox=$('.nh-helper-suggestion-box').getBoundingClientRect();
+    check(menuBox.left>=0 && menuBox.right<=innerWidth+1,'suggestion bounds');
+    check(all(launch).every(b=>{
+        const r=b.getBoundingClientRect(), g=b.parentElement.querySelector('img').getBoundingClientRect();
+        return r.width>=36 && r.height>=36 && r.bottom<=g.bottom-7 && r.right<=g.right-7;
+    }),'cover geometry');
+    const remove=$('.remove-button');
+    const favorite=remove.parentElement.querySelector(launch);
+    check(getComputedStyle(favorite).appearance==='none' && getComputedStyle(favorite).color==='rgb(255, 255, 255)'
+        && favorite.getBoundingClientRect().right+7<=remove.getBoundingClientRect().left,'favorite preview avoids remove');
+    $('.nh-helper-suggestion-item').dispatchEvent(new MouseEvent('click',{bubbles:true,shiftKey:true}));
+    check(input.value.startsWith('-'),'Shift exclusion');
+    for(const blur of [false,true]){
+        search('星图');
+        if(blur) input.blur(); else key('Escape',input);
+        await sleep(340);
+        check(!$('.nh-helper-suggestion-box'),blur?'blur race':'Esc race');
+    }
+    for(const [type,opts] of [['click',{}],['click',{ctrlKey:true}],['click',{metaKey:true}],['click',{shiftKey:true}],['auxclick',{button:1}],['contextmenu',{button:2}]]){
+        let native=false;
+        window.addEventListener(type,e=>{native=!e.defaultPrevented; e.preventDefault();},{once:true});
+        $('.cover img').dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,...opts}));
+        check(native && !$(modal),'native '+type+' '+JSON.stringify(opts));
+    }
+    await open(true);
+    check(all('#nh-preview-modal button, #nh-preview-modal a').every(el=>{
+        const css=getComputedStyle(el);
+        return css.appearance==='none' && css.color!=='rgb(17, 17, 17)' && css.backgroundColor!=='rgba(0, 0, 0, 0)';
+    }) && getComputedStyle($('.nh-light-detail')).color==='rgb(250, 250, 250)','lightbox controls ignore global button/link styles');
+    check(history.state.site==='kept' && history.state.nhPreviewSessionId,'history preserved');
+    key('Tab',$('.nh-light-close'),true);
+    check($(modal).contains(document.activeElement),'focus stays in modal');
+    $('.nh-light-close').focus();
+    for(let i=0;i<8;i++) $(modal).dispatchEvent(new WheelEvent('wheel',{deltaY:15,bubbles:true,cancelable:true}));
+    check(page()===2,'wheel accumulation');
+    key('ArrowRight'); check(page()===3,'next');
+    key('ArrowLeft'); check(page()===2,'previous');
+    key('d'); check(page()===3,'D');
+    key('a'); check(page()===2,'A');
+    if(mobile) {
+        const stage=$('.nh-light-stage');
+        const touch = x => new Touch({identifier:1,target:stage,clientX:x,clientY:200});
+        stage.dispatchEvent(new TouchEvent('touchstart',{touches:[touch(300)]}));
+        stage.dispatchEvent(new TouchEvent('touchend',{changedTouches:[touch(100)]}));
+        check(page()===3,'swipe');
+    }
+    await sleep(250);
+    const drag = await seek('.nh-light-slider input',180);
+    check(drag===0 && page()>130 && page()<240,'preview seek on release');
+    await wait(loaded,'preview jump');
+    await checkTrack('.nh-light-slider input');
+    const target = page();
+    click('.nh-light-tags');
+    check($('#nh-light-drawer').innerText.includes('星空'),'translated tags');
+    if(mobile) click('.nh-light-tags');
+    await shot('lightbox');
+    check(!lab.gm.nh_reading_mode_progress_v1,'preview never saves');
+    click('.nh-light-read');
+    await wait(()=>$(reader),'handoff');
+    check(readPage()===target && !history.state.nhPreviewSessionId && history.state.nhReaderSessionId,'reader page and history');
+    await close();
+    check($('.nh-read-progress')?.textContent===target+'/500' && document.activeElement===$(launch),'badge and focus');
+    await open();
+    history.back();
+    await wait(()=>!$(modal),'back');
+    await open(); await close();
+    await open(); click('.nh-light-stage');
+    await wait(()=>!history.state.nhPreviewSessionId,'backdrop');
+    const mode = async value => {
+        click(cfg);
+        click('[name=nh-preview-mode][value='+value+']');
+        check(($('#cfg-hover-popup-settings').offsetHeight>0)===(value==='hover'),'options '+value);
+        click('#nh-settings-save');
+        const config=JSON.parse(lab.gm.user_settings);
+        check(config.previewMode===value && config.enableHoverPreview===['inline','hover'].includes(value)
+            && config.enablePopupHoverPreview===(value==='hover'),'persist '+value);
+    };
+    await mode('inline');
+    click('.hotzone-right');
+    await wait(()=>$('.cover img').src!==original,'inline');
+    await mode('hover');
+    check($('.cover img').src===original && !$(launch),'restore cover');
+    if(!mobile && matchMedia('(hover:hover) and (pointer:fine)').matches) {
+        first.dispatchEvent(new MouseEvent('mouseenter'));
+        await wait(()=>$('.nh-preview-popup.is-visible .nh-preview-image')?.naturalWidth,'popup');
+        click('.nh-preview-hotzone-right');
+        await sleep(180);
+        check($('.nh-preview-popup .seek-fill').style.width==='0.4%','popup next');
+        if(driver) await driver('resize');
+    } else check(!!$('.inline-preview-ui'),'hover fallback');
+    await mode('off');
+    check(!$('.nh-preview-popup,.inline-preview-ui,.nh-preview-launch-btn'),'off clean');
+    await mode('click');
+    for(let i=0;i<22;i++){
+        history.pushState({site:'kept'},'', '/search/?q=route'+i);
+        await sleep(35);
+        if(all(launch).length!==10 || all('#nh-lang-filter').length!==1 || $(modal)) throw Error('SPA '+i);
+    }
+    check(true,'22 SPA routes');
+    await sleep(1300);
+    await open();
+    // 只在这一轮移动端打开时模拟缺少普通元素全屏能力的浏览器。
+    if(mobile) Object.defineProperty(document,'fullscreenEnabled',{value:false,configurable:true});
+    const start=performance.now();
+    click('.nh-light-read');
+    await new Promise(resolve=>requestAnimationFrame(resolve));
+    if(!$(reader)) await wait(()=>$(reader),'500 reader');
+    if(mobile) delete document.fullscreenEnabled;
+    $(reader).getBoundingClientRect();
+    result.initMs=+(performance.now()-start).toFixed(1);
+    result.readerNodes=$(reader).querySelectorAll('*').length+1;
+    result.segments=all('.nh-reading-scrollbar-item').length;
+    check(all('.nh-reading-page').length===500 && result.segments===(mobile?0:100),'500 pages and segments');
+    if (mobile) check(getComputedStyle($('.nh-reading-scrollbar')).display==='none','no mobile edge hit area');
+    await wait(()=>$('.nh-reading-page img').naturalWidth===1500,'reader PNG');
+    const railBox=()=>{
+        const {top,height,width}=$('.nh-reading-scrollbar-track').getBoundingClientRect();
+        return {top,height,width};
+    };
+    const initialRail=railBox();
+    const fixedRail=()=>JSON.stringify(railBox())===JSON.stringify(initialRail);
+    const dock=$('.nh-reading-dock'), nav=$('.nh-reading-navigation'), actionRow=$('.nh-reading-actions');
+    const header=$('.nh-reading-topbar'), readerTitle=$('.nh-reading-title');
+    const closeButton=$('.nh-reading-close');
+    const visibleActions=()=>[...actionRow.children].filter(el=>el.getClientRects().length);
+    const toolsVisible=()=>$(reader).classList.contains('is-tools-visible');
+    const rowFits=()=>[dock,nav,actionRow].every(el=>el.scrollWidth<=el.clientWidth+1)
+        && dock.getBoundingClientRect().left>=0 && dock.getBoundingClientRect().right<=innerWidth
+        && $('.nh-reading-seek').offsetWidth>50;
+    const singleRow=()=>{
+        const mid=node=>node.getBoundingClientRect().top+node.offsetHeight/2;
+        return Math.abs(mid(nav)-mid(actionRow))<1 && rowFits();
+    };
+    const resizeReader=async(width,height)=>{
+        await driver('readerSize',{width,height});
+        await wait(()=>innerWidth===width && innerHeight===height,'reader viewport');
+        await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+    };
+    check(all('.nh-reading-close').length===1 && readerTitle.title===readerTitle.textContent
+        && !!readerTitle.title && ['prev','counter','next','seek'].every(k=>nav.querySelector('.nh-reading-'+k))
+        && ['fit','autoscroll','fullscreen','adjust'].every(k=>actionRow.querySelector('.nh-reading-'+k)),
+        'one reader control set');
+    if(mobile){
+        check(!header.offsetHeight && actionRow.firstElementChild===closeButton && rowFits()
+            && nav.getBoundingClientRect().bottom<=actionRow.getBoundingClientRect().top,'portrait two rows');
+        const buttons=visibleActions();
+        check($('.nh-reading-fullscreen').hidden && buttons.length===4
+            && buttons.every(b=>b.offsetHeight>=44 && b.offsetWidth>=44
+                && Math.abs(b.offsetWidth-buttons[0].offsetWidth)<=1 && b.querySelector('.nh-reading-short').offsetHeight),
+            'four equal touch buttons without fullscreen');
+        await shot('reader-dock');
+        if(driver){
+            await resizeReader(844,390);
+            check(!header.offsetHeight && !$('.nh-reading-scrollbar').offsetWidth && singleRow()
+                && dock.offsetHeight===52 && buttons.every(b=>!b.querySelector('.nh-reading-short').offsetHeight
+                    && b.getAttribute('aria-label')),'landscape single row');
+            await shot('reader-landscape');
+            click('.nh-reading-adjust');
+            check($('.nh-reading-adjustments').getBoundingClientRect().top>=0
+                && getComputedStyle($('.nh-reading-adjustments')).overflowY==='auto','landscape drawer fits');
+            click('.nh-reading-adjust');
+            await resizeReader(390,844);
+            check($('.nh-reading-close')===closeButton && rowFits() && readPage()===1,'portrait restores same session');
+        }
+    } else {
+        const box=header.getBoundingClientRect();
+        check(initialRail.top===10 && initialRail.height===880 && initialRail.width===8,'full height rail');
+        check(box.left===16 && box.top===14 && box.width<=460 && box.height===44
+            && header.children.length===2 && header.contains(closeButton) && header.contains(readerTitle),'compact header');
+        check(singleRow() && dock.offsetWidth===820 && dock.offsetHeight<=60,'desktop unified dock');
+        if(driver){
+            for(const width of [721,960]){
+                await resizeReader(width,900);
+                check(singleRow() && visibleActions().every(b=>b.title && b.getAttribute('aria-label')
+                    && !b.querySelector('.nh-reading-long').offsetHeight),'compact desktop '+width);
+            }
+            await resizeReader(1440,900);
+        }
+    }
+    await checkTrack('.nh-reading-seek');
+    click('.nh-reading-adjust');
+    const choose=(name,value)=>click('[data-choice="'+name+'"][data-value="'+value+'"]');
+    const tool=(name,value)=>{
+        const input=$('[data-tool="'+name+'"]');
+        input.value=value;
+        input.dispatchEvent(new Event('input',{bubbles:true}));
+    };
+    const corner=$('.nh-reading-corner');
+    check(corner.hidden && !$('[data-panel="display"]').hidden && $('[data-panel="behavior"]').hidden,'default display panel');
+    for (const [theme,color] of Object.entries({black:'0, 0, 0',warm:'26, 24, 21',gray:'34, 36, 40',dark:'14, 14, 16'})) {
+        choose('background',theme);
+        check(getComputedStyle($(reader)).backgroundColor==='rgb('+color+')','reader background '+theme);
+    }
+    choose('corner','toggle');
+    check(!corner.hidden && getComputedStyle(corner).display==='none','toolbar suppresses corner badge');
+    choose('corner','toggle');
+    check(corner.hidden,'disable corner badge');
+    choose('corner','toggle');
+    await shot(mobile?'reader-adjust':'reader');
+    if (mobile) {
+        check(!nav.offsetHeight && actionRow.offsetHeight && readerTitle.offsetHeight
+            && $('.nh-reading-adjustments').contains(readerTitle) && readerTitle.offsetHeight<=40,'portrait title and collapsed navigation');
+    } else {
+        const edgeBox=$('.nh-reading-scrollbar').getBoundingClientRect();
+        check(edgeBox.left>header.getBoundingClientRect().right && edgeBox.left>dock.getBoundingClientRect().right
+            && fixedRail(),'fixed edge with display panel');
+        result.displayRail=railBox();
+    }
+    const checkFields=async()=>{
+        const panel=$('.nh-reading-adjustments');
+        check(panel.scrollWidth<=panel.clientWidth+1 && panel.getBoundingClientRect().top>0,'adjustments fit');
+        for (const control of all('[data-panel]:not([hidden]) .nh-reading-range')) {
+            await checkTrack('.nh-reading-range[data-tool="'+control.dataset.tool+'"]');
+        }
+    };
+    await checkFields();
+    choose('panel','behavior');
+    check($('[data-panel="display"]').hidden && !$('[data-panel="behavior"]').hidden
+        && !$('.nh-reading-adjustments select') && all('[data-choice="concurrency"]').length===7,'behavior buttons');
+    tool('step',55);
+    for (let n=1;n<=6;n++) {
+        choose('concurrency',n);
+        check(JSON.parse(lab.gm.user_settings).readingModeImageConcurrency===n,'concurrency '+n);
+    }
+    choose('concurrency',0);
+    await checkFields();
+    if (!mobile) await shot('reader-behavior');
+    if (!mobile) {
+        result.behaviorRail=railBox();
+        check(fixedRail(),'behavior panel keeps track fixed');
+    }
+    key('Escape',$(reader));
+    check($(reader) && $('.nh-reading-adjustments').hidden && document.activeElement===$('.nh-reading-adjust')
+        && nav.offsetHeight,'Escape closes only the drawer');
+    const scroller=$('.nh-reading-scroller');
+    if(mobile){
+        const press=async duration=>{
+            const send=type=>scroller.dispatchEvent(new PointerEvent(type,{
+                pointerId:12,pointerType:'touch',isPrimary:true,bubbles:true,clientX:150,clientY:200
+            }));
+            send('pointerdown');
+            if(duration) await sleep(duration);
+            send('pointerup');
+        };
+        scroller.scrollTop=32;
+        await wait(()=>!toolsVisible(),'manual scroll dismisses tools');
+        await press(235);
+        check(!toolsVisible(),'braking tap stays hidden after momentum ends');
+        await press(360);
+        check(!toolsVisible(),'long press stays hidden');
+        await press(0);
+        check(toolsVisible(),'fresh tap opens controls');
+        scroller.scrollTop=0;
+        await wait(()=>!toolsVisible(),'scroll back dismisses controls');
+        await sleep(250);
+        await press(0);
+    }
+    click('.nh-reading-adjust');
+    const jumpTo=n=>{
+        const input=$('.nh-reading-seek');
+        input.value=n;
+        input.dispatchEvent(new Event('change',{bubbles:true}));
+    };
+    tool('preload',0);
+    click('.nh-reading-adjust');
+    jumpTo(80);
+    await wait(()=>$('.nh-reading-page[data-page-number="80"].is-loaded'),'zero preload target');
+    check([79,83].every(n=>all('.nh-reading-page')[n-1].dataset.loadState==='wait'),'zero preload excludes offscreen pages');
+    click('.nh-reading-adjust');
+    tool('preload',3);
+    await wait(()=>[79,83].every(n=>all('.nh-reading-page')[n-1].dataset.loadState==='loaded'),'increased preload');
+    click('.nh-reading-adjust');
+    jumpTo(1);
+    key('PageDown',$(reader));
+    await wait(()=>Math.abs(scroller.scrollTop-Math.round(scroller.clientHeight*.55))<2,'55% page down');
+    key('PageUp',$(reader));
+    await wait(()=>scroller.scrollTop===0,'55% page up');
+    check(getComputedStyle(corner).display!=='none' && getComputedStyle(corner).pointerEvents==='none','corner badge visible');
+    let figure=$('.nh-reading-page');
+    const y=Math.min(240,figure.offsetHeight/2);
+    const ratio=(y-figure.getBoundingClientRect().top)/figure.offsetHeight;
+    const width=figure.offsetWidth;
+    $('.nh-reading-scroller').dispatchEvent(new WheelEvent('wheel',{clientX:innerWidth/2,clientY:y,ctrlKey:true,deltaY:-80,cancelable:true}));
+    await sleep(320);
+    result.anchorErrorPx=+Math.abs(figure.getBoundingClientRect().top+ratio*figure.offsetHeight-y).toFixed(2);
+    check(figure.offsetWidth!==width && result.anchorErrorPx<3,'zoom anchor');
+    figure=null;
+    const from=lab.images.length;
+    result.dragLoads=await seek('.nh-reading-seek',500);
+    await wait(()=>$('.nh-reading-page:last-child.is-error'),'failure at 500');
+    result.afterReleaseLoads=lab.images.length-from-result.dragLoads;
+    check(result.dragLoads===0 && result.afterReleaseLoads<30,'bounded 1→500');
+    const attempts=n=>new Set(lab.images.filter(x=>x.page===n).map(x=>x.url)).size;
+    await wait(()=>$('.nh-reading-page[data-page-number="499"].is-loaded'),'fallback');
+    result.sources=[attempts(499),attempts(500)];
+    check(result.sources.every(n=>n>1),'multi-source');
+    if (!mobile) {
+        const bar=$('.nh-reading-scrollbar'), track=$('.nh-reading-scrollbar-track');
+        const bubble=$('.nh-reading-scrollbar-popper');
+        const segment=n=>all('.nh-reading-scrollbar-item')[Math.floor((n-1)/5)];
+        const color=n=>getComputedStyle(segment(n)).backgroundColor;
+        const thumb=$('.nh-reading-scrollbar-thumb');
+        const samples=[];
+        for (const top of [0,60,120]) {
+            scroller.scrollTop=top;
+            await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
+            samples.push(new DOMMatrix(getComputedStyle(thumb).transform).m42);
+            check(readPage()===1,'small scroll within first page');
+        }
+        const delta=samples[1]-samples[0];
+        check(delta>0 && Math.abs(samples[2]-samples[1]-delta)<0.0001,'continuous linear thumb');
+        result.rail={initial:initialRail,hidden:railBox(),samples};
+        const edge=async(n,action,steps)=>{
+            const rect=track.getBoundingClientRect();
+            const pageNode=all('.nh-reading-page')[n-1];
+            const max=scroller.scrollHeight-scroller.clientHeight;
+            const target=n===500 ? max : pageNode.offsetTop+pageNode.offsetHeight/2-scroller.clientHeight/3;
+            const h=thumb.getBoundingClientRect().height;
+            const x=innerWidth-1, y=rect.top+h/2+(rect.height-h)*target/max;
+            if (driver) return driver('edgePointer',{x,y,action,steps});
+            if(action==='click'){
+                scroller.scrollTop=target;
+                await wait(()=>readPage()===n,'manual jump');
+            }
+            bar.dispatchEvent(new PointerEvent('pointermove',{clientX:x,clientY:y,isPrimary:true,pointerType:'mouse'}));
+        };
+        key('End',$(reader));
+        await wait(() => readPage() === 500 && segment(500).classList.contains('is-active'), 'end key');
+        const box=bar.getBoundingClientRect();
+        check(!$(reader).classList.contains('is-tools-visible') && getComputedStyle(bar).visibility==='visible'
+            && getComputedStyle(bar).opacity==='1' && box.width===20 && box.right===innerWidth
+            && box.top===10 && box.bottom===innerHeight-10 && track.offsetWidth===8 && fixedRail(),'fixed edge without tools');
+        check(segment(500).classList.contains('is-active') && color(500)==='rgb(239, 68, 68)','active error stays red');
+        await edge(500);
+        const shown=()=>getComputedStyle(bubble).opacity==='1';
+        check(getComputedStyle(thumb).backgroundColor==='rgb(255, 255, 255)' && getComputedStyle(thumb).opacity==='1'
+            && thumb.offsetWidth===track.offsetWidth && getComputedStyle(thumb).backgroundImage==='none','solid full-width white thumb');
+        check(shown() && bubble.textContent==='500 / 500'
+            && bubble.getBoundingClientRect().bottom<=track.getBoundingClientRect().bottom+1,'current page only');
+        await edge(102);
+        await sleep(200);
+        check(!shown() && readPage()===500 && fixedRail(),'plain hover never expands or shows bubble');
+        await edge(102,'click');
+        await wait(()=>segment(102).dataset.state==='loaded','first complete segment');
+        check(readPage()===102 && shown() && bubble.textContent==='102 / 500','edge click and current page');
+        scroller.scrollTop=all('.nh-reading-page')[149].offsetTop;
+        await wait(()=>readPage()===150 && !shown(),'stationary mouse loses thumb');
+        await edge(102,'click');
+        await wait(()=>readPage()===102 && shown(),'return to thumb');
+        lab.holdPage=203;
+        if(driver){
+            const beforeDrag=lab.images.length;
+            await edge(102,'down');
+            await edge(203,'move',18);
+            check(readPage()===203 && shown() && bubble.textContent==='203 / 500' &&
+                fixedRail() && bar.classList.contains('is-dragging') && lab.images.length===beforeDrag,'fixed edge drag no intermediate loads');
+            await driver('release');
+        } else await edge(203,'click');
+        await wait(()=>lab.releasePage && segment(203).dataset.state==='loading','held page');
+        await edge(307,'click');
+        await wait(()=>$('.nh-reading-page[data-page-number="307"].is-loaded'),'edge destination');
+        await edge(307);
+        const center=node=>node.getBoundingClientRect().top+node.getBoundingClientRect().height/2;
+        check(Math.abs(center(thumb)-center(bubble))<2 && shown() && corner.textContent==='307 / 500','centered bubble and badge');
+        await wait(()=>segment(307).dataset.state==='loaded','current segment complete');
+        check(!$(reader).classList.contains('is-tools-visible') && readPage()===307
+            && bubble.textContent==='307 / 500' && color(102)==='rgba(255, 255, 255, 0.36)'
+            && color(203)==='rgba(56, 189, 248, 0.78)' && color(307)===color(102)
+            && color(500)==='rgb(239, 68, 68)' && color(400)==='rgba(255, 255, 255, 0.12)','four load states without active tint');
+        await shot('reader-scrollbar');
+        check(fixedRail() && thumb.offsetWidth===8,'fixed track and thumb while hovering');
+        lab.releasePage();
+        await wait(()=>$('.nh-reading-page[data-page-number="203"].is-loaded'),'held page released');
+        check(bubble.textContent==='307 / 500' && shown(),'background loads preserve page label');
+        await edge(500,'click');
+        if(driver){
+            await driver('edgePointer',{x:innerWidth-50,y:300});
+            check(getComputedStyle(bubble).opacity==='0','edge leave hides bubble');
+        }
+    }
+    lab.retry=true;
+    click('.nh-reading-page:last-child');
+    await wait(()=>$('.nh-reading-page:last-child.is-loaded'),'retry');
+    await close();
+    for(let i=0;i<=10;i++){
+        if(i) {
+            await open(); click('.nh-light-read');
+            await wait(()=>$(reader),'cycle '+i);
+            await close();
+        }
+        await sleep(60);
+        if($(reader) || $('.nh-reading-page')) throw Error('stale reader');
+        result.cycles.push({i,nodes:all('*').length,badges:all('.nh-read-progress').length,...(driver?await driver('heap'):{heap:performance.memory?.usedJSHeapSize})});
+    }
+    check(new Set(result.cycles.map(s=>s.nodes-s.badges)).size===1,'10 clean closes');
+    const content=$('#content');
+    for(const modern of [false,true]){
+        history.pushState({},'',modern?'/g/102/':'/g/101/');
+        const actions = '<button class="secondary" style="background:transparent">Read</button>' +
+            (modern ? '<style>.btn.secondary.svelte-test-download{background:rgb(71,93,115);color:white;height:38px;padding:0 16px;border:0;border-radius:5px;font-size:15px;font-weight:600}</style>' +
+                '<div class="download-wrapper"><button class="btn secondary svelte-test-download">Download ▾</button></div>'
+                : '<button class="btn secondary" style="background:rgb(239,239,239)">Read</button>');
+        content.innerHTML='<div id="bigcontainer"><div id="info"><div class="buttons '+(modern?'svelte-iec8wt':'btn-group')+'">'+actions+'</div></div><div id="tags">'+
+            ('<a class="'+(modern?'tagchip':'tag')+'" href="/tag/sky/"><span class="name">sky</span></a>').repeat(150)+'</div></div>';
+        await wait(()=>all('#tags .nh-translated-tag').length===150 && $('#nh-reading-mode-btn'),'detail');
+        await sleep(1450);
+        const entry=$('#nh-reading-mode-btn');
+        const entryStyle=getComputedStyle(entry);
+        if (modern) {
+            const download=getComputedStyle($('.download-wrapper button'));
+            check(entryStyle.backgroundColor==='rgb(71, 93, 115)' && entryStyle.color==='rgb(255, 255, 255)'
+                && ['backgroundColor','color','height','borderRadius','paddingLeft','fontSize','fontWeight']
+                    .every(prop=>entryStyle[prop]===download[prop]),'scoped Blue download theme with third-party Read');
+        } else {
+            check(entryStyle.backgroundColor==='rgb(77, 77, 77)' && entryStyle.color==='rgb(255, 255, 255)'
+                && entryStyle.height==='40px','entry ignores transparent and default gray buttons');
+        }
+        const icon=entry.querySelector('i'), label=entry.querySelector('.text');
+        check(entryStyle.display==='inline-flex' && entryStyle.columnGap==='7px' && icon.nextSibling===label
+            && Math.abs(label.getBoundingClientRect().left-icon.getBoundingClientRect().right-7)<.5,
+            'reader entry icon gap '+(modern?'modern':'legacy'));
+        let changes=0;
+        const observer=new MutationObserver(records=>{ changes+=records.length; });
+        observer.observe($('#bigcontainer'),{childList:true,subtree:true,characterData:true});
+        await sleep(450); observer.disconnect();
+        check(changes===0 && all('#nh-reading-mode-btn').length===1,'stable 150 '+(modern?'modern':'legacy'));
+    }
+    history.pushState({},'', '/user/settings');
+    content.innerHTML='<section class="acc-page"><div class="acc-body"><input class="bl-search"><div class="tag-list">'+
+        ['sky','north'].map((name,i)=>'<span class="bl-row"><span class="tagchip" data-tag-id="'+(i?4:1)+'">'+name+'</span><button class="bl-action">×</button></span>').join('')+'</div></div></section>';
+    await wait(()=>$('.bl-row').innerText.includes('星空') && $('[data-filter-type=artist]'),'blacklist');
+    check(getComputedStyle($('.nh-blacklist-filter-btn')).appearance==='none','blacklist filter button reset');
+    await sleep(450);
+    click('[data-filter-type=artist]');
+    check($('.bl-row').classList.contains('nh-helper-hidden') && all('.bl-row')[1].innerText.includes('北方'),'blacklist filter');
+    history.pushState({},'', '/user/favorites');
+    content.innerHTML='<div id="favcontainer" style="height:1600px"><div class="gallery lang-cn"><a class="cover" href="/g/101/"><img></a></div></div><section class="pagination"><a class="next" href="/user/favorites?page=2">Next</a></section>';
+    await sleep(450);
+    scrollTo(0,document.body.scrollHeight);
+    await wait(()=>$('a.cover[href="/g/777/"]'),'favorites pagination');
+    result.backoffMs=Math.round(lab.attempts[1]-lab.attempts[0]);
+    check(lab.attempts.length===2 && result.backoffMs>=1190,'429 backoff');
+    check(!lab.errors.length,'no page errors');
+    return result;
+}

@@ -34,15 +34,12 @@
     const cache = new LRUCache(500);
     const partialCache = new LRUCache(1500);
 
-    function isCompleteMeta(meta) {
-        return Boolean(
-            meta
-            && meta.mediaId
-            && Number(meta.total || 0) > 0
-            && Array.isArray(meta.pages)
-            && meta.pages.length > 0
-            && meta.pages.every(page => page?.path)
-        );
+    function isCompleteMeta(meta, id = meta?.galleryId) {
+        return /^[1-9]\d*$/.test(String(id)) && String(meta?.galleryId) === String(id)
+            && /^[1-9]\d*$/.test(String(meta.mediaId))
+            && Number.isSafeInteger(meta.total) && meta.total > 0
+            && Array.isArray(meta.pages) && meta.pages.length === meta.total
+            && meta.pages.every(page => typeof page?.path === 'string' && page.path.trim());
     }
 
     // 完整画廊元数据的持久层：新标签页、整页刷新后复用，减少详情 API 请求与 429。
@@ -56,6 +53,7 @@
         dbPromise: null,
         unavailable: false,
         pruneScheduled: false,
+        generation: 0,
 
         isEnabled() {
             return !this.unavailable && Config.get('enableMetaPersistentCache') !== false;
@@ -88,6 +86,7 @@
                 };
                 request.onsuccess = () => {
                     const db = request.result;
+                    if (this.unavailable) return db.close();
                     // 其它标签页删除/升级数据库时主动让出连接，避免阻塞对方。
                     db.onversionchange = () => {
                         db.close();
@@ -109,15 +108,16 @@
 
         async get(id) {
             if (!this.isEnabled()) return null;
+            const generation = this.generation;
             const db = await this.open();
-            if (!db) return null;
+            if (!db || generation !== this.generation || !this.isEnabled()) return null;
             return new Promise(resolve => {
                 try {
                     const request = db.transaction(this.storeName, 'readonly').objectStore(this.storeName).get(String(id));
                     request.onsuccess = () => {
                         const record = request.result;
                         const fresh = record && (Date.now() - Number(record.savedAt || 0)) < this.ttlMs;
-                        resolve(fresh && isCompleteMeta(record.meta) ? record.meta : null);
+                        resolve(generation === this.generation && fresh && isCompleteMeta(record.meta, id) ? record.meta : null);
                     };
                     request.onerror = () => resolve(null);
                 } catch (error) {
@@ -127,10 +127,10 @@
             });
         },
 
-        async put(id, meta) {
-            if (!this.isEnabled() || !isCompleteMeta(meta)) return;
+        async put(id, meta, generation = this.generation) {
+            if (generation !== this.generation || !this.isEnabled() || !isCompleteMeta(meta, id)) return;
             const db = await this.open();
-            if (!db) return;
+            if (!db || generation !== this.generation || !this.isEnabled()) return;
             try {
                 db.transaction(this.storeName, 'readwrite').objectStore(this.storeName).put({
                     id: String(id),
@@ -182,6 +182,7 @@
 
         // 关闭持久缓存时删除整个数据库，不留下浏览记录相关的数据。
         async clear() {
+            this.generation++;
             const db = this.dbPromise ? await this.dbPromise : null;
             db?.close();
             this.dbPromise = null;

@@ -84,6 +84,7 @@
             const metaSnapshot = GalleryMeta.snapshot();
             const queueStats = metaSnapshot.queue;
             const prefetchStats = metaSnapshot.prefetch;
+            const images = ImageLoader.snapshot();
             const infiniteStats = InfiniteScroll.getStats();
             const groups = [
                 {
@@ -92,6 +93,9 @@
                         {
                             title: '基础指标',
                             rows: [
+                                ['图片加载中 / 上限', `${images.active}/${images.limit}`],
+                                ['图片排队 / 订阅', `${images.queued}/${images.subscribers}`],
+                                ['图片复用 / 回退 / 失败', `${images.shared}/${images.fallbacks}/${images.failed}`],
                                 ['队列长度', queueStats.queueLength],
                                 ['进行中请求', queueStats.inFlight],
                                 ['限速间隔(ms)', queueStats.minInterval],

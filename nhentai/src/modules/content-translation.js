@@ -154,8 +154,28 @@
         });
     }
 
+    // 只改原生文本节点，保留图标、计数及相邻按钮的事件绑定。
+    function translateBlacklistChip(chip, reset = false) {
+        const name = queryOne(chip, '.name') || chip;
+        const node = Array.from(name.childNodes).find(child => child.nodeType === Node.TEXT_NODE && child.data.trim());
+        if (!node) return;
+        const saved = name.dataset;
+        const raw = node.data === saved.nhBlacklistRendered ? saved.nhBlacklistRaw : node.data;
+        saved.nhBlacklistRaw = raw;
+        const ns = UserSettingsBlacklistFilter.resolveChipType(chip.closest('.bl-row')) || 'tag';
+        const cn = !reset && lookupTagTranslation(raw.trim(), ns)?.cnName;
+        const mode = Config.get('translationMode');
+        let label = raw;
+        if (cn && mode !== 'original') {
+            label = mode === 'clean' ? cn : mode === 'replace' ? `${cn} ${raw.trim()}` : `${raw.trim()} ${cn}`;
+        }
+        if (node.data !== label) node.data = label;
+        saved.nhBlacklistRendered = label;
+    }
+
     function resetTagTranslationState(context = document) {
-        queryAll(context, `${TAG_NAME_SELECTOR}[data-nh-translated]`).forEach(element => {
+        queryAll(context, '.bl-row .tagchip').forEach(chip => translateBlacklistChip(chip, true));
+        queryAll(context, `:is(${TAG_NAME_SELECTOR}, a.tag-name)[data-nh-translated]`).forEach(element => {
             const original = element.getAttribute('title');
             if (original) {
                 element.textContent = original;
@@ -186,6 +206,7 @@
         else queryAll(context, '.tag-container').forEach(processContainer);
 
         const processTag = (el) => {
+            if (el.closest('.bl-row')) return;
             const link = el.closest('a');
             const href = link ? (link.getAttribute('href') || '') : '';
             const ns = detectTagNamespaceFromHref(href, globalNs);
@@ -194,6 +215,7 @@
         queryAll(context, TAG_NAME_SELECTOR).forEach(processTag);
 
         if (window.location.pathname.startsWith('/user/settings')) {
+            queryAll(context, '.bl-row .tagchip').forEach(chip => translateBlacklistChip(chip));
             queryAll(context, 'a.tag-name').forEach(el => {
                 const href = el.getAttribute('href') || '';
                 const ns = detectTagNamespaceFromHref(href);
@@ -204,7 +226,7 @@
         }
 
         const titleSpan = queryOne(context, 'span.name');
-        if (titleSpan && !titleSpan.dataset.nhTranslated && DB.data.tag[titleSpan.textContent.toLowerCase()]) {
+        if (titleSpan && !titleSpan.closest('.bl-row') && !titleSpan.dataset.nhTranslated && DB.data.tag[titleSpan.textContent.toLowerCase()]) {
             translateTagElement(titleSpan, 'tag');
         }
     }

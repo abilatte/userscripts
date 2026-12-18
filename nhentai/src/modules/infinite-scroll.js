@@ -1,8 +1,4 @@
-    // ===== 6. 无限滚动与预览共享状态 =====
-    const MAX_PREVIEW_STATES = 600;
-    const states = new Map();
-    let hoveredGallery = null;
-    let hoverTimeout = null;
+    // ===== 6. 无限滚动与路由同步 =====
     let lastObservedUrl = location.href;
     let suppressRouteRefreshUntil = 0;
     let suppressedRouteUrl = '';
@@ -90,7 +86,8 @@
         },
 
         getContentRoot() {
-            return document.getElementById('content');
+            const root = document.getElementById('content');
+            return root?.querySelector(':scope > div.container > .gallery-grid')?.parentElement || root;
         },
 
         getListKey() {
@@ -670,6 +667,9 @@
             } else if (/^\/search\/?$/.test(pathname)) {
                 const query = parsed.searchParams.get('q') || '';
                 endpoint = `/api/v2/search?query=${encodeURIComponent(query)}&sort=${encodeURIComponent(sort)}&page=${page}`;
+            } else if (/^\/user\/favorites\/?$/.test(pathname)) {
+                const query = parsed.searchParams.get('q') || '';
+                endpoint = `/api/v2/favorites?q=${encodeURIComponent(query)}&sort=${encodeURIComponent(sort)}&page=${page}`;
             } else {
                 const nsMatch = pathname.match(/^\/(tag|artist|group|parody|character|language|category)\/([^/]+)\/?$/);
                 if (!nsMatch) return null;
@@ -701,7 +701,7 @@
 
         appendLoadedPage(contentRoot, container, pagination, pageNumber, entries = null) {
             this.removeExistingPagination(contentRoot);
-            const shouldWrapSearchGrid = container.matches?.('.gallery-grid');
+            const shouldWrapSearchGrid = container.matches?.('.gallery-grid') && !contentRoot.matches('.container');
             const pageMarker = this.markInfiniteAppended(this.createPageMarker(pageNumber));
 
             if (shouldWrapSearchGrid) {
@@ -926,6 +926,7 @@
                 try {
                     apiResult = await this.fetchNextPageViaApi(requestUrl);
                 } catch (apiError) {
+                    if (apiError?.status === 429) throw apiError;
                     apiResult = null;
                 }
                 if (!this.isRequestTokenActive(requestToken)) return;

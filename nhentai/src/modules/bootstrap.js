@@ -1,5 +1,9 @@
     // ===== 7. 启动流程与动态观察器 =====
-    function getTopLevelObservedNodes(liveNodes) {
+    const managedObserverSelector = '#nh-reading-overlay, #nh-settings-overlay, #nh-preview-modal, .nh-preview-popup, #nh-dev-panel, #nh-toast-root, .nh-tag-blacklist-btn, #nh-infinite-sentinel, .nh-scroll-page-marker';
+    const isManagedMutation = node => Boolean(node?.closest?.(managedObserverSelector));
+
+    function getTopLevelObservedNodes(nodes) {
+        const liveNodes = [...new Set(nodes)];
         return liveNodes.filter((node, index) => {
             if (!node || !document.contains(node)) return false;
             return !liveNodes.some((candidate, candidateIndex) => {
@@ -12,6 +16,7 @@
 
     // 汉化与增强都只处理 context 的后代；新增的是叶子节点（单个标签、时间、标题）时改用父节点作上下文。
     function getObservedNodeContext(node) {
+        if (node.closest?.('.bl-row')) return node.closest('.acc-page') || node;
         if (!node?.matches?.('.tag, .tagchip, .name, .count, a, span, time, h1, h2')) return node;
         return node.parentElement || node;
     }
@@ -47,16 +52,21 @@
 
         const isGalleryRelatedNode = (node) => {
             if (!node || node.nodeType !== 1) return false;
+            if (node.matches('#bigcontainer .buttons, #info .buttons') || node.querySelector('#bigcontainer .buttons, #info .buttons')) return true;
             if (node.closest?.('#info-container') || node.querySelector?.('#info-container')) return true;
             if (node.closest?.('#tags, #tag-container') || node.querySelector?.('#tags, #tag-container')) return true;
-            if (node.matches?.('.tag, .sort, h1')) return true;
-            if (node.querySelector?.('.tag, .sort, h1')) return true;
+            if (node.matches?.('.tag, .tagchip, .sort, h1')) return true;
+            if (node.querySelector?.('.tag, .tagchip, .sort, h1')) return true;
             if (node.matches?.(GALLERY_SELECTORS.dynamicRoot)) return true;
             return !!node.querySelector?.(GALLERY_SELECTORS.dynamicRoot);
         };
 
         return new MutationObserver((mutations) => {
             mutations.forEach(mutation => {
+                if (isManagedMutation(mutation.target)) return;
+                if (mutation.type === 'childList' && mutation.target.matches?.('.acc-page .tag-list')) {
+                    pendingNodes.add(mutation.target.closest('.acc-page'));
+                }
                 if (mutation.type === 'attributes') {
                     const target = mutation.target;
                     const isGalleryClassMutation = mutation.attributeName === 'class' && target.classList?.contains('gallery');
@@ -77,7 +87,6 @@
                     if (gallery) {
                         resetSingleGalleryEnhancementState(gallery);
                         pendingNodes.add(gallery);
-                        needsFullRefresh = true;
                         return;
                     }
 
@@ -88,16 +97,30 @@
                     return;
                 }
 
+                for (const node of mutation.removedNodes) {
+                    if (node.nodeType !== 1 || node.isConnected) continue;
+                    if (node.matches('.gallery')) disposeGalleryPreview(node);
+                    node.querySelectorAll('.gallery[data-init]').forEach(disposeGalleryPreview);
+                }
                 if (mutation.addedNodes.length > 0) mutation.addedNodes.forEach(node => {
+                    if (node.matches?.(GALLERY_SELECTORS.coverLink)) {
+                        const gallery = node.closest(GALLERY_SELECTORS.gallery);
+                        if (gallery) {
+                            disposeGalleryPreview(gallery);
+                            pendingNodes.add(gallery);
+                            return;
+                        }
+                    }
                     // 无限滚动追加的节点已在 appendLoadedPage 中增强过，避免每追加一页都触发整页全量刷新。
                     if (node.dataset?.nhInfiniteAppended === '1') return;
-                    // 新增节点只处理自身子树；属性变化（节点被站点复用）才需要整页重跑。
+                    if (isManagedMutation(node)) return;
                     if (node.nodeType === 1 && isGalleryRelatedNode(node)) {
                         pendingNodes.add(node);
                     }
                 });
             });
 
+            if (!pendingNodes.size) return;
             clearTimeout(observerTimeout);
             observerTimeout = setTimeout(() => {
                 const liveNodes = Array.from(pendingNodes).filter(node => document.contains(node));
@@ -119,13 +142,14 @@
         setupLanguageFilterUI();
         runLanguageFilter();
         runUITranslation();
+        void refreshDetailQuickBlacklistButtons(document);
         ReadingMode.refresh();
     }
-
     async function initSearchAndTranslation() {
-        // 保持原有策略：先完成词库初始化，再启用搜索联想与内容翻译。
-        await DB.init();
+        // 搜索表单先绑定，词库就绪后无需重复绑定或等待 Worker。
         setupSearchUI();
+        await DB.init();
+        DB.initialized = true;
         runContentTranslation();
     }
 
@@ -146,9 +170,9 @@
     }
 
     function isNavbarRelatedNode(node) {
-        if (!node || node.nodeType !== 1) return false;
-        if (node.matches?.('nav, .collapse, ul.menu.left, ul.menu.right')) return true;
-        return !!node.querySelector?.('nav, .collapse, ul.menu.left, ul.menu.right');
+        if (!node || node.nodeType !== 1 || isManagedMutation(node)) return false;
+        const selector = 'nav, .collapse, ul.menu.left, ul.menu.right, form[action="/search/"], input[name="q"]';
+        return node.matches?.(selector) || Boolean(node.querySelector?.(selector));
     }
 
     function createNavbarObserver() {
@@ -158,6 +182,7 @@
         const scheduleNavbarRefresh = () => {
             clearTimeout(navObserverTimer);
             navObserverTimer = setTimeout(() => {
+                setupSearchUI();
                 const nav = document.querySelector('nav');
                 const menuLeft = nav?.querySelector('ul.menu.left');
                 if (!nav || !menuLeft) return;
@@ -179,6 +204,7 @@
 
         return new MutationObserver((mutations) => {
             const shouldRefresh = mutations.some(mutation => {
+                if (isManagedMutation(mutation.target)) return false;
                 return Array.from(mutation.addedNodes).some(isNavbarRelatedNode)
                     || Array.from(mutation.removedNodes).some(isNavbarRelatedNode);
             });
@@ -213,7 +239,8 @@
         // 输入框里的方向键用于移动光标，组合键留给浏览器/站点。
         if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
         if (isEditableKeyTarget(e.target)) return;
-        if (hoveredGallery && !document.fullscreenElement) {
+        if (document.getElementById('nh-settings-overlay') || document.getElementById('nh-preview-modal')) return;
+        if (hoveredGallery && !ReadingMode.overlay && !document.fullscreenElement) {
             if (e.key === 'ArrowRight') {
                 e.preventDefault();
                 updatePreview(hoveredGallery, 1);
@@ -225,6 +252,9 @@
     }
 
     function bindGlobalInteractions() {
+        const refresh = debounce(remountPreviews, 40);
+        previewWide.addEventListener('change', refresh);
+        previewPointer.addEventListener('change', refresh);
         document.addEventListener('keydown', handlePreviewKeyNavigation);
     }
 

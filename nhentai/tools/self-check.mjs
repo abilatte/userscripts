@@ -79,11 +79,10 @@ const agentsPath = path.join(rootDir, 'AGENTS.md');
 const agentsDoc = fs.existsSync(agentsPath) ? fs.readFileSync(agentsPath, 'utf8') : '';
 
 const headerVersion = extractVersion(header, /@version\s+([0-9.]+)/, 'header 版本号', failures);
-// 设置标题与面板角标在源码中只写占位符，由构建注入 header 的 @version。
+// 设置面板角标与导出版本在源码中只写占位符，由构建注入 header 的 @version。
 const VERSION_TOKEN = '__NH_VERSION__';
 const versionPlaceholders = [
-  ['设置标题（中文）', settingsNavbar, `"title": "nHentai Pro 设置 v${VERSION_TOKEN}"`],
-  ['设置标题（英文）', settingsNavbar, `"title": "nHentai Pro Settings v${VERSION_TOKEN}"`],
+  ['导出版本', settingsModal, `version: '${VERSION_TOKEN}'`],
   ['设置面板角标', settingsModal, `<span class="version">v${VERSION_TOKEN}</span>`]
 ];
 // 产物文件名固定、不带版本号：GitHub raw 的 @updateURL 依赖稳定路径
@@ -97,10 +96,11 @@ const headerUpdateUrlCount = header
 const readmeBadgeVersion = extractVersion(projectReadme, /Version-([0-9.]+)-ed2553/, 'README 版本徽章', failures);
 
 let agentsVersion = '';
-if (agentsDoc) {
+const declaresVersion = /现为\s*\*?\*?\d|主线\s+\d+\./.test(agentsDoc);
+if (declaresVersion) {
   agentsVersion = extractVersion(agentsDoc, /现为 \*\*([0-9.]+)\*\*/, 'AGENTS 当前版本号', failures);
 } else {
-  pass('AGENTS.md 未纳入仓库（本地可选），跳过其版本校验');
+  pass('本地手册未声明版本，使用 header 与说明徽章校验');
 }
 
 const rootFiles = fs.readdirSync(rootDir, { withFileTypes: true });
@@ -121,6 +121,21 @@ const requiredFiles = [
   'src/modules/ui-translation.js',
   'src/modules/content-translation.js',
   'src/modules/reading-mode.js',
+  'src/modules/image-loader.js',
+  'tools/check-config-migration.mjs',
+  'tools/check-image-loader.mjs',
+  'src/modules/reader-policy.js',
+  'src/modules/reader-progress.js',
+  'src/modules/reader-view.js',
+  'src/modules/reader-images.js',
+  'src/modules/preview-session.js',
+  'src/modules/preview-seek.js',
+  'src/modules/preview-modal.js',
+  'tools/check-browser-regression.mjs',
+  'src/styles/base.css',
+  'src/styles/reader.css',
+  'src/styles/preview.css',
+  'src/styles/diagnostics.css',
   'src/modules/gallery-meta.js',
   'src/modules/gallery-meta-transport.js',
   'src/modules/gallery-meta-queue-policy.js',
@@ -162,7 +177,7 @@ const versions = [
   ['header', headerVersion],
   ['readme.badge', readmeBadgeVersion]
 ];
-if (agentsDoc) {
+if (declaresVersion) {
   versions.push(['agents', agentsVersion]);
 }
 
@@ -181,7 +196,7 @@ versionPlaceholders.forEach(([label, source, expected]) => {
   }
 });
 
-if (runBuild) {
+if (runBuild || process.argv.includes('--check')) {
   await runBuildCheck(failures);
 }
 
@@ -190,7 +205,8 @@ if (builtScript.includes(VERSION_TOKEN)) {
   fail(`产物中残留未替换的 ${VERSION_TOKEN}`, failures);
 } else if (
   builtScript.includes(`// @version ${headerVersion}`)
-  && builtScript.includes(`nHentai Pro 设置 v${headerVersion}`)
+  && builtScript.includes(`version: '${headerVersion}'`)
+  && ['nHentai Pro 设置','nHentai Pro Settings'].every(title => settingsNavbar.includes(`"title": "${title}"`))
   && builtScript.includes(`<span class="version">v${headerVersion}</span>`)
 ) {
   pass(`产物已注入版本号 ${headerVersion}`);
@@ -198,7 +214,15 @@ if (builtScript.includes(VERSION_TOKEN)) {
   fail(`产物中的版本号与 header 不一致（应为 ${headerVersion}）`, failures);
 }
 
+await runNodeScriptCheck('tools/check-browser-regression.mjs', '离线回归模块及模拟页加载', failures);
 runSyntaxCheck(expectedMainScript, failures, `语法检查 ${expectedMainScript}`);
+await runNodeScriptCheck('tools/check-config-migration.mjs', '配置与 DOM 兼容性检查', failures);
+await runNodeScriptCheck('tools/check-image-loader.mjs', '图片调度与阅读器检查', failures);
+await runNodeScriptCheck(
+  'tools/check-reader-interface.mjs',
+  '阅读器兼容性检查',
+  failures
+);
 await runNodeScriptCheck(
   'tools/check-gallery-meta-interface.mjs',
   'GalleryMeta interface 结构检查',

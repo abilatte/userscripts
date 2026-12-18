@@ -1,7 +1,19 @@
     // ===== 5. 搜索、翻译、语言筛选、设置 UI =====
     const SettingsUIDict = {
         'zh': {
-            "title": "nHentai Pro 设置 v__NH_VERSION__",
+            "preview_mode": "封面预览",
+            "preview_off": "关闭",
+            "preview_inline": "封面内联",
+            "preview_hover": "悬停弹窗",
+            "preview_click": "点击大图",
+            "hint_click": "点击封面右下角放大预览，点封面仍打开详情。预览不记录阅读进度。",
+            "hint_hover": "鼠标悬停时弹出大图。窄屏或触屏设备改用封面内联。",
+            "hint_inline": "直接在封面上翻页，拖动底部进度条跳页。",
+            "hint_off": "封面只保留原有链接。",
+            "preview_close": "关闭预览",
+            "preview_detail": "详情",
+            "desc_mirror": "主源不可用时会尝试备用词库。启动时每隔至少 24 小时重试主源，期间保留本地译名。",
+            "title": "nHentai Pro 设置",
             "tab_browse": "浏览",
             "tab_translate": "翻译",
             "tab_search": "搜索与筛选",
@@ -12,10 +24,6 @@
             "desc_btn": "在左侧导航栏添加齿轮图标",
             "lbl_pg": "显示页数",
             "desc_pg": "在封面图右上角显示总页数",
-            "lbl_hover": "启用悬停预览",
-            "desc_hover": "鼠标悬停封面可滑动预览全书",
-            "lbl_hover_popup": "桌面端弹窗预览模式",
-            "desc_hover_popup": "开启后在桌面端使用独立放大弹窗预览，进度条移至弹窗下方，移动端仍保留旧模式",
             "grp_hover_popup": "弹窗预览设置",
             "lbl_hover_popup_scale": "图片显示比例",
             "desc_hover_popup_scale": "设置桌面端弹窗预览的整体显示比例（百分比）",
@@ -37,6 +45,30 @@
             "opt_reading_fit_height": "适应高度",
             "lbl_reading_mode_autoscroll_speed": "自动滚动速度",
             "desc_reading_mode_autoscroll_speed": "阅读模式中按 A 或点击“自动滚动”时的滚动速度",
+            "reading_mode_display": "显示",
+            "reading_mode_behavior": "行为",
+            "reading_mode_background": "阅读背景",
+            "reading_mode_corner": "常驻页码",
+            "reading_mode_preload": "预加载页数",
+            "reading_mode_concurrency": "加载并发",
+            "reading_mode_step": "按键翻屏幅度",
+            "reading_mode_dark": "深炭",
+            "reading_mode_black": "纯黑",
+            "reading_mode_warm": "暖暗",
+            "reading_mode_gray": "柔灰",
+            "reading_mode_auto": "自动",
+            "reading_mode_pages": "页",
+            "reading_mode_on": "开",
+            "reading_mode_off": "关",
+            "reading_mode_desc_background": "选择图片周围的底色",
+            "reading_mode_desc_corner": "收起工具栏后在左下角显示当前页码",
+            "reading_mode_desc_preload": "留空自动选择（桌面 3 页，移动 2 页），填 0 关闭预取",
+            "reading_mode_desc_concurrency": "仅限阅读器，自动为桌面 4 张、移动 2 张",
+            "reading_mode_desc_step": "适宽时每次按键滚动的屏幕比例",
+            "reading_mode_tool_step_label": "翻屏",
+            "reading_mode_tool_step_tip": "适宽模式下按键翻屏幅度",
+            "reading_mode_tool_preload_label": "预加载",
+            "reading_mode_tool_preload_tip": "设为 0 关闭预取",
             "lbl_infinite": "启用无限滚动",
             "desc_infinite": "滚动到底部时自动加载下一页列表",
             "lbl_blacklist_hide": "彻底屏蔽黑名单",
@@ -145,12 +177,14 @@
             "reading_mode_continue": "继续阅读",
             "reading_mode_retry": "加载失败，点击重试",
             "reading_mode_close": "退出阅读",
+            "reading_mode_short_close": "退出",
+            "reading_mode_short_width": "适宽",
+            "reading_mode_short_height": "适高",
+            "reading_mode_short_fullscreen": "全屏",
+            "reading_mode_prev": "上一页",
+            "reading_mode_next": "下一页",
+            "reading_mode_adjust": "调整",
             "reading_mode_open_failed": "阅读模式加载失败，请稍后重试",
-            "reading_mode_page_prefix": "第 ",
-            "reading_mode_state_wait": "等待加载",
-            "reading_mode_state_loading": "加载中",
-            "reading_mode_state_loaded": "已加载",
-            "reading_mode_state_error": "加载失败",
             "reading_mode_tool_scale_label": "缩放",
             "reading_mode_tool_gap_label": "间距",
             "reading_mode_tool_scale_tip": "可直接输入百分比，或按住 Ctrl 使用滚轮实时缩放",
@@ -186,7 +220,19 @@
             "db_status_failed": "更新失败"
         },
         'en': {
-            "title": "nHentai Pro Settings v__NH_VERSION__",
+            "preview_mode": "Cover preview",
+            "preview_off": "Off",
+            "preview_inline": "Inline",
+            "preview_hover": "Hover",
+            "preview_click": "Lightbox",
+            "hint_click": "Use the lower-right button to preview without saving progress. The cover opens details.",
+            "hint_hover": "Hover to enlarge. Narrow screens and touch devices use inline previews.",
+            "hint_inline": "Page through the cover or drag its seek bar.",
+            "hint_off": "Keep the original cover link only.",
+            "preview_close": "Close preview",
+            "preview_detail": "Details",
+            "desc_mirror": "If the primary database is unavailable, a mirror is tried. The script checks the primary again on a later launch (at most daily) and keeps local translations.",
+            "title": "nHentai Pro Settings",
             "tab_browse": "Browse",
             "tab_translate": "Translate",
             "tab_search": "Search",
@@ -197,10 +243,6 @@
             "desc_btn": "Add gear icon to nav bar",
             "lbl_pg": "Show Page Numbers",
             "desc_pg": "Show page count on cover",
-            "lbl_hover": "Enable Hover Preview",
-            "desc_hover": "Preview gallery on hover",
-            "lbl_hover_popup": "Desktop Popup Preview",
-            "desc_hover_popup": "Use a separate enlarged preview popup with the seek bar below on desktop, while mobile keeps the legacy mode",
             "grp_hover_popup": "Popup Preview Settings",
             "lbl_hover_popup_scale": "Image Scale",
             "desc_hover_popup_scale": "Set the overall desktop popup preview display scale in percent",
@@ -222,6 +264,30 @@
             "opt_reading_fit_height": "Fit height",
             "lbl_reading_mode_autoscroll_speed": "Auto-scroll speed",
             "desc_reading_mode_autoscroll_speed": "Scroll speed used when you press A or click Auto scroll in the reader",
+            "reading_mode_display": "Display",
+            "reading_mode_behavior": "Behavior",
+            "reading_mode_background": "Background",
+            "reading_mode_corner": "Page badge",
+            "reading_mode_preload": "Preload",
+            "reading_mode_concurrency": "Parallel loads",
+            "reading_mode_step": "Keyboard scroll",
+            "reading_mode_dark": "Dark",
+            "reading_mode_black": "Black",
+            "reading_mode_warm": "Warm",
+            "reading_mode_gray": "Gray",
+            "reading_mode_auto": "Auto",
+            "reading_mode_pages": "pages",
+            "reading_mode_on": "On",
+            "reading_mode_off": "Off",
+            "reading_mode_desc_background": "Choose the color around the pages",
+            "reading_mode_desc_corner": "Show the page number when the toolbar is hidden",
+            "reading_mode_desc_preload": "Leave blank for auto (desktop 3, mobile 2). Use 0 to disable preloading",
+            "reading_mode_desc_concurrency": "Reader only. Auto loads 4 images on desktop or 2 on mobile",
+            "reading_mode_desc_step": "Percentage of the viewport per keypress in fit width mode",
+            "reading_mode_tool_step_label": "Scroll",
+            "reading_mode_tool_step_tip": "Keyboard scroll in fit width mode",
+            "reading_mode_tool_preload_label": "Preload",
+            "reading_mode_tool_preload_tip": "Set to 0 to disable preloading",
             "lbl_infinite": "Enable Infinite Scroll",
             "desc_infinite": "Automatically load the next list page at the bottom",
             "lbl_blacklist_hide": "Fully Hide Blacklisted",
@@ -330,12 +396,14 @@
             "reading_mode_continue": "Continue",
             "reading_mode_retry": "Failed to load. Click to retry",
             "reading_mode_close": "Exit Reader",
+            "reading_mode_short_close": "Exit",
+            "reading_mode_short_width": "Width",
+            "reading_mode_short_height": "Height",
+            "reading_mode_short_fullscreen": "Full",
+            "reading_mode_prev": "Previous page",
+            "reading_mode_next": "Next page",
+            "reading_mode_adjust": "Adjust",
             "reading_mode_open_failed": "Failed to open reading mode. Please try again later",
-            "reading_mode_page_prefix": "Page ",
-            "reading_mode_state_wait": "Waiting",
-            "reading_mode_state_loading": "Loading",
-            "reading_mode_state_loaded": "Loaded",
-            "reading_mode_state_error": "Failed",
             "reading_mode_tool_scale_label": "Scale",
             "reading_mode_tool_gap_label": "Gap",
             "reading_mode_tool_scale_tip": "Type a percent, or hold Ctrl and use the wheel to scale live",
@@ -450,7 +518,7 @@
         const li = document.createElement('li');
         li.id = 'nh-lang-filter';
         li.className = 'desktop';
-        li.style.display = 'flex';
+        li.style.setProperty('display', 'flex', 'important');
         li.style.alignItems = 'center';
         li.style.order = '9999';
         li.style.marginLeft = 'auto';
@@ -460,12 +528,19 @@
         const wrapper = document.createElement('div');
         wrapper.className = 'nh-lang-container';
 
-        const btn = document.createElement('div');
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.setAttribute('aria-haspopup', 'menu');
+        btn.setAttribute('aria-controls', 'nh-lang-menu');
+        btn.setAttribute('aria-expanded', 'false');
         btn.className = 'nh-lang-btn';
-        btn.innerHTML = `<span id="nh-lang-label">${getUIText('lbl_all_lang')}</span><i class="fa fa-chevron-down nh-lang-arrow"></i>`;
+        btn.innerHTML = `<span id="nh-lang-label">${getUIText('lbl_all_lang')}</span><span class="nh-lang-short"></span><span class="nh-lang-arrow" aria-hidden="true">▾</span>`;
 
         const menu = document.createElement('div');
         menu.className = 'nh-lang-menu';
+        menu.id = 'nh-lang-menu';
+        menu.setAttribute('role', 'menu');
+        menu.setAttribute('aria-label', getUIText('lbl_all_lang'));
 
         const options = [{
             val: LANG_IDS.CHINESE,
@@ -484,13 +559,17 @@
             menu.innerHTML = '';
             options.forEach(opt => {
                 const isSelected = currentSelection.includes(opt.val);
-                const item = document.createElement('div');
-                item.className = 'nh-lang-item' + (isSelected ? ' selected' : '');
-                item.innerHTML = `<div class="nh-lang-checkbox"></div>${opt.label}`;
+                const item = document.createElement('button');
+                item.type = 'button';
+                item.setAttribute('role', 'menuitemcheckbox');
+                item.setAttribute('aria-checked', String(isSelected));
+                item.className = 'nh-lang-item';
+                item.textContent = opt.label;
 
                 item.onclick = (e) => {
                     e.stopPropagation();
                     handleSelection(opt.val);
+                    menu.children[options.indexOf(opt)].focus();
                 };
                 menu.appendChild(item);
             });
@@ -511,6 +590,8 @@
         };
 
         const updateButtonText = () => {
+            const count = currentSelection.length;
+            btn.querySelector('.nh-lang-short').textContent = count === 1 ? LANG_LABELS[currentSelection[0]] : count === 2 ? '2' : 'ALL';
             const labelEl = btn.querySelector('#nh-lang-label');
             if (currentSelection.length === 0 || currentSelection.length === 3) {
                 labelEl.textContent = getUIText('lbl_all_lang');
@@ -524,8 +605,27 @@
 
         btn.onclick = (e) => {
             e.stopPropagation();
-            menu.classList.toggle('show');
-            btn.classList.toggle('active');
+            setOpen(!menu.classList.contains('show'));
+        };
+        function setOpen(open) {
+            menu.classList.toggle('show', open);
+            btn.classList.toggle('active', open);
+            btn.setAttribute('aria-expanded', String(open));
+        }
+        wrapper.onkeydown = event => {
+            if (event.key === 'Escape') {
+                setOpen(false);
+                btn.focus();
+            } else if (['ArrowDown','ArrowUp'].includes(event.key)) {
+                event.preventDefault();
+                setOpen(true);
+                const index = [...menu.children].indexOf(event.target);
+                const step = event.key === 'ArrowDown' ? 1 : -1;
+                menu.children[((index < 0 && step < 0 ? 0 : index) + step + options.length) % options.length].focus();
+            }
+        };
+        wrapper.onfocusout = event => {
+            if (event.relatedTarget && !wrapper.contains(event.relatedTarget)) setOpen(false);
         };
 
         // 导航栏重建时筛选器会被重新创建，外部点击关闭只绑定一次，避免监听与旧节点累积。
@@ -536,6 +636,7 @@
                 if (!container || container.contains(e.target)) return;
                 container.querySelector('.nh-lang-menu')?.classList.remove('show');
                 container.querySelector('.nh-lang-btn')?.classList.remove('active');
+                container.querySelector('.nh-lang-btn')?.setAttribute('aria-expanded','false');
             });
         }
 

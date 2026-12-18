@@ -1,33 +1,3 @@
-    const PREVIEW_INITIAL_PRELOAD_COUNT = 3;
-    // 后台只预载当前页之后的有限窗口，避免悬停一次就下载整本原图。
-    const PREVIEW_BACKGROUND_PRELOAD_COUNT = 8;
-    const PREVIEW_BACKGROUND_PRELOAD_DELAY = 120;
-    const PREVIEW_POPUP_SESSION_LOCK_MS = 180;
-    const PREVIEW_POPUP_SESSION_TOLERANCE = 24;
-    let previewPopupHideTimer = null;
-    const previewPopupState = {
-        root: null,
-        media: null,
-        image: null,
-        tagTrigger: null,
-        tagPopup: null,
-        seek: null,
-        tip: null,
-        barFill: null,
-        activeGallery: null,
-        isDragging: false,
-        seekRaf: 0,
-        pendingSeekPage: null,
-        lockUntil: 0,
-        lockOwner: null,
-        pendingGallery: null,
-        pointerX: null,
-        pointerY: null,
-        sessionSerial: 0,
-        frozenLeft: null,
-        frozenTop: null
-    };
-
     function buildTagList(tags) {
         const groups = { artist: [], parody: [], character: [], tag: [] };
         const fmt = (n) => n >= 1000 ? (n / 1000).toFixed(1) + 'k' : n;
@@ -64,30 +34,6 @@
         addGroup(getUIText('preview_group_characters', uiLang), groups.character);
         addGroup(getUIText('preview_group_tags', uiLang), groups.tag);
         return html || `<div class="nh-empty-state">${getUIText('preview_no_tags', uiLang)}</div>`;
-    }
-
-    function getPreviewState(id) {
-        const state = states.get(id) || {
-            curr: 1,
-            req: 0,
-            meta: null,
-            tagsHtml: '',
-            preloaded: new Set(),
-            preloadTimer: null,
-            popupFrameRatio: null,
-            popupFrameWidth: null,
-            popupFrameHeight: null
-        };
-        if (!state.preloaded) state.preloaded = new Set();
-        if (states.has(id)) states.delete(id);
-        states.set(id, state);
-        if (states.size > MAX_PREVIEW_STATES) {
-            const oldestKey = states.keys().next().value;
-            const oldestState = states.get(oldestKey);
-            if (oldestState?.preloadTimer) clearTimeout(oldestState.preloadTimer);
-            states.delete(oldestKey);
-        }
-        return state;
     }
 
     function resolvePopupFrameRatio(meta, state) {
@@ -347,9 +293,7 @@
     }
 
     function isPopupPreviewModeEnabled() {
-        if (!Config.get('enablePopupHoverPreview')) return false;
-        if (window.innerWidth <= 900) return false;
-        return window.matchMedia?.('(hover: hover) and (pointer: fine)').matches ?? false;
+        return Config.get('previewMode') === 'hover' && supportsPopupPreview();
     }
 
     function clampPreviewPage(nextPage, totalPages) {
@@ -415,88 +359,41 @@
     }
 
     function applyPreviewImage(img, pageData, sources, state, reqId, gallery = null, popupSessionSerial = 0, usePopupMode = false) {
+        const binding = previewBindings.get(gallery);
         const candidateSources = Array.isArray(sources) ? sources.filter(Boolean) : [sources].filter(Boolean);
         if (!candidateSources.length) return;
 
-        let sourceIndex = 0;
-        const tryLoad = () => {
-            if (sourceIndex >= candidateSources.length) return;
-            const loader = new Image();
-            const currentSrc = candidateSources[sourceIndex++];
-            loader.onload = () => {
-                if (state.req !== reqId) return;
-                if (usePopupMode && !isPopupPreviewSessionCurrent(gallery, popupSessionSerial)) return;
-                if (!usePopupMode && pageData.width && pageData.height) {
-                    img.style.aspectRatio = `${pageData.width}/${pageData.height}`;
-                } else if (usePopupMode) {
-                    img.style.aspectRatio = '';
+        const request = ImageLoader.subscribe(candidateSources, 'current');
+        state.currentImage?.cancel();
+        state.currentImage = request;
+        request.promise.then(currentSrc => {
+            if (state.currentImage === request) state.currentImage = null;
+            if (!currentSrc) return;
+            if (state.req !== reqId || !isPreviewTargetCurrent(gallery, binding)) return;
+            if (usePopupMode && !isPopupPreviewSessionCurrent(gallery, popupSessionSerial)) return;
+            if (!usePopupMode) {
+                const original = img.getAttribute('src');
+                const ratio = img.style.aspectRatio;
+                if (!binding.restore) {
+                    binding.restore = () => {
+                        if (img.getAttribute('src') !== binding.lastSrc) return;
+                        if (original == null) img.removeAttribute('src');
+                        else img.setAttribute('src', original);
+                        img.style.aspectRatio = ratio;
+                    };
+                    binding.signal.addEventListener('abort', binding.restore, { once: true });
                 }
-                img.classList.remove('is-empty');
-                img.src = currentSrc;
-            };
-            loader.onerror = () => {
-                if (state.req !== reqId) return;
-                if (usePopupMode && !isPopupPreviewSessionCurrent(gallery, popupSessionSerial)) return;
-                tryLoad();
-            };
-            loader.src = currentSrc;
-        };
-
-        tryLoad();
-    }
-
-    function stopPreviewPreload(gallery) {
-        const state = states.get(gallery?.dataset?.gid);
-        if (state?.preloadTimer) {
-            clearTimeout(state.preloadTimer);
-            state.preloadTimer = null;
-        }
-    }
-
-    function preloadPreviewImages(meta, state) {
-        if (!meta?.pages?.length) return;
-        if (state.preloadTimer) {
-            clearTimeout(state.preloadTimer);
-            state.preloadTimer = null;
-        }
-
-        const queue = [];
-        const pushPage = (pageNumber) => {
-            const pageData = meta.pages[pageNumber - 1];
-            if (!pageData) return;
-            const sources = buildPreviewImageCandidateUrls(meta, pageData, true);
-            const src = sources[0] || '';
-            if (!src || state.preloaded.has(src)) return;
-            queue.push(src);
-        };
-
-        const preloadEnd = Math.min(meta.total, state.curr + PREVIEW_INITIAL_PRELOAD_COUNT + PREVIEW_BACKGROUND_PRELOAD_COUNT - 1);
-        for (let page = state.curr; page <= preloadEnd; page += 1) {
-            pushPage(page);
-        }
-
-        const preloadSrc = (src) => {
-            if (!src || state.preloaded.has(src)) return;
-            const img = new Image();
-            img.src = src;
-            state.preloaded.add(src);
-        };
-
-        queue.splice(0, PREVIEW_INITIAL_PRELOAD_COUNT).forEach(preloadSrc);
-
-        const runBackground = () => {
-            const nextSrc = queue.shift();
-            if (!nextSrc) {
-                state.preloadTimer = null;
-                return;
             }
-            preloadSrc(nextSrc);
-            state.preloadTimer = setTimeout(runBackground, PREVIEW_BACKGROUND_PRELOAD_DELAY);
-        };
-
-        if (queue.length) {
-            state.preloadTimer = setTimeout(runBackground, PREVIEW_BACKGROUND_PRELOAD_DELAY);
-        }
+            if (!usePopupMode && pageData.width && pageData.height) {
+                img.style.aspectRatio = `${pageData.width}/${pageData.height}`;
+            } else if (usePopupMode) {
+                img.style.aspectRatio = '';
+            }
+            img.classList.remove('is-empty');
+            img.src = currentSrc;
+            if (usePopupMode) state.preloaded.add(candidateSources[0]);
+            else binding.lastSrc = img.getAttribute('src');
+        });
     }
 
     function positionPreviewPopup(gallery) {
@@ -559,100 +456,6 @@
         root.style.setProperty('--nh-preview-popup-max-height', `${config.maxHeightVh}vh`);
     }
 
-    function createPreviewSeekController({
-        seek,
-        tip,
-        getContext,
-        getPagePrefix,
-        requestPreview,
-        onDragStateChange
-    }) {
-        let isDragging = false;
-        let seekRaf = 0;
-        let pendingSeekPage = null;
-
-        const stop = () => {
-            isDragging = false;
-            pendingSeekPage = null;
-            if (seekRaf) {
-                cancelAnimationFrame(seekRaf);
-                seekRaf = 0;
-            }
-            onDragStateChange?.(false);
-        };
-
-        const resolvePage = (event) => {
-            const context = getContext?.();
-            const id = context?.id;
-            const meta = id ? getPreviewState(id).meta : null;
-            if (!meta || !seek || !tip) return null;
-            const rect = seek.getBoundingClientRect();
-            const pct = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-            const page = Math.ceil(pct * meta.total) || 1;
-            tip.style.left = `${event.clientX - rect.left}px`;
-            tip.textContent = `${getPagePrefix()}${page}`;
-            return { context, page };
-        };
-
-        const queuePreview = (page) => {
-            pendingSeekPage = page;
-            if (seekRaf) return;
-            seekRaf = requestAnimationFrame(() => {
-                seekRaf = 0;
-                if (!isDragging || pendingSeekPage == null) return;
-                const context = getContext?.();
-                if (!context) return;
-                requestPreview(context, pendingSeekPage);
-            });
-        };
-
-        const runUpdate = (eventRef) => {
-            const resolved = resolvePage(eventRef);
-            if (!resolved) return;
-            requestPreview(resolved.context, resolved.page);
-        };
-
-        return {
-            stop,
-            start(event) {
-                event.preventDefault();
-                event.stopPropagation();
-                isDragging = true;
-                onDragStateChange?.(true);
-                const context = getContext?.();
-                const id = context?.id;
-                if (!id) return;
-                if (getPreviewState(id).meta) {
-                    runUpdate(event);
-                } else {
-                    GalleryMeta.get(id, { priority: 'interactive' }).then(meta => {
-                        if (!meta) return;
-                        getPreviewState(id).meta = meta;
-                        runUpdate(event);
-                    });
-                }
-            },
-            move(event) {
-                const resolved = resolvePage(event);
-                if (isDragging && resolved?.page) {
-                    queuePreview(resolved.page);
-                }
-            },
-            click(event) {
-                event.preventDefault();
-                event.stopPropagation();
-            },
-            pointerUp(event) {
-                event.preventDefault();
-                event.stopPropagation();
-                stop();
-            },
-            pointerLeave() {
-                stop();
-            }
-        };
-    }
-
     function stopPopupSeekDragging() {
         previewPopupState.seekController?.stop?.();
     }
@@ -670,12 +473,18 @@
         clearHoverTimeout();
         clearPreviewPopupHideTimer();
         clearPreviewPopupSessionLock();
+        if (!popup.listeners) {
+            popup.listeners = new AbortController();
+            const options = { capture: true, signal: popup.listeners.signal };
+            const sync = () => positionPreviewPopup(popup.activeGallery);
+            document.addEventListener('mousemove', rememberPreviewPointer, options);
+            window.addEventListener('scroll', sync, options);
+            window.addEventListener('resize', sync, options);
+        }
+        if (isSameVisibleSession && !resetToFirstPage) return;
         beginPopupPreviewSession(gallery);
         applyPopupFrameSize(popup.root, state);
         positionPreviewPopup(gallery);
-        if (isSameVisibleSession && !resetToFirstPage) {
-            return;
-        }
         renderPreviewLoadingState(popup.root, gallery);
         if (resetToFirstPage) {
             state.curr = 1;
@@ -703,6 +512,8 @@
             if (popup.matches(':hover') || gallery?.matches?.(':hover')) return;
             if (isPopupPreviewSessionLocked() && isPointInsidePopupSession(undefined, undefined, gallery)) return;
         }
+        previewPopupState.listeners?.abort();
+        previewPopupState.listeners = null;
         popup.classList.remove('is-visible', 'is-dragging');
         stopPopupSeekDragging();
         stopPreviewPreload(gallery);
@@ -780,7 +591,6 @@
             }
         });
         syncPreviewPopupSettings(root);
-        document.addEventListener('mousemove', rememberPreviewPointer, true);
 
         root.addEventListener('mouseenter', () => {
             clearPreviewPopupHideTimer();
@@ -830,18 +640,13 @@
             previewPopupState.seekController.click(event);
         });
 
-        const syncPopupPosition = () => {
-            if (!previewPopupState.root?.classList.contains('is-visible') || !previewPopupState.activeGallery) return;
-            positionPreviewPopup(previewPopupState.activeGallery);
-        };
-        window.addEventListener('scroll', syncPopupPosition, true);
-        window.addEventListener('resize', syncPopupPosition);
         return previewPopupState;
     }
 
     function updatePreview(gallery, val, isJump = false) {
         const id = gallery?.dataset?.gid;
-        if (!id) return Promise.resolve(null);
+        const binding = previewBindings.get(gallery);
+        if (!id || !isPreviewTargetCurrent(gallery, binding)) return Promise.resolve(null);
         const state = getPreviewState(id);
         const usePopupMode = isPopupPreviewModeEnabled();
         const popup = usePopupMode ? ensurePreviewPopup() : null;
@@ -865,7 +670,10 @@
             }
         }
 
+        // 仅在离开或卸载时使待返回的元数据失效，连续按键仍按顺序叠加。
+        const revision = state.generation;
         return GalleryMeta.get(id, { priority: 'interactive' }).then(meta => {
+            if (state.generation !== revision || !isPreviewTargetCurrent(gallery, binding)) return null;
             if (usePopupMode && !isPopupPreviewSessionCurrent(gallery, popupSessionSerial)) return null;
             if (!meta) return null;
             state.meta = meta;
@@ -899,7 +707,8 @@
     }
 
     function initPreviewUI(gallery) {
-        if (!Config.get('enableHoverPreview')) return;
+        const mode = Config.get('previewMode');
+        if (mode === 'off') return;
         if (gallery.dataset.init) return;
         Styles.ensureFeatureStyles('preview');
         const link = gallery.querySelector(GALLERY_SELECTORS.coverLink);
@@ -910,6 +719,13 @@
         const usePopupMode = isPopupPreviewModeEnabled();
         gallery.dataset.gid = id;
         gallery.dataset.init = '1';
+        const binding = new AbortController();
+        previewBindings.set(gallery, binding);
+        const { signal } = binding;
+        if (mode === 'click') {
+            PreviewModal.mount(gallery, link, id, signal);
+            return;
+        }
         let stopInlineSeekDragging = () => {};
 
         if (!usePopupMode) {
@@ -959,6 +775,7 @@
                 requestPreview: ({ gallery: currentGallery }, page) => updatePreview(currentGallery, page, true)
             });
             stopInlineSeekDragging = inlineSeekController.stop;
+            signal.addEventListener('abort', stopInlineSeekDragging, { once: true });
 
             seek.onmousedown = (event) => inlineSeekController.start(event);
             seek.onmousemove = (event) => inlineSeekController.move(event);
@@ -966,6 +783,8 @@
             seek.onmouseleave = () => inlineSeekController.pointerLeave();
             seek.onclick = (event) => inlineSeekController.click(event);
 
+            const position = link.style.position;
+            signal.addEventListener('abort', () => { link.style.position = position; }, { once: true });
             link.style.position = 'relative';
             link.appendChild(ui);
         } else {
@@ -988,7 +807,7 @@
             } else {
                 updatePreview(gallery, 0);
             }
-        });
+        }, { signal });
 
         gallery.addEventListener('mouseleave', (event) => {
             clearHoverTimeout();
@@ -1003,8 +822,9 @@
                 scheduleHidePreviewPopup();
                 return;
             }
+            stopPreviewPreload(gallery);
             hoveredGallery = null;
             stopInlineSeekDragging();
-        });
+        }, { signal });
     }
 

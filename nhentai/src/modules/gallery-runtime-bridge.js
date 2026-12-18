@@ -272,14 +272,7 @@
     function resetSingleGalleryEnhancementState(gallery) {
         if (!gallery) return;
 
-        if (hoveredGallery === gallery) {
-            hoveredGallery = null;
-        }
-        if (typeof resetPreviewPopupSession === 'function') {
-            resetPreviewPopupSession(true);
-        } else if (typeof hidePreviewPopup === 'function') {
-            hidePreviewPopup(true);
-        }
+        disposeGalleryPreview(gallery);
         gallery.classList.remove(
             GALLERY_STATE_CLASSES.hidden,
             GALLERY_STATE_CLASSES.blacklisted,
@@ -290,6 +283,7 @@
         delete gallery.dataset.tagsLoaded;
         delete gallery.dataset.nhTagIds;
         delete gallery.dataset.nhBlacklisted;
+        delete gallery.dataset.nhThumbOrigin;
 
         const cover = gallery.querySelector(GALLERY_SELECTORS.coverLink);
         if (cover) {
@@ -303,15 +297,7 @@
 
     function resetGalleryEnhancementState(context = document) {
         const galleries = getGalleryNodes(context);
-        if (!galleries.length) return;
-
-        hoveredGallery = null;
-        if (hoverTimeout) {
-            clearTimeout(hoverTimeout);
-            hoverTimeout = null;
-        }
-        states.clear();
-
+        resetPreviewSessions();
         galleries.forEach(gallery => {
             resetSingleGalleryEnhancementState(gallery);
         });
@@ -348,17 +334,13 @@
 
     function runRouteRefreshPass(generation, { resetGalleryState = false } = {}) {
         if (generation !== routeRefreshGeneration) return;
-        if (typeof resetPreviewPopupSession === 'function') {
-            resetPreviewPopupSession(true);
-        } else if (typeof hidePreviewPopup === 'function') {
-            hidePreviewPopup(true);
-        }
         if (resetGalleryState) {
             resetGalleryEnhancementState(document);
             resetTagTranslationState(document);
         }
         refreshNavbarUI();
         runUITranslation(document);
+        void refreshDetailQuickBlacklistButtons(document);
         refreshGalleryEnhancements(document, { translate: true });
         InfiniteScroll.init();
         ReadingMode.refresh();

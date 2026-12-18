@@ -1,6 +1,7 @@
     const PageMetaResolver = {
         activeSignature: '',
         activeEntry: null,
+        generation: 0,
         inFlightSignature: '',
         inFlightPromise: null,
         popularInFlightPromise: null,
@@ -55,14 +56,14 @@
             }
 
             if (
-                pathname === '/user/favorites'
+                /^\/user\/favorites\/?$/.test(pathname)
                 || /^\/favorites\/?$/.test(pathname)
                 || /^\/users\/[^/]+\/favorites\/?$/.test(pathname)
             ) {
                 return {
                     type: 'favorites',
-                    signature: `favorites:${pathname}:${page}`,
-                    page
+                    signature: `favorites:${pathname}:${page}:${sort}:${searchParams.get('q') || ''}`,
+                    page, sort, query: searchParams.get('q') || '', pathname
                 };
             }
 
@@ -103,7 +104,7 @@
             if (!entry?.byId || !id) return null;
             const record = entry.byId.get(String(id));
             if (!record) return null;
-            if (!allowPartial && !record.complete) return null;
+            if (!allowPartial && (!record.complete || !isCompleteMeta(record.meta, id))) return null;
             return record.meta || null;
         },
 
@@ -124,7 +125,7 @@
 
         getUserscriptMeta(id, { allowPartial = false } = {}) {
             const currentGalleryMeta = NhentaiUserscriptBridge.getCurrentGalleryMeta(id);
-            if (currentGalleryMeta && (allowPartial || isCompleteMeta(currentGalleryMeta))) {
+            if (currentGalleryMeta && (allowPartial || isCompleteMeta(currentGalleryMeta, id))) {
                 return currentGalleryMeta;
             }
             return null;
@@ -169,6 +170,11 @@
                 const sort = encodeURIComponent(context.sort || 'date');
                 return this.unwrapList(await this.fetchJson(`/api/v2/search?query=${query}&sort=${sort}&page=${context.page}`));
             }
+            if (context.type === 'favorites' && /^\/user\/favorites\/?$/.test(context.pathname)) {
+                const query = encodeURIComponent(context.query);
+                const sort = encodeURIComponent(context.sort);
+                return this.unwrapList(await this.fetchJson(`/api/v2/favorites?q=${query}&sort=${sort}&page=${context.page}`));
+            }
             if (context.type === 'namespace') {
                 const tagId = await this.resolveNamespaceTagId(context);
                 if (!tagId) return [];
@@ -200,7 +206,8 @@
             rememberGalleryListEntries(entries);
         },
 
-        storeEntries(signature, entries) {
+        storeEntries(signature, entries, generation = ++this.generation) {
+            if (generation !== this.generation || signature !== this.getContext()?.signature) return null;
             const byId = new Map();
             entries.forEach(entry => {
                 const id = String(entry?.id || '');
@@ -255,12 +262,16 @@
             // 当前页列表已就绪时缺失的 id 不属于这一页（如无限滚动后地址栏已切到下一页），重复请求同一页也拿不到。
             if (seededEntry) return seededEntry;
             if (this.isFresh(cachedEntry)) return cachedEntry;
-            if (this.inFlightPromise && this.inFlightSignature === context.signature) return this.inFlightPromise;
+            if (this.inFlightPromise && this.inFlightSignature === context.signature
+                && this.inFlightGeneration === this.generation) return this.inFlightPromise;
 
             RuntimeMetrics.pageListFetch++;
+            const generation = ++this.generation;
+            this.inFlightGeneration = generation;
             const requestPromise = this.fetchPageEntries(context)
-                .then(entries => this.storeEntries(context.signature, entries))
+                .then(entries => this.storeEntries(context.signature, entries, generation))
                 .catch(error => {
+                    if (generation !== this.generation || context.signature !== this.getContext()?.signature) return null;
                     this.rememberFailure(context.signature);
                     if (Config.get('showDevPanel')) {
                         console.debug('[nHentai Pro] Page meta fetch failed:', context.signature, error);
@@ -268,7 +279,7 @@
                     return null;
                 })
                 .finally(() => {
-                    if (this.inFlightSignature === context.signature) {
+                    if (this.inFlightPromise === requestPromise) {
                         this.inFlightSignature = '';
                         this.inFlightPromise = null;
                     }
@@ -286,7 +297,7 @@
             if (fullCached) return fullCached;
             const userscriptMeta = this.getUserscriptMeta(targetId, { allowPartial });
             if (userscriptMeta) {
-                if (isCompleteMeta(userscriptMeta)) cache.set(targetId, userscriptMeta);
+                if (isCompleteMeta(userscriptMeta, targetId)) cache.set(targetId, userscriptMeta);
                 else partialCache.set(targetId, userscriptMeta);
                 return userscriptMeta;
             }
@@ -325,9 +336,9 @@
             return this.ensureContextEntries(missingIds);
         },
 
-        rememberResolvedMeta(id, meta) {
+        rememberResolvedMeta(id, meta, generation = this.generation) {
             const context = this.getContext();
-            if (!context || !meta || !id) return;
+            if (!context || generation !== this.generation || !isCompleteMeta(meta, id)) return;
             const entry = this.getActiveEntry(context.signature);
             if (!entry?.byId) return;
             entry.byId.set(String(id), {

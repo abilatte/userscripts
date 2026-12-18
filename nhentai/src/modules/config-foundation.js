@@ -106,15 +106,21 @@
         showPageSettingsButton: true,
         showLangDropDown: true,
         showPageNumbers: true,
-        enableHoverPreview: true,
+        previewMode: 'click',
+        enableHoverPreview: false,
         enablePopupHoverPreview: false,
         popupHoverPreviewImageScalePercent: 100,
         popupHoverPreviewPosition: 'auto',
         enableReadingMode: true,
-        readingModeImageScalePercent: 100,
-        readingModeImageGap: 10,
+        readingModeImageScalePercent: ReaderSettings.scale.initial,
+        readingModeImageGap: ReaderSettings.gap.initial,
         readingModeFitMode: 'width',
-        readingModeAutoScrollSpeed: 80,
+        readingModeAutoScrollSpeed: ReaderSettings.speed.initial,
+        readingModePreloadAhead: ReaderSettings.preload.initial,
+        readingModeImageConcurrency: ReaderSettings.concurrency.initial,
+        readingModeBackground: 'dark',
+        readingModeShowCornerPage: false,
+        readingModeScrollStepPercent: ReaderSettings.step.initial,
         enableInfiniteScroll: true,
         enableFullBlacklistHide: true,
         enableDetailQuickBlacklist: true,
@@ -141,6 +147,13 @@
         }
     };
 
+    function normalizePreviewMode(raw) {
+        if (['click', 'inline', 'hover', 'off'].includes(raw.previewMode)) return raw.previewMode;
+        if (raw.enableHoverPreview === false) return 'off';
+        if (raw.enablePopupHoverPreview === true) return 'hover';
+        return 'enableHoverPreview' in raw || 'enablePopupHoverPreview' in raw ? 'inline' : 'click';
+    }
+
     const Config = {
         settings: {},
         load() {
@@ -149,95 +162,88 @@
             try {
                 parsed = JSON.parse(stored);
             } catch (e) {}
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) parsed = {};
+            this.settings = this.normalize(parsed);
             const parsedReadingModeWidth = Number(parsed.readingModeImageMaxWidth);
-            const parsedReadingModeScale = Number(parsed.readingModeImageScalePercent);
             const parsedReadingModeGap = Number(parsed.readingModeImageGap);
             const shouldAutoTuneReadingModeLayout =
                 !GM_getValue(READING_MODE_LAYOUT_PRESET_V2_KEY, false) &&
+                parsed.readingModeImageScalePercent == null &&
                 (!Number.isFinite(parsedReadingModeWidth) || parsedReadingModeWidth === 1120) &&
                 (!Number.isFinite(parsedReadingModeGap) || parsedReadingModeGap === 18);
-            this.settings = {
+            if (shouldAutoTuneReadingModeLayout) {
+                this.settings.readingModeImageScalePercent = ReaderSettings.scale.initial;
+                this.settings.readingModeImageGap = ReaderSettings.gap.initial;
+                GM_setValue(READING_MODE_LAYOUT_PRESET_V2_KEY, true);
+                this.save();
+            }
+        },
+        normalize(parsed) {
+            const previewMode = normalizePreviewMode(parsed);
+            const settings = {
                 ...DEFAULT_CONFIG,
-                ...parsed
+                ...parsed,
+                previewMode,
+                enableHoverPreview: ['inline', 'hover'].includes(previewMode),
+                enablePopupHoverPreview: previewMode === 'hover'
             };
-            this.settings.quickTagsSettings = {
+            settings.quickTagsSettings = {
                 ...DEFAULT_CONFIG.quickTagsSettings,
                 ...(parsed.quickTagsSettings || {})
             };
-            if (!['append', 'replace', 'clean', 'original'].includes(this.settings.translationMode)) {
-                this.settings.translationMode = DEFAULT_CONFIG.translationMode;
+            if (!['append', 'replace', 'clean', 'original'].includes(settings.translationMode)) {
+                settings.translationMode = DEFAULT_CONFIG.translationMode;
             }
-            if (!['relative', 'absolute', 'combined'].includes(this.settings.uploadTimeDisplayMode)) {
-                this.settings.uploadTimeDisplayMode = DEFAULT_CONFIG.uploadTimeDisplayMode;
+            if (!['relative', 'absolute', 'combined'].includes(settings.uploadTimeDisplayMode)) {
+                settings.uploadTimeDisplayMode = DEFAULT_CONFIG.uploadTimeDisplayMode;
             }
-            if (!['auto', 'helper', 'off'].includes(this.settings.searchSuggestionMode)) {
-                this.settings.searchSuggestionMode = DEFAULT_CONFIG.searchSuggestionMode;
-            }
-
-            if (typeof this.settings.langFilter === 'string') {
-                this.settings.langFilter = [this.settings.langFilter];
-            }
-            if (!Array.isArray(this.settings.langFilter)) {
-                this.settings.langFilter = [];
-            }
-            if (this.settings.langFilter.includes('0')) {
-                this.settings.langFilter = [];
-            }
-            if (typeof this.settings.enableMetaPersistentCache !== 'boolean') {
-                this.settings.enableMetaPersistentCache = DEFAULT_CONFIG.enableMetaPersistentCache;
-            }
-            if (typeof this.settings.apiKey !== 'string') {
-                this.settings.apiKey = '';
-            }
-            this.settings.apiKey = this.settings.apiKey.trim();
-            if (!['success', 'failure'].includes(this.settings.apiKeyTestStatus)) {
-                this.settings.apiKeyTestStatus = '';
-            }
-            if (!Number.isFinite(Number(this.settings.apiKeyTestedAt))) {
-                this.settings.apiKeyTestedAt = 0;
+            if (!['auto', 'helper', 'off'].includes(settings.searchSuggestionMode)) {
+                settings.searchSuggestionMode = DEFAULT_CONFIG.searchSuggestionMode;
             }
 
-            if (!Number.isFinite(Number(this.settings.popupHoverPreviewImageScalePercent))) {
+            if (typeof settings.langFilter === 'string') {
+                settings.langFilter = [settings.langFilter];
+            }
+            if (!Array.isArray(settings.langFilter)) {
+                settings.langFilter = [];
+            }
+            if (settings.langFilter.includes('0')) {
+                settings.langFilter = [];
+            }
+            if (typeof settings.enableMetaPersistentCache !== 'boolean') {
+                settings.enableMetaPersistentCache = DEFAULT_CONFIG.enableMetaPersistentCache;
+            }
+            if (typeof settings.apiKey !== 'string') {
+                settings.apiKey = '';
+            }
+            settings.apiKey = settings.apiKey.trim();
+            if (!['success', 'failure'].includes(settings.apiKeyTestStatus)) {
+                settings.apiKeyTestStatus = '';
+            }
+            if (!Number.isFinite(Number(settings.apiKeyTestedAt))) {
+                settings.apiKeyTestedAt = 0;
+            }
+
+            if (parsed.popupHoverPreviewImageScalePercent == null || !Number.isFinite(Number(parsed.popupHoverPreviewImageScalePercent))) {
                 const popupWidthRaw = Number(parsed.popupHoverPreviewWidth);
                 if (Number.isFinite(popupWidthRaw) && popupWidthRaw > 0) {
                     if (popupWidthRaw > 100) {
                         const viewportWidth = Math.max(window.innerWidth || 0, 1024);
-                        this.settings.popupHoverPreviewImageScalePercent = Math.round((popupWidthRaw / viewportWidth) / 0.34 * 100);
+                        settings.popupHoverPreviewImageScalePercent = Math.round((popupWidthRaw / viewportWidth) / 0.34 * 100);
                     } else {
-                        this.settings.popupHoverPreviewImageScalePercent = Math.round((popupWidthRaw / 34) * 100);
+                        settings.popupHoverPreviewImageScalePercent = Math.round((popupWidthRaw / 34) * 100);
                     }
                 } else {
-                    this.settings.popupHoverPreviewImageScalePercent = 100;
+                    settings.popupHoverPreviewImageScalePercent = 100;
                 }
             }
-            this.settings.popupHoverPreviewImageScalePercent = Math.max(60, Math.min(160, Number(this.settings.popupHoverPreviewImageScalePercent) || 100));
-            if (!['auto', 'top', 'right', 'left'].includes(this.settings.popupHoverPreviewPosition)) {
-                this.settings.popupHoverPreviewPosition = 'auto';
+            settings.popupHoverPreviewImageScalePercent = Math.max(60, Math.min(160, Number(settings.popupHoverPreviewImageScalePercent) || 100));
+            if (!['auto', 'top', 'right', 'left'].includes(settings.popupHoverPreviewPosition)) {
+                settings.popupHoverPreviewPosition = 'auto';
             }
-            if (!Number.isFinite(Number(this.settings.readingModeImageScalePercent))) {
-                const derivedScale = Number.isFinite(parsedReadingModeScale)
-                    ? parsedReadingModeScale
-                    : (Number.isFinite(parsedReadingModeWidth)
-                        ? Math.round((parsedReadingModeWidth / READING_MODE_BASE_WIDTH) * 100)
-                        : 100);
-                this.settings.readingModeImageScalePercent = Math.max(40, Math.min(160, derivedScale || 100));
-            }
-            if (!Number.isFinite(Number(this.settings.readingModeImageGap))) {
-                this.settings.readingModeImageGap = 10;
-            }
-            if (!['width', 'height'].includes(this.settings.readingModeFitMode)) {
-                this.settings.readingModeFitMode = DEFAULT_CONFIG.readingModeFitMode;
-            }
-            const autoScrollSpeed = Number(this.settings.readingModeAutoScrollSpeed);
-            this.settings.readingModeAutoScrollSpeed = Number.isFinite(autoScrollSpeed)
-                ? Math.max(10, Math.min(600, Math.round(autoScrollSpeed)))
-                : DEFAULT_CONFIG.readingModeAutoScrollSpeed;
-            if (shouldAutoTuneReadingModeLayout) {
-                this.settings.readingModeImageScalePercent = 100;
-                this.settings.readingModeImageGap = 10;
-                GM_setValue(READING_MODE_LAYOUT_PRESET_V2_KEY, true);
-                this.save();
-            }
+            // 先读取原始字段，避免 DEFAULT_CONFIG 的默认比例覆盖旧版像素宽度。
+            Object.assign(settings, ReaderSettings.normalize(parsed));
+            return settings;
         },
         saveTimer: null,
         save() {
@@ -261,11 +267,15 @@
             return this.settings[key];
         },
         set(key, val) {
-            this.settings[key] = val;
-            this.save();
+            this.setMany({ [key]: val });
         },
         setMany(patch) {
-            Object.assign(this.settings, patch);
+            const raw = { ...this.settings, ...patch };
+            if (!('previewMode' in patch) && ['enableHoverPreview', 'enablePopupHoverPreview']
+                .some(key => key in patch && patch[key] !== this.settings[key])) {
+                delete raw.previewMode;
+            }
+            this.settings = this.normalize(raw);
             this.save();
         }
     };

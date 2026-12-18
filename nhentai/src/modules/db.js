@@ -3,51 +3,92 @@
         dbName: 'nh_helper_db',
         storeName: 'keyval',
         dbPromise: null,
+        memory: new Map(),
         open() {
             if (this.dbPromise) return this.dbPromise;
-            this.dbPromise = new Promise((resolve, reject) => {
-                const request = indexedDB.open(this.dbName, 1);
-                request.onupgradeneeded = (e) => {
-                    const db = e.target.result;
-                    if (!db.objectStoreNames.contains(this.storeName)) db.createObjectStore(this.storeName);
+            this.dbPromise = new Promise(resolve => {
+                let settled = false;
+                const finish = db => {
+                    if (settled) return db?.close();
+                    settled = true;
+                    clearTimeout(timer);
+                    if (!db) console.warn('[nHentai Pro] 词库存储不可用，改用内存');
+                    resolve(db);
                 };
-                request.onsuccess = (e) => resolve(e.target.result);
-                request.onerror = (e) => reject(e);
+                const timer = setTimeout(() => finish(null), 3000);
+                try {
+                    const request = indexedDB.open(this.dbName, 1);
+                    request.onupgradeneeded = () => {
+                        const db = request.result;
+                        if (!db.objectStoreNames.contains(this.storeName)) db.createObjectStore(this.storeName);
+                    };
+                    request.onsuccess = () => finish(request.result);
+                    request.onerror = request.onblocked = () => finish(null);
+                } catch {
+                    finish(null);
+                }
             });
             return this.dbPromise;
         },
-        async get(key) {
+        async access(method, key, value) {
             const db = await this.open();
-            return new Promise((resolve, reject) => {
-                const tx = db.transaction(this.storeName, 'readonly');
-                const req = tx.objectStore(this.storeName).get(key);
-                req.onsuccess = () => resolve(req.result);
-                req.onerror = () => reject(req.error);
-            });
+            if (db) {
+                try {
+                    const result = await new Promise((resolve, reject) => {
+                        const tx = db.transaction(this.storeName, method === 'get' ? 'readonly' : 'readwrite');
+                        const store = tx.objectStore(this.storeName);
+                        const request = method === 'put' ? store.put(value, key) : store[method](key);
+                        tx.oncomplete = () => resolve(request.result);
+                        tx.onabort = tx.onerror = () => reject(tx.error);
+                    });
+                    if (method === 'get') this.memory.set(key, result);
+                } catch (error) {
+                    console.warn('[nHentai Pro] 词库读写失败，改用内存', error);
+                    db.close();
+                    this.dbPromise = Promise.resolve(null);
+                }
+            }
+            if (method === 'get') return this.memory.get(key);
+            if (method === 'put') this.memory.set(key, value);
+            else this.memory.delete(key);
         },
-        async set(key, value) {
+        // 多标签页同时启动时，用同一个读写事务领取探测机会。
+        async claimPrimaryProbe(now) {
+            const eligible = meta => meta && (meta.sourceProvider !== 'ehtag' || !meta.sha)
+                && now - (Number(meta.lastPrimaryProbeAt) || 0) >= 86400000;
             const db = await this.open();
+            if (!db) {
+                const meta = this.memory.get('db_meta');
+                if (!eligible(meta)) return false;
+                this.memory.set('db_meta', { ...meta, lastPrimaryProbeAt: now });
+                return true;
+            }
             return new Promise((resolve, reject) => {
                 const tx = db.transaction(this.storeName, 'readwrite');
-                const req = tx.objectStore(this.storeName).put(value, key);
-                req.onsuccess = () => resolve();
-                req.onerror = () => reject(req.error);
+                const store = tx.objectStore(this.storeName);
+                const request = store.get('db_meta');
+                let claimed = null;
+                request.onsuccess = () => {
+                    if (!eligible(request.result)) return;
+                    claimed = { ...request.result, lastPrimaryProbeAt: now };
+                    store.put(claimed, 'db_meta');
+                };
+                tx.oncomplete = () => {
+                    if (claimed) this.memory.set('db_meta', claimed);
+                    resolve(Boolean(claimed));
+                };
+                tx.onabort = tx.onerror = () => reject(tx.error);
             });
         },
-        async delete(key) {
-            const db = await this.open();
-            return new Promise((resolve, reject) => {
-                const tx = db.transaction(this.storeName, 'readwrite');
-                const req = tx.objectStore(this.storeName).delete(key);
-                req.onsuccess = () => resolve();
-                req.onerror = () => reject(req.error);
-            });
-        }
+        get(key) { return this.access('get', key); },
+        set(key, value) { return this.access('put', key, value); },
+        delete(key) { return this.access('delete', key); }
     };
 
     // 数据库模块负责本地缓存、远端同步和搜索索引三件事。
     const DB = {
         data: {},
+        revision: 0,
         cnToItem: {},
         cnByNs: {},
         indexReady: false,
@@ -88,7 +129,7 @@
                             version: GM_getValue('db_version', DB_VERSION)
                         };
                         await IDB_Helper.set('db_meta', dbMeta);
-                        GM_deleteValue('tag_db');
+                        if (await IDB_Helper.open()) GM_deleteValue('tag_db');
                     } catch (e) {}
                 }
             }
@@ -108,10 +149,19 @@
             this.rebuildCnIndex();
             runContentTranslation();
             this.syncWorker();
-            if (shouldAutoIntervalUpdate || needsVersionUpdate || needsIntegrityUpdate) {
+            const needsPrimary = dbMeta.sourceProvider !== 'ehtag' || !dbMeta.sha;
+            if (needsPrimary && !needsVersionUpdate && !needsIntegrityUpdate) {
+                void this.probePrimary(now).catch(error => console.warn('[nHentai Pro] 主源探测失败', error));
+            } else if (shouldAutoIntervalUpdate || needsVersionUpdate || needsIntegrityUpdate) {
                 // 本地已有词库时先启用再后台更新，远端慢或不可达都不阻塞汉化与搜索联想。
                 this.update().catch(error => console.error('[nHentai Pro] 词库后台更新失败:', error));
             }
+        },
+        async probePrimary(now) {
+            if (!await IDB_Helper.claimPrimaryProbe(now)) return;
+            const revision = this.revision;
+            const sha = await this.fetchReleaseSha();
+            if (sha && revision === this.revision) await this.update(false, true);
         },
         statusToast: null,
         statusHideTimer: null,
@@ -134,7 +184,7 @@
                 }, hideAfterMs);
             }
         },
-        async update(force = false) {
+        async update(force = false, primaryOnly = false) {
             this.setStatus('db_status_downloading');
             const currentMeta = (await IDB_Helper.get('db_meta')) || {
                 lastUpdate: 0,
@@ -146,7 +196,7 @@
                 ? this.data
                 : await IDB_Helper.get('tag_db');
 
-            if (!force && this.hasRequiredNamespaces(currentData) && currentMeta.version >= DB_VERSION) {
+            if (!primaryOnly && !force && this.hasRequiredNamespaces(currentData) && currentMeta.version >= DB_VERSION) {
                 this.setStatus('db_status_checking');
                 // 只比对 40 字节的 sha；取不到 sha 或本地来自备用源（无 sha）时按有更新处理。
                 const remoteSha = await this.fetchReleaseSha();
@@ -171,6 +221,7 @@
             try {
                 let download = await this.downloadReleaseDatabase();
                 if (!this.hasRequiredNamespaces(download.data)) {
+                    if (primaryOnly) throw new Error('EhTag database incomplete');
                     console.warn('[nHentai Pro] EhTag 词库不完整，尝试兜底镜像...');
                     this.setStatus('db_status_fallback');
                     download = await this.downloadTagDatabase(LEGACY_TAG_DB_SOURCES, 'legacy');
@@ -184,12 +235,16 @@
                     lastUpdate: Date.now(),
                     version: DB_VERSION,
                     sha: download.sha,
-                    sourceProvider: download.provider
+                    sourceProvider: download.provider,
+                    lastPrimaryProbeAt: Date.now()
                 });
                 this.data = download.data;
                 this.rebuildCnIndex();
                 this.setStatus(download.provider === 'ehtag' ? 'db_status_done' : 'db_status_done_fallback', { hideAfterMs: 2000 });
-                runContentTranslation();
+                this.revision++;
+                resetTagTranslationState(document);
+                previewStates.forEach(state => { state.tagsHtml = ''; });
+                runContentTranslation(document);
                 this.terminateWorker();
                 this.syncWorker();
                 if (force) location.reload();
@@ -464,6 +519,7 @@
             return this.slugIndex[ns][slug] || '';
         },
         terminateWorker() {
+            clearTimeout(this.workerInitTimer);
             if (this.worker) {
                 this.worker.terminate();
                 this.worker = null;
@@ -484,7 +540,14 @@
         // 需要索引、词库已加载且尚无 Worker 时才启动；其余情况不做事。
         syncWorker() {
             if (!this.workerWanted || this.worker || !this.data?.tag) return;
-            this.initWorker();
+            this.workerFailed = false;
+            try {
+                this.initWorker();
+            } catch (error) {
+                this.workerFailed = true;
+                this.terminateWorker();
+                console.warn('[nHentai Pro] 搜索索引启动失败', error);
+            }
         },
         // Worker 只负责搜索索引匹配，避免大词库检索阻塞主线程。
         initWorker() {
@@ -719,9 +782,21 @@
             });
             this.workerUrl = URL.createObjectURL(blob);
             this.worker = new Worker(this.workerUrl);
-            this.worker.onmessage = (e) => {
+            const worker = this.worker;
+            const fail = () => {
+                if (worker !== this.worker) return;
+                this.workerFailed = true;
+                this.terminateWorker();
+            };
+            worker.onerror = worker.onmessageerror = fail;
+            this.workerInitTimer = setTimeout(fail, 15000);
+            worker.onmessage = (e) => {
+                if (worker !== this.worker) return;
                 const msg = e.data;
                 if (msg.type === 'initReady') {
+                    clearTimeout(this.workerInitTimer);
+                    URL.revokeObjectURL(this.workerUrl);
+                    this.workerUrl = null;
                     this.indexReady = true;
                 } else if (msg.type === 'searchResult') {
                     const { id, results } = msg;

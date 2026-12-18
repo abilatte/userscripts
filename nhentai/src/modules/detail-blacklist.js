@@ -33,7 +33,13 @@
         if (!galleryId) return Promise.resolve(null);
         if (DetailQuickBlacklistState.galleryId !== galleryId || !DetailQuickBlacklistState.metaPromise) {
             DetailQuickBlacklistState.galleryId = galleryId;
-            DetailQuickBlacklistState.metaPromise = GalleryMeta.get(galleryId);
+            const request = GalleryMeta.get(galleryId).catch(() => null).then(meta => {
+                if (!meta?.tags?.length && DetailQuickBlacklistState.metaPromise === request) {
+                    DetailQuickBlacklistState.metaPromise = null;
+                }
+                return meta;
+            });
+            DetailQuickBlacklistState.metaPromise = request;
         }
         return DetailQuickBlacklistState.metaPromise;
     }
@@ -134,7 +140,9 @@
         }
         if (!response.ok) {
             const message = payload?.detail || payload?.error || `${response.status} ${response.statusText}`.trim();
-            throw new Error(message || 'Request failed');
+            const error = new Error(message || 'Request failed');
+            error.status = response.status;
+            throw error;
         }
         return payload;
     }
@@ -171,11 +179,14 @@
 
     function renderQuickBlacklistButton(button, tagId) {
         const state = getBlacklistButtonState(tagId);
+        const title = getUIText(state.isBlacklisted ? 'quick_blacklist_remove' : 'quick_blacklist_add');
+        if (button.disabled === state.isLoading && button.dataset.blacklisted === String(state.isBlacklisted)
+            && button.title === title) return;
         button.classList.toggle('is-blacklisted', state.isBlacklisted);
         button.classList.toggle('is-loading', state.isLoading);
         button.disabled = state.isLoading;
         button.dataset.blacklisted = state.isBlacklisted ? 'true' : 'false';
-        button.title = getUIText(state.isBlacklisted ? 'quick_blacklist_remove' : 'quick_blacklist_add');
+        button.title = title;
         button.setAttribute('aria-label', button.title);
 
         if (state.isLoading) {
@@ -274,12 +285,16 @@
             return;
         }
 
+        const galleryId = getCurrentGalleryIdFromLocation();
         await ensureBlacklistReady();
-        const meta = await getDetailBlacklistMeta();
-        if (!meta?.tags?.length) return;
+        if (galleryId !== getCurrentGalleryIdFromLocation()) return;
+        const meta = await getDetailBlacklistMeta(galleryId);
+        if (!meta?.tags?.length || galleryId !== getCurrentGalleryIdFromLocation()
+            || !Config.get('enableDetailQuickBlacklist') || !isUserLoggedIn()) return;
         const tagMap = createDetailBlacklistTagMap(meta);
 
         containers.forEach(container => {
+            if (!container.isConnected) return;
             if (shouldSkipQuickBlacklistContainer(container)) {
                 queryAll(container, '.nh-tag-blacklist-btn').forEach(button => button.remove());
                 return;

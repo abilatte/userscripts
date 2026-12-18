@@ -28,6 +28,7 @@
 
         // 发网络请求前先查持久缓存；命中则直接完成该任务，不占用限流额度。
         async resolveFromStore(id) {
+            const generation = PageMetaResolver.generation;
             const stored = await GalleryMetaStore.get(id);
             if (!stored) {
                 if (this.storeMisses.size > 2000) this.storeMisses.clear();
@@ -39,7 +40,7 @@
             const queued = this.queuedMap.get(id);
             this.queuedMap.delete(id);
             cache.set(id, stored);
-            PageMetaResolver.rememberResolvedMeta(id, stored);
+            PageMetaResolver.rememberResolvedMeta(id, stored, generation);
             RuntimeMetrics.storeHit++;
             queued?.resolve(stored);
             return true;
@@ -71,7 +72,7 @@
             await GalleryMetaTransport.sleep(waitMs);
         },
 
-        enqueue(id) {
+        enqueue(id, storeGeneration = GalleryMetaStore.generation) {
             const decision = GalleryMetaQueuePolicy.decideEnqueue(id, {
                 cached: cache.get(id),
                 pageCached: PageMetaResolver.getStoredMeta(PageMetaResolver.getActiveEntry(), id, false),
@@ -95,7 +96,7 @@
                 resolveFn = resolve;
             });
 
-            this.queuedMap.set(id, { promise, resolve: resolveFn });
+            this.queuedMap.set(id, { promise, resolve: resolveFn, storeGeneration });
             this.queue.push({ id });
             this.trimQueue();
             this.process();
@@ -135,7 +136,8 @@
             this.logRateLimitWarning(now);
         },
 
-        async fetchMeta(id) {
+        async fetchMeta(id, storeGeneration = GalleryMetaStore.generation) {
+            const generation = PageMetaResolver.generation;
             const controller = GalleryMetaTransport.createAbortController();
             const timeoutId = setTimeout(() => controller.abort(), this.requestTimeoutMs);
             try {
@@ -168,9 +170,10 @@
                 }
 
                 const meta = normalizeGalleryMeta(data || {});
+                if (!isCompleteMeta(meta, id)) throw new Error('Incomplete gallery metadata');
                 cache.set(id, meta);
-                PageMetaResolver.rememberResolvedMeta(id, meta);
-                void GalleryMetaStore.put(id, meta);
+                PageMetaResolver.rememberResolvedMeta(id, meta, generation);
+                void GalleryMetaStore.put(id, meta, storeGeneration);
                 RuntimeMetrics.fetchOk++;
                 return meta;
             } catch (e) {
@@ -233,7 +236,7 @@
 
                 this.pruneRecentRequests();
                 this.recentRequests.push(GalleryMetaTransport.now());
-                const requestPromise = this.fetchMeta(id);
+                const requestPromise = this.fetchMeta(id, queued.storeGeneration);
                 this.inFlight.set(id, requestPromise);
 
                 try {
@@ -282,14 +285,15 @@
             return Promise.resolve(cached);
         }
 
+        const storeGeneration = GalleryMetaStore.generation;
         return PageMetaResolver.resolve(id).then(meta => {
-            if (meta) {
+            if (isCompleteMeta(meta, id)) {
                 RuntimeMetrics.cacheHit++;
                 cache.set(id, meta);
                 return meta;
             }
             RuntimeMetrics.cacheMiss++;
-            const request = RequestQueue.enqueue(id);
+            const request = RequestQueue.enqueue(id, storeGeneration);
             // 调用方入口处的 prioritize 只对已排队的 id 生效；新入队的交互请求在这里提到队首。
             if (priority === 'interactive') {
                 RequestQueue.prioritize(id);

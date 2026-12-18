@@ -3,6 +3,7 @@
         pendingLoad: null,
         pathTypeCache: new Map(),
         nameTypeCache: new Map(),
+        idTypeCache: new Map(),
 
         getSection(context = document) {
             const root = context.matches?.('.acc-page') ? context : queryOne(context, '.acc-page');
@@ -74,11 +75,11 @@
         cacheEntry(tag) {
             const normalizedType = this.normalizeType(tag?.type);
             if (!normalizedType) return;
-            const pathKey = normalizeTagUrlPath(tag?.url || '');
-            if (pathKey) this.pathTypeCache.set(pathKey, normalizedType);
-            const nameKey = this.normalizeNameKey(tag?.name || '');
-            if (nameKey && !this.nameTypeCache.has(nameKey)) {
-                this.nameTypeCache.set(nameKey, normalizedType);
+            if (tag.id) this.idTypeCache.set(String(tag.id), normalizedType);
+            if (tag.url) this.pathTypeCache.set(normalizeTagUrlPath(tag.url), normalizedType);
+            for (const key of [tag.name, tag.slug, tag.slug?.replace(/-/g, ' ')]) {
+                const name = this.normalizeNameKey(key);
+                if (name) this.nameTypeCache.set(name, normalizedType);
             }
         },
 
@@ -93,6 +94,7 @@
                             ? data.result
                             : (Array.isArray(data?.tags) ? data.tags : []));
                     entries.forEach(tag => this.cacheEntry(tag));
+                    return true;
                 })
                 .catch(() => null)
                 .finally(() => {
@@ -101,33 +103,26 @@
             return this.pendingLoad;
         },
 
-        resolveChipType(chip) {
-            if (!chip) return '';
-            if (chip.dataset.nhBlacklistType) return chip.dataset.nhBlacklistType;
+        getRows(section) {
+            const rows = queryAll(section, '.tag-list .bl-row');
+            return rows.length ? rows : queryAll(section, '.tag-list .tag');
+        },
 
-            const link = queryOne(chip, 'a.tag-name');
-            const hrefType = this.detectTypeFromHref(link?.getAttribute('href') || link?.href || '');
-            if (hrefType) {
-                chip.dataset.nhBlacklistType = hrefType;
-                return hrefType;
-            }
-
-            const badge = queryOne(chip, '.tag-type-badge');
-            const badgeType = this.normalizeType(badge?.textContent || '');
-            if (badgeType) {
-                chip.dataset.nhBlacklistType = badgeType;
-                return badgeType;
-            }
-
-            const nameNode = queryOne(chip, '.tag-name, .tag-name-struck');
-            const nameKey = this.normalizeNameKey(nameNode?.textContent || '');
-            const cachedType = this.nameTypeCache.get(nameKey) || '';
-            if (cachedType) {
-                chip.dataset.nhBlacklistType = cachedType;
-                return cachedType;
-            }
-
-            return '';
+        resolveChipType(row) {
+            if (!row) return '';
+            const chip = queryOne(row, '.tagchip') || row;
+            const name = queryOne(chip, '.name, .tag-name, .tag-name-struck') || chip;
+            const link = queryOne(row, 'a[href]');
+            const href = link?.getAttribute('href') || '';
+            const id = chip.dataset.tagId || row.dataset.tagId || chip.dataset.id || row.dataset.id;
+            const slug = chip.dataset.slug || row.dataset.slug;
+            const raw = name.dataset.nhBlacklistRaw || (name.dataset.nhTranslated && name.title) || name.textContent;
+            return this.idTypeCache.get(id)
+                || (href && this.pathTypeCache.get(normalizeTagUrlPath(href)))
+                || this.nameTypeCache.get(this.normalizeNameKey(slug))
+                || this.nameTypeCache.get(this.normalizeNameKey(raw))
+                || (href && this.detectTypeFromHref(href))
+                || this.normalizeType(queryOne(row, '.tag-type-badge')?.textContent);
         },
 
         ensureFilterBar(section) {
@@ -177,7 +172,7 @@
         apply(section = this.getSection(document)) {
             if (!section) return;
             if (!Config.get('enableUserSettingsBlacklistFilter')) {
-                queryAll(section, '.tag-list .tag').forEach(chip => chip.classList.remove('nh-helper-hidden'));
+                this.getRows(section).forEach(chip => chip.classList.remove('nh-helper-hidden'));
                 queryAll(section, '.nh-blacklist-filter-bar, .nh-blacklist-filter-empty').forEach(node => node.remove());
                 return;
             }
@@ -198,7 +193,7 @@
                 language: 0,
                 category: 0
             };
-            queryAll(tagList, '.tag').forEach(chip => {
+            this.getRows(section).forEach(chip => {
                 const type = this.resolveChipType(chip);
                 typeCounts.all += 1;
                 if (type && typeCounts[type] !== undefined) {
@@ -223,15 +218,22 @@
             if (!window.location.href.includes('/user/settings')) return;
             const section = this.getSection(context);
             if (!section) return;
+            if (!Config.get('enableUserSettingsBlacklistFilter')) return this.apply(section);
             this.ensureFilterBar(section);
-            await this.loadBlacklistMeta();
+            if (!section.dataset.nhBlacklistReady) {
+                const loaded = await this.loadBlacklistMeta();
+                if (!section.isConnected || !window.location.pathname.startsWith('/user/settings')) return;
+                if (loaded) section.dataset.nhBlacklistReady = '1';
+            }
             this.apply(section);
+            runContentTranslation(section);
         },
 
         teardown(context = document) {
             const section = this.getSection(context);
             if (!section) return;
-            queryAll(section, '.tag-list .tag').forEach(chip => chip.classList.remove('nh-helper-hidden'));
+            delete section.dataset.nhBlacklistReady;
+            this.getRows(section).forEach(chip => chip.classList.remove('nh-helper-hidden'));
             queryAll(section, '.nh-blacklist-filter-bar, .nh-blacklist-filter-empty').forEach(node => node.remove());
         }
     };

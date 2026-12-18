@@ -6,12 +6,17 @@ const rootDir = process.cwd();
 const sourceFiles = [
   'src/entry/header.js',
   'src/entry/open.js',
+  'src/modules/reader-policy.js',
   'src/modules/config-foundation.js',
   'src/modules/core-cache.js',
   'src/modules/dom-utils.js',
   'src/modules/nhentai-bridge.js',
   'src/modules/cdn-utils.js',
   'src/modules/gallery-normalize.js',
+  'src/styles/base.css',
+  'src/styles/reader.css',
+  'src/styles/preview.css',
+  'src/styles/diagnostics.css',
   'src/modules/styles-utils.js',
   'src/modules/db.js',
   'src/modules/settings-navbar.js',
@@ -30,8 +35,15 @@ const sourceFiles = [
   'src/modules/gallery-meta-request-queue.js',
   'src/modules/gallery-meta-viewport.js',
   'src/modules/gallery-meta.js',
+  'src/modules/image-loader.js',
+  'src/modules/reader-progress.js',
+  'src/modules/reader-view.js',
+  'src/modules/reader-images.js',
   'src/modules/reading-mode.js',
   'src/modules/diagnostics.js',
+  'src/modules/preview-session.js',
+  'src/modules/preview-seek.js',
+  'src/modules/preview-modal.js',
   'src/modules/preview.js',
   'src/modules/bootstrap.js',
 ];
@@ -51,12 +63,28 @@ if (!versionMatch) {
 }
 const version = versionMatch[1];
 
+function compileSource(relativePath) {
+  const text = readSourceFile(relativePath);
+  if (!relativePath.endsWith('.css')) return text;
+
+  // CSS 与脚本一并打包。转义模板字符，保留多行以便核对产物差异。
+  const name = path.basename(relativePath, '.css');
+  if (!/^[a-z][a-zA-Z0-9]*$/.test(name)) throw new Error(`无效样式模块名：${name}`);
+  const css = text.replaceAll('\\', '\\\\').replaceAll('`', '\\`').replaceAll('${', '\\${');
+  return '    const ' + name + 'Css = `\n' + css + '`;';
+}
+
 const output = sourceFiles
-  .map(readSourceFile)
+  .map(compileSource)
   .join('\n')
   .replace(/\n{3,}/g, '\n\n')
   .split(VERSION_TOKEN)
   .join(version);
 
-fs.writeFileSync(path.join(rootDir, outputFile), output, 'utf8');
-console.log(`[build-userscript] 已生成 ${outputFile}（v${version}）`);
+if (process.argv.includes('--check')) {
+  if (readSourceFile(outputFile) !== output) throw new Error('产物与源码不一致，请核对差异后重新构建');
+  console.log('[build-userscript] 产物与源码一致');
+} else {
+  fs.writeFileSync(path.join(rootDir, outputFile), output, 'utf8');
+  console.log(`[build-userscript] 已生成 ${outputFile}（v${version}）`);
+}

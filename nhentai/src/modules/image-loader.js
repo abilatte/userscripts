@@ -1,0 +1,123 @@
+    // 同一组 CDN 候选共享请求。每个调用方只释放自己的订阅，最后一个离开才停止下载。
+    const ImageLoader = (() => {
+        const priorities = { current: 4, jump: 3, nearby: 2, preload: 1 };
+        const jobs = new Map();
+        const stats = { shared: 0, fallbacks: 0, failed: 0 };
+        const mobile = () => window.matchMedia('(max-width: 900px), (pointer: coarse)').matches;
+        const limit = () => mobile() ? 2 : 4;
+        let readerLimit = 0;
+        let readerActive = 0;
+        let active = 0;
+
+        function setReaderLimit(value) {
+            const next = ReaderSettings.number('concurrency', value);
+            if (next === readerLimit) return;
+            readerLimit = next;
+            pump();
+        }
+
+        function finish(job, url) {
+            jobs.delete(job.key);
+            if (job.running) active--;
+            if (job.running && job.reader) readerActive--;
+            for (const client of job.clients) client.resolve(url);
+            job.clients.clear();
+            // 批量释放会话时，先让同批排队订阅全部退出，再补位。
+            if (url === null) queueMicrotask(pump);
+            else pump();
+        }
+
+        function attempt(job) {
+            const image = new Image();
+            const url = job.urls[job.index++];
+            image.referrerPolicy = 'no-referrer';
+            image.fetchPriority = job.rank >= priorities.jump ? 'high' : 'low';
+            const cleanup = abort => {
+                clearTimeout(timer);
+                image.onload = image.onerror = null;
+                if (abort) image.removeAttribute('src');
+                job.abort = null;
+            };
+            const fail = () => {
+                cleanup(true);
+                if (job.index < job.urls.length) {
+                    stats.fallbacks++;
+                    attempt(job);
+                } else {
+                    stats.failed++;
+                    finish(job, null);
+                }
+            };
+            const timer = setTimeout(fail, 25000);
+            job.abort = () => cleanup(true);
+            image.onerror = fail;
+            image.onload = () => {
+                cleanup(false);
+                finish(job, url);
+            };
+            image.src = url;
+        }
+
+        function pump() {
+            // 默认共享原总上限。手动指定阅读并发时，预览仍按设备上限调度。
+            while (readerLimit || active < limit()) {
+                let next;
+                for (const job of jobs.values()) {
+                    if (job.running) continue;
+                    if (readerLimit && (job.reader ? readerActive >= readerLimit : active - readerActive >= limit())) continue;
+                    if (!next || job.rank > next.rank) next = job;
+                }
+                if (!next) break;
+                next.running = true;
+                active++;
+                if (next.reader) readerActive++;
+                attempt(next);
+            }
+        }
+
+        function subscribe(pathOrUrls, priority = 'nearby', reader = false) {
+            const urls = Array.isArray(pathOrUrls) ? pathOrUrls : buildImageCandidateUrls(pathOrUrls);
+            const candidates = [...new Set(urls.filter(Boolean))];
+            const key = candidates[0];
+            let job = jobs.get(key);
+            if (job) stats.shared++;
+            else {
+                job = { key, urls: candidates, clients: new Set(), index: 0, rank: 0, reader };
+                jobs.set(key, job);
+            }
+            const client = { rank: priorities[priority] || 1 };
+            const promise = new Promise(resolve => { client.resolve = resolve; });
+            job.clients.add(client);
+            job.rank = Math.max(job.rank, client.rank);
+            if (candidates.length) pump();
+            else finish(job, null);
+            return {
+                promise,
+                get queuedPreload() { return !job.running && client.rank <= priorities.nearby && job.clients.has(client); },
+                promote(name) {
+                    if (!job.clients.has(client)) return;
+                    client.rank = Math.max(client.rank, priorities[name] || 1);
+                    job.rank = Math.max(job.rank, client.rank);
+                },
+                cancel() {
+                    if (!job.clients.delete(client)) return;
+                    client.resolve(null);
+                    if (job.clients.size) {
+                        job.rank = Math.max(...Array.from(job.clients, item => item.rank));
+                        return;
+                    }
+                    job.abort?.();
+                    finish(job, null);
+                }
+            };
+        }
+
+        function snapshot() {
+            let subscribers = 0;
+            for (const job of jobs.values()) subscribers += job.clients.size;
+            return { ...stats, active, limit: limit(), readerLimit: readerLimit || limit(), readerActive, queued: jobs.size - active, subscribers };
+        }
+
+        // 不保留已结束的任务，手动重试会从 attempt 0 重新请求。
+        return { subscribe, mobile, snapshot, setReaderLimit };
+    })();

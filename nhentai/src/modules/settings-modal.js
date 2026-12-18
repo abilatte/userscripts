@@ -15,6 +15,217 @@
         return Object.keys(patch).some(key => !isSettingValueEqual(Config.get(key), patch[key]));
     }
 
+    function setupSettingsSelects(overlay, modal) {
+        const body = modal.querySelector('.nh-modal-body');
+        let active = null;
+
+        function close(restore = false) {
+            if (!active) return;
+            const { trigger, menu, events } = active;
+            active = null;
+            events.abort();
+            menu.remove();
+            modal.removeAttribute('aria-owns');
+            trigger.setAttribute('aria-expanded', 'false');
+            trigger.removeAttribute('aria-controls');
+            trigger.removeAttribute('aria-activedescendant');
+            if (restore) trigger.focus({ preventScroll: true });
+        }
+
+        function place(trigger, menu) {
+            const rect = trigger.getBoundingClientRect();
+            const edge = 8, gap = 6;
+            const width = document.documentElement.clientWidth || window.innerWidth;
+            const height = document.documentElement.clientHeight || window.innerHeight;
+            const available = Math.max(0, width - edge * 2);
+            menu.style.maxWidth = available + 'px';
+            menu.style.minWidth = Math.min(rect.width, available) + 'px';
+            const size = menu.getBoundingClientRect();
+            const below = height - edge - rect.bottom - gap;
+            const above = rect.top - edge - gap;
+            const up = size.height > below && above > below;
+            const room = Math.max(0, up ? above : below);
+            menu.style.maxHeight = room + 'px';
+            menu.style.left = Math.max(edge, Math.min(rect.left, width - edge - size.width)) + 'px';
+            const shown = Math.min(room, size.height);
+            const top = up ? rect.top - gap - shown : rect.bottom + gap;
+            menu.style.top = Math.max(edge, Math.min(top, height - edge - shown)) + 'px';
+        }
+
+        // 焦点留在触发器，方向键只移动高亮，确认后才改原生值。
+        function highlight(index) {
+            const { trigger, menu } = active;
+            const item = menu.children[index];
+            if (!item || item.disabled) return;
+            menu.querySelector('.is-active')?.classList.remove('is-active');
+            item.classList.add('is-active');
+            trigger.setAttribute('aria-activedescendant', item.id);
+            active.index = index;
+            if (item.offsetTop < menu.scrollTop) menu.scrollTop = item.offsetTop;
+            if (item.offsetTop + item.offsetHeight > menu.scrollTop + menu.clientHeight) {
+                menu.scrollTop = item.offsetTop + item.offsetHeight - menu.clientHeight;
+            }
+        }
+
+        function commit(index) {
+            const { select } = active;
+            const option = select.options[index];
+            if (!option || option.disabled || select.disabled) return;
+            close(true);
+            if (select.value === option.value) return;
+            select.value = option.value;
+            select.dispatchEvent(new Event('input', { bubbles: true }));
+            select.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+
+        function open(select, trigger) {
+            close();
+            if (select.disabled) return;
+            trigger.focus({ preventScroll: true });
+            const menu = document.createElement('div');
+            menu.id = select.id + '-list';
+            menu.className = 'nh-select-menu';
+            menu.setAttribute('role', 'listbox');
+            menu.setAttribute('aria-label', select.getAttribute('aria-label'));
+            for (const option of select.options) {
+                const item = document.createElement('button');
+                const index = menu.children.length;
+                item.id = menu.id + '-' + index;
+                item.type = 'button';
+                item.className = 'nh-select-option';
+                item.tabIndex = -1;
+                item.disabled = option.disabled;
+                item.setAttribute('role', 'option');
+                item.setAttribute('aria-selected', String(option.selected));
+                item.textContent = option.textContent;
+                item.onmousedown = event => event.preventDefault();
+                item.onclick = () => commit(index);
+                menu.appendChild(item);
+            }
+            const events = new AbortController();
+            const { signal } = events;
+            active = { select, trigger, menu, events, index: -1 };
+            overlay.appendChild(menu);
+            modal.setAttribute('aria-owns', menu.id);
+            trigger.setAttribute('aria-controls', menu.id);
+            trigger.setAttribute('aria-expanded', 'true');
+            place(trigger, menu);
+            highlight(select.selectedIndex);
+            if (active.index < 0) highlight([...menu.children].findIndex(item => !item.disabled));
+            const dismiss = () => close();
+            const outside = event => {
+                if (!trigger.contains(event.target) && !menu.contains(event.target)) close();
+            };
+            document.addEventListener('pointerdown', outside, { capture: true, signal });
+            document.addEventListener('click', outside, { capture: true, signal });
+            document.addEventListener('focusin', outside, { signal });
+            body.addEventListener('scroll', dismiss, { signal });
+            window.addEventListener('resize', dismiss, { signal });
+        }
+
+        function keydown(event) {
+            if (!active || event.isComposing) return false;
+            const { key } = event;
+            if (key === 'Tab') {
+                close();
+                return false;
+            }
+            const { menu, index } = active;
+            if (key === 'Escape') close(true);
+            else if (key === 'Enter' || key === ' ') commit(index);
+            else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(key)) {
+                const step = key === 'ArrowUp' || key === 'End' ? -1 : 1;
+                let next = key === 'Home' ? 0 : key === 'End' ? menu.children.length - 1 : index + step;
+                while (menu.children[next]?.disabled) next += step;
+                highlight(next);
+            } else return false;
+            event.preventDefault();
+            event.stopPropagation();
+            return true;
+        }
+
+        const observers = [];
+        modal.querySelectorAll('.nh-setting-control-select select').forEach(select => {
+            const trigger = document.createElement('button');
+            trigger.type = 'button';
+            trigger.className = 'nh-select-trigger';
+            trigger.setAttribute('role', 'combobox');
+            trigger.setAttribute('aria-haspopup', 'listbox');
+            trigger.setAttribute('aria-expanded', 'false');
+            trigger.setAttribute('aria-label', select.getAttribute('aria-label'));
+            trigger.innerHTML = '<span></span><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+            select.hidden = true;
+            select.tabIndex = -1;
+            select.after(trigger);
+            function sync() {
+                if (active?.select === select) close();
+                const text = select.options[select.selectedIndex]?.textContent || '';
+                trigger.firstElementChild.textContent = text;
+                trigger.title = text;
+                if (trigger.disabled !== select.disabled) trigger.disabled = select.disabled;
+            }
+            // 直接给 value 赋值不会产生 change，只代理本弹窗内的实例。
+            const value = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(select), 'value');
+            Object.defineProperty(select, 'value', {
+                configurable: true, get: value.get,
+                set(next) { value.set.call(this, next); sync(); }
+            });
+            select.addEventListener('change', sync);
+            const observer = new MutationObserver(records => {
+                if (records.at(-1).target === trigger && trigger.disabled !== select.disabled) {
+                    select.disabled = trigger.disabled;
+                }
+                sync();
+            });
+            observer.observe(select, { attributeFilter: ['disabled'] });
+            observer.observe(trigger, { attributeFilter: ['disabled'] });
+            observers.push(observer);
+            trigger.onclick = () => active?.trigger === trigger ? close() : open(select, trigger);
+            trigger.onkeydown = event => {
+                if (active || event.isComposing || !['ArrowDown','ArrowUp','Home','End','Enter',' '].includes(event.key)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                open(select, trigger);
+                if (event.key === 'Home' || event.key === 'End') keydown(event);
+            };
+            sync();
+        });
+        return { close, keydown, destroy() { close(); observers.forEach(observer => observer.disconnect()); } };
+    }
+
+    // 凭据不进入备份，恢复默认时也保留。
+    const SETTINGS_BACKUP_EXCLUDED_KEYS = ['apiKey', 'apiKeyTestStatus', 'apiKeyTestedAt'];
+
+    function exportableSettings() {
+        const settings = { ...Config.settings };
+        SETTINGS_BACKUP_EXCLUDED_KEYS.forEach(key => delete settings[key]);
+        return settings;
+    }
+
+    // 只接受 DEFAULT_CONFIG 里存在且类型一致的键；取值范围由刷新后的 Config.load 统一规整。
+    const pickImportedSettings = (imported) => {
+        const patch = {};
+        Object.keys(DEFAULT_CONFIG).forEach(key => {
+            if (SETTINGS_BACKUP_EXCLUDED_KEYS.includes(key) || !(key in imported)) return;
+            const value = imported[key];
+            const fallback = DEFAULT_CONFIG[key];
+            if (key === 'readingModePreloadAhead') {
+                if (value === null || Number.isFinite(value)) patch[key] = value;
+                return;
+            }
+            if (Array.isArray(fallback) !== Array.isArray(value)) return;
+            if (typeof fallback !== typeof value || value === null) return;
+            patch[key] = value;
+        });
+        if (!('previewMode' in patch) && ('enableHoverPreview' in patch || 'enablePopupHoverPreview' in patch)) {
+            patch.previewMode = normalizePreviewMode(patch);
+        }
+        if (!('popupHoverPreviewImageScalePercent' in patch) && Number(imported.popupHoverPreviewWidth) > 0) {
+            patch.popupHoverPreviewImageScalePercent = Config.normalize(imported).popupHoverPreviewImageScalePercent;
+        }
+        return patch;
+    };
+
     // draft：切换界面语言时带上尚未保存的表单值；activeTab：重建后停留的标签页。
     function showSettingsModal({ draft = null, activeTab = 'browse', apiKeyDraft = '' } = {}) {
         if (document.getElementById('nh-settings-overlay')) return;
@@ -34,8 +245,7 @@
             pageBtn: pick('showPageSettingsButton'),
             langDrop: pick('showLangDropDown'),
             pageNum: pick('showPageNumbers'),
-            hover: pick('enableHoverPreview'),
-            popupHover: pick('enablePopupHoverPreview'),
+            previewMode: pick('previewMode'),
             popupHoverScale: pick('popupHoverPreviewImageScalePercent'),
             popupHoverPosition: pick('popupHoverPreviewPosition'),
             readingMode: pick('enableReadingMode'),
@@ -72,11 +282,34 @@
         });
         qtHtml += '</div>';
 
+        const readingRow = (name, control) => `
+            <div class="nh-setting-item">
+                <div class="nh-setting-content">
+                    <span class="nh-setting-label">${t('reading_mode_' + name)}</span>
+                    <div class="nh-info-text">${t('reading_mode_desc_' + name)}</div>
+                </div>
+                ${control}
+            </div>`;
+        const readingSelect = (name, key, values) => readingRow(name, `
+            <div class="nh-setting-control nh-setting-control-select">
+                <select class="nh-select" id="cfg-reading-mode-${name}">
+                    ${values.map(value => `<option value="${value}" ${pick(key) === value ? 'selected' : ''}>${
+                        typeof value === 'number' && value ? value : t('reading_mode_' + (value || 'auto'))}</option>`).join('')}
+                </select>
+            </div>`);
+        const readingNumber = (name, key, unit) => {
+            const { min, max, step = 1 } = ReaderSettings[name];
+            return readingRow(name, `<div class="nh-setting-control">
+                <input type="number" id="cfg-reading-mode-${name}" class="nh-number-input" min="${min}" max="${max}" step="${step}"
+                    value="${pick(key) ?? ''}" placeholder="${t('reading_mode_auto')}">
+                <span class="nh-setting-unit">${unit}</span>
+            </div>`);
+        };
+
         overlay.innerHTML = `
-        <div id="nh-settings-modal" role="dialog" aria-modal="true" aria-labelledby="nh-settings-title">
+        <div id="nh-settings-modal" tabindex="-1" role="dialog" aria-modal="true" aria-labelledby="nh-settings-title">
             <div class="nh-modal-header">
                 <div class="nh-modal-header-main">
-                    <span class="nh-modal-eyebrow">nHentai Pro</span>
                     <h3 id="nh-settings-title">${t('title')}</h3>
                 </div>
                 <div class="nh-modal-tools">
@@ -111,21 +344,16 @@
                         </div>
                         <label class="nh-switch"><input type="checkbox" id="cfg-page-numbers" ${config.pageNum ? 'checked' : ''}><span class="nh-slider"></span></label>
                     </div>
-                    <div class="nh-setting-item">
-                        <div class="nh-setting-content">
-                            <span class="nh-setting-label">${t('lbl_hover')}</span>
-                            <div class="nh-info-text">${t('desc_hover')}</div>
+                    <div class="nh-mode-group" role="radiogroup" aria-label="${t('preview_mode')}">
+                        <span class="nh-setting-label">${t('preview_mode')}</span>
+                        <div class="nh-mode-options">
+                            ${['off','inline','hover','click'].map(mode => `
+                                <label><input type="radio" name="nh-preview-mode" value="${mode}" ${config.previewMode === mode ? 'checked' : ''}>
+                                    <span>${t('preview_' + mode)}</span></label>`).join('')}
                         </div>
-                        <label class="nh-switch"><input type="checkbox" id="cfg-hover-preview" ${config.hover ? 'checked' : ''}><span class="nh-slider"></span></label>
+                        <div class="nh-info-text" aria-live="polite">${t('hint_' + config.previewMode)}</div>
                     </div>
-                    <div class="nh-setting-item">
-                        <div class="nh-setting-content">
-                            <span class="nh-setting-label">${t('lbl_hover_popup')}</span>
-                            <div class="nh-info-text">${t('desc_hover_popup')}</div>
-                        </div>
-                        <label class="nh-switch"><input type="checkbox" id="cfg-hover-popup-preview" ${config.popupHover ? 'checked' : ''}><span class="nh-slider"></span></label>
-                    </div>
-                    <div id="cfg-hover-popup-settings" class="nh-preview-popup-settings${config.popupHover ? '' : ' is-hidden'}">
+                    <div id="cfg-hover-popup-settings" class="nh-preview-popup-settings${config.previewMode === 'hover' ? '' : ' is-hidden'}">
                         <div class="nh-quicktags-label">${t('grp_hover_popup')}</div>
                         <div class="nh-setting-item nh-setting-item-compact">
                             <div class="nh-setting-content">
@@ -152,6 +380,11 @@
                             </div>
                         </div>
                     </div>
+                    ${readingSelect('background', 'readingModeBackground', Object.keys(ReaderSettings.backgrounds))}
+                    ${readingRow('corner', `<label class="nh-switch"><input type="checkbox" id="cfg-reading-mode-corner" ${pick('readingModeShowCornerPage') ? 'checked' : ''}><span class="nh-slider"></span></label>`)}
+                    ${readingNumber('preload', 'readingModePreloadAhead', t('reading_mode_pages'))}
+                    ${readingSelect('concurrency', 'readingModeImageConcurrency', [0, 1, 2, 3, 4, 5, 6])}
+                    ${readingNumber('step', 'readingModeScrollStepPercent', '%')}
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
                             <span class="nh-setting-label">${t('lbl_reading_mode')}</span>
@@ -165,7 +398,7 @@
                             <div class="nh-info-text">${t('desc_reading_mode_width')}</div>
                         </div>
                         <div class="nh-setting-control">
-                            <input type="number" id="cfg-reading-mode-width" class="nh-number-input" min="40" max="160" step="1" value="${config.readingModeWidth}">
+                            <input type="number" id="cfg-reading-mode-width" class="nh-number-input" min="${ReaderSettings.scale.min}" max="${ReaderSettings.scale.max}" step="1" value="${config.readingModeWidth}">
                             <span class="nh-setting-unit">%</span>
                         </div>
                     </div>
@@ -175,7 +408,7 @@
                             <div class="nh-info-text">${t('desc_reading_mode_gap')}</div>
                         </div>
                         <div class="nh-setting-control">
-                            <input type="number" id="cfg-reading-mode-gap" class="nh-number-input" min="0" max="80" step="2" value="${config.readingModeGap}">
+                            <input type="number" id="cfg-reading-mode-gap" class="nh-number-input" min="${ReaderSettings.gap.min}" max="${ReaderSettings.gap.max}" step="1" value="${config.readingModeGap}">
                             <span class="nh-setting-unit">px</span>
                         </div>
                     </div>
@@ -197,7 +430,7 @@
                             <div class="nh-info-text">${t('desc_reading_mode_autoscroll_speed')}</div>
                         </div>
                         <div class="nh-setting-control">
-                            <input type="number" id="cfg-reading-mode-autoscroll-speed" class="nh-number-input" min="10" max="600" step="10" value="${config.readingModeAutoScrollSpeed}">
+                            <input type="number" id="cfg-reading-mode-autoscroll-speed" class="nh-number-input" min="${ReaderSettings.speed.min}" max="${ReaderSettings.speed.max}" step="1" value="${config.readingModeAutoScrollSpeed}">
                             <span class="nh-setting-unit">px/s</span>
                         </div>
                     </div>
@@ -335,6 +568,7 @@
                         </div>
                         <label class="nh-switch"><input type="checkbox" id="cfg-meta-cache" ${config.metaCache ? 'checked' : ''}><span class="nh-slider"></span></label>
                     </div>
+                    <div class="nh-info-text">${t('desc_mirror')}</div>
                     <div class="nh-force-update-wrap">
                         <button type="button" class="nh-btn nh-btn-secondary nh-btn-block" id="nh-force-update"><i class="fa fa-refresh"></i> ${t('btn_update')}</button>
                     </div>
@@ -376,16 +610,40 @@
             </div>
         </div>`;
 
+        const trigger = document.activeElement;
+        const confirmTimers = new Set();
+        document.documentElement.classList.add('nh-settings-open');
         document.body.appendChild(overlay);
+        overlay.querySelectorAll('.nh-switch input, .nh-setting-control input, .nh-setting-control select').forEach(input => {
+            const label = input.closest('.nh-setting-item')?.querySelector('.nh-setting-label');
+            if (label) input.setAttribute('aria-label', label.textContent);
+        });
 
+        const modal = overlay.querySelector('#nh-settings-modal');
+        const selects = setupSettingsSelects(overlay, modal);
         const handleModalKeydown = (event) => {
+            if (selects.keydown(event)) return;
+            trapModalTab(event, overlay);
+            const currentTab = event.target === modal ? modal.querySelector('.nh-tab-btn.active') : event.target;
+            if (currentTab.matches?.('.nh-tab-btn') && ['ArrowRight','ArrowLeft','ArrowUp','ArrowDown'].includes(event.key)) {
+                event.preventDefault();
+                const delta = ['ArrowRight','ArrowDown'].includes(event.key) ? 1 : -1;
+                const next = tabs[([...tabs].indexOf(currentTab) + delta + tabs.length) % tabs.length];
+                activateTab(next.dataset.tab);
+                next.focus();
+                return;
+            }
             if (event.key !== 'Escape' || event.isComposing) return;
             event.preventDefault();
             closeModal();
         };
         const closeModal = () => {
+            selects.destroy();
             document.removeEventListener('keydown', handleModalKeydown);
+            confirmTimers.forEach(clearTimeout);
             overlay.remove();
+            document.documentElement.classList.remove('nh-settings-open');
+            if (trigger?.isConnected) trigger.focus({ preventScroll: true });
         };
         document.addEventListener('keydown', handleModalKeydown);
 
@@ -393,43 +651,52 @@
         const tabs = overlay.querySelectorAll('.nh-tab-btn');
         const contents = overlay.querySelectorAll('.nh-tab-content');
         const activateTab = (name) => {
+            selects.close();
             const target = Array.from(tabs).find(tab => tab.dataset.tab === name);
             if (!target) return;
             tabs.forEach(btn => {
+                btn.tabIndex = -1;
                 btn.classList.remove('active');
                 btn.setAttribute('aria-selected', 'false');
             });
             contents.forEach(c => c.classList.remove('active'));
 
+            target.tabIndex = 0;
+            overlay.querySelector('.nh-modal-body').scrollTop = 0;
             target.classList.add('active');
             target.setAttribute('aria-selected', 'true');
             document.getElementById(`tab-${name}`).classList.add('active');
         };
 
         tabs.forEach(tab => {
+            const panel = overlay.querySelector('#tab-' + tab.dataset.tab);
+            tab.id = 'nh-tab-' + tab.dataset.tab;
+            tab.setAttribute('aria-controls', panel.id);
+            panel.setAttribute('role', 'tabpanel');
+            panel.setAttribute('aria-labelledby', tab.id);
             tab.onclick = () => activateTab(tab.dataset.tab);
         });
         activateTab(activeTab);
+        modal.focus({ preventScroll: true });
 
         // Quick Tags Toggle Logic
         const qtSwitch = document.getElementById('cfg-quicktags');
         const qtList = document.getElementById('cfg-quicktags-list');
-        const popupPreviewSwitch = document.getElementById('cfg-hover-popup-preview');
+        const modeGroup = overlay.querySelector('.nh-mode-group');
+        const selectedMode = () => modeGroup.querySelector(':checked').value;
         const popupPreviewSettings = document.getElementById('cfg-hover-popup-settings');
         qtSwitch.addEventListener('change', () => {
             qtList.classList.toggle('is-hidden', !qtSwitch.checked);
         });
-        popupPreviewSwitch.addEventListener('change', () => {
-            popupPreviewSettings.classList.toggle('is-hidden', !popupPreviewSwitch.checked);
+        modeGroup.addEventListener('change', () => {
+            popupPreviewSettings.classList.toggle('is-hidden', selectedMode() !== 'hover');
+            modeGroup.querySelector('.nh-info-text').textContent = t('hint_' + selectedMode());
         });
 
         // 读取表单当前值并按设置项规则规整；保存与切换语言共用。
         const readSettingsForm = () => {
             const newQt = {};
             overlay.querySelectorAll('input[data-qt-key]').forEach(inp => newQt[inp.dataset.qtKey] = inp.checked);
-
-            const rawReadingGap = document.getElementById('cfg-reading-mode-gap').value.trim();
-            const readingGap = rawReadingGap === '' ? NaN : Number(rawReadingGap);
 
             const newFilters = [];
             if(document.getElementById('lf-cn').checked) newFilters.push('29963');
@@ -446,15 +713,21 @@
                 showPageSettingsButton: document.getElementById('cfg-page-btn').checked,
                 showLangDropDown: document.getElementById('cfg-show-lang-dropdown').checked,
                 showPageNumbers: document.getElementById('cfg-page-numbers').checked,
-                enableHoverPreview: document.getElementById('cfg-hover-preview').checked,
-                enablePopupHoverPreview: popupPreviewSwitch.checked,
+                previewMode: selectedMode(),
                 popupHoverPreviewImageScalePercent: Math.max(60, Math.min(160, Number(document.getElementById('cfg-hover-popup-scale').value) || 100)),
                 popupHoverPreviewPosition: document.getElementById('cfg-hover-popup-position').value,
                 enableReadingMode: document.getElementById('cfg-reading-mode').checked,
-                readingModeImageScalePercent: Math.max(40, Math.min(160, Number(document.getElementById('cfg-reading-mode-width').value) || 100)),
-                readingModeImageGap: Math.max(0, Math.min(80, Number.isFinite(readingGap) ? readingGap : 10)),
-                readingModeFitMode: document.getElementById('cfg-reading-mode-fit').value === 'height' ? 'height' : 'width',
-                readingModeAutoScrollSpeed: Math.max(10, Math.min(600, Math.round(Number(document.getElementById('cfg-reading-mode-autoscroll-speed').value) || 80))),
+                ...ReaderSettings.normalize({
+                    readingModeBackground: document.getElementById('cfg-reading-mode-background').value,
+                    readingModeShowCornerPage: document.getElementById('cfg-reading-mode-corner').checked,
+                    readingModePreloadAhead: document.getElementById('cfg-reading-mode-preload').value,
+                    readingModeImageConcurrency: document.getElementById('cfg-reading-mode-concurrency').value,
+                    readingModeScrollStepPercent: document.getElementById('cfg-reading-mode-step').value,
+                    readingModeImageScalePercent: document.getElementById('cfg-reading-mode-width').value,
+                    readingModeImageGap: document.getElementById('cfg-reading-mode-gap').value,
+                    readingModeFitMode: document.getElementById('cfg-reading-mode-fit').value,
+                    readingModeAutoScrollSpeed: document.getElementById('cfg-reading-mode-autoscroll-speed').value
+                }),
                 enableInfiniteScroll: document.getElementById('cfg-infinite-scroll').checked,
                 enableFullBlacklistHide: document.getElementById('cfg-blacklist-hide').checked,
                 enableDetailQuickBlacklist: document.getElementById('cfg-detail-quick-blacklist').checked,
@@ -491,6 +764,7 @@
                     button.innerHTML = idleHtml;
                     setDataMessage('');
                 }, 5000);
+                confirmTimers.add(timer);
             };
         };
 
@@ -499,13 +773,10 @@
             DB.update(true);
         });
 
-        // API Key 属于凭据，不进备份文件，恢复默认时也保留。
-        const SETTINGS_BACKUP_EXCLUDED_KEYS = ['apiKey', 'apiKeyTestStatus', 'apiKeyTestedAt'];
         const SETTINGS_BACKUP_APP_ID = 'nhentai-pro';
 
         document.getElementById('nh-settings-export').onclick = () => {
-            const settings = { ...Config.settings };
-            SETTINGS_BACKUP_EXCLUDED_KEYS.forEach(key => delete settings[key]);
+            const settings = exportableSettings();
             const payload = {
                 app: SETTINGS_BACKUP_APP_ID,
                 version: '__NH_VERSION__',
@@ -522,20 +793,6 @@
             link.remove();
             setTimeout(() => URL.revokeObjectURL(url), 1000);
             setDataMessage(t('msg_export_done'), 'success');
-        };
-
-        // 只接受 DEFAULT_CONFIG 里存在且类型一致的键；取值范围由刷新后的 Config.load 统一规整。
-        const pickImportedSettings = (imported) => {
-            const patch = {};
-            Object.keys(DEFAULT_CONFIG).forEach(key => {
-                if (SETTINGS_BACKUP_EXCLUDED_KEYS.includes(key) || !(key in imported)) return;
-                const value = imported[key];
-                const fallback = DEFAULT_CONFIG[key];
-                if (Array.isArray(fallback) !== Array.isArray(value)) return;
-                if (typeof fallback !== typeof value || value === null) return;
-                patch[key] = value;
-            });
-            return patch;
         };
 
         const importFileInput = document.getElementById('nh-settings-import-file');
@@ -664,8 +921,6 @@
 
         const RELOAD_REQUIRED_KEYS = new Set([
             'enableTranslation',
-            'enableHoverPreview',
-            'enablePopupHoverPreview',
             'enableInfiniteScroll'
         ]);
 
@@ -687,6 +942,7 @@
             }
 
             // 非结构性开关/参数热更新：保留当前页面、无限滚动已追加内容与滚动位置。
+            if (changedKeys.includes('previewMode')) remountPreviews();
             if (changedKeys.includes('showPageSettingsButton')) updatePageSettingsButton();
             if (changedKeys.includes('showLangDropDown') || changedKeys.includes('langFilter')) {
                 document.getElementById('nh-lang-filter')?.remove();
@@ -697,7 +953,7 @@
                 SiteBlacklist.apply(document);
             }
             if (changedKeys.includes('translationMode')) {
-                states.forEach(state => { state.tagsHtml = ''; });
+                previewStates.forEach(state => { state.tagsHtml = ''; });
                 resetTagTranslationState(document);
                 runContentTranslation(document);
             }
@@ -716,11 +972,7 @@
                     GalleryMeta.refresh(document);
                 }
             }
-            if (changedKeys.includes('enableSuggestions') || changedKeys.includes('searchSuggestionMode')) {
-                clearSearchSuggestionBox();
-            }
-            if (changedKeys.includes('enableQuickTags') || changedKeys.includes('quickTagsSettings')) {
-                document.getElementById('nh-helper-quick-tags')?.remove();
+            if (changedKeys.some(key => ['enableSuggestions', 'searchSuggestionMode', 'enableQuickTags', 'quickTagsSettings'].includes(key))) {
                 setupSearchUI();
             }
             if (changedKeys.includes('popupHoverPreviewImageScalePercent') || changedKeys.includes('popupHoverPreviewPosition')) {
@@ -734,7 +986,7 @@
                 void refreshDetailQuickBlacklistButtons(document);
             }
             if (changedKeys.includes('enableUserSettingsBlacklistFilter')) {
-                UserSettingsBlacklistFilter.apply(document);
+                void UserSettingsBlacklistFilter.init(document);
             }
             if (changedKeys.includes('showDevPanel')) {
                 Diagnostics.sync();

@@ -41,14 +41,16 @@
     async function loadPageCount(gallery) {
         const cover = gallery.querySelector('.cover');
         cleanupLegacyPageBadges(gallery);
-        if (!cover || cover.querySelector('.nh-page-number') || cover.dataset.pageProcessed) return;
+        if (!Config.get('showPageNumbers') || !cover || cover.querySelector('.nh-page-number') || cover.dataset.pageProcessed) return;
 
-        cover.dataset.pageProcessed = "true";
         const href = cover.getAttribute('href');
         if (!href) return;
         const match = href.match(/\/g\/(\d+)\//);
         if (!match) return;
 
+        cover.dataset.pageProcessed = 'true';
+        const stillCurrent = () => gallery.isConnected && gallery.contains(cover)
+            && cover.getAttribute('href') === href && Config.get('showPageNumbers');
         const id = match[1];
 
         // Priority feature: Move to front of queue on hover
@@ -61,7 +63,7 @@
         try {
             meta = await PageMetaResolver.resolve(id, { allowPartial: true });
             // 不在当前列表上下文里的画廊（如详情页“相似推荐”）回退到详情请求；与预取共享同一排队请求，不会重复发起。
-            if (!meta) meta = await GalleryMeta.get(id);
+            if (!meta && stillCurrent()) meta = await GalleryMeta.get(id);
         } catch (error) {
             console.error(`[nHentai Pro] Failed to resolve page count for ${id}:`, error);
         } finally {
@@ -69,21 +71,20 @@
             gallery.removeEventListener('mouseenter', priorityHandler);
         }
 
+        if (!stillCurrent()) return;
         if (!meta || !meta.total) {
             schedulePageCountRetry(gallery, cover, href);
             return;
         }
 
-        if (meta && meta.total) {
-            if (!cover.querySelector('.nh-page-number')) {
-                const badge = document.createElement('div');
-                badge.className = 'nh-page-number';
-                badge.textContent = meta.total + 'P';
-                if (getComputedStyle(cover).position === 'static') {
-                    cover.style.position = 'relative';
-                }
-                cover.appendChild(badge);
+        if (!cover.querySelector('.nh-page-number')) {
+            const badge = document.createElement('div');
+            badge.className = 'nh-page-number';
+            badge.textContent = meta.total + 'P';
+            if (getComputedStyle(cover).position === 'static') {
+                cover.style.position = 'relative';
             }
+            cover.appendChild(badge);
         }
     }
 
@@ -128,12 +129,12 @@
                         this.activeGalleries.delete(entry.target);
                     }
                 });
-                this.scheduleScan(40);
+                this.scheduleScan(40, false);
             }, {
                 rootMargin: '320px 0px 900px 0px',
                 threshold: 0
             });
-            this.resizeHandler = debounce(() => this.scheduleScan(80), 120);
+            this.resizeHandler = debounce(() => this.scheduleScan(80, false), 120);
             window.addEventListener('resize', this.resizeHandler, { passive: true });
             this.scheduleScan(30);
         },
@@ -158,11 +159,13 @@
             this.initialized = false;
         },
 
-        scheduleScan(delay = 80) {
+        scheduleScan(delay = 80, sync = true) {
+            this.needsSync ||= sync;
             if (this.scanTimer) return;
             this.scanTimer = setTimeout(() => {
                 this.scanTimer = null;
-                this.syncObservedGalleries();
+                if (this.needsSync) this.syncObservedGalleries();
+                this.needsSync = false;
                 void this.dispatchPrefetch();
             }, delay);
         },
@@ -214,16 +217,11 @@
 
             try {
                 if (document.hidden) return;
-                if (!Config.get('enableHoverPreview') && !Config.get('showPageNumbers')) return;
+                const allowDetailPrefetch = ['inline', 'hover'].includes(Config.get('previewMode'));
+                if (!allowDetailPrefetch && !Config.get('showPageNumbers')) return;
                 if (RequestQueue.queue.length >= this.pauseQueueThreshold) return;
-                const allowDetailPrefetch = Config.get('enableHoverPreview');
 
-                const galleries = this.observedGalleries.filter(gallery => {
-                    return gallery
-                        && document.contains(gallery)
-                        && !gallery.classList.contains(GALLERY_STATE_CLASSES.hidden)
-                        && gallery.querySelector(GALLERY_SELECTORS.coverLink);
-                });
+                const galleries = this.observedGalleries;
                 if (!galleries.length) return;
 
                 const anchor = this.getAnchorIndex(galleries);
@@ -234,16 +232,18 @@
                 const capacity = Math.min(this.batchSize, Math.max(0, this.maxPending - this.pending.size));
                 if (capacity <= 0) return;
                 await PageMetaResolver.prewarm(galleries.slice(start, end + 1).map(gallery => this.getGalleryId(gallery)));
+                if (!allowDetailPrefetch || !['inline', 'hover'].includes(Config.get('previewMode'))) return;
 
                 let dispatched = 0;
                 for (let i = start; i <= end; i++) {
                     if (dispatched >= capacity) break;
+                    if (!galleries[i].isConnected || galleries[i].classList.contains(GALLERY_STATE_CLASSES.hidden)) continue;
                     const id = this.getGalleryId(galleries[i]);
                     if (!id) continue;
 
                     const pageMeta = PageMetaResolver.getStoredMeta(PageMetaResolver.getActiveEntry(), id, true);
                     if (pageMeta) {
-                        if (isCompleteMeta(pageMeta)) {
+                        if (isCompleteMeta(pageMeta, id)) {
                             cache.set(id, pageMeta);
                         }
                         RuntimeMetrics.prefetchSkipped++;
@@ -251,11 +251,6 @@
                     }
 
                     if (cache.has(id) || this.pending.has(id) || RequestQueue.inFlight.has(id) || RequestQueue.queuedMap.has(id)) {
-                        RuntimeMetrics.prefetchSkipped++;
-                        continue;
-                    }
-
-                    if (!allowDetailPrefetch) {
                         RuntimeMetrics.prefetchSkipped++;
                         continue;
                     }

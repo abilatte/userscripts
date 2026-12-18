@@ -1,125 +1,9 @@
-    const READING_MODE_PROGRESS_KEY = 'nh_reading_mode_progress_v1';
-
-    const ReadingModeStorage = {
-        readAll() {
-            try {
-                const raw = GM_getValue(READING_MODE_PROGRESS_KEY, '{}');
-                const parsed = JSON.parse(raw);
-                return parsed && typeof parsed === 'object' ? parsed : {};
-            } catch (error) {
-                return {};
-            }
-        },
-
-        writeAll(data) {
-            try {
-                GM_setValue(READING_MODE_PROGRESS_KEY, JSON.stringify(data));
-            } catch (error) {}
-        },
-
-        get(galleryId) {
-            if (!galleryId) return null;
-            const all = this.readAll();
-            const record = all[galleryId];
-            if (!record || typeof record !== 'object') return null;
-            const page = Number(record.page);
-            if (!Number.isFinite(page) || page < 1) return null;
-            return {
-                page,
-                total: Number(record.total) || 0,
-                updatedAt: Number(record.updatedAt) || 0
-            };
-        },
-
-        set(galleryId, record) {
-            if (!galleryId) return;
-            const all = this.readAll();
-            all[galleryId] = {
-                page: Number(record.page) || 1,
-                total: Number(record.total) || 0,
-                updatedAt: Date.now()
-            };
-
-            this.writeAll(this.trim(all));
-        },
-
-        // 只保留最近更新的 200 本。
-        trim(all) {
-            return Object.fromEntries(
-                Object.entries(all)
-                    .sort((a, b) => (Number(b[1]?.updatedAt) || 0) - (Number(a[1]?.updatedAt) || 0))
-                    .slice(0, 200)
-            );
-        },
-
-        // 导入备份：同一本取更新时间较新的一条，格式不对的条目丢弃。
-        merge(records) {
-            if (!records || typeof records !== 'object') return 0;
-            const all = this.readAll();
-            let merged = 0;
-            Object.entries(records).forEach(([galleryId, record]) => {
-                const page = Number(record?.page);
-                if (!/^\d+$/.test(galleryId) || !Number.isFinite(page) || page < 1) return;
-                const updatedAt = Number(record.updatedAt) || 0;
-                if ((Number(all[galleryId]?.updatedAt) || 0) > updatedAt) return;
-                all[galleryId] = { page, total: Number(record.total) || 0, updatedAt };
-                merged += 1;
-            });
-            this.writeAll(this.trim(all));
-            return merged;
-        }
-    };
-
-    // 列表封面上的阅读进度角标：与详情页按钮一致，读到第 2 页及以后才显示。
-    function applyReadingProgressBadges(galleries) {
-        if (!galleries.length) return;
-        const all = ReadingMode.isEnabled() ? ReadingModeStorage.readAll() : {};
-        galleries.forEach(gallery => {
-            const cover = gallery.querySelector(GALLERY_SELECTORS.coverLink);
-            if (!cover) return;
-            const id = (cover.getAttribute('href') || '').match(/\/g\/(\d+)\//)?.[1];
-            const record = id ? all[id] : null;
-            const page = Number(record?.page) || 0;
-            let badge = cover.querySelector('.nh-read-progress');
-            if (page <= 1) {
-                badge?.remove();
-                return;
-            }
-            if (!badge) {
-                badge = document.createElement('div');
-                badge.className = 'nh-read-progress';
-                if (getComputedStyle(cover).position === 'static') {
-                    cover.style.position = 'relative';
-                }
-                cover.appendChild(badge);
-            }
-            const total = Number(record.total) || 0;
-            const finished = total > 0 && page >= total;
-            badge.classList.toggle('is-finished', finished);
-            badge.textContent = finished
-                ? getUIText('reading_progress_finished')
-                : `${page}${total ? `/${total}` : ''}`;
-        });
-    }
-
     const ReadingMode = {
-        overlay: null,
-        scrollContainer: null,
-        pagesRoot: null,
-        pageStatus: null,
-        titleNode: null,
-        scrollbarRoot: null,
-        scrollbarTrack: null,
-        scrollbarThumb: null,
-        scrollbarPopper: null,
-        toolRoot: null,
-        toolScaleInputNode: null,
-        toolGapInputNode: null,
-        toolPageInputNode: null,
-        toolSpeedInputNode: null,
-        fitButtonNode: null,
-        autoScrollButtonNode: null,
-        fullscreenButtonNode: null,
+        view: null,
+        images: null,
+        get overlay() { return this.view?.overlay; },
+        get scrollContainer() { return this.view?.scrollContainer; },
+        get pagesRoot() { return this.view?.pagesRoot; },
         toolAutoHideTimer: null,
         autoScrolling: false,
         autoScrollFrame: 0,
@@ -127,26 +11,28 @@
         pinchState: null,
         fullscreenChangeHandler: null,
         // 打开阅读时压入一条同地址的历史记录，让返回键/返回手势先退出阅读而不是离开详情页。
-        historyEntryActive: false,
-        ignoreNextPopstate: false,
-        ignorePopstateTimer: null,
+        sessionId: null,
+        source: '',
+        route: '',
+        returnFocus: null,
+        pointerStart: null,
+        pinchEndedAt: 0,
+        rangePointer: null,
+        resizeAnchor: null,
         popstateHandler: null,
         lastReaderScrollAt: 0,
-        lazyObserver: null,
-        pageObserver: null,
+        resizeObserver: null,
+        layoutScrollTop: null,
         keydownHandler: null,
         scrollbarPointerId: null,
         isDraggingScrollbar: false,
         currentGalleryId: '',
-        currentGalleryMeta: null,
         currentPage: 1,
         totalPages: 0,
-        isOpening: false,
+        pendingOpen: null,
         saveTimer: null,
         scrollbarRaf: 0,
         dragPrimeTimer: null,
-        lastDragApproximatePage: 1,
-        scrollbarItems: new Map(),
 
         isEnabled() {
             return Config.get('enableReadingMode') !== false;
@@ -157,7 +43,7 @@
         },
 
         getImageScalePercent() {
-            return Math.max(40, Math.min(160, Number(Config.get('readingModeImageScalePercent')) || 100));
+            return ReaderSettings.number('scale', Config.get('readingModeImageScalePercent'));
         },
 
         getImageMaxWidth() {
@@ -165,9 +51,7 @@
         },
 
         getImageGap() {
-            // 0 是合法间距，不能用 `|| 10` 兜底。
-            const gap = Number(Config.get('readingModeImageGap'));
-            return Math.max(0, Math.min(80, Number.isFinite(gap) ? gap : 10));
+            return ReaderSettings.number('gap', Config.get('readingModeImageGap'));
         },
 
         getFitMode() {
@@ -175,8 +59,7 @@
         },
 
         getAutoScrollSpeed() {
-            const speed = Number(Config.get('readingModeAutoScrollSpeed'));
-            return Math.max(10, Math.min(600, Number.isFinite(speed) ? speed : 80));
+            return ReaderSettings.number('speed', Config.get('readingModeAutoScrollSpeed'));
         },
 
         getDetailTitle() {
@@ -196,22 +79,6 @@
         updateEntryButtonText() {
             const text = queryOne(document.getElementById('nh-reading-mode-btn'), '.text');
             if (text) text.textContent = this.getEntryButtonText();
-        },
-
-        getStatusText() {
-            return `${getUIText('reading_mode_page_prefix')}${this.currentPage} / ${this.totalPages}`;
-        },
-
-        getScrollbarPopperText(pageNumber = this.currentPage) {
-            const normalizedPage = Math.max(1, Math.min(this.totalPages || 1, Number(pageNumber) || 1));
-            return `${normalizedPage} / ${this.totalPages || 1}`;
-        },
-
-        getLoadStateText(state) {
-            if (state === 'loading') return getUIText('reading_mode_state_loading');
-            if (state === 'loaded') return getUIText('reading_mode_state_loaded');
-            if (state === 'error') return getUIText('reading_mode_state_error');
-            return getUIText('reading_mode_state_wait');
         },
 
         clearSaveTimer() {
@@ -236,41 +103,80 @@
             });
         },
 
-        updateStatus() {
-            if (this.pageStatus) {
-                this.pageStatus.textContent = this.getStatusText();
-            }
-            // 正在输入页码时不覆盖输入框。
-            if (this.toolPageInputNode && document.activeElement !== this.toolPageInputNode) {
-                this.toolPageInputNode.value = `${this.currentPage}`;
-            }
-            this.updateScrollbarPopper(this.currentPage);
+        paintRange(input) {
+            const percent = (input.valueAsNumber - input.min) / Math.max(1, input.max - input.min);
+            input.style.setProperty('--nh-reading-fill', `${percent * 100}%`);
         },
 
-        updateScrollbarPopper(pageNumber = this.currentPage) {
-            if (!this.scrollbarPopper) return;
-            this.scrollbarPopper.textContent = this.getScrollbarPopperText(pageNumber);
+        updateStatus() {
+            this.view.corner.textContent = this.pageLabel();
+            if (document.activeElement !== this.view.toolPageInputNode) {
+                this.view.toolPageInputNode.value = this.currentPage;
+            }
+            this.view.seekNode.value = this.currentPage;
+            this.paintRange(this.view.seekNode);
+            queryOne(this.view.toolRoot, '.nh-reading-prev').disabled = this.currentPage === 1;
+            queryOne(this.view.toolRoot, '.nh-reading-next').disabled = this.currentPage === this.totalPages;
         },
 
         positionScrollbarPopper(midpoint) {
-            if (!this.scrollbarPopper || !this.scrollbarTrack) return;
-            const trackHeight = this.scrollbarTrack.clientHeight;
+            if (!this.view.scrollbarPopper || !this.view.scrollbarTrack) return;
+            const trackHeight = this.view.scrollbarTrack.clientHeight;
             if (!trackHeight) return;
-            const bubbleHeight = this.scrollbarPopper.offsetHeight || 28;
+            const bubbleHeight = this.view.scrollbarPopper.offsetHeight || 28;
             const clampedTop = Math.max(0, Math.min(trackHeight - bubbleHeight, midpoint - (bubbleHeight / 2)));
-            this.scrollbarPopper.style.setProperty('--nh-reading-scrollbar-popper-y', `${clampedTop}px`);
+            this.view.scrollbarPopper.style.setProperty('--nh-reading-scrollbar-popper-y', `${clampedTop}px`);
+        },
+
+        pageLabel() {
+            return this.currentPage + ' / ' + this.totalPages;
+        },
+
+        chooseAdjustment(button) {
+            const { choice, value } = button.dataset;
+            if (choice === 'panel') this.view.panel = value;
+            if (choice === 'corner') Config.set('readingModeShowCornerPage', !Config.get('readingModeShowCornerPage'));
+            if (choice === 'background') Config.set('readingModeBackground', value);
+            if (choice === 'concurrency') Config.set('readingModeImageConcurrency', Number(value));
+            this.updateToolValues();
         },
 
         updateToolValues() {
-            if (this.toolScaleInputNode) {
-                this.toolScaleInputNode.value = `${this.getImageScalePercent()}`;
-            }
-            if (this.toolGapInputNode) {
-                this.toolGapInputNode.value = `${this.getImageGap()}`;
-            }
-            if (this.toolSpeedInputNode) {
-                this.toolSpeedInputNode.value = `${this.getAutoScrollSpeed()}`;
-            }
+            const background = Config.get('readingModeBackground');
+            const corner = Config.get('readingModeShowCornerPage');
+            const concurrency = Config.get('readingModeImageConcurrency');
+            this.overlay.style.setProperty('--nh-cinema', ReaderSettings.backgrounds[background]);
+            this.view.corner.hidden = !corner;
+            ImageLoader.setReaderLimit(concurrency);
+            const choices = { panel: this.view.panel, background, concurrency };
+            queryAll(this.view.adjustmentsNode, '[data-panel]').forEach(node => {
+                node.hidden = node.dataset.panel !== this.view.panel;
+            });
+            queryAll(this.view.adjustmentsNode, '[data-choice]').forEach(node => {
+                const { choice, value } = node.dataset;
+                const toggle = choice === 'corner';
+                if (toggle) node.textContent = getUIText(corner ? 'reading_mode_on' : 'reading_mode_off');
+                node.setAttribute('aria-pressed', String(toggle ? corner : value === String(choices[choice])));
+            });
+            const values = {
+                scale: this.getImageScalePercent(), gap: this.getImageGap(), speed: this.getAutoScrollSpeed(),
+                step: Config.get('readingModeScrollStepPercent'),
+                preload: readingPreloadCount(ImageLoader.mobile(), Config.get('readingModePreloadAhead'))
+            };
+            queryAll(this.view.toolRoot, '[data-tool]').forEach(range => {
+                const name = range.dataset.tool;
+                range.value = values[name];
+                this.paintRange(range);
+                const field = queryOne(this.view.toolRoot, `.nh-reading-tool-${name}-input`);
+                if (field !== document.activeElement) field.value = values[name];
+            });
+        },
+
+        setAdjustmentsVisible(visible) {
+            this.view.adjustmentsNode.parentElement.classList.toggle('is-adjusting', visible);
+            this.view.adjustmentsNode.hidden = !visible;
+            this.view.adjustButtonNode.setAttribute('aria-expanded', String(visible));
+            this.view.adjustButtonNode.classList.toggle('is-active', visible);
         },
 
         clearToolAutoHideTimer() {
@@ -281,15 +187,14 @@
         },
 
         setToolsVisible(isVisible) {
-            if (!this.toolRoot || !this.overlay) return;
+            if (!this.view) return;
             this.overlay.classList.toggle('is-tools-visible', isVisible);
-            this.toolRoot.setAttribute('aria-hidden', isVisible ? 'false' : 'true');
-            queryAll(this.toolRoot, 'input, button, select, textarea').forEach(control => {
-                control.tabIndex = isVisible ? 0 : -1;
-            });
+            this.view.toolRoot.setAttribute('aria-hidden', isVisible ? 'false' : 'true');
+            this.view.toolRoot.inert = !isVisible;
+            if (!isVisible) this.setAdjustmentsVisible(false);
         },
 
-        scheduleToolsAutoHide(delay = 2600) {
+        scheduleToolsAutoHide(delay = 3500) {
             this.clearToolAutoHideTimer();
             if (!this.isOpen()) return;
             this.toolAutoHideTimer = setTimeout(() => {
@@ -297,19 +202,24 @@
             }, delay);
         },
 
-        showTools(delay = 2600) {
+        showTools(delay = 3500) {
             this.setToolsVisible(true);
             this.scheduleToolsAutoHide(delay);
         },
 
         hideTools(options = {}) {
             const force = options.force === true;
-            if (this.toolRoot?.contains(document.activeElement)) {
-                if (!force) {
+            if (!force && !this.view.adjustmentsNode?.hidden) return;
+            if (!force && (this.isDraggingScrollbar || this.view.toolRoot?.matches(':active'))) {
+                this.scheduleToolsAutoHide();
+                return;
+            }
+            if (this.view.toolRoot?.contains(document.activeElement)) {
+                if (!force && document.activeElement.matches('input, :focus-visible')) {
                     this.scheduleToolsAutoHide();
                     return;
                 }
-                document.activeElement?.blur?.();
+                this.overlay.focus({ preventScroll: true });
             }
             this.clearToolAutoHideTimer();
             this.setToolsVisible(false);
@@ -319,10 +229,16 @@
             if (!this.overlay) return;
             this.overlay.style.setProperty('--nh-reading-max-width', `${this.getImageMaxWidth()}px`);
             this.overlay.style.setProperty('--nh-reading-gap', `${this.getImageGap()}px`);
+            this.overlay.style.setProperty('--nh-reading-scale', `${this.getImageScalePercent()}%`);
             this.overlay.dataset.fit = this.getFitMode();
-            if (this.fitButtonNode) {
+            if (this.view.fitButtonNode) {
                 // 按钮显示当前模式。
-                this.fitButtonNode.textContent = getUIText(this.getFitMode() === 'height' ? 'reading_mode_fit_height' : 'reading_mode_fit_width');
+                const height = this.getFitMode() === 'height';
+                const label = getUIText(height ? 'reading_mode_fit_height' : 'reading_mode_fit_width');
+                queryOne(this.view.fitButtonNode, '.nh-reading-long').textContent = label;
+                queryOne(this.view.fitButtonNode, '.nh-reading-short').textContent =
+                    getUIText(height ? 'reading_mode_short_height' : 'reading_mode_short_width');
+                this.view.fitButtonNode.setAttribute('aria-label', label);
             }
             this.updateToolValues();
             requestAnimationFrame(() => {
@@ -330,35 +246,95 @@
             });
         },
 
-        setImageScalePercent(value) {
-            const nextValue = Math.max(40, Math.min(160, Number(value) || 100));
-            Config.setDeferred('readingModeImageScalePercent', nextValue);
+        // 拖动时没有空闲计时器，停在中途也不会启动加载。滚轮缩放则在布局稳定后恢复。
+        pauseImages() {
+            clearTimeout(this.dragPrimeTimer);
+            this.images?.setPaused(true);
+        },
+
+        resumeImages(delay = 0) {
+            clearTimeout(this.dragPrimeTimer);
+            this.dragPrimeTimer = null;
+            if (this.isDraggingScrollbar || this.pinchState || this.rangePointer != null) return;
+            if (delay) {
+                this.dragPrimeTimer = setTimeout(() => this.resumeImages(), delay);
+                return;
+            }
+            if (!this.isOpen()) return;
+            this.syncCurrentPage();
+            this.images.setPaused(false);
+            this.images.primeNearbyImages(this.currentPage - 1, 'jump');
+        },
+
+        rememberResizeAnchor() {
+            if (this.viewportChanged()) return;
+            const page = this.pagesRoot?.children[this.currentPage - 1];
+            if (!page?.offsetHeight) return;
+            const ratio = (this.scrollContainer.scrollTop - page.offsetTop) / page.offsetHeight;
+            this.resizeAnchor = { page, ratio: Math.max(0, Math.min(1, ratio)) };
+        },
+
+        viewportChanged() {
+            return this.viewport && (this.scrollContainer.clientWidth !== this.viewport.width
+                || this.scrollContainer.clientHeight !== this.viewport.height);
+        },
+        // 优先锚定指针所在页，避免横页或短页相邻时锚点跳动。
+        changeLayout(update, x, y) {
+            const scroller = this.scrollContainer;
+            const hit = x != null && y != null ? document.elementFromPoint(x, y)?.closest('.nh-reading-page') : null;
+            const page = hit && this.pagesRoot.contains(hit) ? hit : this.pagesRoot.children[this.currentPage - 1];
+            if (!page) return;
+            this.pauseImages();
+            const anchorX = x ?? scroller.clientWidth / 2;
+            const anchorY = y ?? scroller.clientHeight / 2;
+            const before = page.getBoundingClientRect();
+            if (before.width <= 0 || before.height <= 0) {
+                update();
+                this.applyOverlayPreferences();
+                this.resumeImages(140);
+                return;
+            }
+            const rx = (anchorX - before.left) / before.width;
+            const ry = (anchorY - before.top) / before.height;
+            update();
             this.applyOverlayPreferences();
+            const rect = page.getBoundingClientRect();
+            scroller.scrollLeft += rect.left + rx * rect.width - anchorX;
+            scroller.scrollTop += rect.top + ry * rect.height - anchorY;
+            this.layoutScrollTop = scroller.scrollTop;
+            this.rememberResizeAnchor();
+            this.resumeImages(140);
+        },
+
+        setImageScalePercent(value, x, y) {
+            const scale = ReaderSettings.number('scale', value);
+            this.changeLayout(() => {
+                Config.setDeferred('readingModeFitMode', 'width');
+                Config.setDeferred('readingModeImageScalePercent', scale);
+            }, x, y);
         },
 
         setImageGap(value) {
-            const nextValue = Math.max(0, Math.min(80, Number(value) || 0));
-            Config.setDeferred('readingModeImageGap', nextValue);
-            this.applyOverlayPreferences();
+            const gap = ReaderSettings.number('gap', value);
+            this.changeLayout(() => Config.setDeferred('readingModeImageGap', gap));
         },
 
         toggleFitMode() {
-            const page = this.currentPage;
             Config.set('readingModeFitMode', this.getFitMode() === 'height' ? 'width' : 'height');
             this.applyOverlayPreferences();
-            // 切换后各页高度都变了，回到切换前所在的页。
-            requestAnimationFrame(() => this.scrollToPage(page));
+            this.scrollToPage(this.currentPage);
+            this.scrollContainer.scrollLeft = (this.scrollContainer.scrollWidth - this.scrollContainer.clientWidth) / 2;
         },
 
         setAutoScrollSpeed(value) {
-            const speed = Number(value);
-            Config.set('readingModeAutoScrollSpeed', Math.max(10, Math.min(600, Number.isFinite(speed) ? Math.round(speed) : 80)));
+            Config.setDeferred('readingModeAutoScrollSpeed', ReaderSettings.number('speed', value));
             this.updateToolValues();
         },
 
         updateAutoScrollButton() {
-            this.autoScrollButtonNode?.classList.toggle('is-active', this.autoScrolling);
-            this.autoScrollButtonNode?.setAttribute('aria-pressed', this.autoScrolling ? 'true' : 'false');
+            this.view.autoScrollButtonNode?.classList.toggle('is-active', this.autoScrolling);
+            queryOne(this.view.autoScrollButtonNode, 'path')?.setAttribute('d', this.autoScrolling ? 'M6 5h3v14H6ZM15 5h3v14h-3Z' : 'M6 4l12 8-12 8Z');
+            this.view.autoScrollButtonNode?.setAttribute('aria-pressed', this.autoScrolling ? 'true' : 'false');
         },
 
         startAutoScroll() {
@@ -406,12 +382,12 @@
 
         updateFullscreenButton() {
             const active = Boolean(this.overlay) && document.fullscreenElement === this.overlay;
-            this.fullscreenButtonNode?.classList.toggle('is-active', active);
-            this.fullscreenButtonNode?.setAttribute('aria-pressed', active ? 'true' : 'false');
+            this.view.fullscreenButtonNode?.classList.toggle('is-active', active);
+            this.view.fullscreenButtonNode?.setAttribute('aria-pressed', active ? 'true' : 'false');
         },
 
         async toggleFullscreen() {
-            if (!this.overlay) return;
+            if (!this.overlay || this.view.fullscreenButtonNode.hidden) return;
             try {
                 if (document.fullscreenElement) {
                     await document.exitFullscreen();
@@ -433,6 +409,7 @@
         // 触屏双指缩放：对应桌面的 Ctrl+滚轮。
         handleTouchStart(event) {
             if (event.touches.length !== 2) return;
+            this.pauseImages();
             this.pinchState = {
                 distance: this.getTouchDistance(event.touches),
                 scale: this.getImageScalePercent()
@@ -444,21 +421,30 @@
             event.preventDefault();
             if (this.pinchState.distance <= 0) return;
             const ratio = this.getTouchDistance(event.touches) / this.pinchState.distance;
-            this.setImageScalePercent(Math.round(this.pinchState.scale * ratio));
+            const [first, second] = event.touches;
+            this.setImageScalePercent(this.pinchState.scale * ratio,
+                (first.clientX + second.clientX) / 2, (first.clientY + second.clientY) / 2);
         },
 
         handleTouchEnd(event) {
-            if (event.touches.length < 2) this.pinchState = null;
+            if (this.pinchState && event.touches.length < 2) {
+                this.pinchState = null;
+                this.pinchEndedAt = Date.now();
+                this.resumeImages(140);
+            }
         },
 
-        pushHistoryEntry() {
+        pushHistoryEntry(reuseHistory) {
             try {
-                const baseState = history.state && typeof history.state === 'object' ? history.state : {};
+                const baseState = { ...history.state };
+                if (reuseHistory) delete baseState.nhPreviewSessionId;
                 // 走原型上的原生方法：不触发站点或本脚本对 history.pushState 的包装（地址没变，不是路由切换）。
-                History.prototype.pushState.call(history, { ...baseState, nhReadingMode: true }, '', location.href);
-                this.historyEntryActive = true;
+                const nhReaderSessionId = crypto.randomUUID();
+                const method = reuseHistory ? 'replaceState' : 'pushState';
+                History.prototype[method].call(history, { ...baseState, nhReadingMode: true, nhReaderSessionId }, '', location.href);
+                this.sessionId = nhReaderSessionId;
             } catch (error) {
-                this.historyEntryActive = false;
+                this.sessionId = null;
                 console.error('[nHentai Pro] Failed to push reading mode history entry:', error);
             }
         },
@@ -466,17 +452,9 @@
         bindPopstate() {
             if (this.popstateHandler) return;
             this.popstateHandler = (event) => {
-                if (this.ignoreNextPopstate) {
-                    // close() 主动回退掉自己压入的那条记录，不是真正的导航。
-                    this.ignoreNextPopstate = false;
-                    clearTimeout(this.ignorePopstateTimer);
-                    event.stopImmediatePropagation();
-                    return;
-                }
-                if (!this.isOpen() || !this.historyEntryActive) return;
-                // 用户按了返回：地址未变，只需退出阅读，不让站点路由再处理一次。
-                this.historyEntryActive = false;
-                event.stopImmediatePropagation();
+                if (!this.sessionId || !this.isOpen()) return;
+                if (event.state?.nhReaderSessionId === this.sessionId && location.href === this.route) return;
+                // popstate 描述到达的记录，不拦截其它会话或站点的导航事件。
                 this.close({ fromHistory: true });
             };
             // 捕获阶段注册，先于站点自己的 popstate 监听。
@@ -484,40 +462,42 @@
         },
 
         releaseHistoryEntry(fromHistory) {
-            if (!this.historyEntryActive) return;
-            this.historyEntryActive = false;
-            if (fromHistory || !history.state?.nhReadingMode) return;
-            this.ignoreNextPopstate = true;
-            // back() 没有产生 popstate 时及时撤销标记，避免吞掉之后真正的返回。
-            clearTimeout(this.ignorePopstateTimer);
-            this.ignorePopstateTimer = setTimeout(() => {
-                this.ignoreNextPopstate = false;
-            }, 800);
-            history.back();
+            const id = this.sessionId;
+            this.sessionId = null;
+            if (this.popstateHandler) window.removeEventListener('popstate', this.popstateHandler, true);
+            this.popstateHandler = null;
+            if (!fromHistory && id && history.state?.nhReaderSessionId === id && location.href === this.route) {
+                history.back();
+            }
         },
 
         handleToolInput(event) {
             event?.stopPropagation?.();
             const input = event?.target;
             if (!input?.matches) return;
-            if (input.matches('.nh-reading-tool-page-input')) {
-                const value = Number(input.value);
-                if (Number.isFinite(value) && value >= 1) {
-                    this.scrollToPage(Math.round(value));
+            if (input.value === '') {
+                if (input === this.view.toolPageInputNode) input.value = this.currentPage;
+                else input.value = queryOne(input.closest('.nh-reading-tool-field'), '[data-tool]').value;
+                return;
+            }
+            if (input === this.view.toolPageInputNode || input === this.view.seekNode) {
+                this.scrollToPage(Math.round(input.valueAsNumber));
+                this.view.toolPageInputNode.value = this.currentPage;
+            } else {
+                const range = queryOne(input.closest('.nh-reading-tool-field'), '[data-tool]');
+                if (range.dataset.tool === 'speed') this.setAutoScrollSpeed(input.value);
+                if (range.dataset.tool === 'scale') this.setImageScalePercent(input.value);
+                if (range.dataset.tool === 'gap') this.setImageGap(input.value);
+                if (range.dataset.tool === 'step') {
+                    Config.setDeferred('readingModeScrollStepPercent', ReaderSettings.number('step', input.value));
+                    this.updateToolValues();
                 }
-                input.value = `${this.currentPage}`;
-            } else if (input.matches('.nh-reading-tool-speed-input')) {
-                this.setAutoScrollSpeed(input.value);
-            } else if (input.matches('.nh-reading-tool-scale-input')) {
-                const value = Number(input.value);
-                if (Number.isFinite(value)) {
-                    this.setImageScalePercent(value);
+                if (range.dataset.tool === 'preload') {
+                    Config.setDeferred('readingModePreloadAhead', ReaderSettings.number('preload', input.value));
+                    this.updateToolValues();
+                    this.images.updatePreload(this.currentPage - 1);
                 }
-            } else if (input.matches('.nh-reading-tool-gap-input')) {
-                const value = Number(input.value);
-                if (Number.isFinite(value)) {
-                    this.setImageGap(value);
-                }
+                input.value = range.value;
             }
             this.showTools();
         },
@@ -528,47 +508,59 @@
             const delta = Math.abs(Number(event.deltaY) || 0) >= 50 ? 5 : 2;
             const direction = Number(event.deltaY) < 0 ? 1 : -1;
             const nextScale = this.getImageScalePercent() + (direction * delta);
-            const scrollerRect = this.scrollContainer.getBoundingClientRect();
-            const anchorOffset = Math.max(0, Math.min(this.scrollContainer.clientHeight, event.clientY - scrollerRect.top));
-            const beforeScrollTop = this.scrollContainer.scrollTop;
-            const beforeScrollHeight = Math.max(1, this.scrollContainer.scrollHeight);
-            const anchorRatio = (beforeScrollTop + anchorOffset) / beforeScrollHeight;
-
-            this.setImageScalePercent(nextScale);
+            this.setImageScalePercent(nextScale, event.clientX, event.clientY);
             this.showTools();
+        },
 
-            requestAnimationFrame(() => {
-                if (!this.scrollContainer) return;
-                const afterScrollHeight = Math.max(1, this.scrollContainer.scrollHeight);
-                this.scrollContainer.scrollTop = Math.max(0, (anchorRatio * afterScrollHeight) - anchorOffset);
-                this.updateScrollbarThumb();
-            });
+        handleReaderPointerDown(event) {
+            const downAt = Date.now();
+            this.pointerStart = {
+                x: event.clientX, y: event.clientY, id: event.pointerId,
+                downAt, scrollTop: this.scrollContainer.scrollTop,
+                wasScrolling: downAt - this.lastReaderScrollAt < 220
+            };
         },
 
         handleReaderPointerUp(event) {
-            if (!this.scrollContainer) return;
+            const start = this.pointerStart;
+            this.pointerStart = null;
+            if (!this.scrollContainer || !start || start.id !== event.pointerId || start.moved
+                || Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8
+                || Date.now() - this.pinchEndedAt < 250) return;
             if (event?.pointerType === 'mouse' && event.button !== 0) return;
             // 自动滚动时点击画面即停止。
             if (this.autoScrolling) {
                 this.stopAutoScroll();
                 return;
             }
-            if (Date.now() - this.lastReaderScrollAt < 180) return;
-            this.showTools();
+            if (this.pinchState || event.target.closest('.nh-reading-page.is-error')) return;
+            if (start.wasScrolling || Date.now() - start.downAt > 320
+                || Math.abs(this.scrollContainer.scrollTop - start.scrollTop) > 2
+                || Date.now() - this.lastReaderScrollAt < 180) return;
+            if (!this.view.adjustmentsNode.hidden) {
+                this.setAdjustmentsVisible(false);
+                this.scheduleToolsAutoHide();
+                return;
+            }
+            if (this.overlay.classList.contains('is-tools-visible')) this.hideTools({ force: true });
+            else this.showTools();
         },
 
         handleReaderScroll() {
-            this.lastReaderScrollAt = Date.now();
             this.scheduleScrollbarThumbUpdate();
             // 自动滚动每帧都会触发 scroll，工具栏已在开始时收起，不必每帧再处理。
-            if (this.autoScrolling) return;
-            this.hideTools({ force: true });
+            if (this.autoScrolling || this.isDraggingScrollbar || this.scrollContainer.scrollTop === this.layoutScrollTop) return;
+            this.lastReaderScrollAt = Date.now();
+            this.layoutScrollTop = null;
+            if (this.overlay.classList.contains('is-tools-visible')) this.hideTools({ force: true });
         },
 
         scheduleScrollbarThumbUpdate() {
             if (this.scrollbarRaf) return;
             this.scrollbarRaf = requestAnimationFrame(() => {
                 this.scrollbarRaf = 0;
+                this.syncCurrentPage();
+                this.rememberResizeAnchor();
                 this.updateScrollbarThumb();
             });
         },
@@ -579,18 +571,51 @@
         },
 
         handleToolPanelFocusOut() {
-            this.scheduleToolsAutoHide(1200);
+            this.scheduleToolsAutoHide();
+        },
+
+        syncEntryButtonTheme(button, buttonGroup) {
+            // 分组查找，避免排在 Download 前面的第三方按钮抢先匹配。
+            let theme;
+            for (const selector of ['.download-wrapper button, .download-wrapper a', '.btn.secondary, button.secondary']) {
+                for (const candidate of buttonGroup.querySelectorAll(selector)) {
+                    if (candidate === button) continue;
+                    const style = getComputedStyle(candidate);
+                    const bg = style.backgroundColor;
+                    if (!bg || bg === 'transparent' || /^rgb\(239,\s*239,\s*239\)$/.test(bg)
+                        || /^rgba\(.*?,\s*0\)$/.test(bg) || /\/\s*0%?\)$/.test(bg)
+                        || style.display === 'none' || style.visibility === 'hidden') continue;
+                    theme = style;
+                    break;
+                }
+                if (theme) break;
+            }
+            const properties = {
+                bg: 'backgroundColor', color: 'color', radius: 'borderRadius', height: 'height',
+                'font-size': 'fontSize', 'font-weight': 'fontWeight', 'pad-x': 'paddingLeft'
+            };
+            for (const [suffix, property] of Object.entries(properties)) {
+                const key = '--nh-entry-btn-' + suffix;
+                const value = theme?.[property];
+                if (!value || value === 'auto') button.style.removeProperty(key);
+                else if (button.style.getPropertyValue(key) !== value) button.style.setProperty(key, value);
+            }
         },
 
         ensureEntryButton() {
             const existing = document.getElementById('nh-reading-mode-btn');
+            if (this.pendingOpen && (this.pendingOpen.route !== location.href || !this.isEnabled())) this.cancelOpen();
             if (!isGalleryDetailRoute() || !this.isEnabled()) {
                 existing?.remove();
-                if (!isGalleryDetailRoute()) this.close();
+                if (!this.isEnabled() || (this.view && this.source !== 'preview')) this.close();
                 return;
             }
 
-            const buttonGroup = queryOne(document, '#bigcontainer .buttons.btn-group');
+            Styles.ensureFeatureStyles('readingMode');
+            // 新版详情页的 .buttons 只带 Svelte 生成的类名。
+            const buttonGroup = queryOne(document, '#bigcontainer .buttons.btn-group')
+                || queryOne(document, '#bigcontainer .buttons')
+                || queryOne(document, '#info .buttons');
             if (!buttonGroup) return;
 
             let button = existing;
@@ -598,245 +623,138 @@
                 button = document.createElement('button');
                 button.type = 'button';
                 button.id = 'nh-reading-mode-btn';
-                button.className = 'btn btn-secondary nh-reading-mode-entry';
-                button.innerHTML = `<i class="fa fa-book"></i> <span class="text">${this.getEntryButtonText()}</span>`;
+                button.className = 'nh-reading-mode-entry';
+                button.innerHTML = `<i class="fa fa-book" aria-hidden="true"></i><span class="text">${this.getEntryButtonText()}</span>`;
                 button.addEventListener('click', () => {
                     this.open();
                 });
-                buttonGroup.appendChild(button);
             } else {
                 this.updateEntryButtonText();
             }
+            if (button.parentElement !== buttonGroup) {
+                buttonGroup.appendChild(button);
+                this.syncEntryButtonTheme(button, buttonGroup);
+            }
+            button.classList.toggle('is-loading', !!this.pendingOpen);
         },
 
         mountGalleryDetail() {
-            Styles.ensureFeatureStyles('readingMode');
             this.ensureEntryButton();
         },
 
         unmountGalleryDetail() {
             document.getElementById('nh-reading-mode-btn')?.remove();
-            this.close();
+            if ((this.pendingOpen?.source || this.source) !== 'preview') this.close();
         },
 
-        buildServerImageUrl(path, serverIndex = 0) {
-            return buildImageCandidateUrls(path)[serverIndex] || '';
-        },
-
-        updateScrollbarItem(pageNumber, loadState) {
-            const item = this.scrollbarItems.get(Number(pageNumber));
-            if (!item) return;
-            item.dataset.state = loadState;
-            item.title = `${getUIText('reading_mode_page_prefix')}${pageNumber} · ${this.getLoadStateText(loadState)}`;
-        },
-
-        updateActiveScrollbarItem(pageNumber) {
-            this.scrollbarItems.forEach((item, key) => {
-                item.classList.toggle('is-active', key === Number(pageNumber));
-            });
+        scrollbarGeometry() {
+            const track = this.view.scrollbarTrack.clientHeight;
+            const { scrollTop, scrollHeight, clientHeight } = this.scrollContainer;
+            const max = Math.max(0, scrollHeight - clientHeight);
+            const ratio = max ? Math.max(0, Math.min(1, scrollTop / max)) : 0;
+            const height = max ? Math.min(track, Math.max(20, track * clientHeight / scrollHeight)) : track;
+            const travel = track - height;
+            return { height, travel, max, top: travel * ratio };
         },
 
         updateScrollbarThumb() {
-            if (!this.scrollbarTrack || !this.scrollbarThumb || !this.scrollContainer) return;
-            const trackHeight = this.scrollbarTrack.clientHeight;
-            if (!trackHeight) return;
-
-            const scrollHeight = Math.max(0, this.scrollContainer.scrollHeight);
-            const clientHeight = Math.max(0, this.scrollContainer.clientHeight);
-            const maxScrollTop = Math.max(0, scrollHeight - clientHeight);
-            const ratio = maxScrollTop > 0 ? (this.scrollContainer.scrollTop / maxScrollTop) : 0;
-            const visibleRatio = scrollHeight > 0 ? Math.min(1, clientHeight / scrollHeight) : 1;
-            const thumbHeight = maxScrollTop > 0
-                ? Math.max(18, Math.min(trackHeight, trackHeight * visibleRatio))
-                : trackHeight;
-            const maxOffset = Math.max(0, trackHeight - thumbHeight);
-            const offset = maxOffset * ratio;
-
-            this.scrollbarThumb.style.height = `${thumbHeight}px`;
-            this.scrollbarThumb.style.transform = `translateY(${offset}px)`;
-            this.positionScrollbarPopper(offset + (thumbHeight / 2));
-        },
-
-        getScrollbarRatioFromClientY(clientY) {
-            if (!this.scrollbarTrack) return 0;
-            const rect = this.scrollbarTrack.getBoundingClientRect();
-            if (!rect.height) return 0;
-            return Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
-        },
-
-        scrollToPage(pageNumber, behavior = 'auto') {
-            const normalized = Math.max(1, Math.min(this.totalPages, Number(pageNumber) || 1));
-            const target = queryOne(this.pagesRoot, `.nh-reading-page[data-page-number="${normalized}"]`);
-            if (!target) return;
-            this.currentPage = normalized;
-            this.updateStatus();
-            this.updateActiveScrollbarItem(normalized);
-            this.primeNearbyImages(normalized - 1);
-            this.scheduleSaveProgress();
-            target.scrollIntoView({ block: 'start', behavior });
-        },
-
-        scrollToRatio(ratio) {
-            if (!this.scrollContainer) return;
-            const normalized = Math.max(0, Math.min(1, Number(ratio) || 0));
-            const maxScrollTop = Math.max(0, this.scrollContainer.scrollHeight - this.scrollContainer.clientHeight);
-            this.scrollContainer.scrollTop = normalized * maxScrollTop;
-            this.updateScrollbarThumb();
-
-            const approximatePage = Math.max(1, Math.min(this.totalPages, Math.round(normalized * Math.max(0, this.totalPages - 1)) + 1));
-            this.lastDragApproximatePage = approximatePage;
-            this.updateActiveScrollbarItem(approximatePage);
-            this.updateScrollbarPopper(approximatePage);
-            if (this.isDraggingScrollbar) {
-                clearTimeout(this.dragPrimeTimer);
-                this.dragPrimeTimer = setTimeout(() => {
-                    this.dragPrimeTimer = null;
-                    if (this.isOpen()) this.primeNearbyImages(Math.max(0, approximatePage - 1));
-                }, 80);
-            } else {
-                this.primeNearbyImages(Math.max(0, approximatePage - 1));
+            const view = this.view;
+            if (!view?.scrollbarTrack.clientHeight) return;
+            const { height, top } = this.scrollbarGeometry();
+            view.scrollbarThumb.style.height = height + 'px';
+            view.scrollbarThumb.style.transform = 'translateY(' + top + 'px)';
+            // 指针静止时也随滚动重新判断命中范围。
+            const y = view.pointerY == null ? -1 : view.pointerY - view.scrollbarTrack.getBoundingClientRect().top;
+            const hit = y >= top && y <= top + height;
+            view.scrollbarRoot.classList.toggle('is-hovering', hit);
+            if (hit || this.isDraggingScrollbar) {
+                const label = this.pageLabel();
+                if (view.scrollbarPopper.textContent !== label) view.scrollbarPopper.textContent = label;
+                this.positionScrollbarPopper(top + height / 2);
             }
         },
 
+        pointAtScrollbar(clientY, jump = false) {
+            const view = this.view;
+            const rect = view.scrollbarTrack.getBoundingClientRect();
+            if (!rect.height) return;
+            view.pointerY = clientY;
+            if (jump) {
+                const { height, travel, max, top } = this.scrollbarGeometry();
+                const y = clientY - rect.top;
+                // 抓住滑块时保留按下点，点击空轨道则让滑块中心对准指针。
+                view.grabOffset ??= y >= top && y <= top + height ? y - top : height / 2;
+                const ratio = travel ? Math.max(0, Math.min(1, (y - view.grabOffset) / travel)) : 0;
+                this.layoutScrollTop = null;
+                this.scrollContainer.scrollTop = ratio * max;
+                this.syncCurrentPage();
+            }
+            this.updateScrollbarThumb();
+        },
+
+        clearScrollbarHover() {
+            this.view.scrollbarRoot.classList.remove('is-hovering');
+            this.view.pointerY = null;
+        },
+
+        scrollToPage(pageNumber, behavior = 'auto') {
+            const normalized = Math.max(1, Math.min(this.totalPages, Math.round(Number(pageNumber)) || 1));
+            const target = this.pagesRoot.children[normalized - 1];
+            if (!target) return;
+            this.currentPage = normalized;
+            this.updateStatus();
+            this.view.updateActiveScrollbarItem(normalized);
+            if (!this.isDraggingScrollbar) this.images.primeNearbyImages(normalized - 1, 'jump');
+            this.scheduleSaveProgress();
+            const scroller = this.scrollContainer;
+            scroller.scrollTo({ top: target.offsetTop, behavior });
+            this.updateScrollbarThumb();
+            this.layoutScrollTop = behavior === 'auto' ? scroller.scrollTop : null;
+            this.rememberResizeAnchor();
+        },
+
         beginScrollbarDrag(pointerId) {
+            this.pauseImages();
             this.scrollbarPointerId = pointerId;
             this.isDraggingScrollbar = true;
-            this.scrollbarRoot?.classList.add('is-dragging');
+            this.view.scrollbarRoot?.classList.add('is-dragging');
         },
 
         endScrollbarDrag(pointerId = null) {
             if (pointerId != null && this.scrollbarPointerId !== pointerId) return;
             this.scrollbarPointerId = null;
             this.isDraggingScrollbar = false;
-            this.scrollbarRoot?.classList.remove('is-dragging');
-            if (this.dragPrimeTimer) {
-                clearTimeout(this.dragPrimeTimer);
-                this.dragPrimeTimer = null;
-                if (this.isOpen()) {
-                    this.primeNearbyImages(Math.max(0, (this.lastDragApproximatePage || this.currentPage) - 1));
-                }
-            }
+            this.view.grabOffset = null;
+            this.view.scrollbarRoot?.classList.remove('is-dragging');
+            this.resumeImages();
         },
 
         handleScrollbarPointerDown(event) {
-            if (!this.scrollbarTrack || event.button !== 0) return;
+            if (this.isDraggingScrollbar || event.button !== 0 || !event.isPrimary) return;
             event.preventDefault();
+            event.stopPropagation();
+            this.stopAutoScroll();
+            const root = this.view.scrollbarRoot;
+            root.setPointerCapture(event.pointerId);
             this.beginScrollbarDrag(event.pointerId);
-            try {
-                this.scrollbarTrack.setPointerCapture(event.pointerId);
-            } catch (error) {}
-            this.scrollToRatio(this.getScrollbarRatioFromClientY(event.clientY));
+            this.pointAtScrollbar(event.clientY, true);
         },
 
         handleScrollbarPointerMove(event) {
-            if (!this.isDraggingScrollbar || this.scrollbarPointerId !== event.pointerId) return;
-            event.preventDefault();
-            this.scrollToRatio(this.getScrollbarRatioFromClientY(event.clientY));
+            if (this.isDraggingScrollbar && this.scrollbarPointerId !== event.pointerId) return;
+            if (!event.isPrimary) return;
+            event.stopPropagation();
+            if (!this.isDraggingScrollbar && event.pointerType !== 'mouse') return;
+            this.pointAtScrollbar(event.clientY, this.isDraggingScrollbar);
         },
 
-        handleScrollbarPointerUp(event) {
+        finishScrollbarPointer(event) {
             if (this.scrollbarPointerId !== event.pointerId) return;
-            event.preventDefault();
+            event.stopPropagation();
+            if (event.type === 'pointerup') this.pointAtScrollbar(event.clientY, true);
             this.endScrollbarDrag(event.pointerId);
-        },
-
-        handleScrollbarPointerCancel(event) {
-            if (this.scrollbarPointerId !== event.pointerId) return;
-            this.endScrollbarDrag(event.pointerId);
-        },
-
-        setFigureLoadState(figure, loadState) {
-            if (!figure) return;
-            figure.dataset.loadState = loadState;
-            figure.classList.toggle('is-loading', loadState === 'loading');
-            figure.classList.toggle('is-loaded', loadState === 'loaded');
-            figure.classList.toggle('is-error', loadState === 'error');
-            this.updateScrollbarItem(figure.dataset.pageNumber, loadState);
-        },
-
-        handleImageLoad(event) {
-            const img = event.currentTarget;
-            const figure = img.closest('.nh-reading-page');
-            img.dataset.loadState = 'loaded';
-            img.dataset.loaded = 'true';
-            this.setFigureLoadState(figure, 'loaded');
-        },
-
-        handleImageError(event) {
-            const img = event.currentTarget;
-            const figure = img.closest('.nh-reading-page');
-            const path = img.dataset.path || '';
-            const nextIndex = Number(img.dataset.serverIndex || 0) + 1;
-
-            if (path && nextIndex < buildImageCandidateUrls(path).length) {
-                img.dataset.serverIndex = String(nextIndex);
-                img.src = this.buildServerImageUrl(path, nextIndex);
-                this.setFigureLoadState(figure, 'loading');
-                return;
-            }
-
-            img.dataset.loadState = 'error';
-            img.dataset.loaded = 'error';
-            this.setFigureLoadState(figure, 'error');
-        },
-
-        // 所有图片服务器都失败后，点击该页从第一个服务器重新加载。
-        retryFigure(figure) {
-            if (figure?.dataset.loadState !== 'error') return;
-            const img = queryOne(figure, 'img');
-            if (!img) return;
-            img.dataset.serverIndex = '0';
-            // 先清空 src，确保同一地址会重新发起请求。
-            img.removeAttribute('src');
-            this.loadImage(img);
-        },
-
-        loadImage(img) {
-            if (!img) return;
-            const state = img.dataset.loadState || 'wait';
-            if (state === 'loaded' || state === 'loading') return;
-
-            const path = img.dataset.path || '';
-            const fallbackSrc = img.dataset.src || '';
-            const source = path ? this.buildServerImageUrl(path, Number(img.dataset.serverIndex || 0)) : fallbackSrc;
-            if (!source) return;
-
-            img.dataset.loadState = 'loading';
-            img.dataset.loaded = 'loading';
-            this.setFigureLoadState(img.closest('.nh-reading-page'), 'loading');
-            img.src = source;
-        },
-
-        primeNearbyImages(pageIndex) {
-            if (!this.pagesRoot) return;
-            const figures = queryAll(this.pagesRoot, '.nh-reading-page');
-            for (let offset = 0; offset <= 3; offset++) {
-                const figure = figures[pageIndex + offset];
-                const img = queryOne(figure, 'img[data-src], img[data-path]');
-                if (img) this.loadImage(img);
-            }
-        },
-
-        setupLazyObserver() {
-            this.lazyObserver?.disconnect();
-            if (!this.scrollContainer) return;
-
-            this.lazyObserver = new IntersectionObserver((entries) => {
-                entries.forEach(entry => {
-                    if (!entry.isIntersecting) return;
-                    const img = entry.target;
-                    this.loadImage(img);
-                    this.lazyObserver?.unobserve(img);
-                });
-            }, {
-                root: this.scrollContainer,
-                rootMargin: '1200px 0px',
-                threshold: 0.01
-            });
-
-            queryAll(this.pagesRoot, 'img[data-path], img[data-src]').forEach(img => {
-                this.lazyObserver.observe(img);
-            });
+            if (event.type !== 'pointerup' || event.pointerType !== 'mouse'
+                || !this.view.scrollbarRoot.matches(':hover')) this.clearScrollbarHover();
         },
 
         updateCurrentPageByFigure(figure) {
@@ -845,61 +763,34 @@
             if (this.currentPage === nextPage) return;
             this.currentPage = nextPage;
             this.updateStatus();
-            this.updateActiveScrollbarItem(nextPage);
+            this.view.updateActiveScrollbarItem(nextPage);
             this.scheduleSaveProgress();
-            this.primeNearbyImages(nextPage - 1);
+            if (!this.isDraggingScrollbar) this.images.primeNearbyImages(nextPage - 1);
         },
 
-        setupPageObserver() {
-            this.pageObserver?.disconnect();
-            if (!this.scrollContainer) return;
-
-            this.pageObserver = new IntersectionObserver((entries) => {
-                const visible = entries
-                    .filter(entry => entry.isIntersecting)
-                    .sort((a, b) => b.intersectionRatio - a.intersectionRatio);
-                if (!visible.length) return;
-                this.updateCurrentPageByFigure(visible[0].target);
-            }, {
-                root: this.scrollContainer,
-                threshold: [0.25, 0.5, 0.75]
-            });
-
-            queryAll(this.pagesRoot, '.nh-reading-page').forEach(figure => {
-                this.pageObserver.observe(figure);
-            });
+        // IntersectionObserver 只上报跨过阈值的页。按视口上部的实际位置定位，
+        // 避免横页、长页混排时将刚露出一点的下一页记为进度。
+        syncCurrentPage() {
+            const scroller = this.scrollContainer;
+            if (!scroller || this.viewportChanged() || scroller.scrollTop === this.layoutScrollTop) return;
+            const page = findReadingPage(this.pagesRoot.children, scroller.scrollTop, scroller.clientHeight, scroller.scrollHeight);
+            this.updateCurrentPageByFigure(this.pagesRoot.children[page - 1]);
         },
 
-        restoreProgress() {
+        restoreProgress(startPage) {
             const saved = ReadingModeStorage.get(this.currentGalleryId);
-            if (!saved || saved.page <= 1 || saved.page > this.totalPages) {
-                this.currentPage = 1;
-                this.updateStatus();
-                this.updateActiveScrollbarItem(1);
-                this.primeNearbyImages(0);
-                this.updateScrollbarThumb();
-                return;
-            }
-
-            this.currentPage = saved.page;
-            this.updateStatus();
-            this.updateActiveScrollbarItem(saved.page);
-            this.primeNearbyImages(Math.max(0, saved.page - 1));
-
-            const target = queryOne(this.pagesRoot, `.nh-reading-page[data-page-number="${saved.page}"]`);
-            if (target) {
-                requestAnimationFrame(() => {
-                    target.scrollIntoView({ block: 'start' });
-                    this.updateScrollbarThumb();
-                });
-            }
+            this.scrollToPage(startPage ?? (saved && saved.page <= this.totalPages ? Math.round(saved.page) : 1));
+            // 仅打开不改写旧进度。
+            this.clearSaveTimer();
+            this.scrollContainer.scrollLeft = (this.scrollContainer.scrollWidth - this.scrollContainer.clientWidth) / 2;
+            this.updateScrollbarThumb();
+            this.showTools(3000);
         },
 
         teardownObservers() {
-            this.lazyObserver?.disconnect();
-            this.pageObserver?.disconnect();
-            this.lazyObserver = null;
-            this.pageObserver = null;
+            this.images?.dispose();
+            this.resizeObserver?.disconnect();
+            this.resizeObserver = null;
         },
 
         handleKeydown(event) {
@@ -907,22 +798,47 @@
 
             if (event.key === 'Escape') {
                 event.preventDefault();
-                ReadingMode.close();
+                if (!this.view.adjustmentsNode.hidden) {
+                    this.setAdjustmentsVisible(false);
+                    this.view.adjustButtonNode.focus({ preventScroll: true });
+                    this.scheduleToolsAutoHide();
+                } else {
+                    ReadingMode.close();
+                }
                 return;
             }
 
-            // 工具栏输入框里的方向键、Home/End 用于编辑数值，不能拿来滚动阅读器。
-            if (isEditableKeyTarget(event.target)) return;
+            if (event.key === 'Tab') {
+                this.showTools();
+                const controls = queryAll(this.view.toolRoot, 'button:enabled, input:enabled').filter(node => node.getClientRects().length);
+                const index = controls.indexOf(document.activeElement);
+                if (index < 0 || (event.shiftKey ? index === 0 : index === controls.length - 1)) {
+                    event.preventDefault();
+                    controls[event.shiftKey ? controls.length - 1 : 0]?.focus();
+                }
+                return;
+            }
+            if (event.key === ' ' && event.target.closest?.('button')) return;
 
-            const step = Math.round(ReadingMode.scrollContainer.clientHeight * 0.9);
+            // 工具栏输入框里的方向键、Home/End 用于编辑数值，不能拿来滚动阅读器。
+            if (isEditableKeyTarget(event.target) || event.target.closest?.('input')) return;
+            if (this.getFitMode() === 'height' && !event.altKey && !event.ctrlKey && !event.metaKey
+                && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
+                event.preventDefault();
+                this.scrollToPage(this.currentPage + (event.key === 'ArrowRight' ? 1 : -1));
+                return;
+            }
+
+            const step = Math.round(this.scrollContainer.clientHeight * Config.get('readingModeScrollStepPercent') / 100);
             const isSpace = event.key === ' ';
+            const behavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
             if ((isSpace && !event.shiftKey) || event.key === 'PageDown' || event.key === 'ArrowDown') {
                 event.preventDefault();
                 ReadingMode.hideTools({ force: true });
                 if (ReadingMode.getFitMode() === 'height') {
-                    ReadingMode.scrollToPage(ReadingMode.currentPage + 1, 'smooth');
+                    ReadingMode.scrollToPage(ReadingMode.currentPage + 1, behavior);
                 } else {
-                    ReadingMode.scrollContainer.scrollBy({ top: step, behavior: 'smooth' });
+                    ReadingMode.scrollContainer.scrollBy({ top: step, behavior });
                 }
                 return;
             }
@@ -931,9 +847,9 @@
                 event.preventDefault();
                 ReadingMode.hideTools({ force: true });
                 if (ReadingMode.getFitMode() === 'height') {
-                    ReadingMode.scrollToPage(ReadingMode.currentPage - 1, 'smooth');
+                    ReadingMode.scrollToPage(ReadingMode.currentPage - 1, behavior);
                 } else {
-                    ReadingMode.scrollContainer.scrollBy({ top: -step, behavior: 'smooth' });
+                    ReadingMode.scrollContainer.scrollBy({ top: -step, behavior });
                 }
                 return;
             }
@@ -941,14 +857,14 @@
             if (event.key === 'Home') {
                 event.preventDefault();
                 ReadingMode.hideTools({ force: true });
-                ReadingMode.scrollContainer.scrollTo({ top: 0, behavior: 'smooth' });
+                ReadingMode.scrollContainer.scrollTo({ top: 0, behavior });
                 return;
             }
 
             if (event.key === 'End') {
                 event.preventDefault();
                 ReadingMode.hideTools({ force: true });
-                ReadingMode.scrollContainer.scrollTo({ top: ReadingMode.scrollContainer.scrollHeight, behavior: 'smooth' });
+                ReadingMode.scrollContainer.scrollTo({ top: ReadingMode.scrollContainer.scrollHeight, behavior });
                 return;
             }
 
@@ -957,7 +873,7 @@
             if (key === 'a') {
                 event.preventDefault();
                 ReadingMode.toggleAutoScroll();
-            } else if (key === 'f') {
+            } else if (key === 'f' && !this.view.fullscreenButtonNode.hidden) {
                 event.preventDefault();
                 void ReadingMode.toggleFullscreen();
             }
@@ -974,235 +890,236 @@
             this.keydownHandler = null;
         },
 
-        buildPageFigure(pageData, index) {
-            const figure = document.createElement('figure');
-            figure.className = 'nh-reading-page';
-            figure.dataset.pageNumber = String(index + 1);
-            figure.dataset.loadState = 'wait';
-            figure.dataset.retryText = getUIText('reading_mode_retry');
-            figure.addEventListener('click', () => this.retryFigure(figure));
-
-            const img = document.createElement('img');
-            img.alt = `Page ${index + 1}`;
-            img.loading = 'lazy';
-            img.decoding = 'async';
-            img.referrerPolicy = 'no-referrer';
-            img.dataset.pageNumber = String(index + 1);
-            img.dataset.serverIndex = '0';
-            img.dataset.loadState = 'wait';
-
-            const primaryPath = String(pageData?.path || '').trim();
-            if (primaryPath) {
-                img.dataset.path = primaryPath;
-            } else {
-                const fallbackSrc = resolvePreviewImageUrl(this.currentGalleryMeta, pageData);
-                if (fallbackSrc) img.dataset.src = fallbackSrc;
-            }
-
-            if (pageData.width && pageData.height) {
-                img.style.aspectRatio = `${pageData.width}/${pageData.height}`;
-            }
-
-            img.addEventListener('load', (event) => this.handleImageLoad(event));
-            img.addEventListener('error', (event) => this.handleImageError(event));
-
-            figure.appendChild(img);
-            return figure;
-        },
-
-        createScrollbarItem(pageNumber) {
-            const item = document.createElement('button');
-            item.type = 'button';
-            item.className = 'nh-reading-scrollbar-item';
-            item.dataset.pageNumber = String(pageNumber);
-            item.dataset.state = 'wait';
-            item.title = `${getUIText('reading_mode_page_prefix')}${pageNumber} · ${this.getLoadStateText('wait')}`;
-            item.addEventListener('click', () => {
-                const target = queryOne(this.pagesRoot, `.nh-reading-page[data-page-number="${pageNumber}"]`);
-                if (target) {
-                    target.scrollIntoView({ block: 'start', behavior: 'smooth' });
-                }
-            });
-            this.scrollbarItems.set(pageNumber, item);
-            return item;
+        bindToolLayout() {
+            const view = this.view;
+            const viewport = window.visualViewport;
+            const updateOffset = () => {
+                const editing = view.compact.matches && view.toolRoot.contains(document.activeElement)
+                    && document.activeElement.matches('input[type=number]');
+                const offset = editing && viewport
+                    ? Math.max(0, view.overlay.getBoundingClientRect().bottom - viewport.offsetTop - viewport.height)
+                    : 0;
+                view.overlay.style.setProperty('--nh-reading-kb-offset', offset + 'px');
+            };
+            const updateLayout = () => {
+                view.syncToolLayout();
+                updateOffset();
+            };
+            const clearOffset = () => view.overlay.style.removeProperty('--nh-reading-kb-offset');
+            view.compact.addEventListener('change', updateLayout);
+            viewport?.addEventListener('resize', updateOffset);
+            viewport?.addEventListener('scroll', updateOffset);
+            view.toolRoot.addEventListener('focusin', updateOffset);
+            view.toolRoot.addEventListener('focusout', clearOffset);
+            this.unbindToolLayout = () => {
+                view.compact.removeEventListener('change', updateLayout);
+                viewport?.removeEventListener('resize', updateOffset);
+                viewport?.removeEventListener('scroll', updateOffset);
+                view.toolRoot.removeEventListener('focusin', updateOffset);
+                view.toolRoot.removeEventListener('focusout', clearOffset);
+                this.unbindToolLayout = null;
+            };
+            updateLayout();
         },
 
         buildOverlay(meta) {
-            const overlay = document.createElement('div');
-            overlay.id = 'nh-reading-overlay';
-            overlay.innerHTML = `
-                <div class="nh-reading-shell">
-                    <div class="nh-reading-topbar">
-                        <div class="nh-reading-meta">
-                            <div class="nh-reading-title"></div>
-                            <div class="nh-reading-status"></div>
-                        </div>
-                        <div class="nh-reading-actions">
-                            <button type="button" class="nh-reading-action nh-reading-fit" title="${getUIText('reading_mode_fit_tip')}"></button>
-                            <button type="button" class="nh-reading-action nh-reading-autoscroll" aria-pressed="false" title="${getUIText('reading_mode_autoscroll_tip')}">${getUIText('reading_mode_autoscroll')}</button>
-                            <button type="button" class="nh-reading-action nh-reading-fullscreen" aria-pressed="false" title="${getUIText('reading_mode_fullscreen_tip')}">${getUIText('reading_mode_fullscreen')}</button>
-                            <button type="button" class="nh-reading-close">${getUIText('reading_mode_close')}</button>
-                        </div>
-                    </div>
-                    <div class="nh-reading-main">
-                        <div class="nh-reading-tools">
-                            <label class="nh-reading-tool-field" title="${getUIText('reading_mode_tool_page_tip')}">
-                                <span class="nh-reading-tool-caption">${getUIText('reading_mode_tool_page_label')}</span>
-                                <div class="nh-reading-tool-input-wrap">
-                                    <input type="number" class="nh-reading-tool-input nh-reading-tool-page-input" min="1" max="${Number(meta.total) || meta.pages.length}" step="1">
-                                </div>
-                            </label>
-                            <label class="nh-reading-tool-field" title="${getUIText('reading_mode_tool_scale_tip')}">
-                                <span class="nh-reading-tool-caption">${getUIText('reading_mode_tool_scale_label')}</span>
-                                <div class="nh-reading-tool-input-wrap">
-                                    <input type="number" class="nh-reading-tool-input nh-reading-tool-scale-input" min="40" max="160" step="1">
-                                    <span class="nh-reading-tool-unit">%</span>
-                                </div>
-                            </label>
-                            <label class="nh-reading-tool-field" title="${getUIText('reading_mode_tool_gap_tip')}">
-                                <span class="nh-reading-tool-caption">${getUIText('reading_mode_tool_gap_label')}</span>
-                                <div class="nh-reading-tool-input-wrap">
-                                    <input type="number" class="nh-reading-tool-input nh-reading-tool-gap-input" min="0" max="80" step="1">
-                                    <span class="nh-reading-tool-unit">px</span>
-                                </div>
-                            </label>
-                            <label class="nh-reading-tool-field" title="${getUIText('reading_mode_tool_speed_tip')}">
-                                <span class="nh-reading-tool-caption">${getUIText('reading_mode_tool_speed_label')}</span>
-                                <div class="nh-reading-tool-input-wrap">
-                                    <input type="number" class="nh-reading-tool-input nh-reading-tool-speed-input" min="10" max="600" step="10">
-                                </div>
-                            </label>
-                        </div>
-                        <div class="nh-reading-scroller">
-                            <div class="nh-reading-pages"></div>
-                        </div>
-                        <div class="nh-reading-scrollbar">
-                            <div class="nh-reading-scrollbar-popper"></div>
-                            <div class="nh-reading-scrollbar-track">
-                                <div class="nh-reading-scrollbar-thumb"></div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            `;
-
-            this.overlay = overlay;
-            this.scrollContainer = queryOne(overlay, '.nh-reading-scroller');
-            this.pagesRoot = queryOne(overlay, '.nh-reading-pages');
-            this.pageStatus = queryOne(overlay, '.nh-reading-status');
-            this.titleNode = queryOne(overlay, '.nh-reading-title');
-            this.scrollbarRoot = queryOne(overlay, '.nh-reading-scrollbar');
-            this.scrollbarTrack = queryOne(overlay, '.nh-reading-scrollbar-track');
-            this.scrollbarThumb = queryOne(overlay, '.nh-reading-scrollbar-thumb');
-            this.scrollbarPopper = queryOne(overlay, '.nh-reading-scrollbar-popper');
-            this.toolRoot = queryOne(overlay, '.nh-reading-tools');
-            this.toolScaleInputNode = queryOne(overlay, '.nh-reading-tool-scale-input');
-            this.toolGapInputNode = queryOne(overlay, '.nh-reading-tool-gap-input');
-            this.toolPageInputNode = queryOne(overlay, '.nh-reading-tool-page-input');
-            this.toolSpeedInputNode = queryOne(overlay, '.nh-reading-tool-speed-input');
-            this.fitButtonNode = queryOne(overlay, '.nh-reading-fit');
-            this.autoScrollButtonNode = queryOne(overlay, '.nh-reading-autoscroll');
-            this.fullscreenButtonNode = queryOne(overlay, '.nh-reading-fullscreen');
-            this.scrollbarItems = new Map();
-
+            this.view = new ReaderView(this.totalPages);
+            const overlay = this.overlay;
+            this.images = new ReaderImages(meta, this.view);
             this.setToolsVisible(false);
             this.applyOverlayPreferences();
-            this.titleNode.textContent = meta.title || this.getDetailTitle() || document.title;
-            this.pageStatus.textContent = '';
-            this.updateScrollbarPopper(1);
-
-            this.toolRoot?.addEventListener('pointerdown', (event) => this.handleToolPanelActivity(event));
-            this.toolRoot?.addEventListener('click', (event) => this.handleToolPanelActivity(event));
-            this.toolRoot?.addEventListener('focusin', (event) => this.handleToolPanelActivity(event));
-            this.toolRoot?.addEventListener('focusout', () => this.handleToolPanelFocusOut());
-            this.toolRoot?.addEventListener('change', (event) => this.handleToolInput(event));
-            this.toolRoot?.addEventListener('keydown', (event) => {
-                this.handleToolPanelActivity(event);
-                if (event.key !== 'Enter') return;
-                const input = event.target;
-                if (input?.blur) input.blur();
+            this.view.titleNode.textContent = meta.title || this.getDetailTitle() || document.title;
+            this.view.titleNode.title = this.view.titleNode.textContent;
+            this.bindToolLayout();
+            this.view.seekNode.disabled = this.totalPages <= 1;
+            this.view.adjustButtonNode.setAttribute('aria-controls', this.view.adjustmentsNode.id);
+            this.view.adjustButtonNode.addEventListener('click', () => this.setAdjustmentsVisible(this.view.adjustmentsNode.hidden));
+            this.view.adjustmentsNode.addEventListener('click', event => {
+                const button = event.target.closest('[data-choice]');
+                if (button) this.chooseAdjustment(button);
             });
-            this.scrollbarTrack?.addEventListener('pointerdown', (event) => this.handleScrollbarPointerDown(event));
-            this.scrollbarTrack?.addEventListener('pointermove', (event) => this.handleScrollbarPointerMove(event));
-            this.scrollbarTrack?.addEventListener('pointerup', (event) => this.handleScrollbarPointerUp(event));
-            this.scrollbarTrack?.addEventListener('pointercancel', (event) => this.handleScrollbarPointerCancel(event));
-            this.scrollContainer?.addEventListener('scroll', () => this.handleReaderScroll(), { passive: true });
+            queryOne(overlay, '.nh-reading-prev').addEventListener('click', () => this.scrollToPage(this.currentPage - 1));
+            queryOne(overlay, '.nh-reading-next').addEventListener('click', () => this.scrollToPage(this.currentPage + 1));
+            this.view.fullscreenButtonNode.hidden = !document.fullscreenEnabled || typeof overlay.requestFullscreen !== 'function';
+            this.updateFullscreenButton();
+            this.updateAutoScrollButton();
+
+            this.view.toolRoot?.addEventListener('pointerdown', (event) => this.handleToolPanelActivity(event));
+            this.view.toolRoot.addEventListener('click', event => event.stopPropagation());
+            this.view.toolRoot.addEventListener('focusin', event => {
+                this.handleToolPanelActivity(event);
+                if (event.target.matches('input[type=number]')) event.target.select();
+            });
+            this.view.toolRoot.addEventListener('focusout', () => this.handleToolPanelFocusOut());
+            this.view.toolRoot.addEventListener('pointerdown', event => {
+                if (!event.target.matches('.nh-reading-seek, [data-tool="scale"], [data-tool="gap"]')) return;
+                this.rangePointer = event.pointerId;
+                this.pauseImages();
+                event.target.setPointerCapture(event.pointerId);
+            });
+            const releaseRange = event => {
+                if (this.rangePointer !== event.pointerId) return;
+                this.rangePointer = null;
+                if (event.type === 'pointercancel') this.updateStatus();
+                this.resumeImages(60);
+            };
+            for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+                this.view.toolRoot.addEventListener(type, releaseRange);
+            }
+            this.view.toolRoot.addEventListener('input', event => {
+                const input = event.target;
+                if (input === this.view.seekNode) {
+                    // 拖动只预览页码，松开时再跳页和加载图片。
+                    this.view.toolPageInputNode.value = input.value;
+                    this.paintRange(input);
+                } else if (input.dataset.tool) {
+                    this.handleToolInput(event);
+                }
+            });
+            this.view.toolRoot.addEventListener('change', event => {
+                if (!event.target.dataset.tool) this.handleToolInput(event);
+            });
+            this.view.toolRoot.addEventListener('keydown', event => {
+                this.handleToolPanelActivity(event);
+                if (event.key === 'Enter' && event.target.matches('input')) event.target.blur();
+            });
+            const bar = this.view.scrollbarRoot;
+            bar.addEventListener('pointerdown', event => this.handleScrollbarPointerDown(event));
+            for (const type of ['pointerenter', 'pointermove']) {
+                bar.addEventListener(type, event => this.handleScrollbarPointerMove(event));
+            }
+            bar.addEventListener('pointerleave', () => {
+                if (!this.isDraggingScrollbar) this.clearScrollbarHover();
+            });
+            for (const type of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+                bar.addEventListener(type, event => this.finishScrollbarPointer(event));
+            }
+            bar.addEventListener('click', event => event.stopPropagation());
+            this.scrollContainer.addEventListener('pointerdown', event => this.handleReaderPointerDown(event));
+            this.scrollContainer.addEventListener('pointermove', event => {
+                const start = this.pointerStart;
+                if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8) start.moved = true;
+            });
+            this.scrollContainer.addEventListener('pointercancel', () => { this.pointerStart = null; });
+            this.scrollContainer.addEventListener('scroll', () => this.handleReaderScroll(), { passive: true });
             this.scrollContainer?.addEventListener('pointerup', (event) => this.handleReaderPointerUp(event));
             this.scrollContainer?.addEventListener('wheel', (event) => this.handleReaderWheel(event), { passive: false });
             this.scrollContainer?.addEventListener('touchstart', (event) => this.handleTouchStart(event), { passive: true });
             this.scrollContainer?.addEventListener('touchmove', (event) => this.handleTouchMove(event), { passive: false });
             this.scrollContainer?.addEventListener('touchend', (event) => this.handleTouchEnd(event), { passive: true });
             this.scrollContainer?.addEventListener('touchcancel', (event) => this.handleTouchEnd(event), { passive: true });
-            this.fitButtonNode?.addEventListener('click', () => this.toggleFitMode());
-            this.autoScrollButtonNode?.addEventListener('click', () => this.toggleAutoScroll());
-            this.fullscreenButtonNode?.addEventListener('click', () => void this.toggleFullscreen());
+            this.view.fitButtonNode?.addEventListener('click', () => this.toggleFitMode());
+            this.view.autoScrollButtonNode?.addEventListener('click', () => this.toggleAutoScroll());
+            this.view.fullscreenButtonNode?.addEventListener('click', () => void this.toggleFullscreen());
             this.fullscreenChangeHandler = () => this.updateFullscreenButton();
             document.addEventListener('fullscreenchange', this.fullscreenChangeHandler);
 
-            queryOne(overlay, '.nh-reading-close')?.addEventListener('click', () => {
+            this.view.closeButtonNode.addEventListener('click', () => {
                 this.close();
-            });
-
-            meta.pages.forEach((pageData, index) => {
-                this.pagesRoot.appendChild(this.buildPageFigure(pageData, index));
-                this.scrollbarTrack?.appendChild(this.createScrollbarItem(index + 1));
             });
 
             document.body.appendChild(overlay);
             document.documentElement.classList.add('nh-reading-open');
             document.body.classList.add('nh-reading-open');
+            overlay.focus({ preventScroll: true });
             this.updateScrollbarThumb();
         },
 
-        async open() {
-            if (this.isOpening || this.isOpen()) return;
-            if (!isGalleryDetailRoute() || !this.isEnabled()) return;
+        cancelOpen() {
+            this.pendingOpen = null;
+            document.getElementById('nh-reading-mode-btn')?.classList.remove('is-loading');
+        },
+
+        open() {
+            return this.openGallery({ galleryId: getCurrentGalleryIdFromLocation(), source: 'detail' });
+        },
+
+        async openGallery({ galleryId, startPage, source = 'detail', returnFocus, reuseHistory = false }) {
+            galleryId = String(galleryId || '');
+            if (!/^\d+$/.test(galleryId) || this.isOpen() || !this.isEnabled()) return;
+            if (source !== 'preview' && galleryId !== getCurrentGalleryIdFromLocation()) return;
+            if (this.pendingOpen?.galleryId === galleryId && this.pendingOpen.route === location.href) return;
             Styles.ensureFeatureStyles('readingMode');
 
-            const galleryId = getCurrentGalleryIdFromLocation();
-            if (!galleryId) return;
-
-            this.isOpening = true;
+            // 对象身份区分 A → B → A 的不同请求，旧请求也不能清掉新按钮的加载态。
+            const previewId = reuseHistory && history.state?.nhPreviewSessionId;
+            const request = { galleryId, source, route: location.href };
+            this.pendingOpen = request;
+            const isCurrent = () => this.pendingOpen === request && this.isEnabled()
+                && request.route === location.href && (!previewId || history.state?.nhPreviewSessionId === previewId);
             const entryButton = document.getElementById('nh-reading-mode-btn');
             entryButton?.classList.add('is-loading');
 
             try {
                 await CDN.ensure();
-                const meta = await GalleryMeta.get(galleryId);
+                if (!isCurrent()) return;
+                const meta = await GalleryMeta.get(galleryId, { priority: 'interactive' });
+                if (!isCurrent()) return;
                 if (!meta?.pages?.length) {
                     showToast(getUIText('reading_mode_open_failed'), { type: 'error' });
                     return;
                 }
 
+                this.source = source;
+                this.route = request.route;
+                this.returnFocus = returnFocus || (source === 'preview' ? document.activeElement : entryButton);
                 this.currentGalleryId = galleryId;
-                this.currentGalleryMeta = meta;
-                this.totalPages = meta.total || meta.pages.length;
+                this.totalPages = meta.pages.length;
                 this.currentPage = 1;
 
                 this.buildOverlay(meta);
-                this.updateStatus();
-                this.updateActiveScrollbarItem(1);
-                this.setupLazyObserver();
-                this.setupPageObserver();
+                this.images.setupLazyObserver();
+                // 横竖屏或全屏切换后，适应高度以滚动区的实际高度为准。
+                this.viewport = { width: this.scrollContainer.clientWidth, height: this.scrollContainer.clientHeight };
+                this.resizeObserver = new ResizeObserver(entries => {
+                    if (!this.view) return;
+                    // 轨道独立于工具栏，仅在视口变化或切换紧凑布局时重新测量。
+                    if (entries.some(entry => entry.target === this.view.scrollbarTrack)) {
+                        if (!this.view.scrollbarTrack.clientHeight) {
+                            if (this.isDraggingScrollbar) this.endScrollbarDrag();
+                            this.clearScrollbarHover();
+                        }
+                        this.updateScrollbarThumb();
+                    }
+                    if (!entries.some(entry => entry.target === this.scrollContainer)) return;
+                    const { clientWidth, clientHeight } = this.scrollContainer;
+                    this.view.syncScrollbarItems();
+                    if (this.viewportChanged()) {
+                        const anchor = this.resizeAnchor;
+                        if (anchor?.page.offsetHeight) {
+                            this.scrollContainer.scrollTop = anchor.page.offsetTop + anchor.ratio * anchor.page.offsetHeight;
+                            this.layoutScrollTop = this.scrollContainer.scrollTop;
+                        }
+                    }
+                    this.viewport = { width: clientWidth, height: clientHeight };
+                    this.updateScrollbarThumb();
+                });
+                this.resizeObserver.observe(this.scrollContainer);
+                this.resizeObserver.observe(this.view.scrollbarTrack);
                 this.bindKeydown();
                 this.bindPopstate();
-                this.pushHistoryEntry();
-                this.restoreProgress();
+                this.pushHistoryEntry(reuseHistory);
+                this.restoreProgress(startPage);
+                return true;
             } catch (error) {
+                if (!isCurrent()) return;
+                if (this.view) this.close({ failed: true });
                 console.error('[nHentai Pro] Failed to open reading mode:', error);
                 showToast(getUIText('reading_mode_open_failed'), { type: 'error' });
             } finally {
-                this.isOpening = false;
-                entryButton?.classList.remove('is-loading');
+                if (this.pendingOpen === request) this.cancelOpen();
             }
         },
 
-        close({ fromHistory = false } = {}) {
-            if (!this.isOpen()) return;
-            this.persistProgress();
+        close({ fromHistory = false, failed = false } = {}) {
+            this.cancelOpen();
+            if (!this.view) return;
+            if (!failed) {
+                this.syncCurrentPage();
+                this.persistProgress();
+            }
             Config.flush();
             this.clearSaveTimer();
-            this.clearToolAutoHideTimer();
             if (this.scrollbarRaf) {
                 cancelAnimationFrame(this.scrollbarRaf);
                 this.scrollbarRaf = 0;
@@ -1214,6 +1131,7 @@
             this.stopAutoScroll();
             this.teardownObservers();
             this.unbindKeydown();
+            this.unbindToolLayout?.();
             if (this.fullscreenChangeHandler) {
                 document.removeEventListener('fullscreenchange', this.fullscreenChangeHandler);
                 this.fullscreenChangeHandler = null;
@@ -1224,29 +1142,25 @@
                 });
             }
             this.overlay?.remove();
+            if (this.returnFocus?.isConnected) this.returnFocus.focus?.({ preventScroll: true });
+            this.returnFocus = null;
+            if (this.source === 'preview' && !failed) {
+                applyReadingProgressBadges(getGalleryNodes(document), this.currentGalleryId);
+            }
             this.releaseHistoryEntry(fromHistory);
 
-            this.overlay = null;
-            this.scrollContainer = null;
-            this.pagesRoot = null;
-            this.pageStatus = null;
-            this.titleNode = null;
-            this.scrollbarRoot = null;
-            this.scrollbarTrack = null;
-            this.scrollbarThumb = null;
-            this.scrollbarPopper = null;
-            this.toolRoot = null;
-            this.toolScaleInputNode = null;
-            this.toolGapInputNode = null;
-            this.toolPageInputNode = null;
-            this.toolSpeedInputNode = null;
-            this.fitButtonNode = null;
-            this.autoScrollButtonNode = null;
-            this.fullscreenButtonNode = null;
+            this.clearToolAutoHideTimer();
+            this.view = null;
+            this.images = null;
+            this.layoutScrollTop = null;
             this.pinchState = null;
+            this.pointerStart = null;
+            this.rangePointer = null;
+            this.resizeAnchor = null;
+            this.viewport = null;
+            this.source = '';
+            this.route = '';
             this.lastReaderScrollAt = 0;
-            this.currentGalleryMeta = null;
-            this.scrollbarItems = new Map();
             this.scrollbarPointerId = null;
             this.isDraggingScrollbar = false;
 
@@ -1256,16 +1170,13 @@
         },
 
         refresh() {
-            Styles.ensureFeatureStyles('readingMode');
-            const routeGalleryId = getCurrentGalleryIdFromLocation();
-            if (this.isOpen() && this.currentGalleryId && routeGalleryId !== this.currentGalleryId) {
-                this.close();
+            if (this.isOpen() && (this.route !== location.href || !this.isEnabled())) {
+                this.close({ fromHistory: this.route !== location.href });
             }
             this.ensureEntryButton();
-            if (!isGalleryDetailRoute()) {
-                this.close();
-            } else if (this.isOpen()) {
+            if (this.isOpen()) {
                 this.applyOverlayPreferences();
+                this.images.updatePreload(this.currentPage - 1);
             }
         }
     };

@@ -80,12 +80,32 @@
         return !isOfficialSearchAutocompleteVisible(form);
     }
 
+    let searchBinding = null;
+    // 搜索框在窄屏导航中未必居中。以宿主实际坐标约束菜单两侧的留白。
+    function fitSearchMenu(node) {
+        if (!node?.parentElement) return;
+        const compact = window.innerWidth <= 520;
+        const host = node.parentElement.getBoundingClientRect();
+        const width = Math.min(window.innerWidth - 16, Math.max(280, host.width));
+        const left = Math.max(8, Math.min(host.left, window.innerWidth - width - 8));
+        node.style.width = compact ? width + 'px' : '';
+        node.style.left = compact ? (left - host.left) + 'px' : '';
+        node.style.right = compact ? 'auto' : '';
+    }
+
     function setupSearchUI() {
         const form = document.querySelector('form[action="/search/"]');
-        if (!form) return;
-        form.style.position = 'relative';
-        const input = form.querySelector('input[name="q"]');
+        const input = form?.querySelector('input[name="q"]');
+        const signature = JSON.stringify([Config.get('enableQuickTags'), Config.get('quickTagsSettings'),
+            Config.get('enableSuggestions'), getSearchSuggestionMode(), getSettingsLanguage()]);
+        if (input && searchBinding?.input === input && searchBinding.form === form
+            && searchBinding.signature === signature && (!searchUiActiveQuickTags || searchUiActiveQuickTags.isConnected)) return;
+        searchBinding?.dispose();
+        searchBinding = null;
         if (!input) return;
+        const controller = new AbortController();
+        const { signal } = controller;
+        form.style.position = 'relative';
         searchUiActiveForm = form;
         searchUiActiveInput = input;
         let lastSuggestions = [];
@@ -186,7 +206,6 @@
         const qtContainer = createQuickTags();
         searchUiActiveQuickTags = qtContainer;
         searchUiActiveSuggestionHost = input.parentNode;
-        if (input.dataset.nhSearchEnhanced === '1') return;
         input.dataset.nhSearchEnhanced = '1';
         form.addEventListener('submit', (e) => {
             // 中文转英文语法只依赖 cnToItem，不需要等搜索索引（Worker）就绪。
@@ -230,20 +249,23 @@
                 }
             }
             input.value = merged.join(' ');
-        });
-        const handleInput = debounce(async () => {
+        }, { signal });
+        const handleInput = () => scheduleSearch(++activeSearchToken);
+        const scheduleSearch = debounce(async searchToken => {
+            if (signal.aborted || searchToken !== activeSearchToken || document.activeElement !== input) return;
             if (!DB.indexReady || !Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') {
                 clearSearchSuggestionBox();
                 lastSuggestions = [];
                 return;
             }
             form.classList.remove('nh-helper-cn-suggestion-active');
-            const searchToken = ++activeSearchToken;
+            const revision = DB.revision;
             const fullValue = input.value;
             // 只对光标之前的内容做联想，在已有查询中间编辑时也能命中正在输入的词。
             const query = fullValue.slice(0, getInputCaret());
             const suggestions = await DB.search(query);
-            if (searchToken !== activeSearchToken || input.value !== fullValue) return;
+            if (signal.aborted || searchToken !== activeSearchToken || input.value !== fullValue
+                || !input.isConnected || document.activeElement !== input || revision !== DB.revision) return;
             const helperState = resolveHelperSuggestions(form, suggestions);
             lastSuggestions = helperState.items;
             clearSearchSuggestionBox();
@@ -266,6 +288,7 @@
             });
             input.parentNode.style.position = 'relative';
             input.parentNode.appendChild(box);
+            fitSearchMenu(box);
             searchUiActiveSuggestionHost = input.parentNode;
         }, 200);
 
@@ -299,7 +322,7 @@
             input.focus();
             input.setSelectionRange(nextHead.length, nextHead.length);
         }
-        input.addEventListener('input', handleInput);
+        input.addEventListener('input', handleInput, { signal });
         const clearLoadingWatcher = () => {
             if (loadingCheckInterval) {
                 clearInterval(loadingCheckInterval);
@@ -310,7 +333,19 @@
             }
             loadingBox = null;
         };
-        input.addEventListener('focus', () => {
+        searchBinding = {
+            form, input, signature,
+            dispose() {
+                controller.abort();
+                activeSearchToken++;
+                clearLoadingWatcher();
+                clearSearchSuggestionBox();
+                qtContainer?.remove();
+                delete input.dataset.nhSearchEnhanced;
+                searchUiActiveForm = searchUiActiveInput = searchUiActiveQuickTags = searchUiActiveSuggestionHost = null;
+            }
+        };
+        const onFocus = () => {
             searchUiActiveForm = form;
             searchUiActiveInput = input;
             searchUiActiveQuickTags = qtContainer;
@@ -322,6 +357,7 @@
                 return;
             }
             // 搜索索引懒加载：第一次聚焦搜索框时才启动 Worker 建索引。
+            fitSearchMenu(qtContainer);
             DB.ensureWorker();
             if (!DB.indexReady) {
                 if (shouldShowSuggestionLoading(form) && (!loadingBox || !loadingBox.isConnected)) {
@@ -332,6 +368,8 @@
                 }
                 if (!loadingCheckInterval) {
                     loadingCheckInterval = setInterval(() => {
+                        if (!input.isConnected) return searchBinding?.dispose();
+                        if (DB.workerFailed || DB.initialized && !DB.data?.tag) return clearLoadingWatcher();
                         if (DB.indexReady) {
                             clearLoadingWatcher();
                             if (document.activeElement === input) {
@@ -342,17 +380,21 @@
                 }
             } else handleInput();
             if (searchUiActiveQuickTags) searchUiActiveQuickTags.style.display = 'flex';
-        });
+        };
+        input.addEventListener('focus', onFocus, { signal });
+        if (document.activeElement === input) onFocus();
         input.addEventListener('blur', () => {
-            if (document.activeElement !== input) {
-                clearLoadingWatcher();
-            }
-        });
+            activeSearchToken++;
+            clearLoadingWatcher();
+            clearSearchSuggestionBox();
+        }, { signal });
         input.addEventListener('keydown', (e) => {
             // 输入法组字中的 Enter/方向键属于输入法，不能当作选择联想项。
             if (e.isComposing || e.keyCode === 229) return;
             const box = document.querySelector('.nh-helper-suggestion-box');
             if (e.key === 'Escape') {
+                activeSearchToken++;
+                clearLoadingWatcher();
                 if (box) clearSearchSuggestionBox();
                 if (searchUiActiveQuickTags) searchUiActiveQuickTags.style.display = 'none';
                 return;
@@ -398,6 +440,6 @@
                     });
                 }
             }
-        });
+        }, { signal });
     }
 

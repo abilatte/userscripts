@@ -32,7 +32,9 @@
                 };
             }
 
-            const ext = EXT_MAP[page?.t] || 'jpg';
+            // 旧版有效类型码可推导路径，缺少路径和类型时不能补造 jpg。
+            const ext = Object.hasOwn(EXT_MAP, page?.t) && EXT_MAP[page.t];
+            if (!ext) return { number: index + 1, path: '' };
             return {
                 number: index + 1,
                 path: mediaId ? `galleries/${mediaId}/${index + 1}.${ext}` : '',
@@ -52,7 +54,7 @@
             galleryId: data.id || null,
             mediaId,
             pages,
-            total: Number(data.num_pages || data.total_pages) || pages.length,
+            total: Number(data.num_pages ?? data.total_pages ?? pages.length),
             tag_ids: tagIds,
             tagIds,
             blacklisted: data.blacklisted === true,
