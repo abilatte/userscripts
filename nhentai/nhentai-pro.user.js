@@ -3,7 +3,7 @@
 // @name:en nhentai Pro
 // @namespace https://github.com/abilatte
 // @homepageURL https://github.com/abilatte/userscripts
-// @version 3.0.0
+// @version 3.0.1
 // @description 中文搜索标签、全站标签汉化、封面悬停预览、卷轴阅读、无限滚动与语言筛选
 // @description:en Chinese tag search, site-wide tag translation, cover hover preview, scroll reader, infinite scroll and language filter.
 // @author abilatte
@@ -11,12 +11,15 @@
 // @icon https://nhentai.net/favicon.png
 // @require https://nhentai.net/userscript/v1.js
 // @connect raw.githubusercontent.com
-// @grant GM_addStyle
 // @grant GM_setValue
 // @grant GM_getValue
 // @grant GM_deleteValue
 // @grant GM_xmlhttpRequest
 // @grant GM_registerMenuCommand
+// @grant GM.setValue
+// @grant GM.getValue
+// @grant GM.deleteValue
+// @grant GM.xmlHttpRequest
 // @license GPL-3.0-only
 // @run-at document-end
 // @downloadURL https://raw.githubusercontent.com/abilatte/userscripts/main/nhentai/nhentai-pro.user.js
@@ -25,6 +28,139 @@
 
 (function() {
     'use strict';
+
+    // 只预读同步业务需要的键。旧词库按需迁移，不常驻这份缓存。
+    const GMCompat = (() => {
+        const gm = typeof GM !== 'undefined' ? GM : null;
+        const legacyGet = typeof GM_getValue === 'function' ? GM_getValue : null;
+        const legacySet = typeof GM_setValue === 'function' ? GM_setValue : null;
+        const legacyDelete = typeof GM_deleteValue === 'function' ? GM_deleteValue : null;
+        const capabilities = {
+            storage: legacyGet ? 'sync' : typeof gm?.getValue === 'function' ? 'async' : 'memory',
+            menuCommand: typeof GM_registerMenuCommand === 'function',
+            xhr: typeof GM_xmlhttpRequest === 'function' ? 'legacy'
+                : typeof gm?.xmlHttpRequest === 'function' ? 'gm4' : 'none'
+        };
+        const gmValues = new Map();
+        const readErrors = new Set();
+        let initialization;
+        let writes = Promise.resolve();
+
+        function readFailed(key) {
+            readErrors.add(key);
+            console.warn('[nHentai Pro] GM 读取失败，本页仅在内存中修改', key);
+        }
+
+        async function getValueAsync(key, defaultValue) {
+            if (capabilities.storage === 'memory' || readErrors.has(key)
+                || (capabilities.storage === 'async' && gmValues.has(key))) {
+                return gmValues.has(key) ? gmValues.get(key) : defaultValue;
+            }
+            try {
+                const result = legacyGet ? legacyGet(key, defaultValue) : gm.getValue(key, defaultValue);
+                if (typeof result?.then === 'function') capabilities.storage = 'async';
+                const value = await result;
+                return value === undefined ? defaultValue : value;
+            } catch {
+                readFailed(key);
+                return defaultValue;
+            }
+        }
+
+        // 同步管理器保留即时写入。异步写入与删除共用队列，单次失败不阻塞后续操作。
+        function persist(key, legacy, method, ...args) {
+            if (capabilities.storage === 'memory' || readErrors.has(key)) return;
+            const failed = () => console.warn('[nHentai Pro] GM 写入失败', key);
+            if (capabilities.storage === 'sync' && legacy) {
+                try {
+                    const result = legacy(key, ...args);
+                    if (typeof result?.then !== 'function') return;
+                    capabilities.storage = 'async';
+                    writes = Promise.resolve(result).catch(failed);
+                } catch {
+                    failed();
+                }
+                return;
+            }
+            writes = writes.then(() => {
+                if (typeof gm?.[method] === 'function') return gm[method](key, ...args);
+                if (legacy) return legacy(key, ...args);
+                failed();
+            }).catch(failed);
+        }
+
+        return {
+            capabilities,
+            async init(keys = ['user_settings', 'nh_reading_mode_layout_preset_v2', 'nh_reading_mode_progress_v1']) {
+                initialization ??= Promise.all(keys.map(async key => {
+                    const value = await getValueAsync(key, undefined);
+                    if (value !== undefined) gmValues.set(key, value);
+                }));
+                await initialization;
+            },
+            hasReadError: key => readErrors.has(key),
+            getValueAsync,
+            getValue(key, defaultValue) {
+                if (capabilities.storage === 'sync' && !readErrors.has(key)) {
+                    try {
+                        const value = legacyGet(key, defaultValue);
+                        if (typeof value?.then !== 'function') return value === undefined ? defaultValue : value;
+                        // 管理器在预读之后才改为返回 Promise，不能把它交给同步 JSON.parse。
+                        capabilities.storage = 'async';
+                        if (!gmValues.has(key)) readFailed(key);
+                        Promise.resolve(value).catch(() => {
+                            if (!readErrors.has(key)) readFailed(key);
+                        });
+                    } catch {
+                        readFailed(key);
+                    }
+                }
+                return gmValues.has(key) ? gmValues.get(key) : defaultValue;
+            },
+            setValue(key, value) {
+                gmValues.set(key, value);
+                persist(key, legacySet, 'setValue', value);
+            },
+            deleteValue(key) {
+                gmValues.delete(key);
+                persist(key, legacyDelete, 'deleteValue');
+            },
+            flush: () => writes,
+            registerMenuCommand(label, callback) {
+                if (typeof GM_registerMenuCommand !== 'function') return false;
+                GM_registerMenuCommand(label, callback);
+                return true;
+            },
+            xmlhttpRequest(details) {
+                // GM4 可能触发回调、返回响应 Promise，或两者都有。终态只通知一次。
+                let settled = false;
+                const finish = name => result => {
+                    if (settled) return;
+                    settled = true;
+                    details[name]?.(result);
+                };
+                const callbacks = {
+                    onload: finish('onload'), onerror: finish('onerror'),
+                    ontimeout: finish('ontimeout'), onabort: finish('onabort')
+                };
+                try {
+                    let request;
+                    const options = { ...details, ...callbacks };
+                    if (typeof GM_xmlhttpRequest === 'function') request = GM_xmlhttpRequest(options);
+                    else if (typeof gm?.xmlHttpRequest === 'function') request = gm.xmlHttpRequest(options);
+                    else throw new Error('GM_xmlhttpRequest unavailable');
+                    if (typeof request?.then === 'function') {
+                        Promise.resolve(request).then(response => {
+                            if (response?.responseText !== undefined) callbacks.onload(response);
+                        }, callbacks.onerror);
+                    }
+                    return request;
+                } catch (error) {
+                    callbacks.onerror(error);
+                }
+            }
+        };
+    })();
 
     // 设置面板、旧配置迁移与阅读器共用数值边界，空输入不等于零间距。
     const ReaderSettings = {
@@ -247,25 +383,30 @@
     const Config = {
         settings: {},
         load() {
-            const stored = GM_getValue('user_settings', '{}');
-            let parsed = {};
+            const stored = GMCompat.getValue('user_settings', '{}');
+            let parsed;
             try {
-                parsed = JSON.parse(stored);
+                parsed = typeof stored === 'string' ? JSON.parse(stored) : stored;
             } catch (e) {}
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) parsed = {};
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                this.settings = this.normalize({});
+                return;
+            }
             this.settings = this.normalize(parsed);
+            if (GMCompat.hasReadError('user_settings')) return;
             const parsedReadingModeWidth = Number(parsed.readingModeImageMaxWidth);
             const parsedReadingModeGap = Number(parsed.readingModeImageGap);
             const shouldAutoTuneReadingModeLayout =
-                !GM_getValue(READING_MODE_LAYOUT_PRESET_V2_KEY, false) &&
+                !GMCompat.getValue(READING_MODE_LAYOUT_PRESET_V2_KEY, false) &&
+                !GMCompat.hasReadError(READING_MODE_LAYOUT_PRESET_V2_KEY) &&
                 parsed.readingModeImageScalePercent == null &&
                 (!Number.isFinite(parsedReadingModeWidth) || parsedReadingModeWidth === 1120) &&
                 (!Number.isFinite(parsedReadingModeGap) || parsedReadingModeGap === 18);
             if (shouldAutoTuneReadingModeLayout) {
                 this.settings.readingModeImageScalePercent = ReaderSettings.scale.initial;
                 this.settings.readingModeImageGap = ReaderSettings.gap.initial;
-                GM_setValue(READING_MODE_LAYOUT_PRESET_V2_KEY, true);
                 this.save();
+                GMCompat.setValue(READING_MODE_LAYOUT_PRESET_V2_KEY, true);
             }
         },
         normalize(parsed) {
@@ -341,7 +482,7 @@
                 clearTimeout(this.saveTimer);
                 this.saveTimer = null;
             }
-            GM_setValue('user_settings', JSON.stringify(this.settings));
+            GMCompat.setValue('user_settings', JSON.stringify(this.settings));
         },
         // 高频调整（如 Ctrl+滚轮缩放）先改内存值，停止操作后再落盘一次。
         setDeferred(key, val, delay = 400) {
@@ -369,7 +510,7 @@
             this.save();
         }
     };
-    Config.load();
+    Config.settings = Config.normalize({});
     window.addEventListener('pagehide', () => Config.flush());
 
     const Dict = {
@@ -2891,7 +3032,7 @@ ul.menu.left > li.dropdown { display: none !important; }
             return requiredNamespaces.every(ns => data[ns] && Object.keys(data[ns]).length > 0);
         },
         async init() {
-            GM_registerMenuCommand(getUIText('menu_force_update'), () => this.update(true));
+            GMCompat.registerMenuCommand(getUIText('menu_force_update'), () => this.update(true));
             let dbMeta = (await IDB_Helper.get('db_meta')) || {
                 lastUpdate: 0,
                 version: 0
@@ -2899,17 +3040,17 @@ ul.menu.left > li.dropdown { display: none !important; }
             const now = Date.now();
             let idbData = await IDB_Helper.get('tag_db');
             if (!idbData) {
-                const legacyData = GM_getValue('tag_db', null);
+                const legacyData = await GMCompat.getValueAsync('tag_db', null);
                 if (legacyData) {
                     try {
                         idbData = JSON.parse(legacyData);
                         await IDB_Helper.set('tag_db', idbData);
                         dbMeta = {
-                            lastUpdate: GM_getValue('last_update', now),
-                            version: GM_getValue('db_version', DB_VERSION)
+                            lastUpdate: await GMCompat.getValueAsync('last_update', now),
+                            version: await GMCompat.getValueAsync('db_version', DB_VERSION)
                         };
                         await IDB_Helper.set('db_meta', dbMeta);
-                        if (await IDB_Helper.open()) GM_deleteValue('tag_db');
+                        if (await IDB_Helper.open()) GMCompat.deleteValue('tag_db');
                     } catch (e) {}
                 }
             }
@@ -3027,7 +3168,10 @@ ul.menu.left > li.dropdown { display: none !important; }
                 runContentTranslation(document);
                 this.terminateWorker();
                 this.syncWorker();
-                if (force) location.reload();
+                if (force) {
+                    await GMCompat.flush();
+                    location.reload();
+                }
             } catch (e) {
                 console.error(e);
                 // 远端失败时继续使用本地已有词库，避免版本升级/完整性检查失败后汉化与联想整体失效。
@@ -3209,7 +3353,7 @@ ul.menu.left > li.dropdown { display: none !important; }
         fetchText(url, timeoutMs = this.fetchTimeoutMs) {
             return new Promise((resolve) => {
                 const fail = () => resolve({ text: '', ok: false });
-                GM_xmlhttpRequest({
+                GMCompat.xmlhttpRequest({
                     method: 'GET',
                     url: url + (url.includes('?') ? '&' : '?') + 't=' + Date.now(),
                     timeout: timeoutMs,
@@ -4064,25 +4208,25 @@ ul.menu.left > li.dropdown { display: none !important; }
     }
 
     function setupSettingsUI() {
-        GM_registerMenuCommand(getUIText('menu_toggle_settings_button'), () => {
+        GMCompat.registerMenuCommand(getUIText('menu_toggle_settings_button'), () => {
             const current = Config.get('showPageSettingsButton');
             Config.set('showPageSettingsButton', !current);
             updatePageSettingsButton();
         });
         // 菜单回调会收到事件参数，不能直接当作 showSettingsModal 的选项传入。
-        GM_registerMenuCommand(getUIText('menu_open_settings'), () => showSettingsModal());
+        GMCompat.registerMenuCommand(getUIText('menu_open_settings'), () => showSettingsModal());
     }
 
     function updatePageSettingsButton() {
         const navLeft = document.querySelector('ul.menu.left');
         const existingBtn = document.getElementById('nh-web-settings-btn');
-        const show = Config.get('showPageSettingsButton');
+        const show = !GMCompat.capabilities.menuCommand || Config.get('showPageSettingsButton');
 
         if (show) {
             if (navLeft && !existingBtn) {
                 const li = document.createElement('li');
                 li.id = 'nh-web-settings-btn';
-                li.className = 'desktop';
+                if (GMCompat.capabilities.menuCommand) li.className = 'desktop';
                 li.innerHTML = `<a href="javascript:void(0)" class="link"><i class="fa fa-cog"></i>${getUIText('btn_settings')}</a>`;
                 li.onclick = (e) => {
                     e.preventDefault();
@@ -4580,7 +4724,7 @@ ul.menu.left > li.dropdown { display: none !important; }
                 </div>
                 <div class="nh-modal-tools">
                     <button type="button" id="nh-lang-switch" class="nh-btn nh-btn-secondary nh-lang-switch-btn">${lang === 'zh' ? 'English' : '中文'}</button>
-                    <span class="version">v3.0.0</span>
+                    <span class="version">v3.0.1</span>
                 </div>
             </div>
 
@@ -5045,7 +5189,7 @@ ul.menu.left > li.dropdown { display: none !important; }
             const settings = exportableSettings();
             const payload = {
                 app: SETTINGS_BACKUP_APP_ID,
-                version: '3.0.0',
+                version: '3.0.1',
                 exportedAt: new Date().toISOString(),
                 settings,
                 readingProgress: ReadingModeStorage.readAll()
@@ -5082,6 +5226,7 @@ ul.menu.left > li.dropdown { display: none !important; }
             Config.setMany(patch);
             ReadingModeStorage.merge(payload.readingProgress);
             if (patch.enableMetaPersistentCache === false) await GalleryMetaStore.clear();
+            await GMCompat.flush();
             location.reload();
         };
 
@@ -5095,6 +5240,7 @@ ul.menu.left > li.dropdown { display: none !important; }
                 ...preserved
             };
             Config.save();
+            await GMCompat.flush();
             location.reload();
         });
 
@@ -5203,6 +5349,7 @@ ul.menu.left > li.dropdown { display: none !important; }
             // 关闭持久缓存时先清空已缓存的数据。
             if (disablingMetaCache) await GalleryMetaStore.clear();
             if (needsReload) {
+                await GMCompat.flush();
                 location.reload();
                 return;
             }
@@ -10144,7 +10291,7 @@ ul.menu.left > li.dropdown { display: none !important; }
     const ReadingModeStorage = {
         readAll() {
             try {
-                const raw = GM_getValue(READING_MODE_PROGRESS_KEY, '{}');
+                const raw = GMCompat.getValue(READING_MODE_PROGRESS_KEY, '{}');
                 const parsed = JSON.parse(raw);
                 return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
             } catch (error) {
@@ -10154,7 +10301,7 @@ ul.menu.left > li.dropdown { display: none !important; }
 
         writeAll(data) {
             try {
-                GM_setValue(READING_MODE_PROGRESS_KEY, JSON.stringify(data));
+                GMCompat.setValue(READING_MODE_PROGRESS_KEY, JSON.stringify(data));
             } catch (error) {}
         },
 
@@ -13718,6 +13865,8 @@ ul.menu.left > li.dropdown { display: none !important; }
 
         async start() {
             console.log('[nHentai Pro] 正在启动...');
+            await GMCompat.init();
+            Config.load();
             this.runSyncPhase();
             await this.runAsyncPhase();
         }

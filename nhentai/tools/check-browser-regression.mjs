@@ -21,6 +21,44 @@ const pw = packages.find(name => {
 
 const script = fileURLToPath(new URL('../nhentai-pro.user.js', import.meta.url));
 
+async function checkUserscripts(page) {
+    await page.goto('https://offline.invalid/g/101/');
+    assert.deepEqual(await page.evaluate(() => Object.getOwnPropertyNames(window).filter(k => k.startsWith('GM_'))), []);
+    assert.deepEqual(await page.evaluate(() => Object.keys(window.GM).sort()),
+        ['deleteValue','getValue','setValue','xmlHttpRequest']);
+    await page.waitForFunction(() => document.querySelector('#content h2')?.textContent === '当前热门'
+        && document.querySelector('#tags .nh-translated-tag')?.textContent === '星空');
+    const entry = page.locator('#nh-reading-mode-btn');
+    assert.equal(await entry.locator('.text').textContent(), '卷轴阅读');
+    const settings = page.locator('#nh-web-settings-btn a');
+    await settings.tap();
+    assert.equal(await page.locator('#cfg-page-btn').isChecked(), false);
+    assert.equal(await page.locator('#cfg-reading-mode-fit').inputValue(), 'height');
+    assert.equal(await page.locator('#cfg-page-numbers').isChecked(), false);
+    await page.locator('#cfg-page-numbers + .nh-slider').tap();
+    await page.locator('#nh-settings-save').tap();
+    await page.waitForFunction(() => JSON.parse(lab.gm.user_settings).showPageNumbers === true);
+    assert.ok(await settings.isVisible());
+    await entry.tap();
+    await page.locator('#nh-reading-overlay').waitFor();
+    await page.locator('.nh-reading-next').tap();
+    await page.waitForFunction(() => JSON.parse(lab.gm.nh_reading_mode_progress_v1)[101]?.page === 2);
+    await page.keyboard.press('Escape');
+    await page.locator('#nh-reading-overlay').waitFor({state:'detached'});
+    assert.equal(await entry.locator('.text').textContent(), '继续阅读 2/500');
+    const state = await page.evaluate(() => ({
+        settings: JSON.parse(lab.gm.user_settings),
+        progress: JSON.parse(lab.gm.nh_reading_mode_progress_v1),
+        errors: lab.errors
+    }));
+    assert.equal(state.settings.showPageSettingsButton, false);
+    assert.equal(state.settings.readingModeImageGap, 18);
+    assert.equal(state.progress[101].total, 500);
+    assert.equal(state.progress[102].page, 7);
+    assert.deepEqual(state.errors, []);
+    return { translated:true, settingsSaved:true, page:state.progress[101].page, errors:state.errors };
+}
+
 async function regression() {
     assert(pw, 'Set PLAYWRIGHT_CORE to a local playwright-core installation');
     fs.mkdirSync(output, {recursive:true});
@@ -30,17 +68,24 @@ async function regression() {
     });
     const report = {chrome:browser.version(),shots:[],pageerror:[]};
     try {
-        for (const mobile of [false,true]) {
+        for (const prefix of ['desktop-1440','mobile-390','userscripts-gm4-390']) {
+            const mobile = prefix !== 'desktop-1440';
+            const gm4 = prefix === 'userscripts-gm4-390';
             const viewport = mobile ? {width:390,height:844} : {width:1440,height:900};
-            const prefix = mobile ? 'mobile-390' : 'desktop-1440';
             const page = await browser.newPage({viewport,offline:true,hasTouch:mobile,isMobile:mobile,serviceWorkers:'block'});
             page.on('pageerror',e=>report.pageerror.push(e.stack));
             await page.route('**/*',route=>{
                 const url=new URL(route.request().url());
                 if (url.hostname !== 'offline.invalid') return route.abort();
                 if (url.pathname==='/bundle.js') return route.fulfill({path:script,contentType:'application/javascript'});
-                return route.fulfill({contentType:'text/html; charset=utf-8',body:fixture()});
+                return route.fulfill({contentType:'text/html; charset=utf-8',body:fixture({gm4})});
             });
+            if (gm4) {
+                report[prefix] = await checkUserscripts(page);
+                console.log(prefix, JSON.stringify(report[prefix]));
+                await page.close();
+                continue;
+            }
             const cdp=await page.context().newCDPSession(page);
             await page.exposeFunction('driver',async (method,arg)=>{
                 if(method==='shot'){

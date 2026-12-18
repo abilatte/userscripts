@@ -450,25 +450,25 @@
     }
 
     function setupSettingsUI() {
-        GM_registerMenuCommand(getUIText('menu_toggle_settings_button'), () => {
+        GMCompat.registerMenuCommand(getUIText('menu_toggle_settings_button'), () => {
             const current = Config.get('showPageSettingsButton');
             Config.set('showPageSettingsButton', !current);
             updatePageSettingsButton();
         });
         // 菜单回调会收到事件参数，不能直接当作 showSettingsModal 的选项传入。
-        GM_registerMenuCommand(getUIText('menu_open_settings'), () => showSettingsModal());
+        GMCompat.registerMenuCommand(getUIText('menu_open_settings'), () => showSettingsModal());
     }
 
     function updatePageSettingsButton() {
         const navLeft = document.querySelector('ul.menu.left');
         const existingBtn = document.getElementById('nh-web-settings-btn');
-        const show = Config.get('showPageSettingsButton');
+        const show = !GMCompat.capabilities.menuCommand || Config.get('showPageSettingsButton');
 
         if (show) {
             if (navLeft && !existingBtn) {
                 const li = document.createElement('li');
                 li.id = 'nh-web-settings-btn';
-                li.className = 'desktop';
+                if (GMCompat.capabilities.menuCommand) li.className = 'desktop';
                 li.innerHTML = `<a href="javascript:void(0)" class="link"><i class="fa fa-cog"></i>${getUIText('btn_settings')}</a>`;
                 li.onclick = (e) => {
                     e.preventDefault();

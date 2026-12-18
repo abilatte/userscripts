@@ -1,6 +1,6 @@
 # nHentai Pro
 
-![Version](https://img.shields.io/badge/Version-3.0.0-ed2553?style=flat-square)
+![Version](https://img.shields.io/badge/Version-3.0.1-ed2553?style=flat-square)
 ![License](https://img.shields.io/badge/License-GPLv3-blue?style=flat-square)
 
 给 [nhentai.net](https://nhentai.net/) 加上**中文搜索、标签汉化、封面预览和卷轴阅读**。装好即用，所有选项都在导航栏的「设置」里。
@@ -92,6 +92,8 @@
 ---
 
 ## 安装与设置
+
+iOS Safari 可使用 [Userscripts](https://github.com/quoid/userscripts)。脚本通过 GM4 异步 API 读写设置和阅读进度，扩展不提供菜单时，导航栏会始终保留「设置」按钮。
 
 1. 安装 [Tampermonkey](https://www.tampermonkey.net/)（或兼容的脚本管理器），再安装本脚本
 2. 打开 [nhentai.net](https://nhentai.net/)。首次运行会下载汉化词库，视网络约十几秒到半分钟，完成后自动生效

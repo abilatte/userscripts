@@ -157,25 +157,30 @@
     const Config = {
         settings: {},
         load() {
-            const stored = GM_getValue('user_settings', '{}');
-            let parsed = {};
+            const stored = GMCompat.getValue('user_settings', '{}');
+            let parsed;
             try {
-                parsed = JSON.parse(stored);
+                parsed = typeof stored === 'string' ? JSON.parse(stored) : stored;
             } catch (e) {}
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) parsed = {};
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                this.settings = this.normalize({});
+                return;
+            }
             this.settings = this.normalize(parsed);
+            if (GMCompat.hasReadError('user_settings')) return;
             const parsedReadingModeWidth = Number(parsed.readingModeImageMaxWidth);
             const parsedReadingModeGap = Number(parsed.readingModeImageGap);
             const shouldAutoTuneReadingModeLayout =
-                !GM_getValue(READING_MODE_LAYOUT_PRESET_V2_KEY, false) &&
+                !GMCompat.getValue(READING_MODE_LAYOUT_PRESET_V2_KEY, false) &&
+                !GMCompat.hasReadError(READING_MODE_LAYOUT_PRESET_V2_KEY) &&
                 parsed.readingModeImageScalePercent == null &&
                 (!Number.isFinite(parsedReadingModeWidth) || parsedReadingModeWidth === 1120) &&
                 (!Number.isFinite(parsedReadingModeGap) || parsedReadingModeGap === 18);
             if (shouldAutoTuneReadingModeLayout) {
                 this.settings.readingModeImageScalePercent = ReaderSettings.scale.initial;
                 this.settings.readingModeImageGap = ReaderSettings.gap.initial;
-                GM_setValue(READING_MODE_LAYOUT_PRESET_V2_KEY, true);
                 this.save();
+                GMCompat.setValue(READING_MODE_LAYOUT_PRESET_V2_KEY, true);
             }
         },
         normalize(parsed) {
@@ -251,7 +256,7 @@
                 clearTimeout(this.saveTimer);
                 this.saveTimer = null;
             }
-            GM_setValue('user_settings', JSON.stringify(this.settings));
+            GMCompat.setValue('user_settings', JSON.stringify(this.settings));
         },
         // 高频调整（如 Ctrl+滚轮缩放）先改内存值，停止操作后再落盘一次。
         setDeferred(key, val, delay = 400) {
@@ -279,7 +284,7 @@
             this.save();
         }
     };
-    Config.load();
+    Config.settings = Config.normalize({});
     window.addEventListener('pagehide', () => Config.flush());
 
     const Dict = {

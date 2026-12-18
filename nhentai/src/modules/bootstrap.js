@@ -370,6 +370,8 @@
 
         async start() {
             console.log('[nHentai Pro] 正在启动...');
+            await GMCompat.init();
+            Config.load();
             this.runSyncPhase();
             await this.runAsyncPhase();
         }

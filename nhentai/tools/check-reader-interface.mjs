@@ -9,7 +9,7 @@ const context = vm.createContext({
     GM_getValue: (key, fallback) => store.get(key) ?? fallback,
     GM_setValue: (key, value) => store.set(key, value)
 });
-for (const module of ['reader-policy', 'config-foundation', 'reader-progress', 'settings-modal']) {
+for (const module of ['gm-compat', 'reader-policy', 'config-foundation', 'reader-progress', 'settings-modal']) {
     const file = `src/modules/${module}.js`;
     vm.runInContext(fs.readFileSync(file, 'utf8'), context, { filename: file });
 }

@@ -113,6 +113,7 @@ const requiredFiles = [
   expectedMainScript,
   'build-userscript.mjs',
   'src/entry/header.js',
+  'src/modules/gm-compat.js',
   'src/modules/settings-navbar.js',
   'src/modules/settings-modal.js',
   'src/modules/detail-blacklist.js',
@@ -123,6 +124,7 @@ const requiredFiles = [
   'src/modules/reading-mode.js',
   'src/modules/image-loader.js',
   'tools/check-config-migration.mjs',
+  'tools/check-gm-compat.mjs',
   'tools/check-image-loader.mjs',
   'src/modules/reader-policy.js',
   'src/modules/reader-progress.js',
@@ -216,6 +218,7 @@ if (builtScript.includes(VERSION_TOKEN)) {
 
 await runNodeScriptCheck('tools/check-browser-regression.mjs', '离线回归模块及模拟页加载', failures);
 runSyntaxCheck(expectedMainScript, failures, `语法检查 ${expectedMainScript}`);
+await runNodeScriptCheck('tools/check-gm-compat.mjs', 'GM 同步与异步兼容性检查', failures);
 await runNodeScriptCheck('tools/check-config-migration.mjs', '配置与 DOM 兼容性检查', failures);
 await runNodeScriptCheck('tools/check-image-loader.mjs', '图片调度与阅读器检查', failures);
 await runNodeScriptCheck(

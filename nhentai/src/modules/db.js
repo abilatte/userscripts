@@ -111,7 +111,7 @@
             return requiredNamespaces.every(ns => data[ns] && Object.keys(data[ns]).length > 0);
         },
         async init() {
-            GM_registerMenuCommand(getUIText('menu_force_update'), () => this.update(true));
+            GMCompat.registerMenuCommand(getUIText('menu_force_update'), () => this.update(true));
             let dbMeta = (await IDB_Helper.get('db_meta')) || {
                 lastUpdate: 0,
                 version: 0
@@ -119,17 +119,17 @@
             const now = Date.now();
             let idbData = await IDB_Helper.get('tag_db');
             if (!idbData) {
-                const legacyData = GM_getValue('tag_db', null);
+                const legacyData = await GMCompat.getValueAsync('tag_db', null);
                 if (legacyData) {
                     try {
                         idbData = JSON.parse(legacyData);
                         await IDB_Helper.set('tag_db', idbData);
                         dbMeta = {
-                            lastUpdate: GM_getValue('last_update', now),
-                            version: GM_getValue('db_version', DB_VERSION)
+                            lastUpdate: await GMCompat.getValueAsync('last_update', now),
+                            version: await GMCompat.getValueAsync('db_version', DB_VERSION)
                         };
                         await IDB_Helper.set('db_meta', dbMeta);
-                        if (await IDB_Helper.open()) GM_deleteValue('tag_db');
+                        if (await IDB_Helper.open()) GMCompat.deleteValue('tag_db');
                     } catch (e) {}
                 }
             }
@@ -247,7 +247,10 @@
                 runContentTranslation(document);
                 this.terminateWorker();
                 this.syncWorker();
-                if (force) location.reload();
+                if (force) {
+                    await GMCompat.flush();
+                    location.reload();
+                }
             } catch (e) {
                 console.error(e);
                 // 远端失败时继续使用本地已有词库，避免版本升级/完整性检查失败后汉化与联想整体失效。
@@ -429,7 +432,7 @@
         fetchText(url, timeoutMs = this.fetchTimeoutMs) {
             return new Promise((resolve) => {
                 const fail = () => resolve({ text: '', ok: false });
-                GM_xmlhttpRequest({
+                GMCompat.xmlhttpRequest({
                     method: 'GET',
                     url: url + (url.includes('?') ? '&' : '?') + 't=' + Date.now(),
                     timeout: timeoutMs,

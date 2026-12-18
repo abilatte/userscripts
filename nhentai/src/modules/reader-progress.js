@@ -3,7 +3,7 @@
     const ReadingModeStorage = {
         readAll() {
             try {
-                const raw = GM_getValue(READING_MODE_PROGRESS_KEY, '{}');
+                const raw = GMCompat.getValue(READING_MODE_PROGRESS_KEY, '{}');
                 const parsed = JSON.parse(raw);
                 return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
             } catch (error) {
@@ -13,7 +13,7 @@
 
         writeAll(data) {
             try {
-                GM_setValue(READING_MODE_PROGRESS_KEY, JSON.stringify(data));
+                GMCompat.setValue(READING_MODE_PROGRESS_KEY, JSON.stringify(data));
             } catch (error) {}
         },
 

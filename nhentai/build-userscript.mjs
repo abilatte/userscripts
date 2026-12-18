@@ -6,6 +6,7 @@ const rootDir = process.cwd();
 const sourceFiles = [
   'src/entry/header.js',
   'src/entry/open.js',
+  'src/modules/gm-compat.js',
   'src/modules/reader-policy.js',
   'src/modules/config-foundation.js',
   'src/modules/core-cache.js',

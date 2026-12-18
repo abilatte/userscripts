@@ -18,7 +18,7 @@ const context = vm.createContext({
         return { status: 429, ok: false, json: async () => ({ detail: 'slow down' }) };
     }
 });
-for (const name of ['reader-policy', 'config-foundation', 'settings-modal', 'dom-utils', 'detail-blacklist',
+for (const name of ['gm-compat', 'reader-policy', 'config-foundation', 'settings-modal', 'dom-utils', 'detail-blacklist',
     'user-settings-blacklist', 'content-translation', 'infinite-scroll']) {
     const filename = `src/modules/${name}.js`;
     vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename });

@@ -816,6 +816,7 @@
             Config.setMany(patch);
             ReadingModeStorage.merge(payload.readingProgress);
             if (patch.enableMetaPersistentCache === false) await GalleryMetaStore.clear();
+            await GMCompat.flush();
             location.reload();
         };
 
@@ -829,6 +830,7 @@
                 ...preserved
             };
             Config.save();
+            await GMCompat.flush();
             location.reload();
         });
 
@@ -937,6 +939,7 @@
             // 关闭持久缓存时先清空已缓存的数据。
             if (disablingMetaCache) await GalleryMetaStore.clear();
             if (needsReload) {
+                await GMCompat.flush();
                 location.reload();
                 return;
             }

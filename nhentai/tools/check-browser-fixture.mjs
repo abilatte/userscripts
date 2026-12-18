@@ -1,5 +1,5 @@
 // Same local document for Playwright and interactive inspection. No network assets.
-export function fixture() {
+export function fixture({ gm4 = false } = {}) {
     const names = ['星野列车', '海边的风', '群山之间', '月落之前', '夏日来信', '北岸灯塔', '远行日记', '橘色海湾', '归途', '乘风'];
     return `<!doctype html><html lang="zh"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data: blob:; script-src 'self' 'unsafe-inline'; worker-src blob:; style-src 'unsafe-inline'">
@@ -27,10 +27,10 @@ export function fixture() {
     </style><body><nav><b><span>n</span>H<em>entai</em></b><form action="/search/"><input name="q" placeholder="搜索"></form><ul class="menu left"></ul></nav>
     <main id="content"><h1>最新上传</h1><div class="index-container">${names.map((name,i) =>
         `<div class="gallery lang-cn"><a class="cover" href="/g/${101+i}/"><img alt=""><div class="caption">${name} · Vol. 0${i%9+1}</div></a>${i===4?'<button class="remove-button">×</button>':''}</div>`).join('')}</div></main>
-    <script>(${install.toString()})();</script><script src="/bundle.js"></script></body></html>`;
+    <script>(${install.toString()})(${Boolean(gm4)});</script><script src="/bundle.js"></script></body></html>`;
 }
 
-function install() {
+function install(gm4) {
     const dict = { tag: { sky: '星空', 'star map': '星图', 'starry night over the mountain railway': '星光下的山间铁路' },
         artist: { north: '北方' }, group: { studio: '画室' }, parody: { train: '星野列车' },
         character: { luna: '露娜' }, language: { chinese: '中文' } };
@@ -49,11 +49,29 @@ function install() {
     const pages = Array.from({length:500},(_,i) => ({
         t:'p', w:landscape(i+1)?2100:1500, h:landscape(i+1)?1500:2100
     }));
-    Object.assign(window, {
+    if (gm4) {
+        gm.user_settings = JSON.stringify({ enableMetaPersistentCache:false, showPageSettingsButton:false,
+            showPageNumbers:false, readingModeFitMode:'height', readingModeImageGap:18 });
+        gm.nh_reading_mode_layout_preset_v2 = true;
+        gm.nh_reading_mode_progress_v1 = JSON.stringify({ 102:{ page:7, total:500, updatedAt:1 } });
+        const wait = () => new Promise(resolve => setTimeout(resolve, 25));
+        // 独立页面只注入点号版 API，模拟扩展存储往返延迟。
+        window.GM = {
+            async getValue(k,d) { await wait(); return gm[k] ?? d; },
+            async setValue(k,v) { await wait(); gm[k]=v; },
+            async deleteValue(k) { await wait(); delete gm[k]; },
+            async xmlHttpRequest(r) { await wait(); r.onerror?.({status:503}); }
+        };
+        document.querySelector('#content').innerHTML = '<h2>Popular Now</h2>' +
+            '<div id="bigcontainer"><div id="info"><h1 class="title">North Line</h1>' +
+            '<div class="buttons btn-group"><button>Download</button></div></div>' +
+            '<div id="tags"><a class="tagchip" href="/tag/sky/"><span class="name">sky</span></a></div></div>';
+    } else Object.assign(window, {
         GM_getValue:(k,d) => gm[k] ?? d, GM_setValue:(k,v) => { gm[k]=v; },
         GM_deleteValue:k => { delete gm[k]; }, GM_registerMenuCommand(){},
-        GM_xmlhttpRequest:r => queueMicrotask(() => r.onerror?.({status:503})),
-        GM_addStyle:css => document.head.appendChild(document.createElement('style')).textContent=css,
+        GM_xmlhttpRequest:r => queueMicrotask(() => r.onerror?.({status:503}))
+    });
+    Object.assign(window, {
         fetch: async input => {
             const url = new URL(input.url || input, location.href);
             const route = url.pathname;
@@ -247,7 +265,7 @@ export async function exercise() {
     await shot('settings');
     const bounds=$('#nh-settings-modal').getBoundingClientRect();
     check(bounds.width<=(mobile?390:761) && bounds.bottom<=innerHeight+1 && bounds.top>=0,'settings bounds');
-    check($('#nh-settings-modal .version').textContent==='v3.0.0','version');
+    check($('#nh-settings-modal .version').textContent==='v3.0.1','version');
     check(all('.nh-tab-btn').every(tab=>mobile ? tab.offsetTop===$('.nh-tab-btn').offsetTop : tab.offsetLeft===$('.nh-tab-btn').offsetLeft),'tab alignment');
     const fit = '#cfg-reading-mode-fit';
     const fitButton = fit + ' + .nh-select-trigger';
