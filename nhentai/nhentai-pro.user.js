@@ -3,7 +3,7 @@
 // @name:en nhentai Pro
 // @namespace https://github.com/abilatte
 // @homepageURL https://github.com/abilatte/userscripts
-// @version 3.0.1
+// @version 3.0.2
 // @description 中文搜索标签、全站标签汉化、封面悬停预览、卷轴阅读、无限滚动与语言筛选
 // @description:en Chinese tag search, site-wide tag translation, cover hover preview, scroll reader, infinite scroll and language filter.
 // @author abilatte
@@ -1799,13 +1799,21 @@ input:checked + .nh-slider:before { transform: translateX(18px); }
     border-color: rgba(237, 37, 83, 0.55);
 }
 
-#nh-web-settings-btn { display: inline-block; vertical-align: middle; }
-ul.menu.left { display: flex !important; flex-wrap: nowrap !important; align-items: center !important; float: left; height: 50px; }
-ul.menu.left > li:not(.dropdown) { display: flex; align-items: center; height: 100%; }
+/* 原站决定导航排列与折叠状态，只调整注入的两个控件。 */
 ul.menu.left > li.dropdown { display: none !important; }
-#nh-web-settings-btn a { display: flex; align-items: center; height: 100%; color: inherit; text-decoration: none; font-weight: bold; padding: 0 15px; transition: color 0.2s; }
-#nh-web-settings-btn a:hover { background: #80808026; }
-#nh-web-settings-btn i { margin-right: 5px; font-size: var(--nh-font-size-lg); }
+#nh-web-settings-btn, #nh-lang-filter { box-sizing: border-box; max-width: 100%; vertical-align: middle; }
+#nh-web-settings-btn > a {
+    box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center;
+    gap: 6px; padding: 0 12px; white-space: nowrap; color: inherit; text-decoration: none;
+    font-weight: bold; transition: color 0.2s;
+}
+#nh-web-settings-btn > a:hover { background: #80808026; }
+#nh-web-settings-btn i { flex: none; margin: 0; font-size: var(--nh-font-size-lg); }
+ul.menu.left[data-nh-nav-layout="inline"] > :is(#nh-web-settings-btn, #nh-lang-filter) {
+    display: inline-flex; align-items: center; flex: 0 0 auto; height: 100%;
+}
+ul.menu.left[data-nh-nav-layout="inline"] > #nh-lang-filter { margin-inline-start: auto; }
+ul.menu.left[data-nh-nav-layout="inline"] > #nh-web-settings-btn > a { height: 100%; min-height: 40px; }
 
 .nh-lang-container { position: relative; margin-left: 10px; margin-right: 5px; z-index: 1002; }
 .nh-lang-btn { background: rgba(20,22,28,.80); color: #fafafa; border: 1px solid rgba(255,255,255,.14); min-height: 34px; border-radius: var(--nh-radius-sm); padding: 5px 10px; font-size: var(--nh-font-size-md); font-weight: bold; cursor: pointer; display: flex; align-items: center; justify-content: space-between; min-width: 90px; transition: all 0.2s; }
@@ -1817,6 +1825,26 @@ ul.menu.left > li.dropdown { display: none !important; }
 }
 .nh-lang-menu.show { display: block; }
 .nh-lang-short { display: none; }
+
+/* 抽屉中的语言选项随列表一起滚动，展开时把账号入口往下推。 */
+ul.menu.left[data-nh-nav-layout="drawer"] > :is(#nh-web-settings-btn, #nh-lang-filter) {
+    display: block; float: none; width: 100%; height: auto; margin: 0; padding: 0;
+}
+ul.menu.left[data-nh-nav-layout="drawer"] > #nh-web-settings-btn > a {
+    display: flex; width: 100%; min-height: 44px; padding: 0 14px;
+}
+ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-container {
+    box-sizing: border-box; position: static; width: 100%; margin: 0; padding: 6px 10px;
+}
+ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-btn {
+    box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; padding: 8px 12px;
+}
+ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-menu {
+    position: static; width: 100%; min-width: 0; max-width: 100%; margin-top: 6px; box-shadow: none;
+}
+ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-item { min-height: 44px; }
+ul.menu.left[data-nh-nav-layout="drawer"] #nh-lang-label { display: inline; }
+ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
 .nh-helper-hidden { display: none !important; }
 .ad-slot, .ad-wrapper, .advertisement { display: none !important; }
 .gallery.blacklisted,
@@ -1995,11 +2023,6 @@ ul.menu.left > li.dropdown { display: none !important; }
 }
 
 @media (max-width: 900px) {
-    ul.menu.left > li:not(.dropdown) { height: auto; min-height: 36px; }
-    #nh-web-settings-btn a { padding: 0 8px; }
-    #nh-lang-filter { margin-left: auto; }
-    .nh-lang-container { margin-left: 4px; margin-right: 0; }
-    .nh-lang-btn { min-width: auto; padding: 5px 8px; }
     .nh-preview-popup { display: none !important; }
 }
 @media (max-width: 768px) {
@@ -4217,6 +4240,53 @@ ul.menu.left > li.dropdown { display: none !important; }
         GMCompat.registerMenuCommand(getUIText('menu_open_settings'), () => showSettingsModal());
     }
 
+    const NAVBAR_TOGGLE_SELECTOR = 'button[aria-expanded], .collapse-button, .hamburger, .menu-toggle';
+
+    function detectNavbarLayout(menuLeft) {
+        const visibleRect = node => {
+            const rect = node.getBoundingClientRect();
+            return rect.width && rect.height && getComputedStyle(node).visibility === 'visible' ? rect : null;
+        };
+        const visible = visibleRect(menuLeft);
+        if (visible) {
+            // 只测量原站项，避免自己的宽度和排列反过来决定布局。
+            let first;
+            for (const item of menuLeft.children) {
+                if (!item.matches('li:not(#nh-web-settings-btn, #nh-lang-filter)')) continue;
+                const second = visibleRect(item);
+                if (!second) continue;
+                if (!first) {
+                    first = second;
+                    continue;
+                }
+                const dy = second.top - first.top;
+                const halfHeight = Math.min(first.height, second.height) / 2;
+                if (dy >= halfHeight && Math.abs(second.left - first.left) <= 2) return 'drawer';
+                if (Math.abs(dy) < halfHeight && Math.abs(second.left - first.left) > 2) return 'inline';
+                break;
+            }
+        }
+
+        const nav = menuLeft.closest('nav');
+        const hasToggle = Array.from(nav?.querySelectorAll(NAVBAR_TOGGLE_SELECTOR) || []).some(button => {
+            if (button.closest('.nh-nav-item, form') || !visibleRect(button)) return false;
+            const controls = button.getAttribute('aria-controls');
+            return !controls || controls.split(/\s+/).some(id => document.getElementById(id)?.contains(menuLeft));
+        });
+        if (hasToggle) return 'drawer';
+        if (!visible) return menuLeft.dataset.nhNavLayout || 'inline';
+        return getComputedStyle(menuLeft).flexDirection === 'column' ? 'drawer' : 'inline';
+    }
+
+    function syncNavbarLayout(nav = document.querySelector('nav')) {
+        const menuLeft = nav?.querySelector('ul.menu.left');
+        if (!menuLeft) return;
+        const layout = detectNavbarLayout(menuLeft);
+        if (menuLeft.dataset.nhNavLayout === layout) return;
+        menuLeft.dataset.nhNavLayout = layout;
+        updateLanguageFilterLabel(menuLeft);
+    }
+
     function updatePageSettingsButton() {
         const navLeft = document.querySelector('ul.menu.left');
         const existingBtn = document.getElementById('nh-web-settings-btn');
@@ -4226,7 +4296,7 @@ ul.menu.left > li.dropdown { display: none !important; }
             if (navLeft && !existingBtn) {
                 const li = document.createElement('li');
                 li.id = 'nh-web-settings-btn';
-                if (GMCompat.capabilities.menuCommand) li.className = 'desktop';
+                li.className = 'nh-nav-item';
                 li.innerHTML = `<a href="javascript:void(0)" class="link"><i class="fa fa-cog"></i>${getUIText('btn_settings')}</a>`;
                 li.onclick = (e) => {
                     e.preventDefault();
@@ -4239,6 +4309,7 @@ ul.menu.left > li.dropdown { display: none !important; }
                 existingBtn.remove();
             }
         }
+        syncNavbarLayout();
     }
 
     let langFilterOutsideClickBound = false;
@@ -4263,25 +4334,41 @@ ul.menu.left > li.dropdown { display: none !important; }
         });
     }
 
+    const navbarLanguages = [
+        { val: LANG_IDS.CHINESE, key: 'lang_cn' },
+        { val: LANG_IDS.ENGLISH, key: 'lang_en' },
+        { val: LANG_IDS.JAPANESE, key: 'lang_jp' }
+    ];
+
+    function updateLanguageFilterLabel(menuLeft) {
+        const label = menuLeft.querySelector('#nh-lang-label');
+        if (!label) return;
+        const selection = Config.get('langFilter');
+        const count = selection.length;
+        const drawer = menuLeft.dataset.nhNavLayout === 'drawer';
+        label.textContent = !count || count === navbarLanguages.length ? getUIText('lbl_all_lang')
+            : selection.map(id => {
+                const option = navbarLanguages.find(item => item.val === id);
+                return drawer && option ? getUIText(option.key) : LANG_LABELS[id];
+            }).join(', ');
+        menuLeft.querySelector('.nh-lang-short').textContent = count === 1
+            ? LANG_LABELS[selection[0]] : count === 2 ? '2' : 'ALL';
+    }
+
     function setupLanguageFilterUI() {
         const navLeft = document.querySelector('ul.menu.left');
         if (!navLeft) return;
 
         cleanNavbarPromoItems(navLeft);
 
-        if (!Config.get('showLangDropDown')) return;
-
-        if (document.getElementById('nh-lang-filter')) return;
+        if (!Config.get('showLangDropDown') || document.getElementById('nh-lang-filter')) {
+            syncNavbarLayout();
+            return;
+        }
 
         const li = document.createElement('li');
         li.id = 'nh-lang-filter';
-        li.className = 'desktop';
-        li.style.setProperty('display', 'flex', 'important');
-        li.style.alignItems = 'center';
-        li.style.order = '9999';
-        li.style.marginLeft = 'auto';
-        li.style.flexGrow = '1';
-        li.style.justifyContent = 'flex-end';
+        li.className = 'nh-nav-item';
 
         const wrapper = document.createElement('div');
         wrapper.className = 'nh-lang-container';
@@ -4300,34 +4387,23 @@ ul.menu.left > li.dropdown { display: none !important; }
         menu.setAttribute('role', 'menu');
         menu.setAttribute('aria-label', getUIText('lbl_all_lang'));
 
-        const options = [{
-            val: LANG_IDS.CHINESE,
-            label: getUIText('lang_cn')
-        }, {
-            val: LANG_IDS.ENGLISH,
-            label: getUIText('lang_en')
-        }, {
-            val: LANG_IDS.JAPANESE,
-            label: getUIText('lang_jp')
-        }];
-
-        let currentSelection = Config.get('langFilter');
+        const currentSelection = Config.get('langFilter');
 
         const renderMenu = () => {
             menu.innerHTML = '';
-            options.forEach(opt => {
+            navbarLanguages.forEach((opt, index) => {
                 const isSelected = currentSelection.includes(opt.val);
                 const item = document.createElement('button');
                 item.type = 'button';
                 item.setAttribute('role', 'menuitemcheckbox');
                 item.setAttribute('aria-checked', String(isSelected));
                 item.className = 'nh-lang-item';
-                item.textContent = opt.label;
+                item.textContent = getUIText(opt.key);
 
                 item.onclick = (e) => {
                     e.stopPropagation();
                     handleSelection(opt.val);
-                    menu.children[options.indexOf(opt)].focus();
+                    menu.children[index].focus();
                 };
                 menu.appendChild(item);
             });
@@ -4342,23 +4418,9 @@ ul.menu.left > li.dropdown { display: none !important; }
             }
 
             Config.set('langFilter', currentSelection);
-            updateButtonText();
+            updateLanguageFilterLabel(navLeft);
             renderMenu();
             runLanguageFilter(document, currentSelection);
-        };
-
-        const updateButtonText = () => {
-            const count = currentSelection.length;
-            btn.querySelector('.nh-lang-short').textContent = count === 1 ? LANG_LABELS[currentSelection[0]] : count === 2 ? '2' : 'ALL';
-            const labelEl = btn.querySelector('#nh-lang-label');
-            if (currentSelection.length === 0 || currentSelection.length === 3) {
-                labelEl.textContent = getUIText('lbl_all_lang');
-            } else if (currentSelection.length === 1) {
-                labelEl.textContent = LANG_LABELS[currentSelection[0]];
-            } else if (currentSelection.length === 2) {
-                const labels = currentSelection.map(id => LANG_LABELS[id]);
-                labelEl.textContent = labels.join(', ');
-            }
         };
 
         btn.onclick = (e) => {
@@ -4379,7 +4441,8 @@ ul.menu.left > li.dropdown { display: none !important; }
                 setOpen(true);
                 const index = [...menu.children].indexOf(event.target);
                 const step = event.key === 'ArrowDown' ? 1 : -1;
-                menu.children[((index < 0 && step < 0 ? 0 : index) + step + options.length) % options.length].focus();
+                const count = menu.children.length;
+                menu.children[((index < 0 && step < 0 ? 0 : index) + step + count) % count].focus();
             }
         };
         wrapper.onfocusout = event => {
@@ -4398,7 +4461,6 @@ ul.menu.left > li.dropdown { display: none !important; }
             });
         }
 
-        updateButtonText();
         renderMenu();
 
         wrapper.appendChild(btn);
@@ -4406,6 +4468,8 @@ ul.menu.left > li.dropdown { display: none !important; }
         li.appendChild(wrapper);
 
         navLeft.appendChild(li);
+        syncNavbarLayout();
+        updateLanguageFilterLabel(navLeft);
     }
 
     // 数组按集合比较（语言筛选的顺序可能不同），对象按键比较，其余按值比较。
@@ -4724,7 +4788,7 @@ ul.menu.left > li.dropdown { display: none !important; }
                 </div>
                 <div class="nh-modal-tools">
                     <button type="button" id="nh-lang-switch" class="nh-btn nh-btn-secondary nh-lang-switch-btn">${lang === 'zh' ? 'English' : '中文'}</button>
-                    <span class="version">v3.0.1</span>
+                    <span class="version">v3.0.2</span>
                 </div>
             </div>
 
@@ -5189,7 +5253,7 @@ ul.menu.left > li.dropdown { display: none !important; }
             const settings = exportableSettings();
             const payload = {
                 app: SETTINGS_BACKUP_APP_ID,
-                version: '3.0.1',
+                version: '3.0.2',
                 exportedAt: new Date().toISOString(),
                 settings,
                 readingProgress: ReadingModeStorage.readAll()
@@ -13673,6 +13737,42 @@ ul.menu.left > li.dropdown { display: none !important; }
     function createNavbarObserver() {
         let navObserverTimer = null;
         let lastNavFingerprint = '';
+        let observedNav = null;
+        let observedMenu = null;
+        let layoutFrame = null;
+
+        // 几何变化独立于菜单内容指纹。一次展开引发的属性与尺寸变化合并到同一帧。
+        function scheduleLayout() {
+            if (layoutFrame !== null) return;
+            layoutFrame = requestAnimationFrame(() => {
+                layoutFrame = null;
+                if (observedNav?.isConnected) syncNavbarLayout(observedNav);
+            });
+        }
+        const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(scheduleLayout) : null;
+        const attributes = new MutationObserver(scheduleLayout);
+
+        function bindLayout(nav, menuLeft) {
+            if (nav !== observedNav || menuLeft !== observedMenu) {
+                resize?.disconnect();
+                observedNav = nav;
+                observedMenu = menuLeft;
+                lastNavFingerprint = '';
+                if (nav) resize?.observe(nav);
+                if (menuLeft) resize?.observe(menuLeft);
+            }
+            // SvelteKit 也可能只替换抽屉或开关，保留外层 nav。
+            attributes.disconnect();
+            if (!nav) return;
+            for (const node of nav.querySelectorAll('.collapse, ' + NAVBAR_TOGGLE_SELECTOR)) {
+                if (node.closest('.nh-nav-item, form')) continue;
+                attributes.observe(node, {
+                    attributes: true,
+                    attributeFilter: ['class', 'hidden', 'aria-expanded', 'style']
+                });
+            }
+            scheduleLayout();
+        }
 
         const scheduleNavbarRefresh = () => {
             clearTimeout(navObserverTimer);
@@ -13680,6 +13780,7 @@ ul.menu.left > li.dropdown { display: none !important; }
                 setupSearchUI();
                 const nav = document.querySelector('nav');
                 const menuLeft = nav?.querySelector('ul.menu.left');
+                bindLayout(nav, menuLeft);
                 if (!nav || !menuLeft) return;
 
                 const fingerprint = [
@@ -13700,6 +13801,10 @@ ul.menu.left > li.dropdown { display: none !important; }
         return new MutationObserver((mutations) => {
             const shouldRefresh = mutations.some(mutation => {
                 if (isManagedMutation(mutation.target)) return false;
+                if (mutation.target.matches?.('ul.menu.left, ul.menu.right')) return true;
+                if (mutation.target.closest?.('nav') && [...mutation.addedNodes, ...mutation.removedNodes].some(node =>
+                    node.matches?.(NAVBAR_TOGGLE_SELECTOR) || node.querySelector?.(NAVBAR_TOGGLE_SELECTOR)
+                )) return true;
                 return Array.from(mutation.addedNodes).some(isNavbarRelatedNode)
                     || Array.from(mutation.removedNodes).some(isNavbarRelatedNode);
             });

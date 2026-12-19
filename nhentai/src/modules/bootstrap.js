@@ -178,6 +178,42 @@
     function createNavbarObserver() {
         let navObserverTimer = null;
         let lastNavFingerprint = '';
+        let observedNav = null;
+        let observedMenu = null;
+        let layoutFrame = null;
+
+        // 几何变化独立于菜单内容指纹。一次展开引发的属性与尺寸变化合并到同一帧。
+        function scheduleLayout() {
+            if (layoutFrame !== null) return;
+            layoutFrame = requestAnimationFrame(() => {
+                layoutFrame = null;
+                if (observedNav?.isConnected) syncNavbarLayout(observedNav);
+            });
+        }
+        const resize = typeof ResizeObserver === 'function' ? new ResizeObserver(scheduleLayout) : null;
+        const attributes = new MutationObserver(scheduleLayout);
+
+        function bindLayout(nav, menuLeft) {
+            if (nav !== observedNav || menuLeft !== observedMenu) {
+                resize?.disconnect();
+                observedNav = nav;
+                observedMenu = menuLeft;
+                lastNavFingerprint = '';
+                if (nav) resize?.observe(nav);
+                if (menuLeft) resize?.observe(menuLeft);
+            }
+            // SvelteKit 也可能只替换抽屉或开关，保留外层 nav。
+            attributes.disconnect();
+            if (!nav) return;
+            for (const node of nav.querySelectorAll('.collapse, ' + NAVBAR_TOGGLE_SELECTOR)) {
+                if (node.closest('.nh-nav-item, form')) continue;
+                attributes.observe(node, {
+                    attributes: true,
+                    attributeFilter: ['class', 'hidden', 'aria-expanded', 'style']
+                });
+            }
+            scheduleLayout();
+        }
 
         const scheduleNavbarRefresh = () => {
             clearTimeout(navObserverTimer);
@@ -185,6 +221,7 @@
                 setupSearchUI();
                 const nav = document.querySelector('nav');
                 const menuLeft = nav?.querySelector('ul.menu.left');
+                bindLayout(nav, menuLeft);
                 if (!nav || !menuLeft) return;
 
                 const fingerprint = [
@@ -205,6 +242,10 @@
         return new MutationObserver((mutations) => {
             const shouldRefresh = mutations.some(mutation => {
                 if (isManagedMutation(mutation.target)) return false;
+                if (mutation.target.matches?.('ul.menu.left, ul.menu.right')) return true;
+                if (mutation.target.closest?.('nav') && [...mutation.addedNodes, ...mutation.removedNodes].some(node =>
+                    node.matches?.(NAVBAR_TOGGLE_SELECTOR) || node.querySelector?.(NAVBAR_TOGGLE_SELECTOR)
+                )) return true;
                 return Array.from(mutation.addedNodes).some(isNavbarRelatedNode)
                     || Array.from(mutation.removedNodes).some(isNavbarRelatedNode);
             });

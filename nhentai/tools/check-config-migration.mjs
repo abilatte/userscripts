@@ -245,3 +245,83 @@ observers.flush = null;
 nav.fire([{ target: managed, addedNodes: [gallery], removedNodes: [] }]);
 assert.equal(observers.flush, null);
 console.log('[PASS] 观察器过滤、父节点去重和单画廊刷新');
+
+// 用可控矩形模拟导航切换，验证尺寸和属性回调不依赖文本指纹变化。
+const frames = [];
+const watchers = [];
+class Watcher {
+    targets = new Set();
+    constructor(callback) { this.fire = callback; watchers.push(this); }
+    observe(node) { this.targets.add(node); }
+    disconnect() { this.targets.clear(); }
+}
+function makeNavbar() {
+    const item = (left, top, height = 44) => ({
+        rect: { left, top, width: 60, height },
+        getBoundingClientRect() { return this.rect; },
+        matches: () => true, closest: () => null
+    });
+    const toggle = { ...item(0,0), getAttribute: () => 'drawer' };
+    const own = { ...item(0,0), matches: () => false };
+    const first = item(0,44), second = item(60,44);
+    const left = {
+        ...item(0,0), children:[own, item(0,0,0), first, second], dataset:{},
+        textContent:'相同菜单', querySelector: () => null, closest: () => root
+    };
+    const drawer = { closest: () => null, contains: node => node === left };
+    const root = {
+        nodeType:1, isConnected:true, matches: () => true, closest: () => null,
+        querySelector: () => left,
+        querySelectorAll: selector => selector.includes('.collapse,') ? [toggle,drawer] : [toggle]
+    };
+    return {root, left, second, toggle, drawer};
+}
+let bar = makeNavbar();
+let refreshes = 0;
+Object.assign(observers, {
+    LANG_IDS: vm.runInContext('LANG_IDS', context),
+    getComputedStyle: node => ({visibility:'visible', flexDirection:node.direction || 'row'}),
+    ResizeObserver:Watcher, MutationObserver:Watcher,
+    requestAnimationFrame(fn) { return frames.push(fn); },
+    setupSearchUI() {}, refreshNavbarUI() { refreshes++; }
+});
+observers.document.querySelector = () => bar.root;
+observers.document.getElementById = id => id === 'drawer' ? bar.drawer : null;
+vm.runInContext(fs.readFileSync('src/modules/settings-navbar.js','utf8'), observers);
+const changes = observers.createNavbarObserver();
+const [resize, attributes] = watchers;
+observers.flush();
+assert.deepEqual([...resize.targets], [bar.root,bar.left]);
+assert.deepEqual([...attributes.targets], [bar.toggle,bar.drawer]);
+frames.shift()();
+assert.equal(bar.left.dataset.nhNavLayout,'inline'); // 原站几何优先于可见开关
+bar.second.rect = {left:1,top:88,width:60,height:44};
+resize.fire();
+attributes.fire();
+assert.equal(frames.length,1);
+frames.shift()();
+assert.equal(bar.left.dataset.nhNavLayout,'drawer');
+bar.left.rect.height = 0;
+bar.toggle.rect.height = 0;
+assert.equal(observers.detectNavbarLayout(bar.left),'drawer');
+const old = bar;
+bar = makeNavbar();
+bar.left.rect.height = 0;
+old.root.isConnected = false;
+changes.fire([{target:{},addedNodes:[bar.root],removedNodes:[old.root]}]);
+observers.flush();
+frames.shift()();
+assert.equal(refreshes,2);
+assert.deepEqual([...resize.targets],[bar.root,bar.left]);
+assert.deepEqual([...attributes.targets],[bar.toggle,bar.drawer]);
+assert.equal(bar.left.dataset.nhNavLayout,'drawer');
+bar.left.rect.height = 44;
+bar.left.children = [];
+bar.toggle.rect.height = 0;
+bar.left.direction = 'column';
+assert.equal(observers.detectNavbarLayout(bar.left),'drawer');
+bar.left.direction = 'row';
+attributes.fire();
+frames.shift()();
+assert.equal(bar.left.dataset.nhNavLayout,'inline');
+console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节点替换与观察器重绑');

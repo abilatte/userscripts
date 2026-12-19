@@ -21,7 +21,99 @@ const pw = packages.find(name => {
 
 const script = fileURLToPath(new URL('../nhentai-pro.user.js', import.meta.url));
 
-async function checkUserscripts(page) {
+async function takeShot(page, report, name) {
+    const {width,height} = page.viewportSize();
+    const png = await page.screenshot({path:path.join(output,name),scale:'css'});
+    assert.equal(png.readUInt32BE(16),width);
+    assert.equal(png.readUInt32BE(20),height);
+    report.shots.push(name);
+}
+
+async function checkNavbar(page, report, prefix) {
+    const mobile = prefix !== 'desktop-1440';
+    const toggle = page.locator('nav .hamburger');
+    const settings = page.locator('#nh-web-settings-btn a');
+    const language = page.locator('#nh-lang-filter .nh-lang-btn');
+    const layout = mobile ? 'drawer' : 'inline';
+    await page.locator('ul.menu.left[data-nh-nav-layout="' + layout + '"]').waitFor({state:'attached'});
+    await language.waitFor({state:'attached'});
+    await settings.waitFor({state:'attached'});
+    if (mobile) {
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+        assert.ok(await settings.isHidden() && await language.isHidden());
+        await toggle.tap();
+        assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+    } else {
+        assert.ok(await toggle.isHidden());
+    }
+    await settings.waitFor();
+    const loginTop = (await page.locator('.menu.right').boundingBox()).y;
+    if (mobile) await language.tap();
+    else await language.click();
+    await page.locator('.nh-lang-menu.show').waitFor();
+    const geometry = await page.evaluate(({mobile, loginTop, prefix}) => {
+        const $ = selector => document.querySelector(selector);
+        const all = selector => [...document.querySelectorAll(selector)];
+        const box = element => element.getBoundingClientRect();
+        const check = (value, message) => { if (!value) throw Error('navbar: ' + message); };
+        const reachable = element => {
+            const r = box(element);
+            return r.width > 0 && r.height > 0 && r.left >= 0 && r.right <= innerWidth + 1
+                && r.top >= 0 && r.bottom <= innerHeight + 1
+                && element.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
+        };
+        const left = $('.menu.left');
+        const settings = $('#nh-web-settings-btn a');
+        const native = all('.menu.left > li.desktop > a');
+        const account = all('.menu.right a');
+        const button = $('.nh-lang-btn');
+        const menu = $('.nh-lang-menu');
+        const options = all('.nh-lang-item');
+        const items = [settings, ...native, button, ...account];
+        check(left.dataset.nhNavLayout === (mobile ? 'drawer' : 'inline'), 'layout after toggle');
+        check(native.map(a=>a.textContent).join('/') === '随机/标签/作者/角色/原作/社团', 'six translated links');
+        check(account.map(a=>a.textContent).join('/') === '登录/注册', 'account links');
+        check(options.length === 3 && [...items, ...options].every(reachable), 'on-screen hit targets');
+        check(document.documentElement.scrollWidth <= innerWidth && $('.collapse').scrollWidth <= $('.collapse').clientWidth + 1,
+            'no horizontal overflow');
+        for (const a of [settings, ...native, ...account]) {
+            const text = document.createRange();
+            text.selectNodeContents(a.lastChild);
+            const r = text.getBoundingClientRect(), parent = box(a);
+            check(text.getClientRects().length === 1 && r.left >= parent.left - 1 && r.right <= parent.right + 1
+                && r.top >= parent.top - 1 && r.bottom <= parent.bottom + 1, 'single line ' + a.textContent);
+        }
+        const icon = box(settings.querySelector('i'));
+        check(settings.textContent.trim() === '设置' && icon.width > 0 && icon.left >= box(settings).left
+            && icon.bottom <= box(settings).bottom + 1, 'gear and label');
+        const rows = items.map(box);
+        if (mobile) {
+            check(rows.every((r,i) => r.height >= 44 && (!i || r.top >= rows[i-1].bottom - 1)), 'stacked rows');
+            check(Math.abs(box(button).width - (box(left).width - 20)) < 1
+                && $('#nh-lang-label').innerText === (prefix === 'mobile-390' ? '中文' : '全部语言')
+                && $('#nh-lang-label').offsetWidth && !$('.nh-lang-short').offsetWidth, 'full label and width');
+            check(getComputedStyle(menu).position === 'static' && box(menu).top >= box(button).bottom
+                && box(menu).bottom <= box(account[0]).top && box(account[0]).top - loginTop >= box(menu).height - 1
+                && options.every(item => box(item).height >= 44), 'inline expansion pushes account links down');
+        } else {
+            check(rows.every((r,i) => Math.abs(r.top + r.height/2 - (rows[0].top + rows[0].height/2)) < 2
+                && (!i || r.left >= rows[i-1].right - 1)), 'one row without overlap');
+            check(getComputedStyle(menu).position === 'absolute' && box(menu).top >= box(button).bottom
+                && Math.abs(box(menu).right - box(button).right) < 1 && box(account[0]).top === loginTop, 'anchored popover');
+        }
+        return {layout:left.dataset.nhNavLayout, width:box(left).width, accountShift:box(account[0]).top-loginTop};
+    }, {mobile, loginTop, prefix});
+    if (prefix === 'mobile-390') await takeShot(page, report, 'mobile-390-nav-drawer.png');
+    if (!mobile) await takeShot(page, report, 'desktop-1440-nav.png');
+    if (mobile) {
+        await language.tap();
+        await toggle.tap();
+        assert.ok(await settings.isHidden() && await language.isHidden());
+    } else await language.click();
+    return geometry;
+}
+
+async function checkUserscripts(page, report, prefix) {
     await page.goto('https://offline.invalid/g/101/');
     assert.deepEqual(await page.evaluate(() => Object.getOwnPropertyNames(window).filter(k => k.startsWith('GM_'))), []);
     assert.deepEqual(await page.evaluate(() => Object.keys(window.GM).sort()),
@@ -30,6 +122,8 @@ async function checkUserscripts(page) {
         && document.querySelector('#tags .nh-translated-tag')?.textContent === '星空');
     const entry = page.locator('#nh-reading-mode-btn');
     assert.equal(await entry.locator('.text').textContent(), '卷轴阅读');
+    const navbar = await checkNavbar(page, report, prefix);
+    await page.locator('nav .hamburger').tap();
     const settings = page.locator('#nh-web-settings-btn a');
     await settings.tap();
     assert.equal(await page.locator('#cfg-page-btn').isChecked(), false);
@@ -39,6 +133,7 @@ async function checkUserscripts(page) {
     await page.locator('#nh-settings-save').tap();
     await page.waitForFunction(() => JSON.parse(lab.gm.user_settings).showPageNumbers === true);
     assert.ok(await settings.isVisible());
+    await page.locator('nav .hamburger').tap();
     await entry.tap();
     await page.locator('#nh-reading-overlay').waitFor();
     await page.locator('.nh-reading-next').tap();
@@ -56,7 +151,7 @@ async function checkUserscripts(page) {
     assert.equal(state.progress[101].total, 500);
     assert.equal(state.progress[102].page, 7);
     assert.deepEqual(state.errors, []);
-    return { translated:true, settingsSaved:true, page:state.progress[101].page, errors:state.errors };
+    return { navbar, translated:true, settingsSaved:true, page:state.progress[101].page, errors:state.errors };
 }
 
 async function regression() {
@@ -81,7 +176,7 @@ async function regression() {
                 return route.fulfill({contentType:'text/html; charset=utf-8',body:fixture({gm4})});
             });
             if (gm4) {
-                report[prefix] = await checkUserscripts(page);
+                report[prefix] = await checkUserscripts(page, report, prefix);
                 console.log(prefix, JSON.stringify(report[prefix]));
                 await page.close();
                 continue;
@@ -92,10 +187,8 @@ async function regression() {
                     const landscape=arg==='reader-landscape';
                     const name=(landscape?'mobile-844':prefix)+'-'+arg+'.png';
                     const expected=landscape?{width:844,height:390}:viewport;
-                    const png=await page.screenshot({path:path.join(output,name),scale:'css'});
-                    assert.equal(png.readUInt32BE(16),expected.width);
-                    assert.equal(png.readUInt32BE(20),expected.height);
-                    report.shots.push(name);
+                    assert.deepEqual(page.viewportSize(), expected);
+                    await takeShot(page, report, name);
                 } else if(method==='readerSize'){
                     await page.setViewportSize(arg);
                 } else if(method==='launch'){
@@ -133,9 +226,13 @@ async function regression() {
                 } else if(method==='resize') {
                     await page.setViewportSize({width:890,height:900});
                     await page.waitForSelector('.inline-preview-ui',{state:'attached'});
+                    await page.waitForSelector('.menu.left[data-nh-nav-layout="drawer"]',{state:'attached'});
+                    assert.ok(await page.locator('#nh-web-settings-btn').isHidden());
                     assert.equal(await page.locator('.nh-preview-popup').count(),0);
                     await page.setViewportSize(viewport);
                     await page.waitForSelector('.nh-preview-popup',{state:'attached'});
+                    await page.waitForSelector('.menu.left[data-nh-nav-layout="inline"]');
+                    assert.equal(await page.locator('#nh-lang-label').innerText(), 'CN');
                 } else if(method==='heap') {
                     await cdp.send('HeapProfiler.collectGarbage');
                     const {usedSize:heap}=await cdp.send('Runtime.getHeapUsage');
@@ -149,7 +246,9 @@ async function regression() {
             await page.waitForURL('https://offline.invalid/g/101/');
             await page.goto('https://offline.invalid/');
             try {
+                const navbar = await checkNavbar(page, report, prefix);
                 report[prefix]=await page.evaluate(exercise);
+                report[prefix].navbar = navbar;
                 if (!mobile) {
                     const {initial,hidden,samples}=report[prefix].rail;
                     for(const box of [initial,hidden,report[prefix].displayRail,report[prefix].behaviorRail]){
@@ -165,7 +264,9 @@ async function regression() {
             await page.close();
         }
         assert.deepEqual(report.pageerror,[]);
-        assert.equal(report.shots.length, 14);
+        assert.equal(report.shots.length, 16);
+        assert.ok(report.shots.includes('mobile-390-nav-drawer.png'));
+        assert.ok(report.shots.includes('desktop-1440-nav.png'));
         for (const file of ['desktop-1440-reader.png','mobile-390-reader-adjust.png','desktop-1440-reader-behavior.png',
             'mobile-390-reader-dock.png','mobile-844-reader-landscape.png']) {
             assert.ok(report.shots.includes(file),file);

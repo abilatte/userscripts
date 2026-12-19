@@ -10,10 +10,25 @@ export function fixture({ gm4 = false } = {}) {
     button,[type="button"],[type="reset"],[type="submit"]{appearance:button}
     a{background-color:transparent;color:#111}
     *{box-sizing:border-box}body{margin:0;background:#10161e;color:#edf1f5;font:14px/1.45 "Microsoft YaHei",sans-serif}
-    nav{display:flex;align-items:center;height:50px;background:#2a3744;padding:0 max(12px,calc((100vw - 1180px)/2));gap:20px}
+    nav{position:relative;display:flex;align-items:center;height:50px;background:#2a3744;padding:0 max(12px,calc((100vw - 1180px)/2));gap:14px}
     nav b{font:italic 900 24px Arial;letter-spacing:-1px}nav b span{color:#ff3767}
-    .menu{padding:0;margin:0;list-style:none;flex:1}form{position:relative;width:32%}
+    nav .hamburger{display:none;width:40px;height:38px;border:0;border-radius:4px;background:#494949;color:white;font-size:22px}
+    nav .collapse{display:flex;flex:1 0 auto;height:100%;gap:12px}
+    nav .menu{display:flex;align-items:center;padding:0;margin:0;list-style:none}
+    nav .left{flex:1}nav .desktop,nav .right li{height:100%}
+    nav .desktop a,nav .right a{display:flex;height:100%;align-items:center;justify-content:center;padding:0 10px;color:inherit;text-decoration:none}
+    nav .right a{background:#ffffff12}nav .right li:last-child a{background:#d93e59;color:white}
+    form{position:relative;width:30%;min-width:0}
     nav form[action] input[name=q]:not([type=file]){font:inherit;width:100%;height:34px;background:#fff;color:#18181b;border:0;border-radius:4px;padding:0 10px}
+    @media(max-width:${gm4 ? 1000 : 960}px){
+        nav{gap:10px}nav form{flex:1}nav .hamburger{display:block}
+        nav .collapse{display:none;position:absolute;top:100%;right:12px;width:min(248px,calc(100vw - 24px));height:auto;
+            max-height:calc(100dvh - 58px);overflow-y:auto;background:#232323;box-shadow:0 10px 24px #0007;z-index:2000}
+        nav .collapse.open{display:block}
+        nav .menu{display:block}
+        nav .desktop,nav .right li{height:44px}
+        nav .desktop a{border-top:1px solid #ffffff0d}
+    }
     #content{max-width:1200px;margin:auto;padding:12px}
     .index-container{display:grid;grid-template-columns:repeat(5,1fr);gap:56px 18px;margin-bottom:52px}
     .gallery{position:relative;aspect-ratio:5/7;background:#1c252e}
@@ -24,13 +39,25 @@ export function fixture({ gm4 = false } = {}) {
     .fa-cog:before{content:'⚙'}.tag,.tagchip{display:inline-block;padding:5px}
     @media(max-width:900px){body{background:#0d0d0d}nav,.caption{background:#242424}nav{gap:6px}nav b{font-size:18px}
     nav b em{display:none}form{width:43%}.index-container{grid-template-columns:repeat(2,1fr);column-gap:10px}h1{font-size:19px}}
-    </style><body><nav><b><span>n</span>H<em>entai</em></b><form action="/search/"><input name="q" placeholder="搜索"></form><ul class="menu left"></ul></nav>
+    </style><body><nav><b><span>n</span>H<em>entai</em></b><form action="/search/"><input name="q" placeholder="搜索"></form>
+    <button type="button" class="hamburger" aria-controls="site-menu" aria-expanded="false" aria-label="菜单">☰</button>
+    <div class="collapse" id="site-menu">
+        <ul class="menu left">${['Random','Tags','Artists','Characters','Parodies','Groups'].map(name =>
+            `<li class="desktop"><a href="/${name.toLowerCase()}/">${name}</a></li>`).join('')}</ul>
+        <ul class="menu right"><li><a href="/login/">Login</a></li><li><a href="/register/">Register</a></li></ul>
+    </div></nav>
     <main id="content"><h1>最新上传</h1><div class="index-container">${names.map((name,i) =>
         `<div class="gallery lang-cn"><a class="cover" href="/g/${101+i}/"><img alt=""><div class="caption">${name} · Vol. 0${i%9+1}</div></a>${i===4?'<button class="remove-button">×</button>':''}</div>`).join('')}</div></main>
     <script>(${install.toString()})(${Boolean(gm4)});</script><script src="/bundle.js"></script></body></html>`;
 }
 
 function install(gm4) {
+    document.addEventListener('click', event => {
+        const toggle = event.target.closest('nav .hamburger');
+        if (!toggle) return;
+        const drawer = document.getElementById(toggle.getAttribute('aria-controls'));
+        toggle.setAttribute('aria-expanded', String(drawer.classList.toggle('open')));
+    });
     const dict = { tag: { sky: '星空', 'star map': '星图', 'starry night over the mountain railway': '星光下的山间铁路' },
         artist: { north: '北方' }, group: { studio: '画室' }, parody: { train: '星野列车' },
         character: { luna: '露娜' }, language: { chinese: '中文' } };
@@ -260,12 +287,13 @@ export async function exercise() {
     const first = $('.gallery');
     const original = $('.cover img').src;
     const cfg = '#nh-web-settings-btn a';
+    if (mobile) click('nav .hamburger');
     $(cfg).focus();
     click(cfg);
     await shot('settings');
     const bounds=$('#nh-settings-modal').getBoundingClientRect();
     check(bounds.width<=(mobile?390:761) && bounds.bottom<=innerHeight+1 && bounds.top>=0,'settings bounds');
-    check($('#nh-settings-modal .version').textContent==='v3.0.1','version');
+    check($('#nh-settings-modal .version').textContent==='v3.0.2','version');
     check(all('.nh-tab-btn').every(tab=>mobile ? tab.offsetTop===$('.nh-tab-btn').offsetTop : tab.offsetLeft===$('.nh-tab-btn').offsetLeft),'tab alignment');
     const fit = '#cfg-reading-mode-fit';
     const fitButton = fit + ' + .nh-select-trigger';
@@ -387,6 +415,7 @@ export async function exercise() {
         'filter retains multiselect and focus');
     all('.nh-lang-item')[1].click();
     key('Escape');
+    if (mobile) click('nav .hamburger');
     const input = $('[name=q]');
     const search = q => {
         input.focus(); input.value=q; input.setSelectionRange(q.length,q.length);
@@ -406,7 +435,6 @@ export async function exercise() {
     await shot('list-click-entry');
     await sleep(300);
     check(before===counts(),'hover 0 requests');
-    check($('.nh-lang-btn').getBoundingClientRect().width>30 && $('.menu.left').offsetHeight===50,'navbar geometry');
     const menuBox=$('.nh-helper-suggestion-box').getBoundingClientRect();
     check(menuBox.left>=0 && menuBox.right<=innerWidth+1,'suggestion bounds');
     check(all(launch).every(b=>{

@@ -459,6 +459,53 @@
         GMCompat.registerMenuCommand(getUIText('menu_open_settings'), () => showSettingsModal());
     }
 
+    const NAVBAR_TOGGLE_SELECTOR = 'button[aria-expanded], .collapse-button, .hamburger, .menu-toggle';
+
+    function detectNavbarLayout(menuLeft) {
+        const visibleRect = node => {
+            const rect = node.getBoundingClientRect();
+            return rect.width && rect.height && getComputedStyle(node).visibility === 'visible' ? rect : null;
+        };
+        const visible = visibleRect(menuLeft);
+        if (visible) {
+            // 只测量原站项，避免自己的宽度和排列反过来决定布局。
+            let first;
+            for (const item of menuLeft.children) {
+                if (!item.matches('li:not(#nh-web-settings-btn, #nh-lang-filter)')) continue;
+                const second = visibleRect(item);
+                if (!second) continue;
+                if (!first) {
+                    first = second;
+                    continue;
+                }
+                const dy = second.top - first.top;
+                const halfHeight = Math.min(first.height, second.height) / 2;
+                if (dy >= halfHeight && Math.abs(second.left - first.left) <= 2) return 'drawer';
+                if (Math.abs(dy) < halfHeight && Math.abs(second.left - first.left) > 2) return 'inline';
+                break;
+            }
+        }
+
+        const nav = menuLeft.closest('nav');
+        const hasToggle = Array.from(nav?.querySelectorAll(NAVBAR_TOGGLE_SELECTOR) || []).some(button => {
+            if (button.closest('.nh-nav-item, form') || !visibleRect(button)) return false;
+            const controls = button.getAttribute('aria-controls');
+            return !controls || controls.split(/\s+/).some(id => document.getElementById(id)?.contains(menuLeft));
+        });
+        if (hasToggle) return 'drawer';
+        if (!visible) return menuLeft.dataset.nhNavLayout || 'inline';
+        return getComputedStyle(menuLeft).flexDirection === 'column' ? 'drawer' : 'inline';
+    }
+
+    function syncNavbarLayout(nav = document.querySelector('nav')) {
+        const menuLeft = nav?.querySelector('ul.menu.left');
+        if (!menuLeft) return;
+        const layout = detectNavbarLayout(menuLeft);
+        if (menuLeft.dataset.nhNavLayout === layout) return;
+        menuLeft.dataset.nhNavLayout = layout;
+        updateLanguageFilterLabel(menuLeft);
+    }
+
     function updatePageSettingsButton() {
         const navLeft = document.querySelector('ul.menu.left');
         const existingBtn = document.getElementById('nh-web-settings-btn');
@@ -468,7 +515,7 @@
             if (navLeft && !existingBtn) {
                 const li = document.createElement('li');
                 li.id = 'nh-web-settings-btn';
-                if (GMCompat.capabilities.menuCommand) li.className = 'desktop';
+                li.className = 'nh-nav-item';
                 li.innerHTML = `<a href="javascript:void(0)" class="link"><i class="fa fa-cog"></i>${getUIText('btn_settings')}</a>`;
                 li.onclick = (e) => {
                     e.preventDefault();
@@ -481,6 +528,7 @@
                 existingBtn.remove();
             }
         }
+        syncNavbarLayout();
     }
 
     let langFilterOutsideClickBound = false;
@@ -505,25 +553,41 @@
         });
     }
 
+    const navbarLanguages = [
+        { val: LANG_IDS.CHINESE, key: 'lang_cn' },
+        { val: LANG_IDS.ENGLISH, key: 'lang_en' },
+        { val: LANG_IDS.JAPANESE, key: 'lang_jp' }
+    ];
+
+    function updateLanguageFilterLabel(menuLeft) {
+        const label = menuLeft.querySelector('#nh-lang-label');
+        if (!label) return;
+        const selection = Config.get('langFilter');
+        const count = selection.length;
+        const drawer = menuLeft.dataset.nhNavLayout === 'drawer';
+        label.textContent = !count || count === navbarLanguages.length ? getUIText('lbl_all_lang')
+            : selection.map(id => {
+                const option = navbarLanguages.find(item => item.val === id);
+                return drawer && option ? getUIText(option.key) : LANG_LABELS[id];
+            }).join(', ');
+        menuLeft.querySelector('.nh-lang-short').textContent = count === 1
+            ? LANG_LABELS[selection[0]] : count === 2 ? '2' : 'ALL';
+    }
+
     function setupLanguageFilterUI() {
         const navLeft = document.querySelector('ul.menu.left');
         if (!navLeft) return;
 
         cleanNavbarPromoItems(navLeft);
 
-        if (!Config.get('showLangDropDown')) return;
-
-        if (document.getElementById('nh-lang-filter')) return;
+        if (!Config.get('showLangDropDown') || document.getElementById('nh-lang-filter')) {
+            syncNavbarLayout();
+            return;
+        }
 
         const li = document.createElement('li');
         li.id = 'nh-lang-filter';
-        li.className = 'desktop';
-        li.style.setProperty('display', 'flex', 'important');
-        li.style.alignItems = 'center';
-        li.style.order = '9999';
-        li.style.marginLeft = 'auto';
-        li.style.flexGrow = '1';
-        li.style.justifyContent = 'flex-end';
+        li.className = 'nh-nav-item';
 
         const wrapper = document.createElement('div');
         wrapper.className = 'nh-lang-container';
@@ -542,34 +606,23 @@
         menu.setAttribute('role', 'menu');
         menu.setAttribute('aria-label', getUIText('lbl_all_lang'));
 
-        const options = [{
-            val: LANG_IDS.CHINESE,
-            label: getUIText('lang_cn')
-        }, {
-            val: LANG_IDS.ENGLISH,
-            label: getUIText('lang_en')
-        }, {
-            val: LANG_IDS.JAPANESE,
-            label: getUIText('lang_jp')
-        }];
-
-        let currentSelection = Config.get('langFilter');
+        const currentSelection = Config.get('langFilter');
 
         const renderMenu = () => {
             menu.innerHTML = '';
-            options.forEach(opt => {
+            navbarLanguages.forEach((opt, index) => {
                 const isSelected = currentSelection.includes(opt.val);
                 const item = document.createElement('button');
                 item.type = 'button';
                 item.setAttribute('role', 'menuitemcheckbox');
                 item.setAttribute('aria-checked', String(isSelected));
                 item.className = 'nh-lang-item';
-                item.textContent = opt.label;
+                item.textContent = getUIText(opt.key);
 
                 item.onclick = (e) => {
                     e.stopPropagation();
                     handleSelection(opt.val);
-                    menu.children[options.indexOf(opt)].focus();
+                    menu.children[index].focus();
                 };
                 menu.appendChild(item);
             });
@@ -584,23 +637,9 @@
             }
 
             Config.set('langFilter', currentSelection);
-            updateButtonText();
+            updateLanguageFilterLabel(navLeft);
             renderMenu();
             runLanguageFilter(document, currentSelection);
-        };
-
-        const updateButtonText = () => {
-            const count = currentSelection.length;
-            btn.querySelector('.nh-lang-short').textContent = count === 1 ? LANG_LABELS[currentSelection[0]] : count === 2 ? '2' : 'ALL';
-            const labelEl = btn.querySelector('#nh-lang-label');
-            if (currentSelection.length === 0 || currentSelection.length === 3) {
-                labelEl.textContent = getUIText('lbl_all_lang');
-            } else if (currentSelection.length === 1) {
-                labelEl.textContent = LANG_LABELS[currentSelection[0]];
-            } else if (currentSelection.length === 2) {
-                const labels = currentSelection.map(id => LANG_LABELS[id]);
-                labelEl.textContent = labels.join(', ');
-            }
         };
 
         btn.onclick = (e) => {
@@ -621,7 +660,8 @@
                 setOpen(true);
                 const index = [...menu.children].indexOf(event.target);
                 const step = event.key === 'ArrowDown' ? 1 : -1;
-                menu.children[((index < 0 && step < 0 ? 0 : index) + step + options.length) % options.length].focus();
+                const count = menu.children.length;
+                menu.children[((index < 0 && step < 0 ? 0 : index) + step + count) % count].focus();
             }
         };
         wrapper.onfocusout = event => {
@@ -640,7 +680,6 @@
             });
         }
 
-        updateButtonText();
         renderMenu();
 
         wrapper.appendChild(btn);
@@ -648,5 +687,7 @@
         li.appendChild(wrapper);
 
         navLeft.appendChild(li);
+        syncNavbarLayout();
+        updateLanguageFilterLabel(navLeft);
     }
 
