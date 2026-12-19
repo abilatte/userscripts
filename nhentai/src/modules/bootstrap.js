@@ -157,6 +157,7 @@
         CDN.ensure();
         GalleryMeta.refresh(document);
         queryAll(document, GALLERY_SELECTORS.uninitializedGallery).forEach(initPreviewUI);
+        applyReadingProgressBadges(document);
         InfiniteScroll.init();
     }
 
@@ -167,6 +168,10 @@
         setupLanguageFilterUI();
         setupSearchUI();
         runUITranslation(nav);
+        if (isUserLoggedIn()) {
+            if (!SiteBlacklist.hasSyncedOnce) void SiteBlacklist.sync();
+            if (isGalleryDetailRoute()) void refreshDetailQuickBlacklistButtons(document);
+        }
     }
 
     function isNavbarRelatedNode(node) {
@@ -222,13 +227,17 @@
                 const nav = document.querySelector('nav');
                 const menuLeft = nav?.querySelector('ul.menu.left');
                 bindLayout(nav, menuLeft);
-                if (!nav || !menuLeft) return;
+                if (!nav) {
+                    lastNavFingerprint = '';
+                    return;
+                }
 
                 const fingerprint = [
-                    menuLeft.childElementCount,
+                    isUserLoggedIn(),
+                    menuLeft?.childElementCount,
                     Boolean(document.getElementById('nh-web-settings-btn')),
                     Boolean(document.getElementById('nh-lang-filter')),
-                    menuLeft.textContent.replace(/\s+/g, ' ').trim()
+                    menuLeft?.textContent.replace(/\s+/g, ' ').trim()
                 ].join('|');
 
                 if (fingerprint === lastNavFingerprint) return;
@@ -244,7 +253,8 @@
                 if (isManagedMutation(mutation.target)) return false;
                 if (mutation.target.matches?.('ul.menu.left, ul.menu.right')) return true;
                 if (mutation.target.closest?.('nav') && [...mutation.addedNodes, ...mutation.removedNodes].some(node =>
-                    node.matches?.(NAVBAR_TOGGLE_SELECTOR) || node.querySelector?.(NAVBAR_TOGGLE_SELECTOR)
+                    node.matches?.('a[href]') || node.querySelector?.('a[href]')
+                    || node.matches?.(NAVBAR_TOGGLE_SELECTOR) || node.querySelector?.(NAVBAR_TOGGLE_SELECTOR)
                 )) return true;
                 return Array.from(mutation.addedNodes).some(isNavbarRelatedNode)
                     || Array.from(mutation.removedNodes).some(isNavbarRelatedNode);

@@ -1,20 +1,17 @@
     const READING_MODE_PROGRESS_KEY = 'nh_reading_mode_progress_v1';
 
     const ReadingModeStorage = {
+        parse(raw) {
+            const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            return data && typeof data === 'object' && !Array.isArray(data) ? { ...data } : {};
+        },
+
         readAll() {
             try {
-                const raw = GMCompat.getValue(READING_MODE_PROGRESS_KEY, '{}');
-                const parsed = JSON.parse(raw);
-                return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+                return this.parse(GMCompat.getValue(READING_MODE_PROGRESS_KEY));
             } catch (error) {
                 return {};
             }
-        },
-
-        writeAll(data) {
-            try {
-                GMCompat.setValue(READING_MODE_PROGRESS_KEY, JSON.stringify(data));
-            } catch (error) {}
         },
 
         get(galleryId) {
@@ -31,16 +28,9 @@
             };
         },
 
-        set(galleryId, record) {
+        set(galleryId, record, preserveExisting = false) {
             if (!galleryId) return;
-            const all = this.readAll();
-            all[galleryId] = {
-                page: Number(record.page) || 1,
-                total: Number(record.total) || 0,
-                updatedAt: Date.now()
-            };
-
-            this.writeAll(this.trim(all));
+            return this.merge({ [galleryId]: { ...record, updatedAt: record.updatedAt ?? Date.now() } }, preserveExisting);
         },
 
         // 只保留最近更新的 200 本。
@@ -52,26 +42,32 @@
             );
         },
 
-        // 导入备份：同一本取更新时间较新的一条，格式不对的条目丢弃。
-        merge(records) {
+        // 只提交本次阅读或导入的记录，避免把旧缓存中已淘汰的作品带回来。
+        merge(records, preserveExisting = false) {
             if (!records || typeof records !== 'object') return 0;
-            const all = this.readAll();
             let merged = 0;
-            Object.entries(records).forEach(([galleryId, record]) => {
-                const page = Number(record?.page);
-                if (!/^\d+$/.test(galleryId) || !Number.isSafeInteger(page) || page < 1) return;
-                const updatedAt = Number(record.updatedAt) || 0;
-                if ((Number(all[galleryId]?.updatedAt) || 0) > updatedAt) return;
-                all[galleryId] = { page, total: Number(record.total) || 0, updatedAt };
-                merged += 1;
-            });
-            this.writeAll(this.trim(all));
+            GMCompat.updateValue(READING_MODE_PROGRESS_KEY, raw => {
+                const all = this.parse(raw);
+                merged = 0;
+                for (const [galleryId, record] of Object.entries(records)) {
+                    const page = Number(record?.page);
+                    if (!/^\d+$/.test(galleryId) || !Number.isSafeInteger(page) || page < 1) continue;
+                    const updatedAt = Number(record.updatedAt) || 0;
+                    const existing = all[galleryId];
+                    if (preserveExisting && existing?.page > 0) continue;
+                    if ((Number(existing?.updatedAt) || 0) > updatedAt) continue;
+                    all[galleryId] = { page, total: Number(record.total) || 0, updatedAt };
+                    merged++;
+                }
+                return merged ? JSON.stringify(this.trim(all)) : undefined;
+            }, { optimistic: true });
             return merged;
         }
     };
 
     // 列表封面上的阅读进度角标：与详情页按钮一致，读到第 2 页及以后才显示。
-    function applyReadingProgressBadges(galleries, targetId = '') {
+    function applyReadingProgressBadges(context, targetId = '') {
+        const galleries = Array.isArray(context) ? context : getGalleryNodes(context);
         if (!galleries.length) return;
         const all = ReadingMode.isEnabled() ? ReadingModeStorage.readAll() : {};
         galleries.forEach(gallery => {

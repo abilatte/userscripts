@@ -178,11 +178,18 @@
             return match ? match[1] : null;
         },
 
+        isVisibleGallery(gallery) {
+            return gallery?.isConnected
+                && !gallery.classList.contains(GALLERY_STATE_CLASSES.hidden)
+                && !gallery.classList.contains(GALLERY_STATE_CLASSES.blacklisted)
+                && !(gallery.classList.contains('blacklisted') && gallery.dataset.nhUnblacklisted !== '1'
+                    && Config.get('enableFullBlacklistHide'));
+        },
+
         getEligibleGalleries() {
-            return getGalleryNodes(document).filter(gallery => {
-                if (!gallery || gallery.classList.contains(GALLERY_STATE_CLASSES.hidden)) return false;
-                return !!gallery.querySelector(GALLERY_SELECTORS.coverLink);
-            });
+            return getGalleryNodes(document).filter(gallery =>
+                this.isVisibleGallery(gallery) && gallery.querySelector(GALLERY_SELECTORS.coverLink)
+            );
         },
 
         syncObservedGalleries() {
@@ -207,7 +214,7 @@
 
         getAnchorIndex(galleries) {
             if (!galleries.length) return -1;
-            const firstActiveIndex = galleries.findIndex(gallery => this.activeGalleries.has(gallery));
+            const firstActiveIndex = galleries.findIndex(gallery => this.activeGalleries.has(gallery) && this.isVisibleGallery(gallery));
             return firstActiveIndex;
         },
 
@@ -231,14 +238,15 @@
                 const end = Math.min(galleries.length - 1, anchor + this.after);
                 const capacity = Math.min(this.batchSize, Math.max(0, this.maxPending - this.pending.size));
                 if (capacity <= 0) return;
-                await PageMetaResolver.prewarm(galleries.slice(start, end + 1).map(gallery => this.getGalleryId(gallery)));
+                const nearby = galleries.slice(start, end + 1).filter(gallery => this.isVisibleGallery(gallery));
+                await PageMetaResolver.prewarm(nearby.map(gallery => this.getGalleryId(gallery)));
                 if (!allowDetailPrefetch || !['inline', 'hover'].includes(Config.get('previewMode'))) return;
 
                 let dispatched = 0;
-                for (let i = start; i <= end; i++) {
+                for (const gallery of nearby) {
                     if (dispatched >= capacity) break;
-                    if (!galleries[i].isConnected || galleries[i].classList.contains(GALLERY_STATE_CLASSES.hidden)) continue;
-                    const id = this.getGalleryId(galleries[i]);
+                    if (!this.isVisibleGallery(gallery)) continue;
+                    const id = this.getGalleryId(gallery);
                     if (!id) continue;
 
                     const pageMeta = PageMetaResolver.getStoredMeta(PageMetaResolver.getActiveEntry(), id, true);

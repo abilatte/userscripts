@@ -154,20 +154,134 @@
         return 'enableHoverPreview' in raw || 'enablePopupHoverPreview' in raw ? 'inline' : 'click';
     }
 
+    const API_CREDENTIALS_KEY = 'nh_api_credentials_v1';
+    const API_CLEARED_KEY = 'nh_api_credentials_cleared_v1';
+    const API_LEGACY_KEY = 'nh_api_credentials_legacy_v1';
+    const API_TEST_KEY = 'nh_api_credentials_test_v1';
+    const CREDENTIAL_KEYS = [API_CREDENTIALS_KEY, API_CLEARED_KEY, API_LEGACY_KEY, API_TEST_KEY];
+    const CREDENTIAL_FIELDS = ['apiKey', 'apiKeyTestStatus', 'apiKeyTestedAt'];
+
+    function parseSettingsRecord(raw) {
+        const record = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error('Invalid GM record');
+        return { ...record };
+    }
+
+    function credentialsOf(settings) {
+        return Object.fromEntries(CREDENTIAL_FIELDS.map(key => [key, settings[key] ?? DEFAULT_CONFIG[key]]));
+    }
+
+    function parseCredentials(raw) {
+        if (raw == null || raw === '') return null;
+        const record = parseSettingsRecord(raw);
+        if (Object.keys(record).length === 0) return null;
+        if (typeof record.apiKey !== 'string') throw new Error('Invalid credentials');
+        return { ...credentialsOf(record), source: record.source, updatedAt: Number(record.updatedAt) || 0 };
+    }
+
+    function parseClearedAt(raw) {
+        if (raw === undefined) return 0;
+        const time = Number(parseSettingsRecord(raw).clearedAt);
+        if (!Number.isSafeInteger(time) || time < 0) throw new Error('Invalid credential tombstone');
+        return time;
+    }
+
+    function isCleared(record, clearedAt) {
+        // 没有清除记录时，仍允许首次迁移的零时间戳和旧版凭据。
+        return clearedAt > 0 && (!record || record.source === 'legacy' || record.updatedAt <= clearedAt);
+    }
+
     const Config = {
         settings: {},
-        load() {
-            const stored = GMCompat.getValue('user_settings', '{}');
-            let parsed;
+        get baseline() { return this.committedSettings; },
+        dirty: new Set(),
+        deferredKeys: new Set(),
+        credentialTime: 0,
+        clearedAt: 0,
+        readClearedAt() {
+            const raw = GMCompat.getValue(API_CLEARED_KEY);
+            if (GMCompat.hasReadError(API_CLEARED_KEY)) throw new Error('Credential tombstone unavailable');
+            this.clearedAt = Math.max(this.clearedAt, parseClearedAt(raw));
+            return this.clearedAt;
+        },
+        readCredentials() {
+            const raw = GMCompat.getValue(API_CREDENTIALS_KEY);
             try {
-                parsed = typeof stored === 'string' ? JSON.parse(stored) : stored;
-            } catch (e) {}
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-                this.settings = this.normalize({});
+                const clearedAt = this.readClearedAt();
+                if (GMCompat.hasReadError(API_CREDENTIALS_KEY)) return { readable: false };
+                let record;
+                if (raw !== undefined) {
+                    record = parseCredentials(raw);
+                    if (!record || record.updatedAt <= clearedAt || isCleared(record, clearedAt)) {
+                        return { readable: true, record: null };
+                    }
+                } else {
+                    if (clearedAt) return { readable: true, record: null };
+                    const legacy = GMCompat.getValue(API_LEGACY_KEY);
+                    if (GMCompat.hasReadError(API_LEGACY_KEY)) return { readable: false };
+                    if (legacy === undefined) return { readable: true, missing: true };
+                    record = parseCredentials(legacy);
+                }
+                // 测试状态按凭据版本关联，状态损坏不影响凭据读取。
+                if (record?.apiKey) {
+                    try {
+                        const test = parseSettingsRecord(GMCompat.getValue(API_TEST_KEY, '{}'));
+                        if (test.updatedAt === record.updatedAt) {
+                            record.apiKeyTestStatus = test.apiKeyTestStatus;
+                            record.apiKeyTestedAt = test.apiKeyTestedAt;
+                        }
+                    } catch { /* 保留原状态 */ }
+                }
+                return { readable: true, record };
+            } catch {
+                return { readable: false };
+            }
+        },
+        syncCredentials() {
+            const { record, missing } = this.readCredentials();
+            if (missing) return;
+            this.credentialTime = Math.max(this.credentialTime, record?.updatedAt || 0, this.clearedAt);
+            Object.assign(this.settings, credentialsOf(record || DEFAULT_CONFIG));
+        },
+        refreshCredentials() {
+            return GMCompat.refreshValues(CREDENTIAL_KEYS);
+        },
+        snapshot() {
+            const values = { ...this.settings };
+            CREDENTIAL_FIELDS.forEach(key => delete values[key]);
+            return JSON.parse(JSON.stringify(values));
+        },
+        load() {
+            this.dirty.clear();
+            this.deferredKeys.clear();
+            let parsed;
+            const { record: credentials, missing, readable } = this.readCredentials();
+            this.credentialTime = Math.max(credentials?.updatedAt || 0, this.clearedAt);
+            try {
+                parsed = parseSettingsRecord(GMCompat.getValue('user_settings', '{}'));
+            } catch {
+                this.settings = this.normalize(credentialsOf(credentials || DEFAULT_CONFIG));
+                this.committedSettings = this.snapshot();
                 return;
             }
-            this.settings = this.normalize(parsed);
+            // 独立记录即使已清空也优先，避免旧标签页或中断的迁移复活已删除的 Key。
+            const fallback = missing ? parsed : DEFAULT_CONFIG;
+            this.settings = this.normalize({ ...parsed, ...credentialsOf(credentials ?? fallback) });
+            this.committedSettings = this.snapshot();
             if (GMCompat.hasReadError('user_settings')) return;
+            const legacy = CREDENTIAL_FIELDS.some(key => key in parsed);
+            if (legacy && !readable) return;
+            if (legacy) {
+                if (missing) {
+                    const initial = { ...credentialsOf(this.settings), source: 'legacy', updatedAt: 0 };
+                    // 无锁时即使迁移迟到，也只能写入低优先级的旧凭据。
+                    GMCompat.updateValue(API_LEGACY_KEY, current => {
+                        if (current !== undefined) return undefined;
+                        return JSON.stringify(initial);
+                    }, { refreshAfter: CREDENTIAL_KEYS });
+                }
+                this.save(true);
+            }
             const parsedReadingModeWidth = Number(parsed.readingModeImageMaxWidth);
             const parsedReadingModeGap = Number(parsed.readingModeImageGap);
             const shouldAutoTuneReadingModeLayout =
@@ -177,9 +291,10 @@
                 (!Number.isFinite(parsedReadingModeWidth) || parsedReadingModeWidth === 1120) &&
                 (!Number.isFinite(parsedReadingModeGap) || parsedReadingModeGap === 18);
             if (shouldAutoTuneReadingModeLayout) {
-                this.settings.readingModeImageScalePercent = ReaderSettings.scale.initial;
-                this.settings.readingModeImageGap = ReaderSettings.gap.initial;
-                this.save();
+                this.setMany({
+                    readingModeImageScalePercent: ReaderSettings.scale.initial,
+                    readingModeImageGap: ReaderSettings.gap.initial
+                });
                 GMCompat.setValue(READING_MODE_LAYOUT_PRESET_V2_KEY, true);
             }
         },
@@ -188,6 +303,7 @@
             const settings = {
                 ...DEFAULT_CONFIG,
                 ...parsed,
+                settingsLanguage: parsed.settingsLanguage === 'en' ? 'en' : 'zh',
                 previewMode,
                 enableHoverPreview: ['inline', 'hover'].includes(previewMode),
                 enablePopupHoverPreview: previewMode === 'hover'
@@ -251,40 +367,145 @@
             return settings;
         },
         saveTimer: null,
-        save() {
-            if (this.saveTimer) {
+        async save(cleanLegacy = false, keys = null) {
+            if (!keys && this.saveTimer) {
                 clearTimeout(this.saveTimer);
                 this.saveTimer = null;
+                this.deferredKeys.clear();
             }
-            GMCompat.setValue('user_settings', JSON.stringify(this.settings));
+            // 兼容先直接改 settings 再 save()，同时冻结本次写入的数组和嵌套对象。
+            const values = this.snapshot();
+            for (const key of Object.keys(values)) {
+                if (JSON.stringify(values[key]) !== JSON.stringify(this.baseline[key])) this.dirty.add(key);
+            }
+            const baseline = this.baseline;
+            // 单次操作只落盘自己的字段，避免顺带提交另一次失败的导入或设置草稿。
+            const patch = Object.fromEntries([...(keys ?? this.dirty)].map(key => [key, values[key]]));
+            if (!cleanLegacy && !Object.keys(patch).length) return GMCompat.flush();
+            GMCompat.updateValue('user_settings', raw => {
+                const latest = parseSettingsRecord(raw ?? '{}');
+                if (CREDENTIAL_FIELDS.some(key => key in latest)) {
+                    // 队列里凭据写入成功后才会更新缓存。失败时保留唯一的旧副本。
+                    const { readable, record } = this.readCredentials();
+                    if (!readable || (!record && !this.clearedAt)) {
+                        throw new Error('Credentials migration incomplete');
+                    }
+                    CREDENTIAL_FIELDS.forEach(key => delete latest[key]);
+                }
+                return JSON.stringify({ ...latest, ...patch });
+            });
+            if (!await GMCompat.flush()) return false;
+            if (baseline === this.baseline) {
+                for (const [key, value] of Object.entries(patch)) {
+                    baseline[key] = value;
+                    if (JSON.stringify(this.settings[key]) === JSON.stringify(value)) this.dirty.delete(key);
+                }
+            }
+            return true;
         },
         // 高频调整（如 Ctrl+滚轮缩放）先改内存值，停止操作后再落盘一次。
         setDeferred(key, val, delay = 400) {
+            if (CREDENTIAL_FIELDS.includes(key)) return this.set(key, val);
             this.settings[key] = val;
+            this.dirty.add(key);
+            this.deferredKeys.add(key);
             clearTimeout(this.saveTimer);
-            this.saveTimer = setTimeout(() => this.save(), delay);
+            this.saveTimer = setTimeout(() => this.flush(), delay);
         },
         // 有待落盘的延迟写入时立即写入（离开页面、退出阅读时调用）。
         flush() {
-            if (this.saveTimer) this.save();
+            if (!this.saveTimer) return;
+            clearTimeout(this.saveTimer);
+            this.saveTimer = null;
+            const keys = this.deferredKeys;
+            this.deferredKeys = new Set();
+            return this.save(false, keys);
         },
         get(key) {
+            if (CREDENTIAL_FIELDS.includes(key) && GMCompat.capabilities.storage === 'sync') this.syncCredentials();
             return this.settings[key];
         },
         set(key, val) {
-            this.setMany({ [key]: val });
+            return this.setMany({ [key]: val });
         },
-        setMany(patch) {
+        rollbackDraft(draft) {
+            // 只回滚本弹窗仍未提交的值。其他模块随后写入的值和独立凭据不受影响。
+            const committed = JSON.parse(JSON.stringify(this.committedSettings));
+            for (const [key, value] of draft) {
+                if (!this.dirty.has(key) || JSON.stringify(this.settings[key]) !== value) continue;
+                this.settings[key] = committed[key];
+                this.dirty.delete(key);
+            }
+            draft.clear();
+        },
+        setMany(patch, draft = null) {
             const raw = { ...this.settings, ...patch };
             if (!('previewMode' in patch) && ['enableHoverPreview', 'enablePopupHoverPreview']
                 .some(key => key in patch && patch[key] !== this.settings[key])) {
                 delete raw.previewMode;
             }
+            const previous = this.settings;
             this.settings = this.normalize(raw);
-            this.save();
+            const keys = new Set(Object.keys(patch).filter(key => !CREDENTIAL_FIELDS.includes(key)));
+            if (['previewMode', 'enableHoverPreview', 'enablePopupHoverPreview'].some(key => key in patch)) {
+                keys.add('previewMode').add('enableHoverPreview').add('enablePopupHoverPreview');
+            }
+            keys.forEach(key => {
+                this.dirty.add(key);
+                draft?.set(key, JSON.stringify(this.settings[key]));
+            });
+            if (CREDENTIAL_FIELDS.some(key => key in patch)) this.saveCredentials(patch, previous);
+            return this.save(false, keys);
+        },
+        saveCredentials(patch, previous) {
+            const replacing = 'apiKey' in patch;
+            if (replacing && previous.apiKey !== this.settings.apiKey) {
+                if (!('apiKeyTestStatus' in patch)) this.settings.apiKeyTestStatus = '';
+                if (!('apiKeyTestedAt' in patch)) this.settings.apiKeyTestedAt = 0;
+            }
+            const next = credentialsOf(this.settings.apiKey ? this.settings : DEFAULT_CONFIG);
+            next.updatedAt = Math.max(Date.now(), this.credentialTime + 1);
+            const clearing = replacing && !next.apiKey;
+            const revision = this.credentialRevision = Symbol();
+            let cleared = false;
+            const result = !replacing ? GMCompat.updateValue(API_TEST_KEY, () => {
+                const { record } = this.readCredentials();
+                if (!next.apiKey || record?.apiKey !== next.apiKey) return undefined;
+                return JSON.stringify({ updatedAt: record.updatedAt,
+                    apiKeyTestStatus: next.apiKeyTestStatus, apiKeyTestedAt: next.apiKeyTestedAt });
+            }, { refreshBefore: CREDENTIAL_KEYS }) : GMCompat.updateValue(API_CREDENTIALS_KEY, current => {
+                const clearedAt = this.readClearedAt();
+                const latest = parseCredentials(current);
+                next.updatedAt = Math.max(next.updatedAt, clearedAt + 1);
+                if (clearing) next.updatedAt = Math.max(next.updatedAt, (latest?.updatedAt || 0) + 1);
+                else {
+                    if (latest && !isCleared(latest, clearedAt) && (latest.updatedAt > next.updatedAt
+                        || (latest.updatedAt === next.updatedAt && !latest.apiKey))) return undefined;
+                    next.source = 'explicit';
+                }
+                return JSON.stringify(next);
+            }, { refreshBefore: [API_CLEARED_KEY] });
+            const reconcile = ok => {
+                cleared = clearing && ok;
+                if (ok || this.credentialRevision !== revision || GMCompat.capabilities.storage === 'memory') return;
+                Object.assign(this.settings, credentialsOf(previous));
+                this.syncCredentials();
+            };
+            if (typeof result?.then === 'function') result.then(reconcile);
+            else reconcile(result);
+            if (clearing) {
+                // 同页串行队列在空凭据写入成功后才更新独立墓碑，迁移永远不会写这个键。
+                GMCompat.updateValue(API_CLEARED_KEY, current => {
+                    if (!cleared) return undefined;
+                    const clearedAt = Math.max(next.updatedAt, parseClearedAt(current) + 1);
+                    return JSON.stringify({ clearedAt });
+                });
+            }
         }
     };
     Config.settings = Config.normalize({});
+    Config.committedSettings = Config.snapshot();
+    GMCompat.watchValues(CREDENTIAL_KEYS, () => Config.syncCredentials());
     window.addEventListener('pagehide', () => Config.flush());
 
     const Dict = {

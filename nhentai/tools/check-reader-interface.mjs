@@ -113,12 +113,42 @@ assert.deepEqual(events,[true,3500]);
 reader.view.adjustButtonNode={focus:()=>events.push('focus')};
 reader.setAdjustmentsVisible=visible=>{reader.view.adjustmentsNode.hidden=!visible;};
 reader.close=()=>events.push('close');
-const escape={key:'Escape',preventDefault(){}};
+const escape={key:'Escape',preventDefault(){},stopImmediatePropagation(){}};
 reader.handleKeydown(escape);
 assert.deepEqual(events.slice(-2),['focus',3500]);
 reader.handleKeydown(escape);
 assert.equal(events.at(-1),'close');
 
+
+readerContext.window.matchMedia = () => ({matches:true});
+readerContext.Config = { get: () => 90 };
+readerContext.isEditableKeyTarget = () => false;
+reader.view.fullscreenButtonNode = {hidden:false};
+reader.toggleFullscreen = () => events.push('fullscreen');
+reader.toggleAutoScroll = () => events.push('auto');
+reader.getFitMode = () => 'height';
+reader.scrollToPage = () => events.push('turn');
+reader.scrollContainer.scrollTo = () => events.push('jump');
+const press = (key, options, consumed) => {
+    const actions = [];
+    reader.handleKeydown({key, target:{}, ...options, preventDefault:()=>actions.push('prevent'),
+        stopImmediatePropagation:()=>actions.push('stop')});
+    assert.deepEqual(actions, consumed ? ['prevent','stop'] : [], key);
+};
+events.length = 0;
+press('Escape', {isComposing:true}, false);
+press('Escape', {keyCode:229}, false);
+for (const key of ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End']) {
+    for (const mod of ['altKey','metaKey','ctrlKey','shiftKey']) press(key,{[mod]:true},false);
+}
+for (const key of ['A','F','a','f']) press(key,{repeat:true},true);
+reader.view.fullscreenButtonNode.hidden = true;
+press('f',{repeat:true},false);
+reader.view.fullscreenButtonNode.hidden = false;
+assert.deepEqual(events, []);
+for (const key of ['a','F','ArrowRight','Home','Escape']) press(key,{},true);
+assert.deepEqual(events.filter(v=>typeof v==='string'),['auto','fullscreen','turn','jump','close']);
+console.log('[PASS] 阅读快捷键避让输入法和修饰键、长按过滤、仅消费时阻断传播');
 const bindings=new Map();
 const target=()=>({
     addEventListener(name,handler){bindings.set(name,handler);},

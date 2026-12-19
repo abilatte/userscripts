@@ -50,10 +50,17 @@
         return context && context.querySelector ? context.querySelector(selector) : null;
     }
 
+    function hasGuestNavigation() {
+        return !!queryOne(document, '.menu-sign-in a[href^="/login"], nav a[href^="/login"], nav a[href^="/register"]');
+    }
+
     function isUserLoggedIn() {
         const bridgeUser = window.nhentai_userscript_v1?.get?.()?.user || window.nhentai_data_v1?.user;
         if (bridgeUser && Number(bridgeUser.id) > 0) return true;
+        if (hasGuestNavigation()) return false;
         const app = window._n_app ?? window.n ?? null;
-        if (Array.isArray(app?.options?.blacklisted_tags)) return true;
-        return !queryOne(document, '.menu-sign-in a[href^="/login"]');
+        const tags = app?.options?.blacklisted_tags;
+        if (Number(app?.user?.id) > 0 || (Array.isArray(tags) && tags.length > 0)) return true;
+        // 导航栏尚未渲染时，缺少登录链接不能证明用户已登录。
+        return !!queryOne(document, 'a[href^="/logout"], nav a[href^="/user/settings"], .menu.right a[href^="/users/"]');
     }

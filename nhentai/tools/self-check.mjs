@@ -143,8 +143,8 @@ const requiredFiles = [
   'src/modules/gallery-meta-queue-policy.js',
   'tools/self-check.mjs',
   'tools/check-gallery-meta-interface.mjs',
-  'tools/test-gallery-meta-queue-policy.mjs',
-  'tools/test-ehtag-gender-merge.mjs',
+  'tools/check-gallery-meta-queue-policy.mjs',
+  'tools/check-ehtag-gender-merge.mjs',
   'tools/translate_tags.py',
   'nhentai Pro.md'
 ];
@@ -232,12 +232,12 @@ await runNodeScriptCheck(
   failures
 );
 await runNodeScriptCheck(
-  'tools/test-gallery-meta-queue-policy.mjs',
+  'tools/check-gallery-meta-queue-policy.mjs',
   'GalleryMeta 队列策略特征测试',
   failures
 );
 await runNodeScriptCheck(
-  'tools/test-ehtag-gender-merge.mjs',
+  'tools/check-ehtag-gender-merge.mjs',
   'EhTag gender 合并检查',
   failures
 );

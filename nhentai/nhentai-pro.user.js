@@ -3,7 +3,7 @@
 // @name:en nhentai Pro
 // @namespace https://github.com/abilatte
 // @homepageURL https://github.com/abilatte/userscripts
-// @version 3.0.2
+// @version 3.0.3
 // @description 中文搜索标签、全站标签汉化、封面悬停预览、卷轴阅读、无限滚动与语言筛选
 // @description:en Chinese tag search, site-wide tag translation, cover hover preview, scroll reader, infinite scroll and language filter.
 // @author abilatte
@@ -13,11 +13,13 @@
 // @connect raw.githubusercontent.com
 // @grant GM_setValue
 // @grant GM_getValue
+// @grant GM_addValueChangeListener
 // @grant GM_deleteValue
 // @grant GM_xmlhttpRequest
 // @grant GM_registerMenuCommand
 // @grant GM.setValue
 // @grant GM.getValue
+// @grant GM.addValueChangeListener
 // @grant GM.deleteValue
 // @grant GM.xmlHttpRequest
 // @license GPL-3.0-only
@@ -45,6 +47,69 @@
         const readErrors = new Set();
         let initialization;
         let writes = Promise.resolve();
+        let readTimeout = 2500;
+        let batch = { ok: true };
+        const pending = new Set();
+        const revisions = new Map();
+        const watchers = new Map();
+        const refreshErrors = new Set();
+
+        function notify(key, value) {
+            refreshErrors.delete(key);
+            gmValues.set(key, value);
+            watchers.get(key)?.();
+        }
+
+        function watchValues(keys, callback) {
+            const listener = (key, oldValue, value, remote) => {
+                if (remote === false) return;
+                revisions.set(key, Symbol());
+                notify(key, value);
+            };
+            for (const key of keys) {
+                watchers.set(key, callback);
+                try {
+                    if (typeof GM_addValueChangeListener === 'function') GM_addValueChangeListener(key, listener);
+                    else Promise.resolve(gm?.addValueChangeListener?.(key, listener)).catch(() => {});
+                } catch {
+                    // 部分管理器仅支持主动读取。
+                }
+            }
+            const refresh = () => refreshValues(keys);
+            window.addEventListener('focus', refresh);
+            globalThis.document?.addEventListener?.('visibilitychange', () => {
+                if (!document.hidden) void refresh();
+            });
+        }
+
+        async function refreshValues(keys) {
+            if (capabilities.storage !== 'async') return;
+            const versions = keys.map(key => revisions.get(key));
+            const results = await Promise.allSettled(keys.map(async key =>
+                boundedRead(gm?.getValue ? gm.getValue(key) : legacyGet(key))));
+            // 关联记录全部到达后再通知，读取失败不能被当成从未清除。
+            for (const [i, key] of keys.entries()) {
+                if (versions[i] !== revisions.get(key)) continue;
+                if (results[i].status === 'rejected') refreshErrors.add(key);
+                else {
+                    refreshErrors.delete(key);
+                    gmValues.set(key, results[i].value);
+                }
+            }
+            watchers.get(keys[0])?.();
+        }
+
+        function boundedRead(result) {
+            if (typeof result?.then !== 'function') return result;
+            capabilities.storage = 'async';
+            let timer;
+            return Promise.race([
+                Promise.resolve(result),
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error('GM read timeout')), readTimeout);
+                })
+            ]).finally(() => clearTimeout(timer));
+        }
 
         function readFailed(key) {
             readErrors.add(key);
@@ -58,8 +123,7 @@
             }
             try {
                 const result = legacyGet ? legacyGet(key, defaultValue) : gm.getValue(key, defaultValue);
-                if (typeof result?.then === 'function') capabilities.storage = 'async';
-                const value = await result;
+                const value = await boundedRead(result);
                 return value === undefined ? defaultValue : value;
             } catch {
                 readFailed(key);
@@ -67,38 +131,112 @@
             }
         }
 
-        // 同步管理器保留即时写入。异步写入与删除共用队列，单次失败不阻塞后续操作。
-        function persist(key, legacy, method, ...args) {
-            if (capabilities.storage === 'memory' || readErrors.has(key)) return;
-            const failed = () => console.warn('[nHentai Pro] GM 写入失败', key);
-            if (capabilities.storage === 'sync' && legacy) {
+        function persist(key, operation) {
+            if (batch.flushing) batch = { ok: true };
+            const group = batch;
+            const failed = () => {
+                group.ok = false;
+                console.warn('[nHentai Pro] GM 写入失败', key);
+                return false;
+            };
+            if (capabilities.storage === 'memory' || readErrors.has(key)) return failed();
+            if (capabilities.storage === 'sync') {
                 try {
-                    const result = legacy(key, ...args);
-                    if (typeof result?.then !== 'function') return;
+                    const result = operation();
+                    if (typeof result?.then !== 'function') return true;
                     capabilities.storage = 'async';
-                    writes = Promise.resolve(result).catch(failed);
+                    writes = Promise.resolve(result);
                 } catch {
-                    failed();
+                    return failed();
                 }
-                return;
+            } else {
+                writes = writes.then(() => {
+                    if (readErrors.has(key)) throw new Error('GM read failed');
+                    // 本页队列保证操作次序，Web Locks 让同源标签页的读改写互斥。
+                    const locks = globalThis.navigator?.locks;
+                    return locks ? locks.request('nh-pro:' + key, operation) : operation();
+                });
             }
-            writes = writes.then(() => {
-                if (typeof gm?.[method] === 'function') return gm[method](key, ...args);
-                if (legacy) return legacy(key, ...args);
-                failed();
-            }).catch(failed);
+            const task = writes = writes.then(() => true, failed);
+            pending.add(task);
+            task.then(() => pending.delete(task));
+            return task;
+        }
+
+        function write(key, value) {
+            const result = capabilities.storage === 'async' && gm?.setValue
+                ? gm.setValue(key, value)
+                : legacySet ? legacySet(key, value) : gm.setValue(key, value);
+            const check = status => {
+                if (status === false) throw new Error('GM write rejected');
+            };
+            return typeof result?.then === 'function' ? Promise.resolve(result).then(check) : check(result);
+        }
+
+        // updater 返回 undefined 表示跳过写入。进度允许先在缓存预演，持久化时仍以最新值为准。
+        function updateValue(key, updater, { optimistic = false, refreshBefore = [], refreshAfter = [] } = {}) {
+            const revision = Symbol();
+            if (optimistic || watchers.has(key)) revisions.set(key, revision);
+            const cache = value => {
+                if ((optimistic || watchers.has(key)) && revision !== revisions.get(key)) return;
+                if (refreshAfter.length && capabilities.storage === 'async') return refreshValues(refreshAfter);
+                notify(key, value);
+            };
+            const apply = current => {
+                const next = updater(current);
+                if (next === undefined) return cache(current);
+                const result = write(key, next);
+                if (typeof result?.then === 'function') return Promise.resolve(result).then(() => cache(next));
+                return cache(next);
+            };
+            if (capabilities.storage === 'memory' || readErrors.has(key)
+                || (optimistic && capabilities.storage === 'async')) {
+                try {
+                    const next = updater(gmValues.get(key));
+                    if (next !== undefined) cache(next);
+                } catch {
+                    // 缓存损坏时跳过预演，仍由队列重读并报告实际结果。
+                }
+            }
+            const update = () => {
+                let current;
+                try {
+                    current = boundedRead(capabilities.storage === 'async' && gm?.getValue
+                        ? gm.getValue(key) : legacyGet(key));
+                } catch (error) {
+                    readFailed(key);
+                    throw error;
+                }
+                if (typeof current?.then !== 'function') return apply(current);
+                // 无锁时，首次读取的快照可能在等待期间已被其他页迁移或清除。
+                if (watchers.has(key) && !globalThis.navigator?.locks) {
+                    current = current.then(() => boundedRead(gm?.getValue ? gm.getValue(key) : legacyGet(key)));
+                }
+                return current.then(apply, error => {
+                    readFailed(key);
+                    throw error;
+                });
+            };
+            return persist(key, () => refreshBefore.length && capabilities.storage === 'async'
+                ? refreshValues(refreshBefore).then(update) : update());
         }
 
         return {
             capabilities,
-            async init(keys = ['user_settings', 'nh_reading_mode_layout_preset_v2', 'nh_reading_mode_progress_v1']) {
+            async init(keys = ['user_settings', 'nh_api_credentials_v1', 'nh_api_credentials_cleared_v1',
+                'nh_api_credentials_legacy_v1', 'nh_api_credentials_test_v1', 'nh_reading_mode_layout_preset_v2',
+                'nh_reading_mode_progress_v1'], timeoutMs = 2500) {
+                if (!initialization) readTimeout = timeoutMs;
                 initialization ??= Promise.all(keys.map(async key => {
+                    const revision = revisions.get(key);
                     const value = await getValueAsync(key, undefined);
-                    if (value !== undefined) gmValues.set(key, value);
+                    if (value !== undefined && revision === revisions.get(key)) gmValues.set(key, value);
                 }));
                 await initialization;
             },
-            hasReadError: key => readErrors.has(key),
+            hasReadError: key => readErrors.has(key) || refreshErrors.has(key),
+            watchValues,
+            refreshValues,
             getValueAsync,
             getValue(key, defaultValue) {
                 if (capabilities.storage === 'sync' && !readErrors.has(key)) {
@@ -117,15 +255,25 @@
                 }
                 return gmValues.has(key) ? gmValues.get(key) : defaultValue;
             },
+            updateValue,
             setValue(key, value) {
+                revisions.delete(key);
                 gmValues.set(key, value);
-                persist(key, legacySet, 'setValue', value);
+                return persist(key, () => write(key, value));
             },
             deleteValue(key) {
+                revisions.delete(key);
                 gmValues.delete(key);
-                persist(key, legacyDelete, 'deleteValue');
+                return persist(key, () => legacyDelete ? legacyDelete(key) : gm.deleteValue(key));
             },
-            flush: () => writes,
+            async flush() {
+                const group = batch;
+                // 同一批的保存方和调用方都能看到失败。后续写入单独计入下一批。
+                group.flushing = true;
+                const results = await Promise.all(pending);
+                if (group === batch) batch = { ok: true };
+                return group.ok && results.every(Boolean);
+            },
             registerMenuCommand(label, callback) {
                 if (typeof GM_registerMenuCommand !== 'function') return false;
                 GM_registerMenuCommand(label, callback);
@@ -380,20 +528,134 @@
         return 'enableHoverPreview' in raw || 'enablePopupHoverPreview' in raw ? 'inline' : 'click';
     }
 
+    const API_CREDENTIALS_KEY = 'nh_api_credentials_v1';
+    const API_CLEARED_KEY = 'nh_api_credentials_cleared_v1';
+    const API_LEGACY_KEY = 'nh_api_credentials_legacy_v1';
+    const API_TEST_KEY = 'nh_api_credentials_test_v1';
+    const CREDENTIAL_KEYS = [API_CREDENTIALS_KEY, API_CLEARED_KEY, API_LEGACY_KEY, API_TEST_KEY];
+    const CREDENTIAL_FIELDS = ['apiKey', 'apiKeyTestStatus', 'apiKeyTestedAt'];
+
+    function parseSettingsRecord(raw) {
+        const record = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error('Invalid GM record');
+        return { ...record };
+    }
+
+    function credentialsOf(settings) {
+        return Object.fromEntries(CREDENTIAL_FIELDS.map(key => [key, settings[key] ?? DEFAULT_CONFIG[key]]));
+    }
+
+    function parseCredentials(raw) {
+        if (raw == null || raw === '') return null;
+        const record = parseSettingsRecord(raw);
+        if (Object.keys(record).length === 0) return null;
+        if (typeof record.apiKey !== 'string') throw new Error('Invalid credentials');
+        return { ...credentialsOf(record), source: record.source, updatedAt: Number(record.updatedAt) || 0 };
+    }
+
+    function parseClearedAt(raw) {
+        if (raw === undefined) return 0;
+        const time = Number(parseSettingsRecord(raw).clearedAt);
+        if (!Number.isSafeInteger(time) || time < 0) throw new Error('Invalid credential tombstone');
+        return time;
+    }
+
+    function isCleared(record, clearedAt) {
+        // 没有清除记录时，仍允许首次迁移的零时间戳和旧版凭据。
+        return clearedAt > 0 && (!record || record.source === 'legacy' || record.updatedAt <= clearedAt);
+    }
+
     const Config = {
         settings: {},
-        load() {
-            const stored = GMCompat.getValue('user_settings', '{}');
-            let parsed;
+        get baseline() { return this.committedSettings; },
+        dirty: new Set(),
+        deferredKeys: new Set(),
+        credentialTime: 0,
+        clearedAt: 0,
+        readClearedAt() {
+            const raw = GMCompat.getValue(API_CLEARED_KEY);
+            if (GMCompat.hasReadError(API_CLEARED_KEY)) throw new Error('Credential tombstone unavailable');
+            this.clearedAt = Math.max(this.clearedAt, parseClearedAt(raw));
+            return this.clearedAt;
+        },
+        readCredentials() {
+            const raw = GMCompat.getValue(API_CREDENTIALS_KEY);
             try {
-                parsed = typeof stored === 'string' ? JSON.parse(stored) : stored;
-            } catch (e) {}
-            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-                this.settings = this.normalize({});
+                const clearedAt = this.readClearedAt();
+                if (GMCompat.hasReadError(API_CREDENTIALS_KEY)) return { readable: false };
+                let record;
+                if (raw !== undefined) {
+                    record = parseCredentials(raw);
+                    if (!record || record.updatedAt <= clearedAt || isCleared(record, clearedAt)) {
+                        return { readable: true, record: null };
+                    }
+                } else {
+                    if (clearedAt) return { readable: true, record: null };
+                    const legacy = GMCompat.getValue(API_LEGACY_KEY);
+                    if (GMCompat.hasReadError(API_LEGACY_KEY)) return { readable: false };
+                    if (legacy === undefined) return { readable: true, missing: true };
+                    record = parseCredentials(legacy);
+                }
+                // 测试状态按凭据版本关联，状态损坏不影响凭据读取。
+                if (record?.apiKey) {
+                    try {
+                        const test = parseSettingsRecord(GMCompat.getValue(API_TEST_KEY, '{}'));
+                        if (test.updatedAt === record.updatedAt) {
+                            record.apiKeyTestStatus = test.apiKeyTestStatus;
+                            record.apiKeyTestedAt = test.apiKeyTestedAt;
+                        }
+                    } catch { /* 保留原状态 */ }
+                }
+                return { readable: true, record };
+            } catch {
+                return { readable: false };
+            }
+        },
+        syncCredentials() {
+            const { record, missing } = this.readCredentials();
+            if (missing) return;
+            this.credentialTime = Math.max(this.credentialTime, record?.updatedAt || 0, this.clearedAt);
+            Object.assign(this.settings, credentialsOf(record || DEFAULT_CONFIG));
+        },
+        refreshCredentials() {
+            return GMCompat.refreshValues(CREDENTIAL_KEYS);
+        },
+        snapshot() {
+            const values = { ...this.settings };
+            CREDENTIAL_FIELDS.forEach(key => delete values[key]);
+            return JSON.parse(JSON.stringify(values));
+        },
+        load() {
+            this.dirty.clear();
+            this.deferredKeys.clear();
+            let parsed;
+            const { record: credentials, missing, readable } = this.readCredentials();
+            this.credentialTime = Math.max(credentials?.updatedAt || 0, this.clearedAt);
+            try {
+                parsed = parseSettingsRecord(GMCompat.getValue('user_settings', '{}'));
+            } catch {
+                this.settings = this.normalize(credentialsOf(credentials || DEFAULT_CONFIG));
+                this.committedSettings = this.snapshot();
                 return;
             }
-            this.settings = this.normalize(parsed);
+            // 独立记录即使已清空也优先，避免旧标签页或中断的迁移复活已删除的 Key。
+            const fallback = missing ? parsed : DEFAULT_CONFIG;
+            this.settings = this.normalize({ ...parsed, ...credentialsOf(credentials ?? fallback) });
+            this.committedSettings = this.snapshot();
             if (GMCompat.hasReadError('user_settings')) return;
+            const legacy = CREDENTIAL_FIELDS.some(key => key in parsed);
+            if (legacy && !readable) return;
+            if (legacy) {
+                if (missing) {
+                    const initial = { ...credentialsOf(this.settings), source: 'legacy', updatedAt: 0 };
+                    // 无锁时即使迁移迟到，也只能写入低优先级的旧凭据。
+                    GMCompat.updateValue(API_LEGACY_KEY, current => {
+                        if (current !== undefined) return undefined;
+                        return JSON.stringify(initial);
+                    }, { refreshAfter: CREDENTIAL_KEYS });
+                }
+                this.save(true);
+            }
             const parsedReadingModeWidth = Number(parsed.readingModeImageMaxWidth);
             const parsedReadingModeGap = Number(parsed.readingModeImageGap);
             const shouldAutoTuneReadingModeLayout =
@@ -403,9 +665,10 @@
                 (!Number.isFinite(parsedReadingModeWidth) || parsedReadingModeWidth === 1120) &&
                 (!Number.isFinite(parsedReadingModeGap) || parsedReadingModeGap === 18);
             if (shouldAutoTuneReadingModeLayout) {
-                this.settings.readingModeImageScalePercent = ReaderSettings.scale.initial;
-                this.settings.readingModeImageGap = ReaderSettings.gap.initial;
-                this.save();
+                this.setMany({
+                    readingModeImageScalePercent: ReaderSettings.scale.initial,
+                    readingModeImageGap: ReaderSettings.gap.initial
+                });
                 GMCompat.setValue(READING_MODE_LAYOUT_PRESET_V2_KEY, true);
             }
         },
@@ -414,6 +677,7 @@
             const settings = {
                 ...DEFAULT_CONFIG,
                 ...parsed,
+                settingsLanguage: parsed.settingsLanguage === 'en' ? 'en' : 'zh',
                 previewMode,
                 enableHoverPreview: ['inline', 'hover'].includes(previewMode),
                 enablePopupHoverPreview: previewMode === 'hover'
@@ -477,40 +741,145 @@
             return settings;
         },
         saveTimer: null,
-        save() {
-            if (this.saveTimer) {
+        async save(cleanLegacy = false, keys = null) {
+            if (!keys && this.saveTimer) {
                 clearTimeout(this.saveTimer);
                 this.saveTimer = null;
+                this.deferredKeys.clear();
             }
-            GMCompat.setValue('user_settings', JSON.stringify(this.settings));
+            // 兼容先直接改 settings 再 save()，同时冻结本次写入的数组和嵌套对象。
+            const values = this.snapshot();
+            for (const key of Object.keys(values)) {
+                if (JSON.stringify(values[key]) !== JSON.stringify(this.baseline[key])) this.dirty.add(key);
+            }
+            const baseline = this.baseline;
+            // 单次操作只落盘自己的字段，避免顺带提交另一次失败的导入或设置草稿。
+            const patch = Object.fromEntries([...(keys ?? this.dirty)].map(key => [key, values[key]]));
+            if (!cleanLegacy && !Object.keys(patch).length) return GMCompat.flush();
+            GMCompat.updateValue('user_settings', raw => {
+                const latest = parseSettingsRecord(raw ?? '{}');
+                if (CREDENTIAL_FIELDS.some(key => key in latest)) {
+                    // 队列里凭据写入成功后才会更新缓存。失败时保留唯一的旧副本。
+                    const { readable, record } = this.readCredentials();
+                    if (!readable || (!record && !this.clearedAt)) {
+                        throw new Error('Credentials migration incomplete');
+                    }
+                    CREDENTIAL_FIELDS.forEach(key => delete latest[key]);
+                }
+                return JSON.stringify({ ...latest, ...patch });
+            });
+            if (!await GMCompat.flush()) return false;
+            if (baseline === this.baseline) {
+                for (const [key, value] of Object.entries(patch)) {
+                    baseline[key] = value;
+                    if (JSON.stringify(this.settings[key]) === JSON.stringify(value)) this.dirty.delete(key);
+                }
+            }
+            return true;
         },
         // 高频调整（如 Ctrl+滚轮缩放）先改内存值，停止操作后再落盘一次。
         setDeferred(key, val, delay = 400) {
+            if (CREDENTIAL_FIELDS.includes(key)) return this.set(key, val);
             this.settings[key] = val;
+            this.dirty.add(key);
+            this.deferredKeys.add(key);
             clearTimeout(this.saveTimer);
-            this.saveTimer = setTimeout(() => this.save(), delay);
+            this.saveTimer = setTimeout(() => this.flush(), delay);
         },
         // 有待落盘的延迟写入时立即写入（离开页面、退出阅读时调用）。
         flush() {
-            if (this.saveTimer) this.save();
+            if (!this.saveTimer) return;
+            clearTimeout(this.saveTimer);
+            this.saveTimer = null;
+            const keys = this.deferredKeys;
+            this.deferredKeys = new Set();
+            return this.save(false, keys);
         },
         get(key) {
+            if (CREDENTIAL_FIELDS.includes(key) && GMCompat.capabilities.storage === 'sync') this.syncCredentials();
             return this.settings[key];
         },
         set(key, val) {
-            this.setMany({ [key]: val });
+            return this.setMany({ [key]: val });
         },
-        setMany(patch) {
+        rollbackDraft(draft) {
+            // 只回滚本弹窗仍未提交的值。其他模块随后写入的值和独立凭据不受影响。
+            const committed = JSON.parse(JSON.stringify(this.committedSettings));
+            for (const [key, value] of draft) {
+                if (!this.dirty.has(key) || JSON.stringify(this.settings[key]) !== value) continue;
+                this.settings[key] = committed[key];
+                this.dirty.delete(key);
+            }
+            draft.clear();
+        },
+        setMany(patch, draft = null) {
             const raw = { ...this.settings, ...patch };
             if (!('previewMode' in patch) && ['enableHoverPreview', 'enablePopupHoverPreview']
                 .some(key => key in patch && patch[key] !== this.settings[key])) {
                 delete raw.previewMode;
             }
+            const previous = this.settings;
             this.settings = this.normalize(raw);
-            this.save();
+            const keys = new Set(Object.keys(patch).filter(key => !CREDENTIAL_FIELDS.includes(key)));
+            if (['previewMode', 'enableHoverPreview', 'enablePopupHoverPreview'].some(key => key in patch)) {
+                keys.add('previewMode').add('enableHoverPreview').add('enablePopupHoverPreview');
+            }
+            keys.forEach(key => {
+                this.dirty.add(key);
+                draft?.set(key, JSON.stringify(this.settings[key]));
+            });
+            if (CREDENTIAL_FIELDS.some(key => key in patch)) this.saveCredentials(patch, previous);
+            return this.save(false, keys);
+        },
+        saveCredentials(patch, previous) {
+            const replacing = 'apiKey' in patch;
+            if (replacing && previous.apiKey !== this.settings.apiKey) {
+                if (!('apiKeyTestStatus' in patch)) this.settings.apiKeyTestStatus = '';
+                if (!('apiKeyTestedAt' in patch)) this.settings.apiKeyTestedAt = 0;
+            }
+            const next = credentialsOf(this.settings.apiKey ? this.settings : DEFAULT_CONFIG);
+            next.updatedAt = Math.max(Date.now(), this.credentialTime + 1);
+            const clearing = replacing && !next.apiKey;
+            const revision = this.credentialRevision = Symbol();
+            let cleared = false;
+            const result = !replacing ? GMCompat.updateValue(API_TEST_KEY, () => {
+                const { record } = this.readCredentials();
+                if (!next.apiKey || record?.apiKey !== next.apiKey) return undefined;
+                return JSON.stringify({ updatedAt: record.updatedAt,
+                    apiKeyTestStatus: next.apiKeyTestStatus, apiKeyTestedAt: next.apiKeyTestedAt });
+            }, { refreshBefore: CREDENTIAL_KEYS }) : GMCompat.updateValue(API_CREDENTIALS_KEY, current => {
+                const clearedAt = this.readClearedAt();
+                const latest = parseCredentials(current);
+                next.updatedAt = Math.max(next.updatedAt, clearedAt + 1);
+                if (clearing) next.updatedAt = Math.max(next.updatedAt, (latest?.updatedAt || 0) + 1);
+                else {
+                    if (latest && !isCleared(latest, clearedAt) && (latest.updatedAt > next.updatedAt
+                        || (latest.updatedAt === next.updatedAt && !latest.apiKey))) return undefined;
+                    next.source = 'explicit';
+                }
+                return JSON.stringify(next);
+            }, { refreshBefore: [API_CLEARED_KEY] });
+            const reconcile = ok => {
+                cleared = clearing && ok;
+                if (ok || this.credentialRevision !== revision || GMCompat.capabilities.storage === 'memory') return;
+                Object.assign(this.settings, credentialsOf(previous));
+                this.syncCredentials();
+            };
+            if (typeof result?.then === 'function') result.then(reconcile);
+            else reconcile(result);
+            if (clearing) {
+                // 同页串行队列在空凭据写入成功后才更新独立墓碑，迁移永远不会写这个键。
+                GMCompat.updateValue(API_CLEARED_KEY, current => {
+                    if (!cleared) return undefined;
+                    const clearedAt = Math.max(next.updatedAt, parseClearedAt(current) + 1);
+                    return JSON.stringify({ clearedAt });
+                });
+            }
         }
     };
     Config.settings = Config.normalize({});
+    Config.committedSettings = Config.snapshot();
+    GMCompat.watchValues(CREDENTIAL_KEYS, () => Config.syncCredentials());
     window.addEventListener('pagehide', () => Config.flush());
 
     const Dict = {
@@ -860,12 +1229,19 @@
         return context && context.querySelector ? context.querySelector(selector) : null;
     }
 
+    function hasGuestNavigation() {
+        return !!queryOne(document, '.menu-sign-in a[href^="/login"], nav a[href^="/login"], nav a[href^="/register"]');
+    }
+
     function isUserLoggedIn() {
         const bridgeUser = window.nhentai_userscript_v1?.get?.()?.user || window.nhentai_data_v1?.user;
         if (bridgeUser && Number(bridgeUser.id) > 0) return true;
+        if (hasGuestNavigation()) return false;
         const app = window._n_app ?? window.n ?? null;
-        if (Array.isArray(app?.options?.blacklisted_tags)) return true;
-        return !queryOne(document, '.menu-sign-in a[href^="/login"]');
+        const tags = app?.options?.blacklisted_tags;
+        if (Number(app?.user?.id) > 0 || (Array.isArray(tags) && tags.length > 0)) return true;
+        // 导航栏尚未渲染时，缺少登录链接不能证明用户已登录。
+        return !!queryOne(document, 'a[href^="/logout"], nav a[href^="/user/settings"], .menu.right a[href^="/users/"]');
     }
 
     // ===== 3.3 官方 userscript bridge 与原始事件兜底 =====
@@ -1115,20 +1491,15 @@
         imageServers: ['https://i1.nhentai.net', 'https://i2.nhentai.net', 'https://i3.nhentai.net', 'https://i4.nhentai.net'],
         thumbServers: ['https://t1.nhentai.net', 'https://t2.nhentai.net', 'https://t3.nhentai.net', 'https://t4.nhentai.net'],
         loadPromise: null,
-        ensure() {
+        ensure(timeoutMs = 5000) {
             if (this.loadPromise) return this.loadPromise;
             if (NhentaiUserscriptBridge.syncCdnFromPageData()) {
                 this.loadPromise = Promise.resolve(this.imageServers);
                 return this.loadPromise;
             }
-            this.loadPromise = fetch(API_ENDPOINTS.cdnConfig, {
-                headers: buildNhentaiApiHeaders(API_ENDPOINTS.cdnConfig)
-            })
-                .then(res => {
-                    if (!res.ok) throw new Error(res.statusText || `HTTP ${res.status}`);
-                    return res.json();
-                })
+            this.loadPromise = requestNhentaiApiJson(API_ENDPOINTS.cdnConfig, { timeoutMs })
                 .then(data => {
+                    if (!data || typeof data !== 'object') throw new Error('Invalid CDN response');
                     if (Array.isArray(data.image_servers) && data.image_servers.length) {
                         this.imageServers = data.image_servers;
                     }
@@ -1138,6 +1509,7 @@
                     return this.imageServers;
                 })
                 .catch(err => {
+                    this.loadPromise = null;
                     console.warn('[nHentai Pro] Failed to load CDN config, fallback to default image server:', err);
                     return this.imageServers;
                 });
@@ -1416,12 +1788,12 @@
 .nh-helper-suggestion-box { position: absolute; top: 100%; left: 0; right: 0; background: var(--nh-color-bg); border: 1px solid var(--nh-color-border); border-top: none; font-size: var(--nh-font-size-lg); color: var(--nh-color-text); z-index: 1001; width: 100%; max-height: 300px; overflow-y: auto; box-shadow: 0 8px 16px rgba(0,0,0,0.6); border-radius: 0 0 5px 5px; }
 .nh-helper-suggestion-box::-webkit-scrollbar { width: 6px; }
 .nh-helper-suggestion-box::-webkit-scrollbar-thumb { background: var(--nh-color-border); border-radius: 3px; }
-form[action="/search/"].nh-helper-cn-suggestion-active > [role="listbox"] { display: none !important; }
+form[action="/search/"].nh-helper-cn-suggestion-active > [role="listbox"]:not(.nh-helper-suggestion-box) { display: none !important; }
 form[action="/search/"]:has(.nh-helper-suggestion-box) #nh-helper-quick-tags { display: none !important; }
 .nh-helper-suggestion-item { min-height: 42px; box-sizing: border-box; padding: 6px 12px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--nh-color-bg-elevated); display: flex; align-items: center; transition: background-color 0.1s; }
 .nh-helper-suggestion-item:hover, .nh-helper-suggestion-item.active { background-color: var(--nh-color-accent); color: #fff; }
 body.nh-shift-pressed .nh-helper-suggestion-item:hover, body.nh-shift-pressed .nh-helper-suggestion-item.active { background-color: var(--nh-color-danger); }
-body.nh-shift-pressed .nh-helper-suggestion-item:hover::after { content: " (排除)"; font-size: 10px; margin-left: auto; opacity: 0.8; }
+body.nh-shift-pressed .nh-helper-suggestion-item:hover::after { content: attr(data-exclude-hint); font-size: 10px; margin-left: auto; opacity: 0.8; }
 .nh-helper-loading { padding: 10px; text-align: center; color: var(--nh-color-text-subtle); font-style: italic; }
 .nh-helper-suggestion-item .type-badge { display: inline-block; font-size: 10px; font-weight: bold; padding: 2px 6px; border-radius: var(--nh-radius-sm); background: var(--nh-color-border); color: var(--nh-color-text-muted); margin-right: 10px; width: 70px; text-align: center; text-transform: uppercase; flex-shrink: 0; }
 .nh-helper-suggestion-item:hover .type-badge, .nh-helper-suggestion-item.active .type-badge { background: rgba(0,0,0,0.2); color: #fff; }
@@ -1440,17 +1812,18 @@ button.nh-tag-blacklist-btn, button.nh-blacklist-filter-btn,
 #nh-infinite-sentinel { appearance: none; }
 #nh-helper-quick-tags .nh-helper-tag-btn { padding: 7px 12px; line-height: 20px; font-size: var(--nh-font-size-sm); background: var(--nh-color-bg-muted); border: 1px solid var(--nh-color-border-strong); border-radius: 6px; cursor: pointer; color: #ddd; transition: all 0.2s; }
 #nh-helper-quick-tags .nh-helper-tag-btn:hover { background: var(--nh-color-accent); border-color: var(--nh-color-accent); color: #fff; }
-body.nh-shift-pressed #nh-helper-quick-tags .nh-helper-tag-btn:hover { background: var(--nh-color-danger); border-color: var(--nh-color-danger); }
-body.nh-shift-pressed #nh-helper-quick-tags .nh-helper-tag-btn:hover::after { content: " (-)"; }
+body.nh-shift-pressed #nh-helper-quick-tags .nh-helper-tag-btn:not([data-no-exclude="1"]):hover { background: var(--nh-color-danger); border-color: var(--nh-color-danger); }
+body.nh-shift-pressed #nh-helper-quick-tags .nh-helper-tag-btn:not([data-no-exclude="1"]):hover::after { content: " (-)"; }
 
 .nh-translated-tag { font-size: 90%; color: var(--nh-color-text-muted); margin-left: 4px; }
 .nh-original-tag { font-size: 90%; color: var(--nh-color-text-muted); margin-left: 4px; }
 .nh-inline-subtag { font-size: 85%; opacity: 0.7; margin-left: 2px; }
 .tag:hover .nh-translated-tag, .tag:hover .nh-original-tag,
 .tagchip:hover .nh-translated-tag, .tagchip:hover .nh-original-tag { color: inherit; opacity: .94; }
-#nh-toast-root { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 10100; display: flex; flex-direction: column; align-items: center; gap: 8px; width: max-content; max-width: calc(100vw - 32px); pointer-events: none; }
+#nh-toast-root { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 10101; display: flex; flex-direction: column; align-items: center; gap: 8px; width: max-content; max-width: calc(100vw - 32px); pointer-events: none; }
 .nh-toast { padding: 9px 16px; border-radius: var(--nh-radius-md); background: rgba(20,20,20,0.94); color: var(--nh-color-text); border: 1px solid var(--nh-color-border-strong); box-shadow: var(--nh-shadow-md); font-family: var(--nh-font-family); font-size: var(--nh-font-size-md); line-height: 1.4; animation: fadeIn 0.2s ease-out; }
 .nh-toast-error { color: #ffd3dd; border-color: rgba(255, 99, 132, 0.55); }
+#nh-db-status button { pointer-events: auto; margin-left: 8px; padding: 4px 8px; background: transparent; color: inherit; border: 1px solid currentColor; border-radius: var(--nh-radius-sm); cursor: pointer; }
 
 /* ===== Settings modal (preference sheet) ===== */
 .nh-settings-open, .nh-settings-open body { overflow: hidden !important; overscroll-behavior: none; }
@@ -1612,6 +1985,8 @@ input:checked + .nh-slider:before { transform: translateX(18px); }
 .nh-select-trigger svg { flex: none; color: #bdbdc8; transition: transform .18s ease; }
 .nh-select-trigger:enabled:hover { background: #24242b; border-color: #ffffff38; }
 .nh-select-trigger:disabled { opacity: .5; cursor: default; }
+.nh-setting-item.nh-disabled { opacity: .55; }
+.nh-setting-item.nh-disabled .nh-slider, .nh-switch input:disabled + .nh-slider { cursor: not-allowed; }
 .nh-select-trigger:focus-visible { box-shadow: 0 0 0 3px rgba(255,94,131,.38); }
 .nh-select-trigger[aria-expanded=true]:enabled { border-color: rgba(237,37,83,.65); box-shadow: none; }
 .nh-select-trigger[aria-expanded=true] svg { transform: rotate(180deg); color: #ff88a3; }
@@ -1800,7 +2175,7 @@ input:checked + .nh-slider:before { transform: translateX(18px); }
 }
 
 /* 原站决定导航排列与折叠状态，只调整注入的两个控件。 */
-ul.menu.left > li.dropdown { display: none !important; }
+ul.menu.left > li.dropdown:has(> a .fa-bars, > button .fa-bars):has(> .dropdown-menu) { display: none !important; }
 #nh-web-settings-btn, #nh-lang-filter { box-sizing: border-box; max-width: 100%; vertical-align: middle; }
 #nh-web-settings-btn > a {
     box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center;
@@ -1847,7 +2222,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-lang-label { display: inline; }
 ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
 .nh-helper-hidden { display: none !important; }
 .ad-slot, .ad-wrapper, .advertisement { display: none !important; }
-.gallery.blacklisted,
+html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]),
 .gallery.nh-site-blacklisted {
     display: none !important;
 }
@@ -1869,7 +2244,14 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
     text-align: center;
     letter-spacing: 0.4px;
 }
+.gallery > button.nh-unfavorite {
+    position: absolute; bottom: 5px; right: 5px; z-index: 3; width: 32px; height: 32px;
+    padding: 0; border: 0; border-radius: 5px; color: #fff; background: #292929; cursor: pointer;
+}
+.gallery > button.nh-unfavorite:hover { background: var(--nh-color-danger); }
+.gallery > button.nh-unfavorite:disabled { opacity: .55; cursor: wait; }
 #nh-infinite-sentinel {
+    display: block;
     margin: 16px auto 10px;
     padding: 10px 14px;
     width: min(100%, 420px);
@@ -3033,8 +3415,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
     const DB = {
         data: {},
         revision: 0,
-        cnToItem: {},
-        cnByNs: {},
+        cnToItem: Object.create(null),
+        cnByNs: Object.create(null),
         indexReady: false,
         worker: null,
         workerUrl: null,
@@ -3114,13 +3496,34 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         setStatus(key, { hideAfterMs = 0, error = false } = {}) {
             clearTimeout(this.statusHideTimer);
             this.statusHideTimer = null;
+            const english = getSettingsLanguage() === 'en';
+            let message = getUIText(key);
+            if (key === 'db_status_failed') {
+                message = english
+                    ? 'Translation database download failed. Other features still work. Retry in Settings.'
+                    : '汉化词库下载失败，其他功能仍可使用。可在设置中重试更新。';
+            } else if (key === 'db_status_memory') {
+                message = english
+                    ? 'Database updated. Storage is unavailable, so this update applies only to the current page.'
+                    : '词库已更新。由于本地存储不可用，本次更新仅在当前页面生效。';
+            }
             if (!this.statusToast?.isConnected) {
-                this.statusToast = showToast(getUIText(key), { duration: 0 });
+                this.statusToast = showToast(message, { duration: 0 });
             }
             if (!this.statusToast) return;
             this.statusToast.id = 'nh-db-status';
-            this.statusToast.textContent = getUIText(key);
+            this.statusToast.textContent = message;
             this.statusToast.classList.toggle('nh-toast-error', error);
+            if (error && !hideAfterMs) {
+                const close = document.createElement('button');
+                close.type = 'button';
+                close.textContent = english ? 'Close' : '关闭';
+                close.onclick = () => {
+                    this.statusToast.remove();
+                    this.statusToast = null;
+                };
+                this.statusToast.appendChild(close);
+            }
             if (hideAfterMs > 0) {
                 this.statusHideTimer = setTimeout(() => {
                     this.statusToast?.remove();
@@ -3184,13 +3587,17 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 });
                 this.data = download.data;
                 this.rebuildCnIndex();
-                this.setStatus(download.provider === 'ehtag' ? 'db_status_done' : 'db_status_done_fallback', { hideAfterMs: 2000 });
                 this.revision++;
                 resetTagTranslationState(document);
                 previewStates.forEach(state => { state.tagsHtml = ''; });
                 runContentTranslation(document);
                 this.terminateWorker();
                 this.syncWorker();
+                if (force && !(await IDB_Helper.open())) {
+                    this.setStatus('db_status_memory', { hideAfterMs: 6000 });
+                    return;
+                }
+                this.setStatus(download.provider === 'ehtag' ? 'db_status_done' : 'db_status_done_fallback', { hideAfterMs: 2000 });
                 if (force) {
                     await GMCompat.flush();
                     location.reload();
@@ -3420,12 +3827,12 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             return this.fetchAndParseNamespace(ns, [url]);
         },
         rebuildCnIndex() {
-            const map = {};
-            const byNs = {};
+            const map = Object.create(null);
+            const byNs = Object.create(null);
             Object.keys(this.data || {}).forEach(ns => {
                 const bucket = this.data[ns];
                 if (!bucket) return;
-                const nsMap = byNs[ns] || (byNs[ns] = {});
+                const nsMap = byNs[ns] = Object.create(null);
                 Object.keys(bucket).forEach(en => {
                     const cn = bucket[en];
                     if (!cn || cn === '-') return;
@@ -3439,12 +3846,11 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             this.cnToItem = map;
             this.cnByNs = byNs;
         },
-        lookupCnItem(term, nsHint = '') {
+        lookupCnItem(term, nsHint = '', strictNs = false) {
             const key = String(term || '').trim().toLowerCase();
             if (!key) return null;
-            if (nsHint && this.cnByNs[nsHint]?.[key]) {
-                return this.cnByNs[nsHint][key];
-            }
+            const item = nsHint ? this.cnByNs[nsHint]?.[key] : null;
+            if (item || strictNs) return item || null;
             return this.cnToItem[key] || null;
         },
         // 标签链接只有 slug（x-ray 与 big breasts 都写成 a-b），按 slug 反查词库原始英文名；按命名空间懒构建。
@@ -3649,7 +4055,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                     if (!cleanTerm || cleanTerm.length < 1) return;
                     let targetIndex = index.all;
                     let targetSortedIndex = sortedIndex.all;
-                    if (searchNs && index[searchNs]) {
+                    if (searchNs && Object.hasOwn(NS_PLURAL_MAP, searchNs) && Object.hasOwn(index, searchNs)) {
                         targetIndex = index[searchNs];
                         targetSortedIndex = sortedIndex[searchNs] || index[searchNs];
                     } else if (searchNs) {
@@ -3666,36 +4072,20 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 };
 
                 // 处理未闭合引号（例如点击快捷标签产生的 tags:" 或 parodies:"big b），避免按空格拆分丢失命名空间约束。
-                const openQuoteMatch = inputStr.match(/(?:^|\\s)((-?)([a-zA-Z0-9_]+):)?"([^"]*)$/);
-                if (openQuoteMatch) {
-                    const slice = openQuoteMatch[0].replace(/^\\s+/, '');
-                    const prefix = openQuoteMatch[1] || '';
-                    const rawNs = (openQuoteMatch[3] || '').toLowerCase();
+                const quoted = inputStr.match(/(?:^|\\s)(-?([a-zA-Z0-9_]+):\\s*)?"([^"]*)"?$/);
+                // 显式前缀约束整个末尾词组，不能将冒号后的片段再作为全局查询。
+                const scoped = quoted || inputStr.trim().match(/(?:^|\\s)(-?([a-zA-Z0-9_]+):)\\s*([^":]*)$/);
+                if (scoped) {
+                    const rawNs = scoped[2]?.toLowerCase();
                     const searchNs = rawNs ? (NS_ALIAS_MAP[rawNs] || rawNs) : null;
-                    const cleanTerm = openQuoteMatch[4].trim().toLowerCase();
-                    collectForSlice(slice, searchNs, cleanTerm, 2, prefix);
+                    collectForSlice(scoped[0].trimStart(), searchNs, scoped[3].trim().toLowerCase(),
+                        quoted ? 2 : 1, scoped[1] || '');
                 } else {
                     const words = inputStr.trim().split(/\\s+/);
-                    if (words.length === 0) return [];
                     const maxLookBack = 4;
-
-                    // Only look at the last "word" chunk for suggestion
                     for (let i = Math.min(words.length, maxLookBack); i >= 1; i--) {
                         const slice = words.slice(-i).join(' ');
-                        let searchNs = null;
-                        let searchTerm = slice;
-                        let prefix = '';
-
-                        const nsMatch = slice.match(/^(-?)([a-zA-Z0-9_]+):(.*)/);
-                        if (nsMatch) {
-                            prefix = nsMatch[1] + nsMatch[2] + ':';
-                            const rawNs = nsMatch[2].toLowerCase();
-                            searchNs = NS_ALIAS_MAP[rawNs] || rawNs;
-                            searchTerm = nsMatch[3];
-                        }
-
-                        const cleanTerm = searchTerm.replace(/^"|"$/g, '').toLowerCase();
-                        collectForSlice(slice, searchNs, cleanTerm, i, prefix);
+                        if (!slice.includes(':')) collectForSlice(slice, null, slice.toLowerCase(), i, '');
                     }
                 }
 
@@ -3803,6 +4193,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             "grp_browse": "浏览体验",
             "lbl_btn": "在网页显示设置按钮",
             "desc_btn": "在左侧导航栏添加齿轮图标",
+            "desc_btn_forced_no_menu": "脚本管理器不提供菜单，网页设置按钮将始终显示",
             "lbl_pg": "显示页数",
             "desc_pg": "在封面图右上角显示总页数",
             "grp_hover_popup": "弹窗预览设置",
@@ -3870,6 +4261,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             "lbl_drop": "导航栏筛选菜单",
             "desc_drop": "在右上角显示语言快速筛选器",
             "lbl_def_lang": "默认显示的语言 (留空则全显)",
+            "lbl_auto_db_update": "词库后台自动更新",
+            "desc_auto_db_update": "定期在后台检查词库更新。关闭后仍可手动更新",
             "btn_update": "强制更新汉化数据库",
             "lbl_sugg": "搜索自动联想",
             "desc_sugg": "输入时显示汉化标签建议",
@@ -3892,7 +4285,14 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             "desc_blacklist_filter_tools": "在账号设置黑名单页显示独立的类型筛选条，并支持数量徽标",
             "quick_blacklist_add": "加入黑名单",
             "quick_blacklist_remove": "取消黑名单",
-            "quick_blacklist_error": "快捷屏蔽操作失败，请稍后重试",
+            "quick_blacklist_error": "快捷屏蔽操作失败，请检查网络后重试",
+            "quick_blacklist_auth": "无法更改黑名单，请重新登录或检查 API Key 权限",
+            "quick_blacklist_limited": "黑名单请求过于频繁，请稍后重试",
+            "unfavorite": "取消收藏",
+            "unfavorite_auth": "无法取消收藏，请重新登录或检查 API Key 权限",
+            "unfavorite_limited": "取消收藏请求过于频繁，请稍后重试",
+            "unfavorite_error": "取消收藏失败，请检查网络后重试",
+            "cache_clear_failed": "未能清空画廊缓存，请关闭其他标签页后重试",
             "blacklist_filter_all": "全部",
             "blacklist_filter_tag": "标签",
             "blacklist_filter_artist": "作者",
@@ -3905,11 +4305,12 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             "grp_data": "数据与调试",
             "grp_api_key": "API Key",
             "lbl_api_key": "可选 API Key",
-            "desc_api_key": "仅用于本脚本的 /api/v2/* 请求，不会写入 DOM、console 或 URL",
+            "desc_api_key": "已保存的 API Key 不会回填或明文展示，仅用于本站 /api/v2/* 请求",
             "ph_api_key": "输入 API Key",
             "btn_api_key_save": "保存 API Key",
             "btn_api_key_clear": "清除",
             "btn_api_key_test": "测试",
+            "storage_write_failed": "保存失败，请检查脚本管理器存储后重试。",
             "api_key_saved": "API Key 已保存",
             "api_key_cleared": "API Key 已清除",
             "api_key_empty": "请先输入或保存 API Key",
@@ -3983,11 +4384,13 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             "reading_mode_fullscreen_tip": "全屏（F）",
             "reading_mode_fullscreen_failed": "浏览器拒绝了全屏请求",
             "reading_progress_finished": "已读完",
-            "infinite_ready": "继续向下滚动以加载下一页",
+            "infinite_ready": "点击或向下滚动加载下一页",
+            "infinite_limited": "请求过于频繁（429），请等待 {seconds} 秒",
+            "infinite_auth": "登录或 API Key 权限失效，检查后点击重试",
             "infinite_sync": "正在同步分页状态...",
             "infinite_loading": "正在加载下一页...",
             "infinite_done": "已加载全部页面",
-            "infinite_error": "下一页加载失败，继续下滑可重试",
+            "infinite_error": "网络或服务器异常，稍后自动重试",
             "infinite_error_manual": "下一页连续加载失败，点击此处重试",
             "infinite_paused_empty": "连续 {count} 页没有符合筛选的内容，点击此处继续加载",
             "infinite_page_marker": "第 {page} 页",
@@ -4021,7 +4424,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             "tab_data": "Data",
             "grp_browse": "Browsing",
             "lbl_btn": "Show Settings Button",
-            "desc_btn": "Add gear icon to nav bar",
+            "desc_btn": "Show a gear icon in the left navigation menu",
+            "desc_btn_forced_no_menu": "The settings button stays visible because your userscript manager has no menu",
             "lbl_pg": "Show Page Numbers",
             "desc_pg": "Show page count on cover",
             "grp_hover_popup": "Popup Preview Settings",
@@ -4071,7 +4475,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             "reading_mode_tool_preload_tip": "Set to 0 to disable preloading",
             "lbl_infinite": "Enable Infinite Scroll",
             "desc_infinite": "Automatically load the next list page at the bottom",
-            "lbl_blacklist_hide": "Fully Hide Blacklisted",
+            "lbl_blacklist_hide": "Hide blacklisted galleries",
             "desc_blacklist_hide": "Completely hide blacklisted galleries instead of leaving dimmed placeholders",
             "grp_translate": "Translation",
             "lbl_trans": "Enable Site Translation",
@@ -4089,13 +4493,15 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             "lbl_drop": "Navbar Filter Menu",
             "desc_drop": "Show language filter in top-right",
             "lbl_def_lang": "Default Languages (Empty=All)",
-            "btn_update": "Force Update DB",
+            "lbl_auto_db_update": "Automatic translation database updates",
+            "desc_auto_db_update": "Check for updates periodically in the background. You can still update manually when this is off",
+            "btn_update": "Redownload translation database",
             "lbl_sugg": "Search Suggestions",
             "desc_sugg": "Show translated tags while typing",
             "lbl_sugg_mode": "Suggestion Compatibility",
             "desc_sugg_mode": "Control how nHentai Pro suggestions work with the official search autocomplete",
-            "opt_sugg_auto": "Auto Compatible",
-            "opt_sugg_helper": "Force Helper Suggestions",
+            "opt_sugg_auto": "Automatic",
+            "opt_sugg_helper": "Use nHentai Pro suggestions only",
             "opt_sugg_off": "Disable Helper Suggestions",
             "grp_blacklist": "Blacklist Tools",
             "lbl_dev_panel": "Developer Diagnostics",
@@ -4104,14 +4510,21 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             "desc_meta_cache": "Keep page counts, tags and other gallery info in this browser for 7 days to cut repeat requests and rate limits. Turning it off clears the cached data",
             "lbl_qt": "Search Bar Quick Tags",
             "lbl_qt_sel": "Visible Quick Tags:",
-            "lbl_quick_blacklist": "Gallery Quick Blacklist",
-            "desc_quick_blacklist_ready": "When signed in, you can add or remove blacklist tags directly from gallery detail tags",
+            "lbl_quick_blacklist": "Quick blacklist actions",
+            "desc_quick_blacklist_ready": "When signed in, you can add tags to your blacklist or remove them directly on gallery pages",
             "desc_quick_blacklist_login_required": "Quick blacklist is hidden while signed out. Please sign in to use it",
             "lbl_blacklist_filter_tools": "Blacklist Type Filter",
             "desc_blacklist_filter_tools": "Show a standalone type filter with counts on the account blacklist page",
             "quick_blacklist_add": "Add to blacklist",
             "quick_blacklist_remove": "Remove from blacklist",
-            "quick_blacklist_error": "Quick blacklist action failed. Please try again later",
+            "quick_blacklist_error": "Could not change the blacklist. Check your connection and try again.",
+            "quick_blacklist_auth": "Cannot change the blacklist. Sign in again or check API Key permissions.",
+            "quick_blacklist_limited": "Too many blacklist requests. Please try again later.",
+            "unfavorite": "Remove from favorites",
+            "unfavorite_auth": "Cannot remove favorite. Sign in again or check API Key permissions.",
+            "unfavorite_limited": "Too many favorite requests. Please try again later.",
+            "unfavorite_error": "Could not remove favorite. Check your connection and try again.",
+            "cache_clear_failed": "Could not clear the gallery cache. Close other tabs and try again.",
             "blacklist_filter_all": "All",
             "blacklist_filter_tag": "Tag",
             "blacklist_filter_artist": "Artist",
@@ -4124,11 +4537,12 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             "grp_data": "Data & Debug",
             "grp_api_key": "API Key",
             "lbl_api_key": "Optional API Key",
-            "desc_api_key": "Only used for this script's /api/v2/* requests. It is not written to DOM, console, or URLs",
+            "desc_api_key": "Your saved API Key is never autofilled or shown in plain text. It is used only for /api/v2/* requests on this site",
             "ph_api_key": "Enter API Key",
             "btn_api_key_save": "Save API Key",
             "btn_api_key_clear": "Clear",
             "btn_api_key_test": "Test",
+            "storage_write_failed": "Save failed. Check userscript storage and try again.",
             "api_key_saved": "API Key saved",
             "api_key_cleared": "API Key cleared",
             "api_key_empty": "Enter or save an API Key first",
@@ -4202,11 +4616,13 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             "reading_mode_fullscreen_tip": "Fullscreen (F)",
             "reading_mode_fullscreen_failed": "The browser refused the fullscreen request",
             "reading_progress_finished": "Read",
-            "infinite_ready": "Scroll down to load the next page",
+            "infinite_ready": "Click or scroll down to load the next page",
+            "infinite_limited": "Rate limited (429). Please wait {seconds} seconds.",
+            "infinite_auth": "Sign in again or check API Key permissions, then click to retry.",
             "infinite_sync": "Syncing pagination state...",
             "infinite_loading": "Loading the next page...",
             "infinite_done": "All pages loaded",
-            "infinite_error": "Failed to load the next page, scroll again to retry",
+            "infinite_error": "Network or server error. Retrying shortly.",
             "infinite_error_manual": "Loading failed repeatedly. Click here to retry",
             "infinite_paused_empty": "{count} pages in a row had nothing matching your filters. Click here to keep loading",
             "infinite_page_marker": "Page {page}",
@@ -4317,16 +4733,17 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
     function cleanNavbarPromoItems(container) {
         if (!container) return;
         Array.from(container.children).forEach(child => {
-            if (child.classList?.contains('dropdown')) {
+            const link = child.querySelector(':scope > a, :scope > button');
+            if (child.matches('li.dropdown') && link?.querySelector('.fa-bars') && child.querySelector(':scope > .dropdown-menu')) {
                 child.remove();
                 return;
             }
-            const text = child.textContent.trim().toLowerCase();
-            const link = child.querySelector('a');
-            const href = (link?.getAttribute('href') || link?.href || '').toLowerCase();
+            if (!link) return;
+            const text = link.textContent.trim().toLowerCase();
+            const host = link.hostname || '';
 
-            const isAI = text.includes('ai jerk off') || text.includes('ai porn') || text.includes('ai sluts') || href.includes('tsyndicate.com');
-            const isTwitter = href.includes('twitter.com') || href.includes('x.com') || child.querySelector('.fa-twitter');
+            const isAI = text.includes('ai jerk off') || text.includes('ai porn') || text.includes('ai sluts') || /(^|\.)tsyndicate\.com$/i.test(host);
+            const isTwitter = /(^|\.)(twitter|x)\.com$/i.test(host) || link.querySelector('.fa-twitter');
 
             if (isAI || isTwitter) {
                 child.remove();
@@ -4483,10 +4900,6 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             return Array.from(keys).every(key => a[key] === b[key]);
         }
         return a === b;
-    }
-
-    function hasSettingsChanges(patch) {
-        return Object.keys(patch).some(key => !isSettingValueEqual(Config.get(key), patch[key]));
     }
 
     function setupSettingsSelects(overlay, modal) {
@@ -4668,19 +5081,15 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
     }
 
     // 凭据不进入备份，恢复默认时也保留。
-    const SETTINGS_BACKUP_EXCLUDED_KEYS = ['apiKey', 'apiKeyTestStatus', 'apiKeyTestedAt'];
-
     function exportableSettings() {
-        const settings = { ...Config.settings };
-        SETTINGS_BACKUP_EXCLUDED_KEYS.forEach(key => delete settings[key]);
-        return settings;
+        return Config.snapshot();
     }
 
     // 只接受 DEFAULT_CONFIG 里存在且类型一致的键；取值范围由刷新后的 Config.load 统一规整。
     const pickImportedSettings = (imported) => {
         const patch = {};
         Object.keys(DEFAULT_CONFIG).forEach(key => {
-            if (SETTINGS_BACKUP_EXCLUDED_KEYS.includes(key) || !(key in imported)) return;
+            if (CREDENTIAL_FIELDS.includes(key) || !(key in imported)) return;
             const value = imported[key];
             const fallback = DEFAULT_CONFIG[key];
             if (key === 'readingModePreloadAhead') {
@@ -4701,12 +5110,14 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
     };
 
     // draft：切换界面语言时带上尚未保存的表单值；activeTab：重建后停留的标签页。
-    function showSettingsModal({ draft = null, activeTab = 'browse', apiKeyDraft = '' } = {}) {
+    function showSettingsModal({ draft = null, activeTab = 'browse', apiKeyDraft = '',
+        session = { draftValues: new Map(), pendingCacheClear: false, pendingKeys: new Set() } } = {}) {
         if (document.getElementById('nh-settings-overlay')) return;
         const overlay = document.createElement('div');
         overlay.id = 'nh-settings-overlay';
         const pick = (key) => (draft && key in draft ? draft[key] : Config.get(key));
 
+        const forcedButton = !GMCompat.capabilities.menuCommand;
         const config = {
             mode: pick('translationMode'),
             timeMode: pick('uploadTimeDisplayMode'),
@@ -4732,13 +5143,25 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             quickBlacklist: pick('enableDetailQuickBlacklist'),
             blacklistFilterTools: pick('enableUserSettingsBlacklistFilter'),
             devPanel: pick('showDevPanel'),
+            autoDbUpdate: !pick('disableAutoDbUpdate'),
             metaCache: pick('enableMetaPersistentCache'),
             apiKeyConfigured: Boolean(String(Config.get('apiKey') || '').trim()),
             apiKeyTestStatus: Config.get('apiKeyTestStatus')
         };
 
-        let lang = Config.get('settingsLanguage') || 'zh';
-        const t = (k) => SettingsUIDict[lang][k] || k;
+        const lang = draft?.settingsLanguage ?? getSettingsLanguage();
+        const t = k => getUIText(k, lang);
+        const confirmPersistence = async (...saves) => {
+            if ((await Promise.all(saves)).every(Boolean)) return true;
+            showToast(t('storage_write_failed'), { type: 'error' });
+            return false;
+        };
+        const clearGalleryCache = async () => {
+            session.pendingCacheClear = !await GalleryMetaStore.clear().catch(() => false);
+            if (!session.pendingCacheClear) return true;
+            showToast(t('cache_clear_failed'), { type: 'error' });
+            return false;
+        };
         const formatApiKeyTestStatus = (status) => {
             if (status === 'success') return t('api_key_test_success');
             if (status === 'failure') return t('api_key_test_failure');
@@ -4788,7 +5211,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 </div>
                 <div class="nh-modal-tools">
                     <button type="button" id="nh-lang-switch" class="nh-btn nh-btn-secondary nh-lang-switch-btn">${lang === 'zh' ? 'English' : '中文'}</button>
-                    <span class="version">v3.0.2</span>
+                    <span class="version">v3.0.3</span>
                 </div>
             </div>
 
@@ -4807,9 +5230,9 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
                             <span class="nh-setting-label">${t('lbl_btn')}</span>
-                            <div class="nh-info-text">${t('desc_btn')}</div>
+                            <div class="nh-info-text">${t(forcedButton ? 'desc_btn_forced_no_menu' : 'desc_btn')}</div>
                         </div>
-                        <label class="nh-switch"><input type="checkbox" id="cfg-page-btn" ${config.pageBtn ? 'checked' : ''}><span class="nh-slider"></span></label>
+                        <label class="nh-switch"><input type="checkbox" id="cfg-page-btn" ${forcedButton ? 'checked disabled' : config.pageBtn ? 'checked' : ''}><span class="nh-slider"></span></label>
                     </div>
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
@@ -4854,11 +5277,6 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                             </div>
                         </div>
                     </div>
-                    ${readingSelect('background', 'readingModeBackground', Object.keys(ReaderSettings.backgrounds))}
-                    ${readingRow('corner', `<label class="nh-switch"><input type="checkbox" id="cfg-reading-mode-corner" ${pick('readingModeShowCornerPage') ? 'checked' : ''}><span class="nh-slider"></span></label>`)}
-                    ${readingNumber('preload', 'readingModePreloadAhead', t('reading_mode_pages'))}
-                    ${readingSelect('concurrency', 'readingModeImageConcurrency', [0, 1, 2, 3, 4, 5, 6])}
-                    ${readingNumber('step', 'readingModeScrollStepPercent', '%')}
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
                             <span class="nh-setting-label">${t('lbl_reading_mode')}</span>
@@ -4866,6 +5284,11 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                         </div>
                         <label class="nh-switch"><input type="checkbox" id="cfg-reading-mode" ${config.readingMode ? 'checked' : ''}><span class="nh-slider"></span></label>
                     </div>
+                    ${readingSelect('background', 'readingModeBackground', Object.keys(ReaderSettings.backgrounds))}
+                    ${readingRow('corner', `<label class="nh-switch"><input type="checkbox" id="cfg-reading-mode-corner" ${pick('readingModeShowCornerPage') ? 'checked' : ''}><span class="nh-slider"></span></label>`)}
+                    ${readingNumber('preload', 'readingModePreloadAhead', t('reading_mode_pages'))}
+                    ${readingSelect('concurrency', 'readingModeImageConcurrency', [0, 1, 2, 3, 4, 5, 6])}
+                    ${readingNumber('step', 'readingModeScrollStepPercent', '%')}
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
                             <span class="nh-setting-label">${t('lbl_reading_mode_width')}</span>
@@ -5042,6 +5465,13 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                         </div>
                         <label class="nh-switch"><input type="checkbox" id="cfg-meta-cache" ${config.metaCache ? 'checked' : ''}><span class="nh-slider"></span></label>
                     </div>
+                        <div class="nh-setting-item">
+                            <div class="nh-setting-content">
+                                <span class="nh-setting-label">${t('lbl_auto_db_update')}</span>
+                                <div class="nh-info-text">${t('desc_auto_db_update')}</div>
+                            </div>
+                            <label class="nh-switch"><input type="checkbox" id="cfg-auto-db-update" ${config.autoDbUpdate ? 'checked' : ''}><span class="nh-slider"></span></label>
+                        </div>
                     <div class="nh-info-text">${t('desc_mirror')}</div>
                     <div class="nh-force-update-wrap">
                         <button type="button" class="nh-btn nh-btn-secondary nh-btn-block" id="nh-force-update"><i class="fa fa-refresh"></i> ${t('btn_update')}</button>
@@ -5095,7 +5525,25 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
 
         const modal = overlay.querySelector('#nh-settings-modal');
         const selects = setupSettingsSelects(overlay, modal);
+        function bindDependentControls(id, selector) {
+            const master = document.getElementById(id);
+            const sync = () => {
+                overlay.querySelectorAll(selector).forEach(control => {
+                    control.disabled = !master.checked;
+                    control.closest('.nh-setting-item').classList.toggle('nh-disabled', control.disabled);
+                    if (control.nextElementSibling?.matches('.nh-select-trigger')) {
+                        control.nextElementSibling.disabled = control.disabled;
+                    }
+                });
+            };
+            master.addEventListener('change', sync);
+            sync();
+        }
+        bindDependentControls('cfg-reading-mode', '[id^="cfg-reading-mode-"]');
+        bindDependentControls('cfg-suggestions', '#cfg-suggestion-mode');
+        let isSaving = false;
         const handleModalKeydown = (event) => {
+            if (isSaving && event.key === 'Escape') return;
             if (selects.keydown(event)) return;
             trapModalTab(event, overlay);
             const currentTab = event.target === modal ? modal.querySelector('.nh-tab-btn.active') : event.target;
@@ -5111,7 +5559,9 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             event.preventDefault();
             closeModal();
         };
-        const closeModal = () => {
+        const closeModal = ({ rebuilding = false } = {}) => {
+            if (isSaving) return;
+            if (!rebuilding) Config.rollbackDraft(session.draftValues);
             selects.destroy();
             document.removeEventListener('keydown', handleModalKeydown);
             confirmTimers.forEach(clearTimeout);
@@ -5178,13 +5628,16 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             if(document.getElementById('lf-jp').checked) newFilters.push('6346');
 
             return {
+                settingsLanguage: lang,
+                disableAutoDbUpdate: !document.getElementById('cfg-auto-db-update').checked,
                 enableTranslation: document.getElementById('cfg-trans').checked,
                 translationMode: document.getElementById('cfg-trans-mode').value,
                 uploadTimeDisplayMode: document.getElementById('cfg-upload-time-mode').value,
                 enableSuggestions: document.getElementById('cfg-suggestions').checked,
                 searchSuggestionMode: document.getElementById('cfg-suggestion-mode').value,
                 enableQuickTags: qtSwitch.checked,
-                showPageSettingsButton: document.getElementById('cfg-page-btn').checked,
+                showPageSettingsButton: forcedButton ? Config.get('showPageSettingsButton')
+                    : document.getElementById('cfg-page-btn').checked,
                 showLangDropDown: document.getElementById('cfg-show-lang-dropdown').checked,
                 showPageNumbers: document.getElementById('cfg-page-numbers').checked,
                 previewMode: selectedMode(),
@@ -5227,8 +5680,10 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             button.onclick = () => {
                 if (button.dataset.armed === '1') {
                     clearTimeout(timer);
-                    onConfirm();
-                    return;
+                    delete button.dataset.armed;
+                    button.innerHTML = idleHtml;
+                    setDataMessage('');
+                    return onConfirm();
                 }
                 button.dataset.armed = '1';
                 button.textContent = t('btn_confirm_again');
@@ -5253,7 +5708,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             const settings = exportableSettings();
             const payload = {
                 app: SETTINGS_BACKUP_APP_ID,
-                version: '3.0.2',
+                version: '3.0.3',
                 exportedAt: new Date().toISOString(),
                 settings,
                 readingProgress: ReadingModeStorage.readAll()
@@ -5287,24 +5742,17 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 return;
             }
             const patch = pickImportedSettings(payload.settings);
-            Config.setMany(patch);
+            const saved = Config.setMany(patch, session.draftValues);
             ReadingModeStorage.merge(payload.readingProgress);
-            if (patch.enableMetaPersistentCache === false) await GalleryMetaStore.clear();
-            await GMCompat.flush();
+            if (!await confirmPersistence(saved, GMCompat.flush())) return;
+            if (patch.enableMetaPersistentCache === false && !await clearGalleryCache()) return;
             location.reload();
         };
 
         armConfirm(document.getElementById('nh-settings-reset'), t('confirm_reset'), async () => {
-            const preserved = { settingsLanguage: Config.get('settingsLanguage') };
-            SETTINGS_BACKUP_EXCLUDED_KEYS.forEach(key => { preserved[key] = Config.get(key); });
-            Config.settings = {
-                ...DEFAULT_CONFIG,
-                quickTagsSettings: { ...DEFAULT_CONFIG.quickTagsSettings },
-                langFilter: [],
-                ...preserved
-            };
-            Config.save();
-            await GMCompat.flush();
+            const defaults = pickImportedSettings(DEFAULT_CONFIG);
+            delete defaults.settingsLanguage;
+            if (!await confirmPersistence(Config.setMany(defaults, session.draftValues))) return;
             location.reload();
         });
 
@@ -5320,100 +5768,108 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             apiKeyMessage.dataset.state = state;
         };
 
-        document.getElementById('nh-api-key-save').onclick = () => {
-            const nextApiKey = apiKeyInput.value.trim();
-            if (!nextApiKey) {
-                setApiKeyMessage(t('api_key_empty'), 'failure');
-                return;
-            }
-            Config.setMany({
-                apiKey: nextApiKey,
-                apiKeyTestStatus: '',
-                apiKeyTestedAt: 0
-            });
-            apiKeyInput.value = '';
-            apiKeyState.textContent = t('api_key_configured');
-            apiKeyTestState.textContent = '—';
-            setApiKeyMessage(t('api_key_saved'), 'success');
+        const saveButton = document.getElementById('nh-api-key-save');
+        const clearButton = document.getElementById('nh-api-key-clear');
+        const setKeyBusy = busy => {
+            saveButton.disabled = clearButton.disabled = apiKeyTestButton.disabled = apiKeyInput.disabled = busy;
         };
-
-        document.getElementById('nh-api-key-clear').onclick = () => {
-            Config.setMany({
-                apiKey: '',
-                apiKeyTestStatus: '',
-                apiKeyTestedAt: 0
-            });
-            apiKeyInput.value = '';
-            apiKeyState.textContent = t('api_key_not_configured');
-            apiKeyTestState.textContent = '—';
-            setApiKeyMessage(t('api_key_cleared'), 'success');
+        const saveKey = async nextApiKey => {
+            setKeyBusy(true);
+            try {
+                const saved = Config.setMany({ apiKey: nextApiKey, apiKeyTestStatus: '', apiKeyTestedAt: 0 });
+                if (!await confirmPersistence(saved)) return setApiKeyMessage(t('storage_write_failed'), 'failure');
+                apiKeyInput.value = '';
+                apiKeyState.textContent = t(nextApiKey ? 'api_key_configured' : 'api_key_not_configured');
+                apiKeyTestState.textContent = '—';
+                setApiKeyMessage(t(nextApiKey ? 'api_key_saved' : 'api_key_cleared'), 'success');
+            } finally {
+                setKeyBusy(false);
+            }
+        };
+        clearButton.onclick = () => saveKey('');
+        saveButton.onclick = () => {
+            const key = apiKeyInput.value.trim();
+            if (!key) return setApiKeyMessage(t('api_key_empty'), 'failure');
+            return saveKey(key);
         };
 
         apiKeyTestButton.onclick = async () => {
+            setKeyBusy(true);
+            await Config.refreshCredentials();
             const testKey = apiKeyInput.value.trim() || String(Config.get('apiKey') || '').trim();
             if (!testKey) {
+                setKeyBusy(false);
                 setApiKeyMessage(t('api_key_empty'), 'failure');
                 return;
             }
-            apiKeyTestButton.disabled = true;
+            const testingSaved = testKey === Config.get('apiKey');
             apiKeyTestButton.textContent = t('api_key_testing');
             setApiKeyMessage(t('api_key_testing'));
             try {
-                const result = await testConfiguredApiKey(testKey);
-                const nextStatus = result.ok ? 'success' : 'failure';
-                Config.setMany({
-                    apiKeyTestStatus: nextStatus,
-                    apiKeyTestedAt: Date.now()
-                });
+                const result = await testConfiguredApiKey(testKey).catch(() => null);
+                const nextStatus = result?.ok ? 'success' : 'failure';
+                if (testingSaved && testKey === Config.get('apiKey')) {
+                    const saved = Config.setMany({ apiKeyTestStatus: nextStatus, apiKeyTestedAt: Date.now() });
+                    if (!await confirmPersistence(saved)) return setApiKeyMessage(t('storage_write_failed'), 'failure');
+                }
                 apiKeyTestState.textContent = formatApiKeyTestStatus(nextStatus);
                 setApiKeyMessage(formatApiKeyTestStatus(nextStatus), nextStatus);
-            } catch (error) {
-                Config.setMany({
-                    apiKeyTestStatus: 'failure',
-                    apiKeyTestedAt: Date.now()
-                });
-                apiKeyTestState.textContent = t('api_key_test_failure');
-                setApiKeyMessage(t('api_key_test_failure'), 'failure');
             } finally {
-                apiKeyTestButton.disabled = false;
+                setKeyBusy(false);
                 apiKeyTestButton.textContent = t('btn_api_key_test');
             }
         };
 
         // 切换界面语言时带上未保存的表单值和当前标签页，重建后不丢改动。
-        document.getElementById('nh-lang-switch').onclick = () => {
+        const langSwitch = document.getElementById('nh-lang-switch');
+        langSwitch.onclick = () => {
+            if (isSaving) return;
             const nextOptions = {
-                draft: readSettingsForm(),
+                session,
+                draft: { ...readSettingsForm(), settingsLanguage: lang === 'zh' ? 'en' : 'zh' },
                 activeTab: overlay.querySelector('.nh-tab-btn.active')?.dataset.tab || 'browse',
                 apiKeyDraft: apiKeyInput.value
             };
-            Config.set('settingsLanguage', lang === 'zh' ? 'en' : 'zh');
-            closeModal();
+            closeModal({ rebuilding: true });
             showSettingsModal(nextOptions);
         };
 
-        document.getElementById('nh-settings-cancel').onclick = () => closeModal();
+        const settingsCancel = document.getElementById('nh-settings-cancel');
+        settingsCancel.onclick = () => closeModal();
         overlay.onclick = (e) => { if (e.target === overlay) closeModal(); };
 
         const RELOAD_REQUIRED_KEYS = new Set([
+            'settingsLanguage',
             'enableTranslation',
             'enableInfiniteScroll'
         ]);
 
-        document.getElementById('nh-settings-save').onclick = async () => {
+        const settingsSave = document.getElementById('nh-settings-save');
+        settingsSave.onclick = async () => {
+            if (isSaving) return;
             const patch = readSettingsForm();
-            closeModal();
             // 没有改动时不刷新页面，保留无限滚动已加载的内容和滚动位置。
-            if (!hasSettingsChanges(patch)) return;
-            const changedKeys = Object.keys(patch).filter(key => !isSettingValueEqual(Config.get(key), patch[key]));
-            const needsReload = changedKeys.some(key => RELOAD_REQUIRED_KEYS.has(key));
-            const disablingMetaCache = Config.get('enableMetaPersistentCache') !== false
-                && patch.enableMetaPersistentCache === false;
-            Config.setMany(patch);
-            // 关闭持久缓存时先清空已缓存的数据。
-            if (disablingMetaCache) await GalleryMetaStore.clear();
-            if (needsReload) {
-                await GMCompat.flush();
+            const edits = Object.keys(patch).filter(key =>
+                (session.draftValues.has(key) && Config.dirty.has(key)) || !isSettingValueEqual(Config.get(key), patch[key]));
+            if (!edits.length && !session.pendingCacheClear) return closeModal();
+            const shouldClear = !patch.enableMetaPersistentCache
+                && (session.pendingCacheClear || Config.committedSettings.enableMetaPersistentCache !== false);
+            isSaving = true;
+            settingsSave.disabled = settingsCancel.disabled = langSwitch.disabled = true;
+            try {
+                if (edits.length) {
+                    const changes = Object.fromEntries(edits.map(key => [key, patch[key]]));
+                    if (!await confirmPersistence(Config.setMany(changes, session.draftValues))) return;
+                    edits.forEach(key => session.pendingKeys.add(key));
+                }
+                if (shouldClear && !await clearGalleryCache()) return;
+            } finally {
+                isSaving = false;
+                settingsSave.disabled = settingsCancel.disabled = langSwitch.disabled = false;
+            }
+            const changedKeys = [...session.pendingKeys];
+            closeModal();
+            if (changedKeys.some(key => RELOAD_REQUIRED_KEYS.has(key))) {
                 location.reload();
                 return;
             }
@@ -5474,8 +5930,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
     const DetailQuickBlacklistState = {
         galleryId: '',
         metaPromise: null,
-        pendingTagIds: new Set(),
-        blacklistReadyPromise: null
+        pendingTagIds: new Set()
     };
 
     function isGalleryDetailRoute(pathname = window.location.pathname) {
@@ -5574,72 +6029,76 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         return headers;
     }
 
-    async function testConfiguredApiKey(apiKey) {
-        const normalizedKey = String(apiKey || '').trim();
-        if (!normalizedKey) {
-            return { ok: false, status: 0 };
-        }
-        const response = await fetch('/api/v2/user', {
-            credentials: 'same-origin',
-            headers: buildNhentaiApiHeaders('/api/v2/user', {
-                headers: { Authorization: `Key ${normalizedKey}` }
-            })
-        });
-        let payload = null;
+    // 超时覆盖响应体解析。即使 fetch 实现忽略 abort，也要让调用方结束等待。
+    async function fetchNhentaiJson(endpoint, options = {}) {
+        const { timeoutMs = 15000, signal, ...init } = options;
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        if (signal?.aborted) abort();
+        else signal?.addEventListener('abort', abort, { once: true });
+        let timer;
         try {
-            payload = await response.json();
-        } catch (error) {
-            payload = null;
+            const request = async () => {
+                if (isNhentaiApiV2Endpoint(endpoint)) await Config.refreshCredentials?.();
+                const response = await fetch(endpoint, {
+                    credentials: 'same-origin', ...init,
+                    headers: buildNhentaiApiHeaders(endpoint, init),
+                    signal: controller.signal
+                });
+                let payload = null;
+                try {
+                    payload = await response.json();
+                } catch (error) {
+                    if (controller.signal.aborted) throw error;
+                }
+                return { response, payload };
+            };
+            return await Promise.race([
+                request(),
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => {
+                        reject(new Error('API request timeout'));
+                        abort();
+                    }, timeoutMs);
+                })
+            ]);
+        } finally {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', abort);
         }
+    }
+
+    async function testConfiguredApiKey(apiKey, { timeoutMs } = {}) {
+        const normalizedKey = String(apiKey || '').trim();
+        if (!normalizedKey) return { ok: false, status: 0 };
+        const { response, payload } = await fetchNhentaiJson('/api/v2/user', {
+            timeoutMs, headers: { Authorization: `Key ${normalizedKey}` }
+        });
         return {
-            ok: response.ok,
+            ok: response.ok && !!payload && typeof payload === 'object' && !Array.isArray(payload),
             status: response.status,
             payload
         };
     }
 
     async function requestNhentaiApiJson(endpoint, options = {}) {
-        const headers = buildNhentaiApiHeaders(endpoint, options);
-        const response = await fetch(endpoint, {
-            credentials: 'same-origin',
-            ...options,
-            headers
-        });
-        let payload = null;
-        try {
-            payload = await response.json();
-        } catch (error) {
-            payload = null;
-        }
-        if (!response.ok) {
+        const { response, payload } = await fetchNhentaiJson(endpoint, options);
+        // 登录失效时可能被重定向到 200 HTML，不能当作已完成的收藏或黑名单操作。
+        const html = response.headers?.get('Content-Type')?.includes('text/html');
+        if (!response.ok || html) {
             const message = payload?.detail || payload?.error || `${response.status} ${response.statusText}`.trim();
             const error = new Error(message || 'Request failed');
-            error.status = response.status;
+            error.status = response.ok && html && response.redirected ? 401 : response.status;
+            error.headers = response.headers;
             throw error;
         }
         return payload;
     }
 
-    function ensureBlacklistReady() {
-        if (SiteBlacklist.hasSyncedOnce) {
-            return Promise.resolve();
-        }
-        if (DetailQuickBlacklistState.blacklistReadyPromise) {
-            return DetailQuickBlacklistState.blacklistReadyPromise;
-        }
-        DetailQuickBlacklistState.blacklistReadyPromise = (async () => {
-            if (!isUserLoggedIn()) return;
-            const syncedFromPage = SiteBlacklist.syncFromPage();
-            if (syncedFromPage) {
-                SiteBlacklist.apply(document);
-                return;
-            }
-            await SiteBlacklist.syncFromApi();
-            SiteBlacklist.apply(document);
-        })().finally(() => {
-            DetailQuickBlacklistState.blacklistReadyPromise = null;
-        });
-        return DetailQuickBlacklistState.blacklistReadyPromise;
+    function getApiFailureText(action, status) {
+        if (status === 401 || status === 403) return getUIText(action + '_auth');
+        if (status === 429) return getUIText(action + '_limited');
+        return getUIText(action + '_error');
     }
 
     function getBlacklistButtonState(tagId) {
@@ -5716,7 +6175,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             await updateQuickBlacklist(tagId, shouldBlacklist);
         } catch (error) {
             console.error('[nHentai Pro] Failed to update quick blacklist:', error);
-            showToast(getUIText('quick_blacklist_error'), { type: 'error' });
+            showToast(getApiFailureText('quick_blacklist', error.status), { type: 'error' });
         } finally {
             DetailQuickBlacklistState.pendingTagIds.delete(tagId);
             refreshRenderedQuickBlacklistButtons(document);
@@ -5759,7 +6218,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         }
 
         const galleryId = getCurrentGalleryIdFromLocation();
-        await ensureBlacklistReady();
+        await SiteBlacklist.sync();
         if (galleryId !== getCurrentGalleryIdFromLocation()) return;
         const meta = await getDetailBlacklistMeta(galleryId);
         if (!meta?.tags?.length || galleryId !== getCurrentGalleryIdFromLocation()
@@ -6044,7 +6503,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             character: 'character', characters: 'character',
             language: 'language', languages: 'language'
         };
-        return map[String(rawNs || '').trim().toLowerCase()] || '';
+        const key = String(rawNs || '').trim().toLowerCase();
+        return Object.hasOwn(map, key) ? map[key] : '';
     }
 
     function clearSearchSuggestionBox() {
@@ -6136,7 +6596,9 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         form.style.position = 'relative';
         searchUiActiveForm = form;
         searchUiActiveInput = input;
+        const internalInput = Symbol('nh-helper-input');
         let lastSuggestions = [];
+        let suggestionSnapshot = null;
         let activeSearchToken = 0;
         let loadingCheckInterval = null;
         let loadingBox = null;
@@ -6149,6 +6611,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             document.addEventListener('keyup', (e) => {
                 if (e.key === 'Shift') document.body.classList.remove('nh-shift-pressed');
             });
+            window.addEventListener('blur', () => document.body.classList.remove('nh-shift-pressed'));
             document.addEventListener('click', (e) => {
                 const activeForm = searchUiActiveForm;
                 const activeQuickTags = searchUiActiveQuickTags;
@@ -6168,6 +6631,15 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                     if (quickTags) quickTags.style.display = 'none';
                 }
             });
+        }
+
+        function fillSearchInput(value, caret) {
+            input.value = value;
+            input.focus();
+            input.setSelectionRange(caret, caret);
+            const event = new Event('input', { bubbles: true });
+            event[internalInput] = true;
+            input.dispatchEvent(event);
         }
 
         const createQuickTags = () => {
@@ -6213,18 +6685,17 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 btn.type = 'button';
                 btn.className = 'nh-helper-tag-btn';
                 btn.textContent = t.label;
+                if (t.ns === 'pages') btn.dataset.noExclude = '1';
                 btn.onclick = (e) => {
                     e.preventDefault();
                     e.stopPropagation();
                     const val = input.value.trim();
-                    let suffix = t.suffix || ':""';
-                    let prefix = e.shiftKey ? '-' : '';
-                    if (t.ns === 'pages') prefix = '';
+                    const suffix = t.suffix || ':""';
+                    const prefix = e.shiftKey && !btn.dataset.noExclude ? '-' : '';
                     const append = prefix + t.ns + suffix;
-                    input.value = val ? val + ' ' + append : append;
-                    input.focus();
+                    const value = val ? val + ' ' + append : append;
                     const pad = suffix.endsWith('""') ? 1 : 0;
-                    input.setSelectionRange(input.value.length - pad, input.value.length - pad);
+                    fillSearchInput(value, value.length - pad);
                 };
                 container.appendChild(btn);
             });
@@ -6242,7 +6713,14 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             const tokens = [];
             let match;
             TOKEN_REGEX.lastIndex = 0;
-            while ((match = TOKEN_REGEX.exec(raw)) !== null) tokens.push(match[0]);
+            while ((match = TOKEN_REGEX.exec(raw)) !== null) {
+                // 先合并冒号后的独立词，防止它被当作无命名空间的词全局转换。
+                if (tokens.length && /^-?\w+:$/.test(tokens[tokens.length - 1])) {
+                    tokens[tokens.length - 1] += match[0];
+                } else {
+                    tokens.push(match[0]);
+                }
+            }
             if (!tokens.length) return;
             const processed = tokens.map(token => {
                 const clean = token.replace(/^"|"$/g, '');
@@ -6250,11 +6728,11 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 const lookupTerm = isExcluded ? clean.substring(1) : clean;
                 const nsMatch = lookupTerm.match(/^([a-zA-Z0-9_]+):(.*)$/);
                 let item = null;
-                let userNs = '';
                 if (nsMatch) {
-                    userNs = normalizeSearchNamespace(nsMatch[1]);
+                    const userNs = normalizeSearchNamespace(nsMatch[1]);
+                    if (!userNs) return token;
                     const namespacedKey = nsMatch[2].replace(/^"|"$/g, '').trim().toLowerCase();
-                    if (namespacedKey) item = DB.lookupCnItem(namespacedKey, userNs);
+                    if (namespacedKey) item = DB.lookupCnItem(namespacedKey, userNs, true);
                 } else {
                     item = DB.lookupCnItem(lookupTerm);
                 }
@@ -6265,20 +6743,26 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 }
                 return token;
             });
-            const merged = [];
-            for (let i = 0; i < processed.length; i++) {
-                const curr = processed[i];
-                const next = processed[i + 1];
-                if (curr.endsWith(':') && next) {
-                    merged.push(curr + next);
-                    i++;
-                } else {
-                    merged.push(curr);
-                }
-            }
-            input.value = merged.join(' ');
+            input.value = processed.join(' ');
         }, { signal });
-        const handleInput = () => scheduleSearch(++activeSearchToken);
+        function invalidateSuggestions() {
+            activeSearchToken++;
+            lastSuggestions = [];
+            suggestionSnapshot = null;
+            clearSearchSuggestionBox();
+        }
+        function matchesSnapshot(snapshot) {
+            return snapshot && snapshot.value === input.value && snapshot.caret === getInputCaret()
+                && snapshot.start === input.selectionStart && snapshot.revision === DB.revision;
+        }
+        const handleInput = (event) => {
+            invalidateSuggestions();
+            if (event?.[internalInput]) {
+                clearLoadingWatcher();
+                return;
+            }
+            scheduleSearch(activeSearchToken);
+        };
         const scheduleSearch = debounce(async searchToken => {
             if (signal.aborted || searchToken !== activeSearchToken || document.activeElement !== input) return;
             if (!DB.indexReady || !Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') {
@@ -6287,21 +6771,24 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 return;
             }
             form.classList.remove('nh-helper-cn-suggestion-active');
-            const revision = DB.revision;
-            const fullValue = input.value;
+            const snapshot = {
+                value: input.value, caret: getInputCaret(), start: input.selectionStart, revision: DB.revision
+            };
             // 只对光标之前的内容做联想，在已有查询中间编辑时也能命中正在输入的词。
-            const query = fullValue.slice(0, getInputCaret());
+            const query = snapshot.value.slice(0, snapshot.caret);
             const suggestions = await DB.search(query);
-            if (signal.aborted || searchToken !== activeSearchToken || input.value !== fullValue
-                || !input.isConnected || document.activeElement !== input || revision !== DB.revision) return;
+            if (signal.aborted || searchToken !== activeSearchToken || !matchesSnapshot(snapshot)
+                || !input.isConnected || document.activeElement !== input) return;
             const helperState = resolveHelperSuggestions(form, suggestions);
             lastSuggestions = helperState.items;
             clearSearchSuggestionBox();
             if (!lastSuggestions.length) return;
+            suggestionSnapshot = snapshot;
             form.classList.toggle('nh-helper-cn-suggestion-active', helperState.suppressOfficial);
             const box = document.createElement('div');
             box.className = 'nh-helper-suggestion-box';
             box.setAttribute('role', 'listbox');
+            const excludeHint = getSettingsLanguage() === 'en' ? ' (Exclude)' : ' (排除)';
             // 默认不预选：Enter 直接搜索，方向键选中后 Enter 才填入。
             lastSuggestions.forEach((item, index) => {
                 const div = document.createElement('div');
@@ -6310,8 +6797,11 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 div.setAttribute('role', 'option');
                 div.setAttribute('aria-selected', 'false');
                 div.innerHTML = item.display;
-                div.onmousedown = (e) => e.preventDefault();
-                div.onclick = (e) => applySuggestion(item, e);
+                div.dataset.excludeHint = excludeHint;
+                div.addEventListener('pointerdown', e => e.preventDefault());
+                div.onclick = (e) => {
+                    if (suggestionSnapshot === snapshot && matchesSnapshot(snapshot)) applySuggestion(item, e);
+                };
                 box.appendChild(div);
             });
             input.parentNode.style.position = 'relative';
@@ -6345,10 +6835,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             const nextHead = lastIndex !== -1
                 ? head.substring(0, lastIndex) + finalValue + ' '
                 : head + (!head || head.endsWith(' ') ? '' : ' ') + finalValue + ' ';
-            input.value = nextHead + tail;
-            clearSearchSuggestionBox();
-            input.focus();
-            input.setSelectionRange(nextHead.length, nextHead.length);
+            fillSearchInput(nextHead + tail, nextHead.length);
         }
         input.addEventListener('input', handleInput, { signal });
         const clearLoadingWatcher = () => {
@@ -6365,9 +6852,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             form, input, signature,
             dispose() {
                 controller.abort();
-                activeSearchToken++;
                 clearLoadingWatcher();
-                clearSearchSuggestionBox();
+                invalidateSuggestions();
                 qtContainer?.remove();
                 delete input.dataset.nhSearchEnhanced;
                 searchUiActiveForm = searchUiActiveInput = searchUiActiveQuickTags = searchUiActiveSuggestionHost = null;
@@ -6412,24 +6898,26 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         input.addEventListener('focus', onFocus, { signal });
         if (document.activeElement === input) onFocus();
         input.addEventListener('blur', () => {
-            activeSearchToken++;
             clearLoadingWatcher();
-            clearSearchSuggestionBox();
+            invalidateSuggestions();
         }, { signal });
         input.addEventListener('keydown', (e) => {
             // 输入法组字中的 Enter/方向键属于输入法，不能当作选择联想项。
             if (e.isComposing || e.keyCode === 229) return;
             const box = document.querySelector('.nh-helper-suggestion-box');
             if (e.key === 'Escape') {
-                activeSearchToken++;
                 clearLoadingWatcher();
-                if (box) clearSearchSuggestionBox();
+                invalidateSuggestions();
                 if (searchUiActiveQuickTags) searchUiActiveQuickTags.style.display = 'none';
                 return;
             }
             if (!box) return;
             const items = box.querySelectorAll('.nh-helper-suggestion-item');
             if (!items.length) return;
+            if (!matchesSnapshot(suggestionSnapshot)) {
+                invalidateSuggestions();
+                return;
+            }
             let activeIdx = Array.from(items).findIndex(el => el.classList.contains('active'));
             if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                 e.preventDefault();
@@ -6456,7 +6944,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                         shiftKey: e.shiftKey
                     });
                 } else {
-                    clearSearchSuggestionBox();
+                    invalidateSuggestions();
                 }
             } else if (e.key === 'Tab') {
                 // Tab 填入选中项；未选中时填入第一项。
@@ -6899,14 +7387,28 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         return `${parts.join('')}前`;
     }
 
-    function formatConfiguredTimeDisplay(date) {
+    function translateGalleryUploadTime(context) {
+        if (!isGalleryDetailRoute()) return;
         const mode = Config.get('uploadTimeDisplayMode') || 'combined';
-        const relative = formatRelativeDateTime(date);
-        const absolute = formatAbsoluteDateTime(date);
+        const now = Date.now();
+        queryAll(context, '#tags time, #info time, .tag-container time').forEach(t => {
+            if (!t.dateTime || t.closest('#comments, .comment')) return;
+            const lastAt = Number(t.dataset.nhTranslatedAt || 0);
+            if (t.dataset.nhTranslatedTime === mode && now - lastAt < 60000) return;
+            const date = new Date(t.dateTime);
+            if (Number.isNaN(date.getTime())) return;
 
-        if (mode === 'relative') return relative;
-        if (mode === 'absolute') return absolute;
-        return `${relative} (${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()})`;
+            if (mode === 'relative') {
+                t.textContent = formatRelativeDateTime(date);
+            } else if (mode === 'absolute') {
+                t.textContent = formatAbsoluteDateTime(date);
+            } else {
+                const day = `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
+                t.innerHTML = `${escapeHtml(formatRelativeDateTime(date))} <span style="opacity: 0.6">(${day})</span>`;
+            }
+            t.dataset.nhTranslatedTime = mode;
+            t.dataset.nhTranslatedAt = String(now);
+        });
     }
 
     function runUITranslation(context = document) {
@@ -6952,24 +7454,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             }
         });
 
-        const timeMode = Config.get('uploadTimeDisplayMode') || 'combined';
-        const nowTs = Date.now();
-        queryAll(context, 'time').forEach(t => {
-            if (!t.dateTime) return;
-            const lastAt = Number(t.dataset.nhTranslatedAt || 0);
-            if (t.dataset.nhTranslatedTime === timeMode && (nowTs - lastAt) < 60000) return;
-            try {
-                const d = new Date(t.dateTime);
-                if (Number.isNaN(d.getTime())) return;
-                if (timeMode === 'combined') {
-                    t.innerHTML = `${escapeHtml(formatRelativeDateTime(d))} <span style="opacity: 0.6">(${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()})</span>`;
-                } else {
-                    t.textContent = formatConfiguredTimeDisplay(d);
-                }
-                t.dataset.nhTranslatedTime = timeMode;
-                t.dataset.nhTranslatedAt = String(nowTs);
-            } catch (e) {}
-        });
+        translateGalleryUploadTime(context);
 
         queryAll(context, 'h2, .section > h3, #content > h1, .header-row > h1').forEach(header => {
             replaceDirectTextNodes(header, raw => {
@@ -7461,10 +7946,12 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
 
     const SiteBlacklist = {
         tagSet: new Set(),
+        invalidatedBlacklistIds: new WeakMap(),
         syncTimer: null,
         syncAttempts: 0,
         maxSyncAttempts: 12,
         hasSyncedOnce: false,
+        syncPromise: null,
         hookedOptions: null,
         patchedArray: null,
 
@@ -7498,7 +7985,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         syncFromPage() {
             const app = this.getApp();
             const rawList = app?.options?.blacklisted_tags;
-            if (!Array.isArray(rawList)) {
+            if (!Array.isArray(rawList) || (!rawList.length && !isUserLoggedIn() && !hasGuestNavigation())) {
                 return false;
             }
 
@@ -7554,6 +8041,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             this.hasSyncedOnce = true;
             this.tagSet = nextSet;
             syncBlacklistAppOptions(nextSet);
+            if (removed.length) this.apply(document, true);
         },
 
         patchBlacklistArray(arrayRef) {
@@ -7616,27 +8104,52 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 .filter(tagId => Number.isFinite(tagId) && tagId > 0);
         },
 
-        isBlacklistedGallery(gallery) {
+        isBlacklistedGallery(gallery, tags) {
             if (!Config.get('enableFullBlacklistHide')) return false;
             if (gallery?.dataset?.nhBlacklisted === 'true') return true;
             if (!this.tagSet.size) return false;
-            const tags = this.parseGalleryTags(gallery);
-            return tags.some(tagId => this.tagSet.has(tagId));
+            return (tags ?? this.parseGalleryTags(gallery)).some(tagId => this.tagSet.has(tagId));
         },
 
-        applyToGallery(gallery) {
+        applyToGallery(gallery, invalidateBlacklist = false) {
             if (!gallery) return;
             syncGalleryNodeMetaState(gallery);
-            gallery.classList.remove(GALLERY_STATE_CLASSES.blacklisted);
-            if (this.isBlacklistedGallery(gallery)) {
-                gallery.classList.add(GALLERY_STATE_CLASSES.blacklisted);
+            let tags;
+            // 列表缓存刷新时也可能写回旧标记。同一卡片以最新标签集合为准，节点复用后重新采信元数据。
+            if (invalidateBlacklist || this.invalidatedBlacklistIds.has(gallery)) {
+                const id = getGalleryNodeId(gallery);
+                if (invalidateBlacklist) this.invalidatedBlacklistIds.set(gallery, id);
+                if (this.invalidatedBlacklistIds.get(gallery) === id) {
+                    tags = this.parseGalleryTags(gallery);
+                    // 空标签表示尚未取得元数据，不能据此解除原站的屏蔽。
+                    if (tags.length) delete gallery.dataset.nhBlacklisted;
+                } else this.invalidatedBlacklistIds.delete(gallery);
             }
+            const blocked = this.isBlacklistedGallery(gallery, tags);
+            if (tags?.length && !tags.some(tagId => this.tagSet.has(tagId))) gallery.dataset.nhUnblacklisted = '1';
+            else delete gallery.dataset.nhUnblacklisted;
+            gallery.classList.toggle(GALLERY_STATE_CLASSES.blacklisted, blocked);
         },
 
-        apply(context = document) {
-            const galleries = getGalleryNodes(context);
-            if (!galleries.length) return;
-            galleries.forEach(gallery => this.applyToGallery(gallery));
+        syncHideClass() {
+            const enabled = Boolean(Config.get('enableFullBlacklistHide'));
+            document.documentElement.classList.toggle('nh-full-blacklist-hide', enabled);
+        },
+
+        apply(context = document, invalidateBlacklist = false) {
+            this.syncHideClass();
+            getGalleryNodes(context).forEach(gallery => this.applyToGallery(gallery, invalidateBlacklist));
+        },
+
+        sync() {
+            if (this.syncPromise) return this.syncPromise;
+            if (this.hasSyncedOnce || !isUserLoggedIn()) return Promise.resolve();
+            this.hookAppOptions();
+            this.syncPromise = (async () => {
+                if (!this.syncFromPage()) await this.syncFromApi();
+                this.apply(document);
+            })().finally(() => { this.syncPromise = null; });
+            return this.syncPromise;
         },
 
         scheduleSync(delay = 300) {
@@ -7645,25 +8158,19 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 this.syncTimer = null;
                 this.syncAttempts += 1;
                 this.hookAppOptions();
-                let synced = this.syncFromPage();
-                if (!synced && isUserLoggedIn()) {
-                    synced = await this.syncFromApi();
-                }
-                if (synced) {
-                    this.applyCurrentBlacklistState();
+                if (!this.hasSyncedOnce && isUserLoggedIn()) {
+                    await this.sync();
+                    if (this.hasSyncedOnce) void refreshDetailQuickBlacklistButtons(document);
                 }
 
-                if (!this.hasSyncedOnce && this.syncAttempts < this.maxSyncAttempts) {
-                    if (!this.getApp() && NhentaiUserscriptBridge.getData()) {
-                        this.hasSyncedOnce = true;
-                        return;
-                    }
+                if (!this.hasSyncedOnce && !hasGuestNavigation() && this.syncAttempts < this.maxSyncAttempts) {
                     this.scheduleSync(Math.min(1800, delay + 200));
                 }
             }, delay);
         },
 
         init() {
+            this.syncHideClass();
             this.syncAttempts = 0;
             this.hasSyncedOnce = false;
             this.hookedOptions = null;
@@ -7920,6 +8427,9 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         originRouteUrl: '',
         loadedUrls: new Set(),
         wheelHandler: null,
+        touchHandler: null,
+        retryTimer: null,
+        failureStatus: 0,
         middleClickHandler: null,
         generation: 0,
         requestSerial: 0,
@@ -8035,10 +8545,12 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         },
 
         hasUserScrollActivation() {
-            return this.loadedUrls.size > 0
-                || this.userScrolledSinceInit
-                || this.inputIntentSinceInit
-                || window.scrollY > 8
+            if (this.hasReadingOverlay()) return false;
+            if (this.userScrolledSinceInit || this.inputIntentSinceInit || window.scrollY > 8) return true;
+            // 过滤后首屏可能没有滚动条。无操作时最多补五页，出现滚动条后等待用户继续。
+            const root = document.scrollingElement || document.documentElement;
+            return root?.scrollHeight > 0 && root.scrollHeight <= window.innerHeight + 1
+                && this.loadedUrls.size < this.maxConsecutiveEmptyPages;
         },
 
         clearScheduledVisibilityChecks() {
@@ -8125,6 +8637,10 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         },
 
         syncStatusByNextUrl({ sentinelState = '' } = {}) {
+            if (this.hasNextPage() && (this.manualRetryRequired || Date.now() < this.retryNotBefore)) {
+                this.setStatus('error');
+                return;
+            }
             this.setStatus(this.hasNextPage() ? 'idle' : 'done', { sentinelState });
         },
 
@@ -8222,7 +8738,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
 
         ensureSentinel(contentRoot) {
             if (!this.sentinel || !this.sentinel.isConnected) {
-                this.sentinel = document.createElement('div');
+                this.sentinel = document.createElement('button');
+                this.sentinel.type = 'button';
                 this.sentinel.id = 'nh-infinite-sentinel';
                 this.sentinel.addEventListener('click', () => this.handleSentinelClick());
             }
@@ -8231,6 +8748,9 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         },
 
         resetRetryState() {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
+            this.failureStatus = 0;
             this.consecutiveErrors = 0;
             this.retryNotBefore = 0;
             this.manualRetryRequired = false;
@@ -8241,29 +8761,33 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             this.pausedForEmptyPages = false;
         },
 
-        // 哨兵处于“点击重试 / 点击继续”状态时由用户手动恢复加载。
+        // 就绪时也可直接点击。手动重试同样遵守服务端退避。
         handleSentinelClick() {
-            if (!this.manualRetryRequired && !this.pausedForEmptyPages && this.status !== 'error') return;
-            if (this.isLoadingState() || !this.hasNextPage()) return;
+            if (this.isLoadingState() || !this.hasNextPage() || this.hasReadingOverlay()) return;
+            if (this.failureStatus === 429 && Date.now() < this.retryNotBefore) return;
             this.resetRetryState();
             this.resetEmptyPageState();
             this.lastAttemptAt = 0;
             this.markActivationSource('sentinel-click');
+            this.inputIntentSinceInit = true;
             this.syncStatusByNextUrl();
-            this.loadNextPage({ manual: true });
+            return this.loadNextPage({ manual: true });
         },
 
         updateSentinelState(state = '') {
             if (!this.sentinel) return;
             this.sentinel.classList.remove('is-loading', 'is-error', 'is-done', 'is-actionable');
 
+            const seconds = Math.ceil((this.retryNotBefore - Date.now()) / 1000);
+            const limited = this.failureStatus === 429 && seconds > 0;
             let key = 'infinite_ready';
             if (state === 'syncing') {
                 key = 'infinite_sync';
             } else if (state === 'error' || this.status === 'error') {
-                key = this.manualRetryRequired ? 'infinite_error_manual' : 'infinite_error';
+                if (limited) key = 'infinite_limited';
+                else if ([401, 403].includes(this.failureStatus)) key = 'infinite_auth';
+                else key = this.manualRetryRequired ? 'infinite_error_manual' : 'infinite_error';
                 this.sentinel.classList.add('is-error');
-                if (this.manualRetryRequired) this.sentinel.classList.add('is-actionable');
             } else if (state === 'loading' || this.isLoadingState()) {
                 key = 'infinite_loading';
                 this.sentinel.classList.add('is-loading');
@@ -8272,10 +8796,12 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 this.sentinel.classList.add('is-done');
             } else if (this.pausedForEmptyPages) {
                 key = 'infinite_paused_empty';
-                this.sentinel.classList.add('is-actionable');
             }
-
-            this.sentinel.textContent = getUIText(key).replace('{count}', String(this.consecutiveEmptyPages));
+            this.sentinel.disabled = limited || this.isLoadingState() || !this.hasNextPage() || state === 'syncing';
+            if (!this.sentinel.disabled) this.sentinel.classList.add('is-actionable');
+            this.sentinel.textContent = getUIText(key)
+                .replace('{count}', String(this.consecutiveEmptyPages))
+                .replace('{seconds}', String(seconds));
         },
 
         // 离视口很远的已加载分页跳过渲染；进入视口附近前恢复，避免 paint containment 裁掉悬停浮层。
@@ -8341,12 +8867,30 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             }
             if (!this.wheelHandler) {
                 this.wheelHandler = (event) => {
-                    if (event.deltaY <= 0) return;
+                    if (event.deltaY <= 0 || this.hasReadingOverlay()) return;
                     this.inputIntentSinceInit = true;
                     this.markActivationSource('wheel');
                     this.checkSentinelVisibility('wheel');
                 };
                 window.addEventListener('wheel', this.wheelHandler, { passive: true });
+            }
+            if (!this.touchHandler) {
+                let startY = null;
+                this.touchHandler = event => {
+                    if (this.hasReadingOverlay() || event.touches.length !== 1) {
+                        startY = null;
+                        return;
+                    }
+                    const y = event.touches[0].clientY;
+                    if (event.type === 'touchstart') startY = y;
+                    else if (startY !== null && startY - y >= 16) {
+                        startY = null;
+                        this.inputIntentSinceInit = true;
+                        this.checkSentinelVisibility('touch');
+                    }
+                };
+                window.addEventListener('touchstart', this.touchHandler, { passive: true });
+                window.addEventListener('touchmove', this.touchHandler, { passive: true });
             }
             if (!this.middleClickHandler) {
                 this.middleClickHandler = (event) => {
@@ -8384,6 +8928,11 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             if (this.wheelHandler) {
                 window.removeEventListener('wheel', this.wheelHandler);
                 this.wheelHandler = null;
+            }
+            if (this.touchHandler) {
+                window.removeEventListener('touchstart', this.touchHandler);
+                window.removeEventListener('touchmove', this.touchHandler);
+                this.touchHandler = null;
             }
             if (this.middleClickHandler) {
                 window.removeEventListener('mousedown', this.middleClickHandler);
@@ -8462,6 +9011,29 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             return 0;
         },
 
+        createRemoveFavoriteButton(gallery, id) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'remove-button nh-unfavorite';
+            button.title = getUIText('unfavorite');
+            button.setAttribute('aria-label', button.title);
+            button.textContent = '×';
+            button.onclick = async event => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (button.disabled) return;
+                button.disabled = true;
+                try {
+                    await requestNhentaiApiJson(`/api/v2/galleries/${id}/favorite`, { method: 'DELETE' });
+                    gallery.remove();
+                } catch (error) {
+                    button.disabled = false;
+                    showToast(getApiFailureText('unfavorite', error.status), { type: 'error' });
+                }
+            };
+            return button;
+        },
+
         buildGalleryListContainerFromEntries(entries, pathname = location.pathname) {
             const isSearchGrid = /^\/search\/?$/.test(pathname) || Boolean(queryOne(this.getContentRoot(), '.gallery-grid'));
             const container = document.createElement('div');
@@ -8469,7 +9041,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
 
             entries.forEach(entry => {
                 const id = String(entry?.id || '');
-                if (!id) return;
+                if (!/^[1-9]\d*$/.test(id)) return;
                 const tagIds = Array.isArray(entry.tag_ids)
                     ? entry.tag_ids.map(tid => Number(tid)).filter(tid => Number.isFinite(tid) && tid > 0)
                     : [];
@@ -8506,6 +9078,9 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 cover.appendChild(img);
                 cover.appendChild(caption);
                 gallery.appendChild(cover);
+                if (/^\/user\/favorites\/?$/.test(pathname)) {
+                    gallery.appendChild(this.createRemoveFavoriteButton(gallery, id));
+                }
                 container.appendChild(gallery);
             });
 
@@ -8589,7 +9164,6 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
 
         trackEmptyPage(container) {
             const galleries = queryAll(container, GALLERY_SELECTORS.gallery);
-            if (!galleries.length) return;
             // offsetParent 为 null 表示被语言筛选或黑名单隐藏（display: none）。
             const hasVisibleGallery = galleries.some(gallery => gallery.offsetParent !== null);
             if (hasVisibleGallery) {
@@ -8602,7 +9176,14 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             }
         },
 
-        syncRouteAfterAppend(requestUrl) {
+        hasReadingOverlay() {
+            return !!document.getElementById('nh-preview-modal') || ReadingMode.isOpen();
+        },
+
+        syncRouteAfterAppend(requestUrl, initialUrl) {
+            // 覆盖层与列表共用 URL，关闭时 history.back() 还可能尚未完成。
+            if (location.href !== initialUrl || this.hasReadingOverlay()) return;
+            if (history.state?.nhPreviewSessionId || history.state?.nhReaderSessionId) return;
             suppressRouteRefresh(2200, requestUrl);
             // 保留站点原有 history state，避免后退时 URL 已变化但路由状态丢失。
             history.replaceState(history.state, '', requestUrl);
@@ -8623,30 +9204,24 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             this.clearScheduledVisibilityChecks();
             this.clearScheduledNextUrlRecovery();
             this.consecutiveErrors += 1;
-            console.error('[nHentai Pro] Infinite scroll failed:', error);
-
-            if (this.consecutiveErrors >= this.maxAutoRetries) {
-                // 断网或被限流时不再循环请求，等用户点击哨兵。
-                this.manualRetryRequired = true;
-                this.setStatus('error');
-                this.disconnectObserver();
-                return;
-            }
-
-            const retryDelay = this.retryBaseDelayMs * (2 ** (this.consecutiveErrors - 1));
-            this.retryNotBefore = Date.now() + retryDelay;
+            this.failureStatus = error?.status || 0;
+            const now = Date.now();
+            const backoff = this.failureStatus === 429
+                ? GalleryMeta.getRateLimitBackoffMs(error.headers, now, 2147483647 - 20) : 0;
+            const auth = [401, 403].includes(this.failureStatus);
+            this.manualRetryRequired = auth || this.consecutiveErrors >= this.maxAutoRetries;
+            const retryDelay = auth ? 0 : backoff || this.retryBaseDelayMs * (2 ** (this.consecutiveErrors - 1));
+            this.retryNotBefore = now + retryDelay;
             this.setStatus('error');
-            if (this.observer && this.sentinel) {
-                const generation = this.generation;
-                this.disconnectObserver();
-                setTimeout(() => {
-                    if (generation !== this.generation) return;
-                    if (this.sentinel?.isConnected && this.hasNextPage() && !this.isLoadingState()) {
-                        this.syncStatusByNextUrl();
-                        this.observe();
-                    }
-                }, retryDelay + 20);
-            }
+            this.disconnectObserver();
+            clearTimeout(this.retryTimer);
+            if (!this.sentinel || auth) return;
+            const generation = this.generation;
+            this.retryTimer = setTimeout(() => {
+                if (generation !== this.generation || !this.sentinel?.isConnected || this.isLoadingState()) return;
+                this.syncStatusByNextUrl();
+                if (!this.manualRetryRequired && this.hasNextPage()) this.observe();
+            }, retryDelay + 20);
         },
 
         handleDuplicateNextUrl(contentRoot, requestUrl) {
@@ -8752,12 +9327,13 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         },
 
         async loadNextPage({ manual = false } = {}) {
-            if (this.isLoadingState() || !this.hasNextPage()) return;
+            if (this.isLoadingState() || !this.hasNextPage() || this.hasReadingOverlay()) return;
+            const initialUrl = location.href;
             if (!manual && (this.manualRetryRequired || this.pausedForEmptyPages)) return;
 
             const now = Date.now();
             // 失败后的退避窗口内，滚动/可见性检查都不再触发请求。
-            if (!manual && now < this.retryNotBefore) return;
+            if (now < this.retryNotBefore && (!manual || this.failureStatus === 429)) return;
             if (now - this.lastAttemptAt < 600) return;
             this.lastAttemptAt = now;
 
@@ -8783,7 +9359,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 try {
                     apiResult = await this.fetchNextPageViaApi(requestUrl);
                 } catch (apiError) {
-                    if (apiError?.status === 429) throw apiError;
+                    if ([401, 403, 429].includes(apiError?.status)) throw apiError;
                     apiResult = null;
                 }
                 if (!this.isRequestTokenActive(requestToken)) return;
@@ -8800,7 +9376,10 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                     const res = await fetch(requestUrl, { credentials: 'same-origin' });
                     if (!this.isRequestTokenActive(requestToken)) return;
                     if (!res.ok) {
-                        throw new Error(res.statusText || `HTTP ${res.status}`);
+                        const error = new Error(res.statusText || `HTTP ${res.status}`);
+                        error.status = res.status;
+                        error.headers = res.headers;
+                        throw error;
                     }
 
                     const htmlText = await res.text();
@@ -8836,7 +9415,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 if (!apiResult) {
                     this.syncNextUrlFromDom(latestContentRoot, { preserveWhenMissing: true });
                 }
-                this.syncRouteAfterAppend(requestUrl);
+                this.syncRouteAfterAppend(requestUrl, initialUrl);
                 this.finishLoadWithObserver();
             } catch (error) {
                 if (!this.isRequestTokenActive(requestToken)) return;
@@ -9762,6 +10341,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
 
                 for (let index = 0; index < endpoints.length; index++) {
                     const endpoint = endpoints[index];
+                    if (index === 0) await Config.refreshCredentials();
                     const res = await GalleryMetaTransport.fetch(endpoint, {
                         signal: controller.signal,
                         headers: buildNhentaiApiHeaders(endpoint)
@@ -10095,11 +10675,18 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             return match ? match[1] : null;
         },
 
+        isVisibleGallery(gallery) {
+            return gallery?.isConnected
+                && !gallery.classList.contains(GALLERY_STATE_CLASSES.hidden)
+                && !gallery.classList.contains(GALLERY_STATE_CLASSES.blacklisted)
+                && !(gallery.classList.contains('blacklisted') && gallery.dataset.nhUnblacklisted !== '1'
+                    && Config.get('enableFullBlacklistHide'));
+        },
+
         getEligibleGalleries() {
-            return getGalleryNodes(document).filter(gallery => {
-                if (!gallery || gallery.classList.contains(GALLERY_STATE_CLASSES.hidden)) return false;
-                return !!gallery.querySelector(GALLERY_SELECTORS.coverLink);
-            });
+            return getGalleryNodes(document).filter(gallery =>
+                this.isVisibleGallery(gallery) && gallery.querySelector(GALLERY_SELECTORS.coverLink)
+            );
         },
 
         syncObservedGalleries() {
@@ -10124,7 +10711,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
 
         getAnchorIndex(galleries) {
             if (!galleries.length) return -1;
-            const firstActiveIndex = galleries.findIndex(gallery => this.activeGalleries.has(gallery));
+            const firstActiveIndex = galleries.findIndex(gallery => this.activeGalleries.has(gallery) && this.isVisibleGallery(gallery));
             return firstActiveIndex;
         },
 
@@ -10148,14 +10735,15 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 const end = Math.min(galleries.length - 1, anchor + this.after);
                 const capacity = Math.min(this.batchSize, Math.max(0, this.maxPending - this.pending.size));
                 if (capacity <= 0) return;
-                await PageMetaResolver.prewarm(galleries.slice(start, end + 1).map(gallery => this.getGalleryId(gallery)));
+                const nearby = galleries.slice(start, end + 1).filter(gallery => this.isVisibleGallery(gallery));
+                await PageMetaResolver.prewarm(nearby.map(gallery => this.getGalleryId(gallery)));
                 if (!allowDetailPrefetch || !['inline', 'hover'].includes(Config.get('previewMode'))) return;
 
                 let dispatched = 0;
-                for (let i = start; i <= end; i++) {
+                for (const gallery of nearby) {
                     if (dispatched >= capacity) break;
-                    if (!galleries[i].isConnected || galleries[i].classList.contains(GALLERY_STATE_CLASSES.hidden)) continue;
-                    const id = this.getGalleryId(galleries[i]);
+                    if (!this.isVisibleGallery(gallery)) continue;
+                    const id = this.getGalleryId(gallery);
                     if (!id) continue;
 
                     const pageMeta = PageMetaResolver.getStoredMeta(PageMetaResolver.getActiveEntry(), id, true);
@@ -10216,6 +10804,11 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             PrefetchManager.init();
             runPageNumberDisplay(context);
             PrefetchManager.scheduleScan(60);
+        },
+
+        // 分页与详情共用响应头解析，分页不改变详情队列的退避状态。
+        getRateLimitBackoffMs(headers, now, maxDelayMs) {
+            return GalleryMetaQueuePolicy.getRateLimitBackoffMs(headers, now, maxDelayMs);
         },
 
         snapshot() {
@@ -10353,20 +10946,17 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
     const READING_MODE_PROGRESS_KEY = 'nh_reading_mode_progress_v1';
 
     const ReadingModeStorage = {
+        parse(raw) {
+            const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            return data && typeof data === 'object' && !Array.isArray(data) ? { ...data } : {};
+        },
+
         readAll() {
             try {
-                const raw = GMCompat.getValue(READING_MODE_PROGRESS_KEY, '{}');
-                const parsed = JSON.parse(raw);
-                return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+                return this.parse(GMCompat.getValue(READING_MODE_PROGRESS_KEY));
             } catch (error) {
                 return {};
             }
-        },
-
-        writeAll(data) {
-            try {
-                GMCompat.setValue(READING_MODE_PROGRESS_KEY, JSON.stringify(data));
-            } catch (error) {}
         },
 
         get(galleryId) {
@@ -10383,16 +10973,9 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             };
         },
 
-        set(galleryId, record) {
+        set(galleryId, record, preserveExisting = false) {
             if (!galleryId) return;
-            const all = this.readAll();
-            all[galleryId] = {
-                page: Number(record.page) || 1,
-                total: Number(record.total) || 0,
-                updatedAt: Date.now()
-            };
-
-            this.writeAll(this.trim(all));
+            return this.merge({ [galleryId]: { ...record, updatedAt: record.updatedAt ?? Date.now() } }, preserveExisting);
         },
 
         // 只保留最近更新的 200 本。
@@ -10404,26 +10987,32 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             );
         },
 
-        // 导入备份：同一本取更新时间较新的一条，格式不对的条目丢弃。
-        merge(records) {
+        // 只提交本次阅读或导入的记录，避免把旧缓存中已淘汰的作品带回来。
+        merge(records, preserveExisting = false) {
             if (!records || typeof records !== 'object') return 0;
-            const all = this.readAll();
             let merged = 0;
-            Object.entries(records).forEach(([galleryId, record]) => {
-                const page = Number(record?.page);
-                if (!/^\d+$/.test(galleryId) || !Number.isSafeInteger(page) || page < 1) return;
-                const updatedAt = Number(record.updatedAt) || 0;
-                if ((Number(all[galleryId]?.updatedAt) || 0) > updatedAt) return;
-                all[galleryId] = { page, total: Number(record.total) || 0, updatedAt };
-                merged += 1;
-            });
-            this.writeAll(this.trim(all));
+            GMCompat.updateValue(READING_MODE_PROGRESS_KEY, raw => {
+                const all = this.parse(raw);
+                merged = 0;
+                for (const [galleryId, record] of Object.entries(records)) {
+                    const page = Number(record?.page);
+                    if (!/^\d+$/.test(galleryId) || !Number.isSafeInteger(page) || page < 1) continue;
+                    const updatedAt = Number(record.updatedAt) || 0;
+                    const existing = all[galleryId];
+                    if (preserveExisting && existing?.page > 0) continue;
+                    if ((Number(existing?.updatedAt) || 0) > updatedAt) continue;
+                    all[galleryId] = { page, total: Number(record.total) || 0, updatedAt };
+                    merged++;
+                }
+                return merged ? JSON.stringify(this.trim(all)) : undefined;
+            }, { optimistic: true });
             return merged;
         }
     };
 
     // 列表封面上的阅读进度角标：与详情页按钮一致，读到第 2 页及以后才显示。
-    function applyReadingProgressBadges(galleries, targetId = '') {
+    function applyReadingProgressBadges(context, targetId = '') {
+        const galleries = Array.isArray(context) ? context : getGalleryNodes(context);
         if (!galleries.length) return;
         const all = ReadingMode.isEnabled() ? ReadingModeStorage.readAll() : {};
         galleries.forEach(gallery => {
@@ -10863,6 +11452,9 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         // 打开阅读时压入一条同地址的历史记录，让返回键/返回手势先退出阅读而不是离开详情页。
         sessionId: null,
         source: '',
+        initialPage: 1,
+        progressChanged: false,
+        hasChangedPage: false,
         route: '',
         returnFocus: null,
         pointerStart: null,
@@ -10947,10 +11539,13 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
 
         persistProgress() {
             if (!this.currentGalleryId || !this.totalPages) return;
+            const preserve = this.source === 'preview' && !this.hasChangedPage;
+            if (preserve && (this.currentPage === 1 || ReadingModeStorage.get(this.currentGalleryId))) return;
             ReadingModeStorage.set(this.currentGalleryId, {
                 page: this.currentPage,
                 total: this.totalPages
-            });
+            }, preserve);
+            this.progressChanged = true;
         },
 
         paintRange(input) {
@@ -11399,7 +11994,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         handleReaderScroll() {
             this.scheduleScrollbarThumbUpdate();
             // 自动滚动每帧都会触发 scroll，工具栏已在开始时收起，不必每帧再处理。
-            if (this.autoScrolling || this.isDraggingScrollbar || this.scrollContainer.scrollTop === this.layoutScrollTop) return;
+            if (this.scrollContainer.scrollTop === this.layoutScrollTop || this.viewportChanged()) return;
+            if (this.autoScrolling || this.isDraggingScrollbar) return;
             this.lastReaderScrollAt = Date.now();
             this.layoutScrollTop = null;
             if (this.overlay.classList.contains('is-tools-visible')) this.hideTools({ force: true });
@@ -11547,11 +12143,17 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             this.view.pointerY = null;
         },
 
+        setCurrentPage(page) {
+            this.currentPage = page;
+            // 只记实际页码变化。翻回起始页也仍然属于已翻页会话。
+            if (page !== this.initialPage) this.hasChangedPage = true;
+        },
+
         scrollToPage(pageNumber, behavior = 'auto') {
             const normalized = Math.max(1, Math.min(this.totalPages, Math.round(Number(pageNumber)) || 1));
             const target = this.pagesRoot.children[normalized - 1];
             if (!target) return;
-            this.currentPage = normalized;
+            this.setCurrentPage(normalized);
             this.updateStatus();
             this.view.updateActiveScrollbarItem(normalized);
             if (!this.isDraggingScrollbar) this.images.primeNearbyImages(normalized - 1, 'jump');
@@ -11611,7 +12213,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             const nextPage = Number(figure?.dataset?.pageNumber || 1);
             if (!Number.isFinite(nextPage) || nextPage < 1 || nextPage > this.totalPages) return;
             if (this.currentPage === nextPage) return;
-            this.currentPage = nextPage;
+            this.setCurrentPage(nextPage);
             this.updateStatus();
             this.view.updateActiveScrollbarItem(nextPage);
             this.scheduleSaveProgress();
@@ -11629,7 +12231,11 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
 
         restoreProgress(startPage) {
             const saved = ReadingModeStorage.get(this.currentGalleryId);
-            this.scrollToPage(startPage ?? (saved && saved.page <= this.totalPages ? Math.round(saved.page) : 1));
+            const page = startPage ?? (saved && saved.page <= this.totalPages ? Math.round(saved.page) : 1);
+            this.scrollToPage(page);
+            this.initialPage = this.currentPage;
+            this.progressChanged = false;
+            this.hasChangedPage = false;
             // 仅打开不改写旧进度。
             this.clearSaveTimer();
             this.scrollContainer.scrollLeft = (this.scrollContainer.scrollWidth - this.scrollContainer.clientWidth) / 2;
@@ -11646,8 +12252,13 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         handleKeydown(event) {
             if (!ReadingMode.isOpen() || !ReadingMode.scrollContainer) return;
 
-            if (event.key === 'Escape') {
+            if (event.isComposing || event.keyCode === 229) return;
+            const consume = () => {
                 event.preventDefault();
+                event.stopImmediatePropagation?.();
+            };
+            if (event.key === 'Escape') {
+                consume();
                 if (!this.view.adjustmentsNode.hidden) {
                     this.setAdjustmentsVisible(false);
                     this.view.adjustButtonNode.focus({ preventScroll: true });
@@ -11663,7 +12274,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 const controls = queryAll(this.view.toolRoot, 'button:enabled, input:enabled').filter(node => node.getClientRects().length);
                 const index = controls.indexOf(document.activeElement);
                 if (index < 0 || (event.shiftKey ? index === 0 : index === controls.length - 1)) {
-                    event.preventDefault();
+                    consume();
                     controls[event.shiftKey ? controls.length - 1 : 0]?.focus();
                 }
                 return;
@@ -11672,9 +12283,11 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
 
             // 工具栏输入框里的方向键、Home/End 用于编辑数值，不能拿来滚动阅读器。
             if (isEditableKeyTarget(event.target) || event.target.closest?.('input')) return;
-            if (this.getFitMode() === 'height' && !event.altKey && !event.ctrlKey && !event.metaKey
+            if (event.ctrlKey || event.metaKey || event.altKey) return;
+            if (event.shiftKey && event.key !== ' ' && !/^[af]$/i.test(event.key)) return;
+            if (this.getFitMode() === 'height'
                 && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
-                event.preventDefault();
+                consume();
                 this.scrollToPage(this.currentPage + (event.key === 'ArrowRight' ? 1 : -1));
                 return;
             }
@@ -11683,7 +12296,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             const isSpace = event.key === ' ';
             const behavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
             if ((isSpace && !event.shiftKey) || event.key === 'PageDown' || event.key === 'ArrowDown') {
-                event.preventDefault();
+                consume();
                 ReadingMode.hideTools({ force: true });
                 if (ReadingMode.getFitMode() === 'height') {
                     ReadingMode.scrollToPage(ReadingMode.currentPage + 1, behavior);
@@ -11694,7 +12307,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             }
 
             if ((isSpace && event.shiftKey) || event.key === 'PageUp' || event.key === 'ArrowUp') {
-                event.preventDefault();
+                consume();
                 ReadingMode.hideTools({ force: true });
                 if (ReadingMode.getFitMode() === 'height') {
                     ReadingMode.scrollToPage(ReadingMode.currentPage - 1, behavior);
@@ -11705,26 +12318,27 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             }
 
             if (event.key === 'Home') {
-                event.preventDefault();
+                consume();
                 ReadingMode.hideTools({ force: true });
                 ReadingMode.scrollContainer.scrollTo({ top: 0, behavior });
                 return;
             }
 
             if (event.key === 'End') {
-                event.preventDefault();
+                consume();
                 ReadingMode.hideTools({ force: true });
                 ReadingMode.scrollContainer.scrollTo({ top: ReadingMode.scrollContainer.scrollHeight, behavior });
                 return;
             }
 
-            if (event.ctrlKey || event.metaKey || event.altKey) return;
             const key = String(event.key || '').toLowerCase();
             if (key === 'a') {
-                event.preventDefault();
+                consume();
+                if (event.repeat) return;
                 ReadingMode.toggleAutoScroll();
             } else if (key === 'f' && !this.view.fullscreenButtonNode.hidden) {
-                event.preventDefault();
+                consume();
+                if (event.repeat) return;
                 void ReadingMode.toggleFullscreen();
             }
         },
@@ -11948,8 +12562,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 this.resizeObserver.observe(this.view.scrollbarTrack);
                 this.bindKeydown();
                 this.bindPopstate();
-                this.pushHistoryEntry(reuseHistory);
                 this.restoreProgress(startPage);
+                this.pushHistoryEntry(reuseHistory);
                 return true;
             } catch (error) {
                 if (!isCurrent()) return;
@@ -11994,7 +12608,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
             this.overlay?.remove();
             if (this.returnFocus?.isConnected) this.returnFocus.focus?.({ preventScroll: true });
             this.returnFocus = null;
-            if (this.source === 'preview' && !failed) {
+            if (this.source === 'preview' && !failed && this.progressChanged) {
                 applyReadingProgressBadges(getGalleryNodes(document), this.currentGalleryId);
             }
             this.releaseHistoryEntry(fromHistory);
@@ -12535,13 +13149,14 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         function close(reason) {
             const s = active;
             if (!s) return;
+            if (s.openingReader && ReadingMode.pendingOpen?.source === 'preview') ReadingMode.cancelOpen();
             active = null;
             s.controller.abort();
             releasePreviewImages(s);
             s.root.close();
             s.root.remove();
             document.documentElement.classList.remove('nh-preview-open');
-            if (s.btn.isConnected) s.btn.focus({ preventScroll: true });
+            if (reason !== 'reader' && s.btn.isConnected) s.btn.focus({ preventScroll: true });
             if (!reason && history.state?.nhPreviewSessionId === s.sessionId && location.href === s.route) history.back();
         }
 
@@ -12613,7 +13228,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 root.setAttribute('aria-busy', String(!wait.hidden));
             };
             function show(page, force = false) {
-                if (!current() || !s.meta) return;
+                if (!current() || !s.meta || s.openingReader) return;
                 page = clampPreviewPage(page, s.meta.pages.length);
                 if (!force && page === s.curr) return;
                 s.curr = page;
@@ -12666,12 +13281,26 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 tags.setAttribute('aria-expanded', String(!drawer.hidden));
             };
             read.onclick = async () => {
+                if (read.disabled || !current()) return;
                 const reuseHistory = history.state?.nhPreviewSessionId === sessionId;
-                close('reader');
-                const ok = await ReadingMode.openGallery({
-                    galleryId: id, startPage: s.curr, source: 'preview', returnFocus: btn, reuseHistory
-                });
-                if (!ok && history.state?.nhPreviewSessionId === sessionId && location.href === s.route) history.back();
+                const label = read.textContent;
+                s.openingReader = read.disabled = seek.disabled = true;
+                read.textContent = t('preview_loading');
+                try {
+                    const ok = await ReadingMode.openGallery({
+                        galleryId: id, startPage: s.curr, source: 'preview', returnFocus: btn, reuseHistory
+                    });
+                    if (ok && active === s) {
+                        close('reader');
+                        // 模态框关闭前，页面中的阅读器无法获得焦点。
+                        ReadingMode.overlay?.focus({ preventScroll: true });
+                    }
+                } finally {
+                    if (active === s) {
+                        s.openingReader = read.disabled = seek.disabled = false;
+                        read.textContent = label;
+                    }
+                }
             };
             const turn = delta => { if (tip.hidden) show(s.curr + delta); };
             prev.onclick = () => turn(-1);
@@ -13716,6 +14345,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         CDN.ensure();
         GalleryMeta.refresh(document);
         queryAll(document, GALLERY_SELECTORS.uninitializedGallery).forEach(initPreviewUI);
+        applyReadingProgressBadges(document);
         InfiniteScroll.init();
     }
 
@@ -13726,6 +14356,10 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
         setupLanguageFilterUI();
         setupSearchUI();
         runUITranslation(nav);
+        if (isUserLoggedIn()) {
+            if (!SiteBlacklist.hasSyncedOnce) void SiteBlacklist.sync();
+            if (isGalleryDetailRoute()) void refreshDetailQuickBlacklistButtons(document);
+        }
     }
 
     function isNavbarRelatedNode(node) {
@@ -13781,13 +14415,17 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 const nav = document.querySelector('nav');
                 const menuLeft = nav?.querySelector('ul.menu.left');
                 bindLayout(nav, menuLeft);
-                if (!nav || !menuLeft) return;
+                if (!nav) {
+                    lastNavFingerprint = '';
+                    return;
+                }
 
                 const fingerprint = [
-                    menuLeft.childElementCount,
+                    isUserLoggedIn(),
+                    menuLeft?.childElementCount,
                     Boolean(document.getElementById('nh-web-settings-btn')),
                     Boolean(document.getElementById('nh-lang-filter')),
-                    menuLeft.textContent.replace(/\s+/g, ' ').trim()
+                    menuLeft?.textContent.replace(/\s+/g, ' ').trim()
                 ].join('|');
 
                 if (fingerprint === lastNavFingerprint) return;
@@ -13803,7 +14441,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
                 if (isManagedMutation(mutation.target)) return false;
                 if (mutation.target.matches?.('ul.menu.left, ul.menu.right')) return true;
                 if (mutation.target.closest?.('nav') && [...mutation.addedNodes, ...mutation.removedNodes].some(node =>
-                    node.matches?.(NAVBAR_TOGGLE_SELECTOR) || node.querySelector?.(NAVBAR_TOGGLE_SELECTOR)
+                    node.matches?.('a[href]') || node.querySelector?.('a[href]')
+                    || node.matches?.(NAVBAR_TOGGLE_SELECTOR) || node.querySelector?.(NAVBAR_TOGGLE_SELECTOR)
                 )) return true;
                 return Array.from(mutation.addedNodes).some(isNavbarRelatedNode)
                     || Array.from(mutation.removedNodes).some(isNavbarRelatedNode);

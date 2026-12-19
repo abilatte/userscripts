@@ -55,7 +55,7 @@ if (!failures.length) {
 }
 
 const publicModule = read('src/modules/gallery-meta.js');
-for (const method of ['get', 'refresh', 'snapshot']) {
+for (const method of ['get', 'refresh', 'snapshot', 'getRateLimitBackoffMs']) {
     if (new RegExp(`\\n\\s{8}${method}\\(`).test(publicModule)) {
         pass(`GalleryMeta.${method} interface 存在`);
     } else {

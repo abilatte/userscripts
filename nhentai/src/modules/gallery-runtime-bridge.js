@@ -21,10 +21,12 @@
 
     const SiteBlacklist = {
         tagSet: new Set(),
+        invalidatedBlacklistIds: new WeakMap(),
         syncTimer: null,
         syncAttempts: 0,
         maxSyncAttempts: 12,
         hasSyncedOnce: false,
+        syncPromise: null,
         hookedOptions: null,
         patchedArray: null,
 
@@ -58,7 +60,7 @@
         syncFromPage() {
             const app = this.getApp();
             const rawList = app?.options?.blacklisted_tags;
-            if (!Array.isArray(rawList)) {
+            if (!Array.isArray(rawList) || (!rawList.length && !isUserLoggedIn() && !hasGuestNavigation())) {
                 return false;
             }
 
@@ -114,6 +116,7 @@
             this.hasSyncedOnce = true;
             this.tagSet = nextSet;
             syncBlacklistAppOptions(nextSet);
+            if (removed.length) this.apply(document, true);
         },
 
         patchBlacklistArray(arrayRef) {
@@ -176,27 +179,52 @@
                 .filter(tagId => Number.isFinite(tagId) && tagId > 0);
         },
 
-        isBlacklistedGallery(gallery) {
+        isBlacklistedGallery(gallery, tags) {
             if (!Config.get('enableFullBlacklistHide')) return false;
             if (gallery?.dataset?.nhBlacklisted === 'true') return true;
             if (!this.tagSet.size) return false;
-            const tags = this.parseGalleryTags(gallery);
-            return tags.some(tagId => this.tagSet.has(tagId));
+            return (tags ?? this.parseGalleryTags(gallery)).some(tagId => this.tagSet.has(tagId));
         },
 
-        applyToGallery(gallery) {
+        applyToGallery(gallery, invalidateBlacklist = false) {
             if (!gallery) return;
             syncGalleryNodeMetaState(gallery);
-            gallery.classList.remove(GALLERY_STATE_CLASSES.blacklisted);
-            if (this.isBlacklistedGallery(gallery)) {
-                gallery.classList.add(GALLERY_STATE_CLASSES.blacklisted);
+            let tags;
+            // 列表缓存刷新时也可能写回旧标记。同一卡片以最新标签集合为准，节点复用后重新采信元数据。
+            if (invalidateBlacklist || this.invalidatedBlacklistIds.has(gallery)) {
+                const id = getGalleryNodeId(gallery);
+                if (invalidateBlacklist) this.invalidatedBlacklistIds.set(gallery, id);
+                if (this.invalidatedBlacklistIds.get(gallery) === id) {
+                    tags = this.parseGalleryTags(gallery);
+                    // 空标签表示尚未取得元数据，不能据此解除原站的屏蔽。
+                    if (tags.length) delete gallery.dataset.nhBlacklisted;
+                } else this.invalidatedBlacklistIds.delete(gallery);
             }
+            const blocked = this.isBlacklistedGallery(gallery, tags);
+            if (tags?.length && !tags.some(tagId => this.tagSet.has(tagId))) gallery.dataset.nhUnblacklisted = '1';
+            else delete gallery.dataset.nhUnblacklisted;
+            gallery.classList.toggle(GALLERY_STATE_CLASSES.blacklisted, blocked);
         },
 
-        apply(context = document) {
-            const galleries = getGalleryNodes(context);
-            if (!galleries.length) return;
-            galleries.forEach(gallery => this.applyToGallery(gallery));
+        syncHideClass() {
+            const enabled = Boolean(Config.get('enableFullBlacklistHide'));
+            document.documentElement.classList.toggle('nh-full-blacklist-hide', enabled);
+        },
+
+        apply(context = document, invalidateBlacklist = false) {
+            this.syncHideClass();
+            getGalleryNodes(context).forEach(gallery => this.applyToGallery(gallery, invalidateBlacklist));
+        },
+
+        sync() {
+            if (this.syncPromise) return this.syncPromise;
+            if (this.hasSyncedOnce || !isUserLoggedIn()) return Promise.resolve();
+            this.hookAppOptions();
+            this.syncPromise = (async () => {
+                if (!this.syncFromPage()) await this.syncFromApi();
+                this.apply(document);
+            })().finally(() => { this.syncPromise = null; });
+            return this.syncPromise;
         },
 
         scheduleSync(delay = 300) {
@@ -205,25 +233,19 @@
                 this.syncTimer = null;
                 this.syncAttempts += 1;
                 this.hookAppOptions();
-                let synced = this.syncFromPage();
-                if (!synced && isUserLoggedIn()) {
-                    synced = await this.syncFromApi();
-                }
-                if (synced) {
-                    this.applyCurrentBlacklistState();
+                if (!this.hasSyncedOnce && isUserLoggedIn()) {
+                    await this.sync();
+                    if (this.hasSyncedOnce) void refreshDetailQuickBlacklistButtons(document);
                 }
 
-                if (!this.hasSyncedOnce && this.syncAttempts < this.maxSyncAttempts) {
-                    if (!this.getApp() && NhentaiUserscriptBridge.getData()) {
-                        this.hasSyncedOnce = true;
-                        return;
-                    }
+                if (!this.hasSyncedOnce && !hasGuestNavigation() && this.syncAttempts < this.maxSyncAttempts) {
                     this.scheduleSync(Math.min(1800, delay + 200));
                 }
             }, delay);
         },
 
         init() {
+            this.syncHideClass();
             this.syncAttempts = 0;
             this.hasSyncedOnce = false;
             this.hookedOptions = null;

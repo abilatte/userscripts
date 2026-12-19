@@ -63,6 +63,9 @@
         originRouteUrl: '',
         loadedUrls: new Set(),
         wheelHandler: null,
+        touchHandler: null,
+        retryTimer: null,
+        failureStatus: 0,
         middleClickHandler: null,
         generation: 0,
         requestSerial: 0,
@@ -178,10 +181,12 @@
         },
 
         hasUserScrollActivation() {
-            return this.loadedUrls.size > 0
-                || this.userScrolledSinceInit
-                || this.inputIntentSinceInit
-                || window.scrollY > 8
+            if (this.hasReadingOverlay()) return false;
+            if (this.userScrolledSinceInit || this.inputIntentSinceInit || window.scrollY > 8) return true;
+            // 过滤后首屏可能没有滚动条。无操作时最多补五页，出现滚动条后等待用户继续。
+            const root = document.scrollingElement || document.documentElement;
+            return root?.scrollHeight > 0 && root.scrollHeight <= window.innerHeight + 1
+                && this.loadedUrls.size < this.maxConsecutiveEmptyPages;
         },
 
         clearScheduledVisibilityChecks() {
@@ -268,6 +273,10 @@
         },
 
         syncStatusByNextUrl({ sentinelState = '' } = {}) {
+            if (this.hasNextPage() && (this.manualRetryRequired || Date.now() < this.retryNotBefore)) {
+                this.setStatus('error');
+                return;
+            }
             this.setStatus(this.hasNextPage() ? 'idle' : 'done', { sentinelState });
         },
 
@@ -365,7 +374,8 @@
 
         ensureSentinel(contentRoot) {
             if (!this.sentinel || !this.sentinel.isConnected) {
-                this.sentinel = document.createElement('div');
+                this.sentinel = document.createElement('button');
+                this.sentinel.type = 'button';
                 this.sentinel.id = 'nh-infinite-sentinel';
                 this.sentinel.addEventListener('click', () => this.handleSentinelClick());
             }
@@ -374,6 +384,9 @@
         },
 
         resetRetryState() {
+            clearTimeout(this.retryTimer);
+            this.retryTimer = null;
+            this.failureStatus = 0;
             this.consecutiveErrors = 0;
             this.retryNotBefore = 0;
             this.manualRetryRequired = false;
@@ -384,29 +397,33 @@
             this.pausedForEmptyPages = false;
         },
 
-        // 哨兵处于“点击重试 / 点击继续”状态时由用户手动恢复加载。
+        // 就绪时也可直接点击。手动重试同样遵守服务端退避。
         handleSentinelClick() {
-            if (!this.manualRetryRequired && !this.pausedForEmptyPages && this.status !== 'error') return;
-            if (this.isLoadingState() || !this.hasNextPage()) return;
+            if (this.isLoadingState() || !this.hasNextPage() || this.hasReadingOverlay()) return;
+            if (this.failureStatus === 429 && Date.now() < this.retryNotBefore) return;
             this.resetRetryState();
             this.resetEmptyPageState();
             this.lastAttemptAt = 0;
             this.markActivationSource('sentinel-click');
+            this.inputIntentSinceInit = true;
             this.syncStatusByNextUrl();
-            this.loadNextPage({ manual: true });
+            return this.loadNextPage({ manual: true });
         },
 
         updateSentinelState(state = '') {
             if (!this.sentinel) return;
             this.sentinel.classList.remove('is-loading', 'is-error', 'is-done', 'is-actionable');
 
+            const seconds = Math.ceil((this.retryNotBefore - Date.now()) / 1000);
+            const limited = this.failureStatus === 429 && seconds > 0;
             let key = 'infinite_ready';
             if (state === 'syncing') {
                 key = 'infinite_sync';
             } else if (state === 'error' || this.status === 'error') {
-                key = this.manualRetryRequired ? 'infinite_error_manual' : 'infinite_error';
+                if (limited) key = 'infinite_limited';
+                else if ([401, 403].includes(this.failureStatus)) key = 'infinite_auth';
+                else key = this.manualRetryRequired ? 'infinite_error_manual' : 'infinite_error';
                 this.sentinel.classList.add('is-error');
-                if (this.manualRetryRequired) this.sentinel.classList.add('is-actionable');
             } else if (state === 'loading' || this.isLoadingState()) {
                 key = 'infinite_loading';
                 this.sentinel.classList.add('is-loading');
@@ -415,10 +432,12 @@
                 this.sentinel.classList.add('is-done');
             } else if (this.pausedForEmptyPages) {
                 key = 'infinite_paused_empty';
-                this.sentinel.classList.add('is-actionable');
             }
-
-            this.sentinel.textContent = getUIText(key).replace('{count}', String(this.consecutiveEmptyPages));
+            this.sentinel.disabled = limited || this.isLoadingState() || !this.hasNextPage() || state === 'syncing';
+            if (!this.sentinel.disabled) this.sentinel.classList.add('is-actionable');
+            this.sentinel.textContent = getUIText(key)
+                .replace('{count}', String(this.consecutiveEmptyPages))
+                .replace('{seconds}', String(seconds));
         },
 
         // 离视口很远的已加载分页跳过渲染；进入视口附近前恢复，避免 paint containment 裁掉悬停浮层。
@@ -484,12 +503,30 @@
             }
             if (!this.wheelHandler) {
                 this.wheelHandler = (event) => {
-                    if (event.deltaY <= 0) return;
+                    if (event.deltaY <= 0 || this.hasReadingOverlay()) return;
                     this.inputIntentSinceInit = true;
                     this.markActivationSource('wheel');
                     this.checkSentinelVisibility('wheel');
                 };
                 window.addEventListener('wheel', this.wheelHandler, { passive: true });
+            }
+            if (!this.touchHandler) {
+                let startY = null;
+                this.touchHandler = event => {
+                    if (this.hasReadingOverlay() || event.touches.length !== 1) {
+                        startY = null;
+                        return;
+                    }
+                    const y = event.touches[0].clientY;
+                    if (event.type === 'touchstart') startY = y;
+                    else if (startY !== null && startY - y >= 16) {
+                        startY = null;
+                        this.inputIntentSinceInit = true;
+                        this.checkSentinelVisibility('touch');
+                    }
+                };
+                window.addEventListener('touchstart', this.touchHandler, { passive: true });
+                window.addEventListener('touchmove', this.touchHandler, { passive: true });
             }
             if (!this.middleClickHandler) {
                 this.middleClickHandler = (event) => {
@@ -527,6 +564,11 @@
             if (this.wheelHandler) {
                 window.removeEventListener('wheel', this.wheelHandler);
                 this.wheelHandler = null;
+            }
+            if (this.touchHandler) {
+                window.removeEventListener('touchstart', this.touchHandler);
+                window.removeEventListener('touchmove', this.touchHandler);
+                this.touchHandler = null;
             }
             if (this.middleClickHandler) {
                 window.removeEventListener('mousedown', this.middleClickHandler);
@@ -605,6 +647,29 @@
             return 0;
         },
 
+        createRemoveFavoriteButton(gallery, id) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'remove-button nh-unfavorite';
+            button.title = getUIText('unfavorite');
+            button.setAttribute('aria-label', button.title);
+            button.textContent = '×';
+            button.onclick = async event => {
+                event.preventDefault();
+                event.stopPropagation();
+                if (button.disabled) return;
+                button.disabled = true;
+                try {
+                    await requestNhentaiApiJson(`/api/v2/galleries/${id}/favorite`, { method: 'DELETE' });
+                    gallery.remove();
+                } catch (error) {
+                    button.disabled = false;
+                    showToast(getApiFailureText('unfavorite', error.status), { type: 'error' });
+                }
+            };
+            return button;
+        },
+
         buildGalleryListContainerFromEntries(entries, pathname = location.pathname) {
             const isSearchGrid = /^\/search\/?$/.test(pathname) || Boolean(queryOne(this.getContentRoot(), '.gallery-grid'));
             const container = document.createElement('div');
@@ -612,7 +677,7 @@
 
             entries.forEach(entry => {
                 const id = String(entry?.id || '');
-                if (!id) return;
+                if (!/^[1-9]\d*$/.test(id)) return;
                 const tagIds = Array.isArray(entry.tag_ids)
                     ? entry.tag_ids.map(tid => Number(tid)).filter(tid => Number.isFinite(tid) && tid > 0)
                     : [];
@@ -649,6 +714,9 @@
                 cover.appendChild(img);
                 cover.appendChild(caption);
                 gallery.appendChild(cover);
+                if (/^\/user\/favorites\/?$/.test(pathname)) {
+                    gallery.appendChild(this.createRemoveFavoriteButton(gallery, id));
+                }
                 container.appendChild(gallery);
             });
 
@@ -732,7 +800,6 @@
 
         trackEmptyPage(container) {
             const galleries = queryAll(container, GALLERY_SELECTORS.gallery);
-            if (!galleries.length) return;
             // offsetParent 为 null 表示被语言筛选或黑名单隐藏（display: none）。
             const hasVisibleGallery = galleries.some(gallery => gallery.offsetParent !== null);
             if (hasVisibleGallery) {
@@ -745,7 +812,14 @@
             }
         },
 
-        syncRouteAfterAppend(requestUrl) {
+        hasReadingOverlay() {
+            return !!document.getElementById('nh-preview-modal') || ReadingMode.isOpen();
+        },
+
+        syncRouteAfterAppend(requestUrl, initialUrl) {
+            // 覆盖层与列表共用 URL，关闭时 history.back() 还可能尚未完成。
+            if (location.href !== initialUrl || this.hasReadingOverlay()) return;
+            if (history.state?.nhPreviewSessionId || history.state?.nhReaderSessionId) return;
             suppressRouteRefresh(2200, requestUrl);
             // 保留站点原有 history state，避免后退时 URL 已变化但路由状态丢失。
             history.replaceState(history.state, '', requestUrl);
@@ -766,30 +840,24 @@
             this.clearScheduledVisibilityChecks();
             this.clearScheduledNextUrlRecovery();
             this.consecutiveErrors += 1;
-            console.error('[nHentai Pro] Infinite scroll failed:', error);
-
-            if (this.consecutiveErrors >= this.maxAutoRetries) {
-                // 断网或被限流时不再循环请求，等用户点击哨兵。
-                this.manualRetryRequired = true;
-                this.setStatus('error');
-                this.disconnectObserver();
-                return;
-            }
-
-            const retryDelay = this.retryBaseDelayMs * (2 ** (this.consecutiveErrors - 1));
-            this.retryNotBefore = Date.now() + retryDelay;
+            this.failureStatus = error?.status || 0;
+            const now = Date.now();
+            const backoff = this.failureStatus === 429
+                ? GalleryMeta.getRateLimitBackoffMs(error.headers, now, 2147483647 - 20) : 0;
+            const auth = [401, 403].includes(this.failureStatus);
+            this.manualRetryRequired = auth || this.consecutiveErrors >= this.maxAutoRetries;
+            const retryDelay = auth ? 0 : backoff || this.retryBaseDelayMs * (2 ** (this.consecutiveErrors - 1));
+            this.retryNotBefore = now + retryDelay;
             this.setStatus('error');
-            if (this.observer && this.sentinel) {
-                const generation = this.generation;
-                this.disconnectObserver();
-                setTimeout(() => {
-                    if (generation !== this.generation) return;
-                    if (this.sentinel?.isConnected && this.hasNextPage() && !this.isLoadingState()) {
-                        this.syncStatusByNextUrl();
-                        this.observe();
-                    }
-                }, retryDelay + 20);
-            }
+            this.disconnectObserver();
+            clearTimeout(this.retryTimer);
+            if (!this.sentinel || auth) return;
+            const generation = this.generation;
+            this.retryTimer = setTimeout(() => {
+                if (generation !== this.generation || !this.sentinel?.isConnected || this.isLoadingState()) return;
+                this.syncStatusByNextUrl();
+                if (!this.manualRetryRequired && this.hasNextPage()) this.observe();
+            }, retryDelay + 20);
         },
 
         handleDuplicateNextUrl(contentRoot, requestUrl) {
@@ -895,12 +963,13 @@
         },
 
         async loadNextPage({ manual = false } = {}) {
-            if (this.isLoadingState() || !this.hasNextPage()) return;
+            if (this.isLoadingState() || !this.hasNextPage() || this.hasReadingOverlay()) return;
+            const initialUrl = location.href;
             if (!manual && (this.manualRetryRequired || this.pausedForEmptyPages)) return;
 
             const now = Date.now();
             // 失败后的退避窗口内，滚动/可见性检查都不再触发请求。
-            if (!manual && now < this.retryNotBefore) return;
+            if (now < this.retryNotBefore && (!manual || this.failureStatus === 429)) return;
             if (now - this.lastAttemptAt < 600) return;
             this.lastAttemptAt = now;
 
@@ -926,7 +995,7 @@
                 try {
                     apiResult = await this.fetchNextPageViaApi(requestUrl);
                 } catch (apiError) {
-                    if (apiError?.status === 429) throw apiError;
+                    if ([401, 403, 429].includes(apiError?.status)) throw apiError;
                     apiResult = null;
                 }
                 if (!this.isRequestTokenActive(requestToken)) return;
@@ -943,7 +1012,10 @@
                     const res = await fetch(requestUrl, { credentials: 'same-origin' });
                     if (!this.isRequestTokenActive(requestToken)) return;
                     if (!res.ok) {
-                        throw new Error(res.statusText || `HTTP ${res.status}`);
+                        const error = new Error(res.statusText || `HTTP ${res.status}`);
+                        error.status = res.status;
+                        error.headers = res.headers;
+                        throw error;
                     }
 
                     const htmlText = await res.text();
@@ -979,7 +1051,7 @@
                 if (!apiResult) {
                     this.syncNextUrlFromDom(latestContentRoot, { preserveWhenMissing: true });
                 }
-                this.syncRouteAfterAppend(requestUrl);
+                this.syncRouteAfterAppend(requestUrl, initialUrl);
                 this.finishLoadWithObserver();
             } catch (error) {
                 if (!this.isRequestTokenActive(requestToken)) return;

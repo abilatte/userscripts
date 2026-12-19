@@ -89,8 +89,8 @@
     const DB = {
         data: {},
         revision: 0,
-        cnToItem: {},
-        cnByNs: {},
+        cnToItem: Object.create(null),
+        cnByNs: Object.create(null),
         indexReady: false,
         worker: null,
         workerUrl: null,
@@ -170,13 +170,34 @@
         setStatus(key, { hideAfterMs = 0, error = false } = {}) {
             clearTimeout(this.statusHideTimer);
             this.statusHideTimer = null;
+            const english = getSettingsLanguage() === 'en';
+            let message = getUIText(key);
+            if (key === 'db_status_failed') {
+                message = english
+                    ? 'Translation database download failed. Other features still work. Retry in Settings.'
+                    : '汉化词库下载失败，其他功能仍可使用。可在设置中重试更新。';
+            } else if (key === 'db_status_memory') {
+                message = english
+                    ? 'Database updated. Storage is unavailable, so this update applies only to the current page.'
+                    : '词库已更新。由于本地存储不可用，本次更新仅在当前页面生效。';
+            }
             if (!this.statusToast?.isConnected) {
-                this.statusToast = showToast(getUIText(key), { duration: 0 });
+                this.statusToast = showToast(message, { duration: 0 });
             }
             if (!this.statusToast) return;
             this.statusToast.id = 'nh-db-status';
-            this.statusToast.textContent = getUIText(key);
+            this.statusToast.textContent = message;
             this.statusToast.classList.toggle('nh-toast-error', error);
+            if (error && !hideAfterMs) {
+                const close = document.createElement('button');
+                close.type = 'button';
+                close.textContent = english ? 'Close' : '关闭';
+                close.onclick = () => {
+                    this.statusToast.remove();
+                    this.statusToast = null;
+                };
+                this.statusToast.appendChild(close);
+            }
             if (hideAfterMs > 0) {
                 this.statusHideTimer = setTimeout(() => {
                     this.statusToast?.remove();
@@ -240,13 +261,17 @@
                 });
                 this.data = download.data;
                 this.rebuildCnIndex();
-                this.setStatus(download.provider === 'ehtag' ? 'db_status_done' : 'db_status_done_fallback', { hideAfterMs: 2000 });
                 this.revision++;
                 resetTagTranslationState(document);
                 previewStates.forEach(state => { state.tagsHtml = ''; });
                 runContentTranslation(document);
                 this.terminateWorker();
                 this.syncWorker();
+                if (force && !(await IDB_Helper.open())) {
+                    this.setStatus('db_status_memory', { hideAfterMs: 6000 });
+                    return;
+                }
+                this.setStatus(download.provider === 'ehtag' ? 'db_status_done' : 'db_status_done_fallback', { hideAfterMs: 2000 });
                 if (force) {
                     await GMCompat.flush();
                     location.reload();
@@ -476,12 +501,12 @@
             return this.fetchAndParseNamespace(ns, [url]);
         },
         rebuildCnIndex() {
-            const map = {};
-            const byNs = {};
+            const map = Object.create(null);
+            const byNs = Object.create(null);
             Object.keys(this.data || {}).forEach(ns => {
                 const bucket = this.data[ns];
                 if (!bucket) return;
-                const nsMap = byNs[ns] || (byNs[ns] = {});
+                const nsMap = byNs[ns] = Object.create(null);
                 Object.keys(bucket).forEach(en => {
                     const cn = bucket[en];
                     if (!cn || cn === '-') return;
@@ -495,12 +520,11 @@
             this.cnToItem = map;
             this.cnByNs = byNs;
         },
-        lookupCnItem(term, nsHint = '') {
+        lookupCnItem(term, nsHint = '', strictNs = false) {
             const key = String(term || '').trim().toLowerCase();
             if (!key) return null;
-            if (nsHint && this.cnByNs[nsHint]?.[key]) {
-                return this.cnByNs[nsHint][key];
-            }
+            const item = nsHint ? this.cnByNs[nsHint]?.[key] : null;
+            if (item || strictNs) return item || null;
             return this.cnToItem[key] || null;
         },
         // 标签链接只有 slug（x-ray 与 big breasts 都写成 a-b），按 slug 反查词库原始英文名；按命名空间懒构建。
@@ -705,7 +729,7 @@
                     if (!cleanTerm || cleanTerm.length < 1) return;
                     let targetIndex = index.all;
                     let targetSortedIndex = sortedIndex.all;
-                    if (searchNs && index[searchNs]) {
+                    if (searchNs && Object.hasOwn(NS_PLURAL_MAP, searchNs) && Object.hasOwn(index, searchNs)) {
                         targetIndex = index[searchNs];
                         targetSortedIndex = sortedIndex[searchNs] || index[searchNs];
                     } else if (searchNs) {
@@ -722,36 +746,20 @@
                 };
 
                 // 处理未闭合引号（例如点击快捷标签产生的 tags:" 或 parodies:"big b），避免按空格拆分丢失命名空间约束。
-                const openQuoteMatch = inputStr.match(/(?:^|\\s)((-?)([a-zA-Z0-9_]+):)?"([^"]*)$/);
-                if (openQuoteMatch) {
-                    const slice = openQuoteMatch[0].replace(/^\\s+/, '');
-                    const prefix = openQuoteMatch[1] || '';
-                    const rawNs = (openQuoteMatch[3] || '').toLowerCase();
+                const quoted = inputStr.match(/(?:^|\\s)(-?([a-zA-Z0-9_]+):\\s*)?"([^"]*)"?$/);
+                // 显式前缀约束整个末尾词组，不能将冒号后的片段再作为全局查询。
+                const scoped = quoted || inputStr.trim().match(/(?:^|\\s)(-?([a-zA-Z0-9_]+):)\\s*([^":]*)$/);
+                if (scoped) {
+                    const rawNs = scoped[2]?.toLowerCase();
                     const searchNs = rawNs ? (NS_ALIAS_MAP[rawNs] || rawNs) : null;
-                    const cleanTerm = openQuoteMatch[4].trim().toLowerCase();
-                    collectForSlice(slice, searchNs, cleanTerm, 2, prefix);
+                    collectForSlice(scoped[0].trimStart(), searchNs, scoped[3].trim().toLowerCase(),
+                        quoted ? 2 : 1, scoped[1] || '');
                 } else {
                     const words = inputStr.trim().split(/\\s+/);
-                    if (words.length === 0) return [];
                     const maxLookBack = 4;
-
-                    // Only look at the last "word" chunk for suggestion
                     for (let i = Math.min(words.length, maxLookBack); i >= 1; i--) {
                         const slice = words.slice(-i).join(' ');
-                        let searchNs = null;
-                        let searchTerm = slice;
-                        let prefix = '';
-
-                        const nsMatch = slice.match(/^(-?)([a-zA-Z0-9_]+):(.*)/);
-                        if (nsMatch) {
-                            prefix = nsMatch[1] + nsMatch[2] + ':';
-                            const rawNs = nsMatch[2].toLowerCase();
-                            searchNs = NS_ALIAS_MAP[rawNs] || rawNs;
-                            searchTerm = nsMatch[3];
-                        }
-
-                        const cleanTerm = searchTerm.replace(/^"|"$/g, '').toLowerCase();
-                        collectForSlice(slice, searchNs, cleanTerm, i, prefix);
+                        if (!slice.includes(':')) collectForSlice(slice, null, slice.toLowerCase(), i, '');
                     }
                 }
 

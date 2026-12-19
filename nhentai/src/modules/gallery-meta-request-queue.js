@@ -149,6 +149,7 @@
 
                 for (let index = 0; index < endpoints.length; index++) {
                     const endpoint = endpoints[index];
+                    if (index === 0) await Config.refreshCredentials();
                     const res = await GalleryMetaTransport.fetch(endpoint, {
                         signal: controller.signal,
                         headers: buildNhentaiApiHeaders(endpoint)

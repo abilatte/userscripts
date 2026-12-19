@@ -20,10 +20,15 @@ const $ = selector => doc.querySelector(selector);
 const count = selector => doc.querySelectorAll(selector).length;
 const pause = ms => new Promise(resolve=>setTimeout(resolve,ms));
 const key = (target,k) => target.dispatchEvent(new win.KeyboardEvent('keydown',{key:k,bubbles:true,cancelable:true}));
-const mode = value => {
+const saveSettings = async () => {
+    $('#nh-settings-save').click();
+    await pause(0);
+    assert.ok(!$('#nh-settings-overlay'));
+};
+const mode = async value => {
     $('#nh-web-settings-btn a').click();
     $('[name=nh-preview-mode][value='+value+']').click();
-    $('#nh-settings-save').click();
+    await saveSettings();
     assert.equal(JSON.parse(win.lab.gm.user_settings).previewMode,value);
 };
 try {
@@ -137,7 +142,7 @@ try {
     $('#cfg-reading-mode-preload').value='0';
     $('#cfg-reading-mode-step').value='55';
     $('#cfg-reading-mode-corner').checked=true;
-    $('#nh-settings-save').click();
+    await saveSettings();
     assert.equal(JSON.parse(win.lab.gm.user_settings).readingModeFitMode,'height');
     settings.click();
     assert.equal(fit().value,'height');
@@ -154,7 +159,7 @@ try {
     fitButton().click();
     key(doc.activeElement,'ArrowUp');
     key(doc.activeElement,' ');
-    $('#nh-settings-save').click();
+    await saveSettings();
     assert.equal(JSON.parse(win.lab.gm.user_settings).readingModeFitMode,'width');
     assert.equal(JSON.parse(win.lab.gm.user_settings).readingModePreloadAhead,null);
     settings.click();
@@ -217,7 +222,7 @@ try {
     seek.dispatchEvent(new win.Event('change',{bubbles:true}));
     await pause(40);
     assert.equal($('.nh-light-bottom output').textContent,'179 / 500');
-    assert.equal(win.lab.gm.nh_reading_mode_progress_v1,undefined);
+    assert.deepEqual(Object.keys(JSON.parse(win.lab.gm.nh_reading_mode_progress_v1)),['102']);
     $('.nh-light-tags').click();
     assert.equal($('#nh-light-drawer').hidden,false);
     $('.nh-light-read').click();
@@ -356,11 +361,11 @@ try {
     }
     console.log('cycles [document elements, Node heap KiB]',JSON.stringify(cycles));
     assert.equal(new Set(cycles.map(s=>s.elements-s.badge)).size,1);
-    mode('inline');
+    await mode('inline');
     $('.hotzone-right').click();
     await pause(150);
     assert.notEqual($('.cover img').src,original);
-    mode('hover');
+    await mode('hover');
     assert.equal($('.cover img').src,original);
     assert.equal(count('.inline-preview-ui'),mobile?10:0);
     if(!mobile){
@@ -378,9 +383,9 @@ try {
             }
         }
     }
-    mode('off');
+    await mode('off');
     assert.equal(count('.inline-preview-ui,.nh-preview-popup,'+button),0);
-    mode('click');
+    await mode('click');
     $(button).click();
     key($(modal),'Escape');
     await pause(80);
@@ -415,6 +420,7 @@ try {
         assert.equal(changes,0);
     }
     console.log('PASS both detail variants, 150 translations stable');
+    win.nhentai_data_v1={user:{id:42}};
     win.history.pushState({},'', '/user/settings');
     $('#content').innerHTML='<section class="acc-page"><div class="acc-body"><input class="bl-search"><div class="tag-list">'+
         ['sky','north'].map((name,i)=>'<span class="bl-row"><span class="tagchip" data-tag-id="'+(i?4:1)+'">'+name+'</span><button class="bl-action">×</button></span>').join('')+'</div></div></section>';

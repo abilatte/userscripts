@@ -13,6 +13,9 @@
         // 打开阅读时压入一条同地址的历史记录，让返回键/返回手势先退出阅读而不是离开详情页。
         sessionId: null,
         source: '',
+        initialPage: 1,
+        progressChanged: false,
+        hasChangedPage: false,
         route: '',
         returnFocus: null,
         pointerStart: null,
@@ -97,10 +100,13 @@
 
         persistProgress() {
             if (!this.currentGalleryId || !this.totalPages) return;
+            const preserve = this.source === 'preview' && !this.hasChangedPage;
+            if (preserve && (this.currentPage === 1 || ReadingModeStorage.get(this.currentGalleryId))) return;
             ReadingModeStorage.set(this.currentGalleryId, {
                 page: this.currentPage,
                 total: this.totalPages
-            });
+            }, preserve);
+            this.progressChanged = true;
         },
 
         paintRange(input) {
@@ -549,7 +555,8 @@
         handleReaderScroll() {
             this.scheduleScrollbarThumbUpdate();
             // 自动滚动每帧都会触发 scroll，工具栏已在开始时收起，不必每帧再处理。
-            if (this.autoScrolling || this.isDraggingScrollbar || this.scrollContainer.scrollTop === this.layoutScrollTop) return;
+            if (this.scrollContainer.scrollTop === this.layoutScrollTop || this.viewportChanged()) return;
+            if (this.autoScrolling || this.isDraggingScrollbar) return;
             this.lastReaderScrollAt = Date.now();
             this.layoutScrollTop = null;
             if (this.overlay.classList.contains('is-tools-visible')) this.hideTools({ force: true });
@@ -697,11 +704,17 @@
             this.view.pointerY = null;
         },
 
+        setCurrentPage(page) {
+            this.currentPage = page;
+            // 只记实际页码变化。翻回起始页也仍然属于已翻页会话。
+            if (page !== this.initialPage) this.hasChangedPage = true;
+        },
+
         scrollToPage(pageNumber, behavior = 'auto') {
             const normalized = Math.max(1, Math.min(this.totalPages, Math.round(Number(pageNumber)) || 1));
             const target = this.pagesRoot.children[normalized - 1];
             if (!target) return;
-            this.currentPage = normalized;
+            this.setCurrentPage(normalized);
             this.updateStatus();
             this.view.updateActiveScrollbarItem(normalized);
             if (!this.isDraggingScrollbar) this.images.primeNearbyImages(normalized - 1, 'jump');
@@ -761,7 +774,7 @@
             const nextPage = Number(figure?.dataset?.pageNumber || 1);
             if (!Number.isFinite(nextPage) || nextPage < 1 || nextPage > this.totalPages) return;
             if (this.currentPage === nextPage) return;
-            this.currentPage = nextPage;
+            this.setCurrentPage(nextPage);
             this.updateStatus();
             this.view.updateActiveScrollbarItem(nextPage);
             this.scheduleSaveProgress();
@@ -779,7 +792,11 @@
 
         restoreProgress(startPage) {
             const saved = ReadingModeStorage.get(this.currentGalleryId);
-            this.scrollToPage(startPage ?? (saved && saved.page <= this.totalPages ? Math.round(saved.page) : 1));
+            const page = startPage ?? (saved && saved.page <= this.totalPages ? Math.round(saved.page) : 1);
+            this.scrollToPage(page);
+            this.initialPage = this.currentPage;
+            this.progressChanged = false;
+            this.hasChangedPage = false;
             // 仅打开不改写旧进度。
             this.clearSaveTimer();
             this.scrollContainer.scrollLeft = (this.scrollContainer.scrollWidth - this.scrollContainer.clientWidth) / 2;
@@ -796,8 +813,13 @@
         handleKeydown(event) {
             if (!ReadingMode.isOpen() || !ReadingMode.scrollContainer) return;
 
-            if (event.key === 'Escape') {
+            if (event.isComposing || event.keyCode === 229) return;
+            const consume = () => {
                 event.preventDefault();
+                event.stopImmediatePropagation?.();
+            };
+            if (event.key === 'Escape') {
+                consume();
                 if (!this.view.adjustmentsNode.hidden) {
                     this.setAdjustmentsVisible(false);
                     this.view.adjustButtonNode.focus({ preventScroll: true });
@@ -813,7 +835,7 @@
                 const controls = queryAll(this.view.toolRoot, 'button:enabled, input:enabled').filter(node => node.getClientRects().length);
                 const index = controls.indexOf(document.activeElement);
                 if (index < 0 || (event.shiftKey ? index === 0 : index === controls.length - 1)) {
-                    event.preventDefault();
+                    consume();
                     controls[event.shiftKey ? controls.length - 1 : 0]?.focus();
                 }
                 return;
@@ -822,9 +844,11 @@
 
             // 工具栏输入框里的方向键、Home/End 用于编辑数值，不能拿来滚动阅读器。
             if (isEditableKeyTarget(event.target) || event.target.closest?.('input')) return;
-            if (this.getFitMode() === 'height' && !event.altKey && !event.ctrlKey && !event.metaKey
+            if (event.ctrlKey || event.metaKey || event.altKey) return;
+            if (event.shiftKey && event.key !== ' ' && !/^[af]$/i.test(event.key)) return;
+            if (this.getFitMode() === 'height'
                 && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
-                event.preventDefault();
+                consume();
                 this.scrollToPage(this.currentPage + (event.key === 'ArrowRight' ? 1 : -1));
                 return;
             }
@@ -833,7 +857,7 @@
             const isSpace = event.key === ' ';
             const behavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
             if ((isSpace && !event.shiftKey) || event.key === 'PageDown' || event.key === 'ArrowDown') {
-                event.preventDefault();
+                consume();
                 ReadingMode.hideTools({ force: true });
                 if (ReadingMode.getFitMode() === 'height') {
                     ReadingMode.scrollToPage(ReadingMode.currentPage + 1, behavior);
@@ -844,7 +868,7 @@
             }
 
             if ((isSpace && event.shiftKey) || event.key === 'PageUp' || event.key === 'ArrowUp') {
-                event.preventDefault();
+                consume();
                 ReadingMode.hideTools({ force: true });
                 if (ReadingMode.getFitMode() === 'height') {
                     ReadingMode.scrollToPage(ReadingMode.currentPage - 1, behavior);
@@ -855,26 +879,27 @@
             }
 
             if (event.key === 'Home') {
-                event.preventDefault();
+                consume();
                 ReadingMode.hideTools({ force: true });
                 ReadingMode.scrollContainer.scrollTo({ top: 0, behavior });
                 return;
             }
 
             if (event.key === 'End') {
-                event.preventDefault();
+                consume();
                 ReadingMode.hideTools({ force: true });
                 ReadingMode.scrollContainer.scrollTo({ top: ReadingMode.scrollContainer.scrollHeight, behavior });
                 return;
             }
 
-            if (event.ctrlKey || event.metaKey || event.altKey) return;
             const key = String(event.key || '').toLowerCase();
             if (key === 'a') {
-                event.preventDefault();
+                consume();
+                if (event.repeat) return;
                 ReadingMode.toggleAutoScroll();
             } else if (key === 'f' && !this.view.fullscreenButtonNode.hidden) {
-                event.preventDefault();
+                consume();
+                if (event.repeat) return;
                 void ReadingMode.toggleFullscreen();
             }
         },
@@ -1098,8 +1123,8 @@
                 this.resizeObserver.observe(this.view.scrollbarTrack);
                 this.bindKeydown();
                 this.bindPopstate();
-                this.pushHistoryEntry(reuseHistory);
                 this.restoreProgress(startPage);
+                this.pushHistoryEntry(reuseHistory);
                 return true;
             } catch (error) {
                 if (!isCurrent()) return;
@@ -1144,7 +1169,7 @@
             this.overlay?.remove();
             if (this.returnFocus?.isConnected) this.returnFocus.focus?.({ preventScroll: true });
             this.returnFocus = null;
-            if (this.source === 'preview' && !failed) {
+            if (this.source === 'preview' && !failed && this.progressChanged) {
                 applyReadingProgressBadges(getGalleryNodes(document), this.currentGalleryId);
             }
             this.releaseHistoryEntry(fromHistory);

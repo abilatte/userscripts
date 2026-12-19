@@ -23,6 +23,11 @@
             PrefetchManager.scheduleScan(60);
         },
 
+        // 分页与详情共用响应头解析，分页不改变详情队列的退避状态。
+        getRateLimitBackoffMs(headers, now, maxDelayMs) {
+            return GalleryMetaQueuePolicy.getRateLimitBackoffMs(headers, now, maxDelayMs);
+        },
+
         snapshot() {
             return Object.freeze({
                 queue: Object.freeze({ ...RequestQueue.getStats() }),

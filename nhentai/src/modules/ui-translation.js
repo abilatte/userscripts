@@ -427,14 +427,28 @@
         return `${parts.join('')}前`;
     }
 
-    function formatConfiguredTimeDisplay(date) {
+    function translateGalleryUploadTime(context) {
+        if (!isGalleryDetailRoute()) return;
         const mode = Config.get('uploadTimeDisplayMode') || 'combined';
-        const relative = formatRelativeDateTime(date);
-        const absolute = formatAbsoluteDateTime(date);
+        const now = Date.now();
+        queryAll(context, '#tags time, #info time, .tag-container time').forEach(t => {
+            if (!t.dateTime || t.closest('#comments, .comment')) return;
+            const lastAt = Number(t.dataset.nhTranslatedAt || 0);
+            if (t.dataset.nhTranslatedTime === mode && now - lastAt < 60000) return;
+            const date = new Date(t.dateTime);
+            if (Number.isNaN(date.getTime())) return;
 
-        if (mode === 'relative') return relative;
-        if (mode === 'absolute') return absolute;
-        return `${relative} (${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()})`;
+            if (mode === 'relative') {
+                t.textContent = formatRelativeDateTime(date);
+            } else if (mode === 'absolute') {
+                t.textContent = formatAbsoluteDateTime(date);
+            } else {
+                const day = `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`;
+                t.innerHTML = `${escapeHtml(formatRelativeDateTime(date))} <span style="opacity: 0.6">(${day})</span>`;
+            }
+            t.dataset.nhTranslatedTime = mode;
+            t.dataset.nhTranslatedAt = String(now);
+        });
     }
 
     function runUITranslation(context = document) {
@@ -480,24 +494,7 @@
             }
         });
 
-        const timeMode = Config.get('uploadTimeDisplayMode') || 'combined';
-        const nowTs = Date.now();
-        queryAll(context, 'time').forEach(t => {
-            if (!t.dateTime) return;
-            const lastAt = Number(t.dataset.nhTranslatedAt || 0);
-            if (t.dataset.nhTranslatedTime === timeMode && (nowTs - lastAt) < 60000) return;
-            try {
-                const d = new Date(t.dateTime);
-                if (Number.isNaN(d.getTime())) return;
-                if (timeMode === 'combined') {
-                    t.innerHTML = `${escapeHtml(formatRelativeDateTime(d))} <span style="opacity: 0.6">(${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()})</span>`;
-                } else {
-                    t.textContent = formatConfiguredTimeDisplay(d);
-                }
-                t.dataset.nhTranslatedTime = timeMode;
-                t.dataset.nhTranslatedAt = String(nowTs);
-            } catch (e) {}
-        });
+        translateGalleryUploadTime(context);
 
         queryAll(context, 'h2, .section > h3, #content > h1, .header-row > h1').forEach(header => {
             replaceDirectTextNodes(header, raw => {

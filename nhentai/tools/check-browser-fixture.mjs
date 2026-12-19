@@ -64,6 +64,7 @@ function install(gm4) {
     const tags = Object.entries(dict).flatMap(([type, bucket]) => Object.keys(bucket).map(name => ({ name, type })))
         .map((tag,i) => ({ ...tag, id: i+1, url: '/' + tag.type + '/' + tag.name + '/', count: 1500 }));
     const gm = { user_settings: JSON.stringify({ enableMetaPersistentCache:false, langFilter:['29963'] }),
+        nh_reading_mode_progress_v1:JSON.stringify({102:{page:7,total:500,updatedAt:1}}),
         tag_db:JSON.stringify(dict) };
     const stats = window.lab = { gm, requests:[], images:[], errors:[], retry:false, attempts:[] };
     history.replaceState({ site:'kept' }, '', location.href);
@@ -80,7 +81,6 @@ function install(gm4) {
         gm.user_settings = JSON.stringify({ enableMetaPersistentCache:false, showPageSettingsButton:false,
             showPageNumbers:false, readingModeFitMode:'height', readingModeImageGap:18 });
         gm.nh_reading_mode_layout_preset_v2 = true;
-        gm.nh_reading_mode_progress_v1 = JSON.stringify({ 102:{ page:7, total:500, updatedAt:1 } });
         const wait = () => new Promise(resolve => setTimeout(resolve, 25));
         // 独立页面只注入点号版 API，模拟扩展存储往返延迟。
         window.GM = {
@@ -93,16 +93,35 @@ function install(gm4) {
             '<div id="bigcontainer"><div id="info"><h1 class="title">North Line</h1>' +
             '<div class="buttons btn-group"><button>Download</button></div></div>' +
             '<div id="tags"><a class="tagchip" href="/tag/sky/"><span class="name">sky</span></a></div></div>';
+        if (location.search === '?lateNav') {
+            window._n_app = {options:{blacklisted_tags:[]}};
+            stats.nav = document.querySelector('nav');
+            stats.nav.remove();
+            stats.nav.querySelector('.menu.right').innerHTML = '<li><a href="/logout/">Log out</a></li>';
+            document.querySelector('#tags').innerHTML = '<div class="tag-container">Tags: ' +
+                '<a class="tagchip" href="/tag/sky/"><span class="name">sky</span></a></div>';
+            document.querySelector('#content').insertAdjacentHTML('beforeend',
+                '<div class="gallery blacklisted" data-tags="1 29963"><a class="cover" href="/g/102/">Related</a></div>');
+        }
     } else Object.assign(window, {
-        GM_getValue:(k,d) => gm[k] ?? d, GM_setValue:(k,v) => { gm[k]=v; },
+        GM_getValue:(k,d) => gm[k] ?? d, GM_setValue:(k,v) => {
+            if (stats.rejectKey === k) throw Error('fixture quota');
+            gm[k]=v;
+        },
         GM_deleteValue:k => { delete gm[k]; }, GM_registerMenuCommand(){},
         GM_xmlhttpRequest:r => queueMicrotask(() => r.onerror?.({status:503}))
     });
     Object.assign(window, {
-        fetch: async input => {
+        fetch: async (input,init={}) => {
             const url = new URL(input.url || input, location.href);
             const route = url.pathname;
             stats.requests.push(route + url.search);
+            if(route==='/api/v2/galleries/777/favorite'){
+                if(init.method!=='DELETE' || init.credentials!=='same-origin') throw Error('unexpected favorite request');
+                stats.removals=(stats.removals||0)+1;
+                if(stats.removals===1) return Response.json({}, {status:403});
+                return new Response(null,{status:204});
+            }
             const match = route.match(/^\/api\/(?:v2\/galleries|gallery)\/(\d+)/);
             if (match) {
                 const id = Number(match[1]);
@@ -110,9 +129,13 @@ function install(gm4) {
             }
             if (route === '/api/v2/favorites' && url.searchParams.get('page') === '2') {
                 stats.attempts.push(performance.now());
-                if (stats.attempts.length === 1) return Response.json({}, { status:429 });
+                if (stats.attempts.length === 1) return Response.json({}, {
+                    status:429, headers:stats.holdFavorites ? {'Retry-After':'2'} : {}
+                });
+                if (stats.holdFavorites) await new Promise(resolve => { stats.releaseFavorites = resolve; });
                 return Response.json({ result:[{ ...entries[0], id:777 }], num_pages:2 });
             }
+            if (route === '/api/v2/user') return Response.json({id:42});
             if (route.endsWith('/blacklist')) return Response.json(tags);
             if (route.endsWith('/ids')) return Response.json([]);
             if (route.endsWith('/cdn')) return Response.json({});
@@ -216,6 +239,10 @@ export async function exercise() {
     const driver = window.driver;
     const mobile = innerWidth <= 900;
     const click = selector => $(selector).click();
+    const saveSettings = async () => {
+        click('#nh-settings-save');
+        await wait(()=>!$('#nh-settings-overlay'),'settings saved and closed');
+    };
     const key = (k,target=document.activeElement,shiftKey=false) =>
         target.dispatchEvent(new KeyboardEvent('keydown',{key:k,shiftKey,bubbles:true,cancelable:true}));
     const shot = async name => {
@@ -284,6 +311,8 @@ export async function exercise() {
     };
     await wait(()=>$(launch),'startup');
     await sleep(450);
+    const initialProgress=lab.gm.nh_reading_mode_progress_v1;
+    check($('a[href="/g/102/"] .nh-read-progress')?.textContent==='7/500','initial progress badge');
     const first = $('.gallery');
     const original = $('.cover img').src;
     const cfg = '#nh-web-settings-btn a';
@@ -293,7 +322,32 @@ export async function exercise() {
     await shot('settings');
     const bounds=$('#nh-settings-modal').getBoundingClientRect();
     check(bounds.width<=(mobile?390:761) && bounds.bottom<=innerHeight+1 && bounds.top>=0,'settings bounds');
-    check($('#nh-settings-modal .version').textContent==='v3.0.2','version');
+    check($('#nh-settings-modal .version').textContent==='v3.0.3','version');
+    const originalLanguage=JSON.parse(lab.gm.user_settings).settingsLanguage;
+    for(const cancel of ['button','escape']){
+        click('#nh-lang-switch');
+        check($('#nh-settings-title').textContent.endsWith('Settings'),'English draft '+cancel);
+        if(cancel==='button') click('#nh-settings-cancel');
+        else key('Escape');
+        check(JSON.parse(lab.gm.user_settings).settingsLanguage===originalLanguage,'language not persisted '+cancel);
+        click(cfg);
+        check($('#nh-settings-title').textContent.endsWith('设置'),'language restored '+cancel);
+    }
+    const master=$('#cfg-reading-mode');
+    const children=all('[id^="cfg-reading-mode-"]');
+    check(children.length===9 && children.every(el=>master.compareDocumentPosition(el)&Node.DOCUMENT_POSITION_FOLLOWING),
+        'reader master first');
+    master.click();
+    check(children.every(el=>el.disabled && el.closest('.nh-setting-item').classList.contains('nh-disabled'))
+        && $('#cfg-reading-mode-fit + .nh-select-trigger').disabled,'reader dependent controls disabled');
+    master.click();
+    check(children.every(el=>!el.disabled),'reader dependent controls restored');
+    click('#nh-tab-search');
+    click('#cfg-suggestions');
+    check($('#cfg-suggestion-mode').disabled && $('#cfg-suggestion-mode + .nh-select-trigger').disabled,
+        'search dependent controls disabled');
+    click('#cfg-suggestions');
+    click('#nh-tab-browse');
     check(all('.nh-tab-btn').every(tab=>mobile ? tab.offsetTop===$('.nh-tab-btn').offsetTop : tab.offsetLeft===$('.nh-tab-btn').offsetLeft),'tab alignment');
     const fit = '#cfg-reading-mode-fit';
     const fitButton = fit + ' + .nh-select-trigger';
@@ -357,8 +411,14 @@ export async function exercise() {
     $('#cfg-reading-mode-preload').value='0';
     $('#cfg-reading-mode-step').value='55';
     $('#cfg-reading-mode-corner').checked=true;
-    click('#nh-settings-save');
+    click('#nh-tab-data');
+    check(!$('#cfg-auto-db-update').checked,'background update defaults off');
+    click('#cfg-auto-db-update');
+    await saveSettings();
     click(cfg);
+    check($('#cfg-auto-db-update').checked && JSON.parse(lab.gm.user_settings).disableAutoDbUpdate===false,
+        'background update preference saved');
+    click('#cfg-auto-db-update');
     check($(fit).value==='height' && JSON.parse(lab.gm.user_settings).readingModeFitMode==='height',
         'select save persists');
     check($('#cfg-reading-mode-background').value==='warm' && $('#cfg-reading-mode-concurrency').value==='6'
@@ -372,7 +432,7 @@ export async function exercise() {
     click(fitButton);
     key('Home');
     key(' ');
-    click('#nh-settings-save');
+    await saveSettings();
     click(cfg);
     check($(fit).value==='width','restore fit after save');
     key('ArrowRight');
@@ -404,8 +464,69 @@ export async function exercise() {
     }
     secret.focus();
     check(protectedField(),'password focus');
+    secret.value='fixture-saved';
+    click('#nh-api-key-save');
+    await wait(()=>!secret.disabled,'key saved');
+    const credentials=lab.gm.nh_api_credentials_v1;
+    check(JSON.parse(credentials).apiKey==='fixture-saved' && !('apiKey' in JSON.parse(lab.gm.user_settings)),
+        'credentials stored separately');
+    secret.value='fixture-temporary';
+    click('#nh-api-key-test');
+    await wait(()=>!secret.disabled,'temporary key tested');
+    check($('#cfg-api-key-test-state').textContent==='测试成功' && lab.gm.nh_api_credentials_v1===credentials,
+        'temporary test is local');
+    secret.value='';
+    click('#nh-api-key-test');
+    await wait(()=>!secret.disabled,'saved key tested');
+    check(lab.gm.nh_api_credentials_v1===credentials && JSON.parse(lab.gm.nh_api_credentials_test_v1).apiKeyTestStatus==='success','saved test persists separately');
+    lab.rejectKey='nh_api_credentials_v1';
+    click('#nh-api-key-clear');
+    await wait(()=>!secret.disabled,'failed clear');
+    check($('.nh-toast-error') && JSON.parse(lab.gm.nh_api_credentials_v1).apiKey==='fixture-saved','clear failure reported');
+    lab.rejectKey=null;
+    click('#nh-api-key-clear');
+    await wait(()=>!secret.disabled,'key cleared');
+    check(JSON.parse(lab.gm.nh_api_credentials_v1).apiKey==='','clear persisted');
+    check(JSON.parse(lab.gm.nh_api_credentials_cleared_v1).clearedAt ===
+        JSON.parse(lab.gm.nh_api_credentials_v1).updatedAt,'separate clear marker persisted');
+
+    // 配置导入成功而进度落盘失败时保留页面，检查错误提示和再次打开设置。
+    const files=new DataTransfer();
+    files.items.add(new File([JSON.stringify({app:'nhentai-pro',settings:{settingsLanguage:'zh-CN'},
+        readingProgress:{999:{page:2,updatedAt:1}}})],'settings.json'));
+    const fileInput=$('#nh-settings-import-file');
+    fileInput.files=files.files;
+    lab.rejectKey='nh_reading_mode_progress_v1';
+    const errorsBefore=all('.nh-toast-error').length;
+    await fileInput.onchange();
+    lab.rejectKey=null;
+    check(all('.nh-toast-error').length>errorsBefore && JSON.parse(lab.gm.user_settings).settingsLanguage==='zh',
+        'partial import failure keeps modal and normalizes language');
+    secret.focus();
     key('Escape');
     check(document.activeElement===$(cfg),'restore settings focus');
+    click(cfg);
+    check($('#nh-settings-title').textContent.endsWith('设置'),'settings reopen after invalid language import');
+    const nativeCard=all('.gallery').at(-1);
+    nativeCard.classList.add('blacklisted');
+    check(!nativeCard.getClientRects().length,'native blacklist hidden');
+    click('#cfg-blacklist-hide');
+    lab.rejectKey='user_settings';
+    const saveErrors=all('.nh-toast-error').length;
+    click('#nh-settings-save');
+    await wait(()=>all('.nh-toast-error').length>saveErrors,'settings failure toast');
+    check(Number(getComputedStyle($('#nh-toast-root')).zIndex) > Number(getComputedStyle($('#nh-settings-overlay')).zIndex),
+        'failure toast above open dialog');
+    check($('#nh-settings-overlay') && !$('#nh-settings-save').disabled && !nativeCard.getClientRects().length,
+        'failed hot update keeps dialog and old visibility');
+    lab.rejectKey=null;
+    await saveSettings();
+    check(nativeCard.classList.contains('blacklisted') && nativeCard.getClientRects().length,
+        'native blacklist placeholder restored');
+    click(cfg);
+    click('#cfg-blacklist-hide');
+    await saveSettings();
+    nativeCard.classList.remove('blacklisted');
     $('.nh-lang-btn').focus();
     key('ArrowDown');
     check(document.activeElement.matches('.nh-lang-item'),'filter keyboard');
@@ -426,8 +547,28 @@ export async function exercise() {
     check(quick.appearance==='none' && quick.color==='rgb(221, 221, 221)' && quick.backgroundColor==='rgb(43, 43, 43)',
         'quick tag contrast');
     check(all('#nh-lang-filter button').every(btn=>getComputedStyle(btn).appearance==='none'),'language button reset');
+    input.value='artist: 星空 unknown:星空 __proto__:星空 tag:星空';
+    input.form.dispatchEvent(new Event('submit',{cancelable:true}));
+    check(input.value==='artist:星空 unknown:星空 __proto__:星空 tags:"sky"','strict explicit namespaces');
+    const official=document.createElement('div');
+    official.setAttribute('role','listbox');
+    official.style.cssText='position:absolute;width:120px;height:30px';
+    input.form.appendChild(official);
     search('星');
     await wait(()=>$('.nh-helper-suggestion-item'),'suggestions');
+    const stale=$('.nh-helper-suggestion-item');
+    check(stale.getClientRects().length && !official.getClientRects().length,'helper list does not hide itself');
+    search('星空新输入');
+    stale.click();
+    check(input.value==='星空新输入','stale click preserves typing');
+    official.remove();
+    search('星');
+    await wait(()=>$('.nh-helper-suggestion-item'),'suggestions after typing');
+    input.setSelectionRange(0,0);
+    key('Tab',input);
+    check(input.value==='星' && !$('.nh-helper-suggestion-box'),'stale caret skips completion');
+    search('星');
+    await wait(()=>$('.nh-helper-suggestion-item'),'suggestions after caret');
     const counts = () => [lab.requests.filter(r=>/\/(galleries|gallery)\/\d+/.test(r)).length,lab.images.length].join('/');
     const before = counts();
     if (driver) await driver('hover');
@@ -491,12 +632,27 @@ export async function exercise() {
     check($('#nh-light-drawer').innerText.includes('星空'),'translated tags');
     if(mobile) click('.nh-light-tags');
     await shot('lightbox');
-    check(!lab.gm.nh_reading_mode_progress_v1,'preview never saves');
+    check(lab.gm.nh_reading_mode_progress_v1===initialProgress,'preview never saves');
+    const previewState=JSON.stringify(history.state), listUrl=location.href;
     click('.nh-light-read');
-    await wait(()=>$(reader),'handoff');
-    check(readPage()===target && !history.state.nhPreviewSessionId && history.state.nhReaderSessionId,'reader page and history');
+    check($(modal)?.open && $('.nh-light-read').disabled && JSON.stringify(history.state)===previewState,
+        'handoff waits with preview visible');
+    await wait(()=>$(reader) && !$(modal),'handoff');
+    check(readPage()===target && !history.state.nhPreviewSessionId && history.state.nhReaderSessionId
+        && location.href===listUrl,'reader page and history');
     await close();
     check($('.nh-read-progress')?.textContent===target+'/500' && document.activeElement===$(launch),'badge and focus');
+    const previousProgress=lab.gm.nh_reading_mode_progress_v1;
+    await open();
+    click('.nh-light-read');
+    await wait(()=>$(reader) && !$(modal),'reopen from preview');
+    check(readPage()===1,'preview starts at first page');
+    $('.nh-reading-scroller').scrollTop+=1;
+    await sleep(180);
+    check(readPage()===1,'one pixel stays on first page');
+    await close();
+    check(lab.gm.nh_reading_mode_progress_v1===previousProgress && $('.nh-read-progress')?.textContent===target+'/500',
+        'one-pixel scroll keeps prior progress and badge');
     await open();
     history.back();
     await wait(()=>!$(modal),'back');
@@ -507,7 +663,7 @@ export async function exercise() {
         click(cfg);
         click('[name=nh-preview-mode][value='+value+']');
         check(($('#cfg-hover-popup-settings').offsetHeight>0)===(value==='hover'),'options '+value);
-        click('#nh-settings-save');
+        await saveSettings();
         const config=JSON.parse(lab.gm.user_settings);
         check(config.previewMode===value && config.enableHoverPreview===['inline','hover'].includes(value)
             && config.enablePopupHoverPreview===(value==='hover'),'persist '+value);
@@ -862,6 +1018,7 @@ export async function exercise() {
         await sleep(450); observer.disconnect();
         check(changes===0 && all('#nh-reading-mode-btn').length===1,'stable 150 '+(modern?'modern':'legacy'));
     }
+    window.nhentai_data_v1={user:{id:42}};
     history.pushState({},'', '/user/settings');
     content.innerHTML='<section class="acc-page"><div class="acc-body"><input class="bl-search"><div class="tag-list">'+
         ['sky','north'].map((name,i)=>'<span class="bl-row"><span class="tagchip" data-tag-id="'+(i?4:1)+'">'+name+'</span><button class="bl-action">×</button></span>').join('')+'</div></div></section>';
@@ -870,13 +1027,40 @@ export async function exercise() {
     await sleep(450);
     click('[data-filter-type=artist]');
     check($('.bl-row').classList.contains('nh-helper-hidden') && all('.bl-row')[1].innerText.includes('北方'),'blacklist filter');
+    lab.holdFavorites=true;
     history.pushState({},'', '/user/favorites');
-    content.innerHTML='<div id="favcontainer" style="height:1600px"><div class="gallery lang-cn"><a class="cover" href="/g/101/"><img></a></div></div><section class="pagination"><a class="next" href="/user/favorites?page=2">Next</a></section>';
-    await sleep(450);
-    scrollTo(0,document.body.scrollHeight);
+    content.innerHTML='<div id="favcontainer" style="height:190px"><div class="gallery lang-cn" style="width:120px"><a class="cover" href="/g/101/"><img></a></div></div><section class="pagination"><a class="next" href="/user/favorites?page=2">Next</a></section>';
+    await wait(()=>$('#nh-infinite-sentinel')?.textContent.includes('429'),'rate limit feedback');
+    check(document.scrollingElement.scrollHeight<=innerHeight+1 && $('#nh-infinite-sentinel').disabled,
+        'short viewport loads first page without scrolling');
+    click('#nh-infinite-sentinel');
+    check(lab.attempts.length===1,'click cannot bypass rate limit');
+    await wait(()=>lab.releaseFavorites && $(launch),'favorites request in flight');
+    await open();
+    click('.nh-light-read');
+    await wait(()=>$(reader) && !$(modal),'favorites reader');
+    const readerUrl=location.href, readerState=JSON.stringify(history.state);
+    lab.releaseFavorites();
     await wait(()=>$('a.cover[href="/g/777/"]'),'favorites pagination');
+    check(location.href===readerUrl && JSON.stringify(history.state)===readerState,'pagination preserves reader history');
+    await close();
+    check(location.href===readerUrl,'favorites back stack');
     result.backoffMs=Math.round(lab.attempts[1]-lab.attempts[0]);
-    check(lab.attempts.length===2 && result.backoffMs>=1190,'429 backoff');
+    check(lab.attempts.length===2 && result.backoffMs>=1990,'429 Retry-After backoff');
+    const appended=$('a.cover[href="/g/777/"]').parentElement;
+    const removeFavorite=appended.querySelector('.remove-button');
+    await wait(()=>appended.querySelector(launch),'favorite preview');
+    await sleep(100);
+    check(appended.querySelector(launch).getBoundingClientRect().right+7<=removeFavorite.getBoundingClientRect().left,
+        'appended preview avoids remove button');
+    removeFavorite.click();
+    removeFavorite.click();
+    await wait(()=>!removeFavorite.disabled,'failed favorite delete');
+    check(appended.isConnected && lab.removals===1 && all('.nh-toast-error').some(t=>t.textContent.includes('权限')),
+        'favorite failure reported without duplicate');
+    removeFavorite.click();
+    await wait(()=>!appended.isConnected,'favorite removed');
+    check(lab.removals===2 && !!$('a.cover[href="/g/101/"]'),'remove only selected favorite');
     check(!lab.errors.length,'no page errors');
     return result;
 }

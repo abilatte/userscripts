@@ -314,8 +314,8 @@ const integration = vm.createContext({
         disconnect() {}
     },
     Config: { get: () => true, flush() {} }, Styles: { ensureFeatureStyles() {} },
-    GalleryMeta: { get: async () => ({ pages: Array(30).fill({}) }) }, CDN: { ensure() {} },
-    ReadingModeStorage: { get: () => ({ page: 2 }), set: (id, info) => effects.push([id, info.page]) },
+    GalleryMeta: { get: async () => ({ pages: Array(40).fill({}) }) }, CDN: { ensure() {} },
+    ReadingModeStorage: { get: () => null, set: (id, info) => effects.push([id, info.page]) },
     isGalleryDetailRoute: () => false, getGalleryNodes: () => [],
     applyReadingProgressBadges: (_, id) => effects.push(['badge', id]),
     console, showToast: assert.fail, getUIText: key => key
@@ -327,6 +327,7 @@ api.buildOverlay = () => {
     api.view = { overlay: element(), scrollContainer: scroller, pagesRoot: { children: { 6: page } }, syncScrollbarItems() {} };
     api.images = { setupLazyObserver() {}, dispose() {}, updatePreload() {} };
 };
+const syncCurrentPage = api.syncCurrentPage;
 for (const name of ['syncCurrentPage', 'bindKeydown', 'unbindKeydown', 'stopAutoScroll',
     'applyOverlayPreferences', 'updateScrollbarThumb', 'showTools', 'updateEntryButtonText']) {
     api[name] = () => {};
@@ -347,3 +348,111 @@ api.close();
 assert.deepEqual(effects, [['42', 7], 'focus', ['badge', '42']]);
 assert.ok(integration.history.wentBack);
 console.log('[PASS] 列表预览转阅读、指定页、重排比例、焦点和进度回写');
+
+const saved = { page: 23, total: 40, updatedAt: 12 };
+integration.ReadingModeStorage.get = () => saved;
+integration.ReadingModeStorage.set = (_, record) => Object.assign(saved, record);
+integration.setTimeout = setTimeout;
+integration.clearTimeout = clearTimeout;
+api.scrollToPage = reader.scrollToPage;
+vm.runInContext(fs.readFileSync('src/modules/reader-policy.js', 'utf8'), integration);
+api.syncCurrentPage = syncCurrentPage;
+api.scheduleScrollbarThumbUpdate = () => {};
+scroller.scrollHeight = 8000;
+api.updateStatus = () => {};
+scroller.scrollTo = ({top}) => { scroller.scrollTop = top; };
+const setup = api.buildOverlay;
+api.buildOverlay = () => {
+    setup();
+    api.view.updateActiveScrollbarItem = () => {};
+    api.images.primeNearbyImages = () => {};
+    api.view.pagesRoot.children = Array.from({length:40}, (_,i) => ({
+        offsetTop:i*200,offsetHeight:200,dataset:{pageNumber:String(i+1)}
+    }));
+};
+for (const startPage of [1, 7]) {
+    integration.history.state = { site: 'kept', nhPreviewSessionId: 'preview' };
+    await api.openGallery({ galleryId: 42, startPage, source: 'preview', reuseHistory: true });
+    assert.equal(api.initialPage, startPage);
+    const effectCount = effects.length;
+    scroller.scrollTop += 1;
+    api.handleReaderScroll();
+    api.syncCurrentPage();
+    assert.equal(api.currentPage, startPage);
+    assert.equal(api.hasChangedPage, false);
+    assert.equal(integration.history.state.site, 'kept');
+    assert.ok(!integration.history.state.nhPreviewSessionId && integration.history.state.nhReaderSessionId);
+    api.persistProgress();
+    api.close();
+    assert.equal(effects.length, effectCount);
+    assert.deepEqual(saved, { page: 23, total: 40, updatedAt: 12 });
+}
+for (const previous of [23, 7, null]) {
+    let record = previous ? { page: previous, total: 40 } : null;
+    integration.ReadingModeStorage.get = () => record;
+    integration.ReadingModeStorage.set = (_, value) => { record = value; };
+    await api.openGallery({galleryId:42, startPage:7, source:'preview'});
+    assert.equal(api.hasChangedPage, false);
+    if (previous === 23) {
+        scroller.scrollTop += 200;
+        api.handleReaderScroll();
+        api.syncCurrentPage();
+    } else {
+        api.scrollToPage(8);
+        await new Promise(resolve => setTimeout(resolve, 160));
+        assert.equal(record.page, 8);
+    }
+    assert.equal(api.currentPage, 8);
+    assert.equal(api.hasChangedPage, true);
+    api.scrollToPage(7);
+    assert.equal(api.hasChangedPage, true);
+    const count = effects.length;
+    api.close();
+    assert.equal(record.page, 7);
+    assert.deepEqual(effects.slice(count), [['badge','42']]);
+}
+integration.ReadingModeStorage.get = () => saved;
+integration.ReadingModeStorage.set = (_, record) => Object.assign(saved, record);
+await api.openGallery({ galleryId: 42, startPage: 1, source: 'preview' });
+api.scrollToPage(2);
+assert.notEqual(api.currentPage, api.initialPage);
+api.close();
+assert.equal(saved.page, 2);
+assert.deepEqual(effects.at(-1), ['badge', '42']);
+let fresh;
+integration.ReadingModeStorage.get = () => fresh;
+integration.ReadingModeStorage.set = (_, record) => { fresh=record; };
+const beforeFresh = effects.length;
+await api.openGallery({galleryId:43,startPage:1,source:'preview'});
+api.close();
+assert.equal(fresh,undefined);
+assert.equal(effects.length,beforeFresh);
+await api.openGallery({galleryId:43,startPage:2,source:'preview'});
+api.persistProgress();
+api.close();
+assert.equal(fresh.page,2);
+assert.deepEqual(effects.at(-1),['badge','43']);
+console.log('[PASS] 轻滚 1px 保留 23/40，原进度 23、7 或无记录时翻页 7→8→7 均保存 7 并更新角标');
+
+{
+    let signal;
+    const env = vm.createContext({
+        AbortController, setTimeout, clearTimeout, URL, console: { warn() {} },
+        window: { location: { origin: 'https://local.invalid' } }, document: { cookie: '' },
+        NhentaiUserscriptBridge: { syncCdnFromPageData: () => false },
+        Config: { get: () => '' }, API_ENDPOINTS: { cdnConfig: '/api/v2/cdn' },
+        fetch(_, init) { signal = init.signal; return new Promise(() => {}); }
+    });
+    for (const name of ['detail-blacklist','cdn-utils']) {
+        vm.runInContext(fs.readFileSync('src/modules/' + name + '.js','utf8'), env);
+    }
+    const cdn = vm.runInContext('CDN', env);
+    const first = cdn.ensure(10);
+    assert.equal(first, cdn.ensure());
+    assert.equal((await first)[0], 'https://i1.nhentai.net');
+    assert.ok(signal.aborted);
+    assert.equal(cdn.loadPromise, null);
+    env.fetch = async () => ({ ok: true, json: async () => ({ image_servers: ['https://local.invalid'] }) });
+    assert.equal((await cdn.ensure())[0], 'https://local.invalid');
+    console.log('[PASS] CDN 永久挂起时终止请求、回退并允许重新探测');
+}

@@ -4,10 +4,13 @@ import vm from 'node:vm';
 
 const location = new URL('https://local.invalid/user/settings#profile,blacklist');
 const storage = new Map();
+assert.match(fs.readFileSync('nhentai Pro.md','utf8'), /快捷屏蔽.*收藏页.*取消收藏.*主动点击.*修改账号数据/);
 const requests = [];
 const context = vm.createContext({
     window: { location, innerWidth: 1200, addEventListener() {} },
     location, URL, URLSearchParams, Node: { TEXT_NODE: 3 }, document: { cookie: '' },
+    AbortController, setTimeout, clearTimeout, ReadingMode: { isOpen: () => false },
+    history: { state: { site: 'kept' }, replaceState: assert.fail },
     GM_getValue: (key, value) => storage.get(key) ?? value,
     GM_setValue: (key, value) => storage.set(key, value),
     fetch: async endpoint => {
@@ -15,11 +18,11 @@ const context = vm.createContext({
         if (endpoint === '/api/v2/blacklist') {
             return { ok: true, json: async () => [{ id: 17, type: 'artist', name: 'A B', slug: 'a-b' }] };
         }
-        return { status: 429, ok: false, json: async () => ({ detail: 'slow down' }) };
+        return { status: 429, ok: false, headers: new Headers({'Retry-After':'4'}), json: async () => ({ detail: 'slow down' }) };
     }
 });
 for (const name of ['gm-compat', 'reader-policy', 'config-foundation', 'settings-modal', 'dom-utils', 'detail-blacklist',
-    'user-settings-blacklist', 'content-translation', 'infinite-scroll']) {
+    'user-settings-blacklist', 'content-translation', 'gallery-meta-queue-policy', 'gallery-meta', 'infinite-scroll']) {
     const filename = `src/modules/${name}.js`;
     vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename });
 }
@@ -71,10 +74,257 @@ for (const [i,background] of ['dark','black','warm','gray'].entries()) {
 assert.ok(!('readingModePreloadAhead' in pickImportedSettings({readingModePreloadAhead:''})));
 Config.setMany(pickImportedSettings({readingModePreloadAhead:99,readingModeImageConcurrency:-1,readingModeScrollStepPercent:41}));
 assert.deepEqual([Config.get('readingModePreloadAhead'),Config.get('readingModeImageConcurrency'),Config.get('readingModeScrollStepPercent')],[15,0,40]);
+Config.setMany(pickImportedSettings({ settingsLanguage: 'zh-CN', apiKey: 'ignored' }));
+Config.load();
+assert.equal(Config.get('settingsLanguage'), 'zh');
+assert.equal(Config.get('apiKey'), 'test-only');
+assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLanguage, 'zh');
+// 无布局 DOM 只提供弹窗初始化和按钮事件所需节点，直接运行生产代码。
+{
+    const nodes = new Map();
+    const node = id => {
+        if (!nodes.has(id)) nodes.set(id, {
+            dataset: {}, classList: { add() {}, remove() {} }, focus() {}, addEventListener() {}, remove() {},
+            querySelector: node, querySelectorAll: () => []
+        });
+        return nodes.get(id);
+    };
+    const doc = context.document;
+    const fetch = context.fetch;
+    context.document = {
+        cookie: '', documentElement: node('html'), body: { appendChild() {} }, addEventListener() {}, removeEventListener() {},
+        createElement: node, getElementById: id => id === 'nh-settings-overlay' ? null : node(id)
+    };
+    context.fetch = async () => ({ ok: true, json: async () => ({ id: 1 }) });
+    vm.runInContext(fs.readFileSync('src/modules/settings-navbar.js', 'utf8'), context);
+    const {zh, en} = vm.runInContext('SettingsUIDict', context);
+    assert.deepEqual(Object.keys(zh).sort(),Object.keys(en).sort());
+    console.log('[PASS] SettingsUIDict 中英文对等，共 ' + Object.keys(zh).length + ' 个键');
+    vm.runInContext('showSettingsModal()', context);
+    const html = node('div').innerHTML;
+    assert.match(html, /设置/);
+    assert.match(html, /id="cfg-page-btn" checked disabled/);
+    assert.ok(html.includes(zh.desc_btn_forced_no_menu));
+    assert.ok(html.indexOf('id="cfg-reading-mode"') < html.indexOf('id="cfg-reading-mode-background"'));
+    assert.match(html, /id="cfg-auto-db-update" (?!checked)/);
+    const credentials = storage.get('nh_api_credentials_v1');
+    const input = node('cfg-api-key');
+    input.value = 'temporary';
+    await node('nh-api-key-test').onclick();
+    assert.equal(node('cfg-api-key-test-state').textContent, '测试成功');
+    assert.equal(storage.get('nh_api_credentials_v1'), credentials);
+    assert.equal(Config.get('apiKeyTestStatus'), '');
+    input.value = '';
+    await node('nh-api-key-test').onclick();
+    assert.equal(storage.get('nh_api_credentials_v1'), credentials);
+    assert.equal(Config.get('apiKeyTestStatus'), 'success');
+    assert.ok(Config.get('apiKeyTestedAt') > 0);
+    const errors = [];
+    const toast = context.showToast;
+    context.showToast = (_, options) => errors.push(options.type);
+    storage.set = () => { throw Error('quota'); };
+    location.reload = assert.fail;
+    await node('nh-api-key-clear').onclick();
+    assert.equal(Config.get('apiKey'), 'test-only');
+    input.value = 'replacement';
+    await node('nh-api-key-save').onclick();
+    assert.equal(input.value, 'replacement');
+    assert.equal(Config.get('apiKey'), 'test-only');
+    vm.runInContext(fs.readFileSync('src/modules/reader-progress.js', 'utf8'), context);
+    const file = node('nh-settings-import-file');
+    file.files = [{ text: async () => JSON.stringify({ app: 'nhentai-pro', settings: { settingsLanguage: 'en' } }) }];
+    await file.onchange();
+    const reset = node('nh-settings-reset');
+    reset.onclick();
+    await reset.onclick();
+    assert.deepEqual(errors, Array(4).fill('error'));
+    delete storage.set;
+    context.GalleryMetaStore = { clear: async () => false };
+    file.files = [{ text: async () => JSON.stringify({ app: 'nhentai-pro', settings: { enableMetaPersistentCache:false } }) }];
+    await file.onchange();
+    assert.equal(errors.length,5);
+    delete context.GalleryMetaStore;
+    Config.load();
+    const original = storage.get('user_settings');
+    vm.runInContext('showSettingsModal()',context);
+    node('nh-lang-switch').onclick();
+    assert.match(node('div').innerHTML,/nHentai Pro Settings/);
+    node('nh-settings-cancel').onclick();
+    assert.equal(Config.get('settingsLanguage'),'zh');
+    assert.equal(storage.get('user_settings'),original);
+    vm.runInContext('showSettingsModal()',context);
+    node('nh-lang-switch').onclick();
+    node('cfg-auto-db-update').checked=true;
+    let reloads=0;
+    location.reload=()=>reloads++;
+    let closed=0, attempts=0;
+    node('div').remove=()=>closed++;
+    storage.set=(key,value)=>{
+        if (key==='user_settings' && ++attempts===1) throw Error('quota');
+        return Map.prototype.set.call(storage,key,value);
+    };
+    const save=node('nh-settings-save');
+    await save.onclick();
+    assert.equal(errors.length,6);
+    assert.equal(errors.at(-1),'error');
+    assert.equal(storage.get('user_settings'),original);
+    assert.equal(Config.baseline.settingsLanguage,'zh');
+    assert.ok(Config.dirty.has('settingsLanguage') && Config.dirty.has('disableAutoDbUpdate'));
+    assert.equal(Config.get('settingsLanguage'),'en');
+    assert.equal(closed,0);
+    assert.equal(reloads,0);
+    assert.equal(save.disabled,false);
+    await node('nh-settings-save').onclick();
+    delete storage.set;
+    assert.equal(attempts,2);
+    assert.equal(closed,1);
+    assert.equal(Config.dirty.size,0);
+    assert.equal(Config.baseline.settingsLanguage,'en');
+    console.log('[PASS] 设置落盘失败保留弹窗、原基线和待保存字段，同值重试成功才关闭');
+    assert.equal(reloads,1);
+    const saved=JSON.parse(storage.get('user_settings'));
+    assert.equal(saved.settingsLanguage,'en');
+    assert.equal(saved.disableAutoDbUpdate,false);
+    console.log('[PASS] 界面语言草稿取消、保存刷新、词库后台更新反向绑定、缓存清除失败提示');
+    // 按实际渲染的表单初始化控件，确保重试时表单与已提交值确实相同。
+    const openSettings = (scope = context) => {
+        vm.runInContext('showSettingsModal()',scope);
+        const markup = node('div').innerHTML;
+        const quickTags = [];
+        for (const [input] of markup.matchAll(/<input\b[^>]*>/g)) {
+            const id = input.match(/\bid="([^"]+)"/)?.[1];
+            const checked = /\bchecked\b/.test(input);
+            const value = input.match(/\bvalue="([^"]*)"/)?.[1] ?? '';
+            const qtKey = input.match(/data-qt-key="([^"]+)"/)?.[1];
+            if (qtKey) quickTags.push({dataset:{qtKey},checked});
+            if (id) Object.assign(node(id),{checked,value});
+            if (checked && input.includes('nh-preview-mode')) node(':checked').value=value;
+        }
+        for (const [,id,options] of markup.matchAll(/<select[^>]*\bid="([^"]+)"[^>]*>([\s\S]*?)<\/select>/g)) {
+            node(id).value=options.match(/<option value="([^"]*)" selected/)?.[1];
+        }
+        node('div').querySelectorAll = selector => selector==='input[data-qt-key]' ? quickTags : [];
+        return markup;
+    };
+    const before = storage.get('user_settings');
+    storage.set('user_settings',JSON.stringify({settingsLanguage:'zh',enableMetaPersistentCache:true}));
+    Config.load();
+    openSettings();
+    node('nh-lang-switch').onclick();
+    storage.set=()=>{throw Error('quota');};
+    await save.onclick();
+    delete storage.set;
+    assert.ok(Config.dirty.has('settingsLanguage'));
+    assert.equal(Config.get('settingsLanguage'),'en');
+    assert.ok(await Config.set('readingModeImageGap',21));
+    node('nh-settings-cancel').onclick();
+    assert.equal(Config.get('settingsLanguage'),'zh');
+    assert.equal(Config.get('readingModeImageGap'),21);
+    assert.equal(Config.dirty.size,0);
+    assert.match(openSettings(),/nHentai Pro 设置/);
+    node('cfg-auto-db-update').checked=true;
+    await save.onclick();
+    assert.deepEqual(JSON.parse(storage.get('user_settings')),{
+        settingsLanguage:'zh', enableMetaPersistentCache:true, readingModeImageGap:21, disableAutoDbUpdate:false
+    });
+    console.log('[PASS] 拒写后取消回滚语言草稿，重开保存其他开关保留已提交阅读器设置');
+
+    let clears=0, writes=0;
+    context.GalleryMetaStore={clear:async()=>++clears===2};
+    storage.set=(key,value)=>{
+        if (key==='user_settings') writes++;
+        return Map.prototype.set.call(storage,key,value);
+    };
+    openSettings();
+    const initialClosed = closed, initialErrors=errors.length;
+    node('cfg-meta-cache').checked=false;
+    await save.onclick();
+    assert.equal(clears,1);
+    assert.equal(writes,1);
+    assert.equal(closed,initialClosed);
+    assert.equal(errors.length,initialErrors+1);
+    assert.equal(Config.committedSettings.enableMetaPersistentCache,false);
+    assert.equal(Config.dirty.size,0);
+    await save.onclick();
+    assert.equal(clears,2);
+    assert.equal(writes,1);
+    assert.equal(closed,initialClosed+1);
+    assert.equal(reloads,1);
+    console.log('[PASS] 禁用缓存已落盘但清理失败，原值重试仅重新清理、成功才关闭');
+    delete storage.set;
+    {
+        const writing = Promise.withResolvers(), release = Promise.withResolvers();
+        const cleaning = Promise.withResolvers(), finish = Promise.withResolvers();
+        let keydown;
+        const disk = new Map([['user_settings', JSON.stringify({enableMetaPersistentCache:true})],
+            ['nh_reading_mode_layout_preset_v2',true]]);
+        const scope = vm.createContext({
+            window: context.window, location, setTimeout, clearTimeout,
+            document: {...context.document, addEventListener(type, fn) {
+                if (type === 'keydown') keydown = fn;
+            }},
+            GalleryMetaStore: { clear() { cleaning.resolve(); return finish.promise; } },
+            GM: {
+                getValue: async key => disk.get(key),
+                async setValue(key, value) {
+                    writing.resolve();
+                    await release.promise;
+                    disk.set(key,value);
+                }
+            }
+        });
+        for (const name of ['gm-compat','reader-policy','config-foundation','settings-modal','settings-navbar','dom-utils','preview-modal']) {
+            vm.runInContext(fs.readFileSync('src/modules/'+name+'.js','utf8'), scope);
+        }
+        const {GMCompat, Config: config} = vm.runInContext('({GMCompat,Config})',scope);
+        await GMCompat.init();
+        config.load();
+        openSettings(scope);
+        const cancel = node('nh-settings-cancel'), lang = node('nh-lang-switch'), overlay = node('div');
+        const count = closed;
+        node('cfg-meta-cache').checked = false;
+        const saving = save.onclick();
+        const tryClose = () => {
+            cancel.onclick();
+            keydown({key:'Escape',target:overlay,preventDefault() {}});
+            overlay.onclick({target:overlay});
+            lang.onclick();
+            assert.equal(closed,count);
+            assert.ok([save,cancel,lang].every(button => button.disabled));
+            assert.equal(config.get('enableMetaPersistentCache'),false);
+        };
+        await writing.promise;
+        tryClose();
+        release.resolve();
+        await cleaning.promise;
+        tryClose();
+        finish.resolve(true);
+        await saving;
+        assert.equal(closed,count+1);
+        assert.ok([save,cancel,lang].every(button => !button.disabled));
+        assert.equal(JSON.parse(disk.get('user_settings')).enableMetaPersistentCache,false);
+        assert.equal(config.baseline.enableMetaPersistentCache,false);
+        assert.equal(config.get('enableMetaPersistentCache'),false);
+        console.log('[PASS] GM 写入与缓存清理期间锁定关闭和语言切换，完成后三处状态一致');
+    }
+    delete context.GalleryMetaStore;
+    storage.set('user_settings',before);
+    Config.load();
+    delete location.reload;
+    context.showToast = toast;
+    context.document = doc;
+    context.fetch = fetch;
+    console.log('[PASS] 非法语言导入后打开设置、临时 Key 隔离、四类保存失败提示且不刷新');
+}
 Config.settings = originalSettings;
 Config.save();
+assert.equal(JSON.parse(storage.get('user_settings')).previewMode, originalSettings.previewMode);
+assert.equal(JSON.parse(storage.get('nh_api_credentials_v1')).apiKey, 'test-only');
 
 context.DB = { data: { tag: {}, artist: { 'a b': '作者甲' } }, findKeyBySlug: () => null };
+assert.equal(context.isUserLoggedIn(), false);
+context.window.nhentai_data_v1 = {user:{id:42}};
+assert.equal(context.isUserLoggedIn(), true);
 await filter.loadBlacklistMeta();
 function makeRow(nested) {
     const text = { nodeType: 3, data: 'A B' };
@@ -119,19 +369,227 @@ assert.equal(count.textContent, '2');
 assert.ok(rows.every(({ row }) => row.hidden));
 
 const gridParent = {};
-context.document.getElementById = () => ({
+context.document.getElementById = id => id !== 'content' ? null : ({
     querySelector: sel => sel === ':scope > div.container > .gallery-grid' ? { parentElement: gridParent } : null
 });
 assert.equal(scroll.getContentRoot(), gridParent);
 assert.equal(await scroll.fetchNextPageViaApi('/users/123/favorites?page=2'), null);
 assert.equal(await scroll.fetchNextPageViaApi('/user/favorites/other?page=2'), null);
 scroll.nextUrl = '/user/favorites/?q=a%20b&sort=date&page=2';
+const handleError = scroll.handleLoadError;
 let failure;
 scroll.handleLoadError = error => { failure = error; };
 await scroll.loadNextPage();
 assert.equal(failure?.status, 429);
 assert.deepEqual(requests, ['/api/v2/blacklist', '/api/v2/favorites?q=a%20b&sort=date&page=2']);
-console.log('[PASS] 配置迁移、黑名单新旧 DOM、收藏分页与 429 禁止回退');
+assert.equal(failure.headers.get('Retry-After'), '4');
+const sentinel = { classList: {add(){},remove(){}}, isConnected:true, getBoundingClientRect:()=>({top:200}) };
+const list = Object.assign(Object.create(scroll), {handleLoadError:handleError, sentinel, status:'idle',
+    loadedUrls:new Set(), lastAttemptAt:0, visibilityCheckTimers:[], nextUrlRecoveryTimers:[]});
+for (const [headers,ms] of [[failure.headers,4000],[new Headers({'RateLimit-Reset':'7'}),7000]]) {
+    const start = Date.now();
+    list.handleLoadError({status:429,headers});
+    assert.ok(list.retryNotBefore >= start+ms && list.retryNotBefore <= Date.now()+ms);
+    assert.match(sentinel.textContent,/429/);
+    assert.ok(sentinel.disabled);
+    list.handleSentinelClick();
+    assert.equal(list.status,'error');
+    list.resetRetryState();
+}
+for (const status of [401,403,0]) {
+    list.handleLoadError({status});
+    assert.equal(list.manualRetryRequired,!!status);
+    assert.match(sentinel.textContent,status ? /登录/ : /网络/);
+    list.resetRetryState();
+}
+list.syncStatusByNextUrl();
+const loads=[];
+list.loadNextPage = opts => loads.push(opts?.manual ? 'manual' : 'auto');
+context.window.innerHeight=800;
+context.document.scrollingElement={scrollHeight:800};
+list.checkSentinelVisibility();
+list.loadedUrls=new Set([1,2,3,4,5]);
+list.checkSentinelVisibility();
+assert.equal(sentinel.disabled,false);
+list.handleSentinelClick();
+assert.deepEqual(loads,['auto','manual']);
+list.inputIntentSinceInit=false;
+list.ensureFallbackListener();
+list.touchHandler({type:'touchstart',touches:[{clientY:100}]});
+list.touchHandler({type:'touchmove',touches:[{clientY:70}]});
+assert.deepEqual(loads,['auto','manual','auto']);
+for (let i=0;i<5;i++) list.trackEmptyPage({querySelectorAll:()=>[{offsetParent:null}]});
+assert.equal(list.pausedForEmptyPages,true);
+delete list.loadNextPage;
+await list.loadNextPage();
+assert.equal(list.lastAttemptAt,0);
+console.log('[PASS] 首屏自动补载上限、哨兵点击、触摸和五页熔断、收藏分页与限流响应头');
+
+for (const mode of ['preview', 'reader', 'route']) {
+    const list = Object.create(scroll);
+    let resolvePage;
+    let appended = false;
+    let open = false;
+    const initial = location.href;
+    context.document.getElementById = () => open && mode === 'preview' ? {} : null;
+    context.ReadingMode.isOpen = () => open && mode === 'reader';
+    Object.assign(list, {
+        status: 'idle', lastAttemptAt: 0, loadedUrls: new Set(), getContentRoot: () => gridParent,
+        fetchNextPageViaApi: () => new Promise(resolve => { resolvePage = resolve; }),
+        appendLoadedPage() { appended = true; }, handleLoadError: assert.fail
+    });
+    const loading = list.loadNextPage();
+    open = true;
+    if (mode === 'route') location.hash = 'changed';
+    const before = location.href;
+    const state = context.history.state;
+    resolvePage({ container: {}, entries: [] });
+    await loading;
+    assert.ok(appended);
+    assert.equal(location.href, before);
+    assert.equal(context.history.state, state);
+    if (mode !== 'route') {
+        list.nextUrl = '/?page=3';
+        list.lastAttemptAt = 0;
+        list.fetchNextPageViaApi = assert.fail;
+        await list.loadNextPage();
+        assert.equal(list.lastAttemptAt, 0);
+    }
+    location.href = initial;
+}
+context.ReadingMode.isOpen = () => false;
+const { testKey, request } = vm.runInContext('({testKey:testConfiguredApiKey, request:requestNhentaiApiJson})',context);
+const originalFetch = context.fetch;
+context.fetch = async () => ({ ok: true, status: 200, json: async () => { throw SyntaxError('HTML'); } });
+assert.equal((await testKey('temporary')).ok, false);
+context.fetch = async () => new Response('<html>login</html>', {headers:{'Content-Type':'text/html'}});
+await assert.rejects(request('/api/v2/galleries/123/favorite',{method:'DELETE'}));
+context.fetch = async (_, { headers }) => ({ ok: true, json: async () => ({ auth: headers.Authorization }) });
+const result = await testKey('temporary');
+assert.equal(result.ok, true);
+assert.equal(result.payload.auth, 'Key temporary');
+for (const call of [testKey, request]) {
+    let signal;
+    context.fetch = async (_, init) => {
+        signal = init.signal;
+        return { ok: true, json: () => new Promise(() => {}) };
+    };
+    await assert.rejects(call('offline', { timeoutMs: 10 }), /timeout/);
+    assert.ok(signal.aborted);
+}
+context.fetch = originalFetch;
+console.log('[PASS] 覆盖层和路由切换隔离分页、API Key JSON 校验与响应体超时');
+{
+    const makeCard = (id, tags) => {
+        const classes = new Set(['blacklisted']);
+        return { id, classes, dataset: {tags,nhBlacklisted:'true'}, classList: {
+            toggle(key,on) { if (on) classes.add(key); else classes.delete(key); }
+        } };
+    };
+    const gallery = makeCard('101','17'), retained = makeCard('103','19'), unknown = makeCard('104','');
+    const {classes} = gallery;
+    const html = new Set();
+    let enabled = true;
+    const page = vm.createContext({
+        document: {documentElement:{classList:{toggle(key,on){ if(on)html.add(key); else html.delete(key); }}},
+            querySelectorAll:()=>[gallery,retained,unknown]},
+        GALLERY_SELECTORS:{gallery:'.gallery'}, GALLERY_STATE_CLASSES:{blacklisted:'nh-site-blacklisted'},
+        Config:{get:()=>enabled}, syncGalleryNodeMetaState(){}, getGalleryNodeId:()=>gallery.id
+    });
+    vm.runInContext(fs.readFileSync('src/modules/gallery-runtime-bridge.js','utf8'),page);
+    const site = vm.runInContext('SiteBlacklist',page);
+    // 将实际 CSS 的隐藏选择器与节点状态一起检查。浏览器用计算样式和布局矩形进一步验证。
+    const css = fs.readFileSync('src/styles/base.css','utf8');
+    const hide = css.match(/html\.nh-full-blacklist-hide \.gallery\.blacklisted([^,]*)\s*,\s*\.gallery\.nh-site-blacklisted\s*\{\s*display:\s*none !important;\s*\}/);
+    assert.equal(hide?.[1], ':not([data-nh-unblacklisted="1"])');
+    const visible = (card=gallery) => !card.classes.has('nh-site-blacklisted') && !(html.has('nh-full-blacklist-hide')
+        && card.classes.has('blacklisted') && card.dataset.nhUnblacklisted !== '1');
+    site.apply();
+    assert.equal(visible(),false);
+    assert.ok(html.has('nh-full-blacklist-hide') && classes.has('nh-site-blacklisted'));
+    enabled=false;
+    site.apply();
+    assert.ok(!html.size && !classes.has('nh-site-blacklisted') && classes.has('blacklisted'));
+    enabled=true;
+    page.syncBlacklistAppOptions=()=>{};
+    site.applyDiff([17,19]);
+    site.applyDiff([],[17]);
+    assert.deepEqual([gallery,retained,unknown].map(visible),[true,false,false]);
+    assert.equal(retained.dataset.nhUnblacklisted,undefined);
+    assert.equal(unknown.dataset.nhUnblacklisted,undefined);
+    assert.equal(unknown.dataset.nhBlacklisted,'true');
+    unknown.dataset.nhTagIds='17';
+    site.apply();
+    assert.ok(visible(unknown));
+    delete unknown.dataset.nhTagIds;
+    site.apply();
+    assert.equal(visible(unknown),false);
+    console.log('[PASS] 同时解除 17、保留 19、缺失标签继续隐藏，元数据补齐后重新判断');
+    assert.ok(classes.has('blacklisted') && visible());
+    gallery.dataset.nhBlacklisted='true';
+    site.apply();
+    assert.ok(!classes.has('nh-site-blacklisted'));
+    assert.equal(visible(),true);
+    site.applyDiff([17]);
+    site.apply();
+    assert.equal(gallery.dataset.nhUnblacklisted,undefined);
+    assert.equal(visible(),false);
+    site.applyDiff([],[17]);
+    assert.equal(visible(),true);
+    gallery.id='102';
+    gallery.dataset.nhBlacklisted='true';
+    site.apply();
+    assert.ok(classes.has('nh-site-blacklisted'));
+    assert.equal(gallery.dataset.nhUnblacklisted,undefined);
+    const comment={dateTime:'2020-06-20',dataset:{},closest:()=>true,textContent:'original'};
+    const upload={...comment,dataset:{},closest:()=>false};
+    Object.assign(page,{isGalleryDetailRoute:()=>enabled,queryAll:()=>[comment,upload],escapeHtml:String});
+    vm.runInContext(fs.readFileSync('src/modules/ui-translation.js','utf8'),page);
+    enabled=false;
+    page.translateGalleryUploadTime(page.document);
+    assert.equal(upload.innerHTML,undefined);
+    enabled=true;
+    page.translateGalleryUploadTime(page.document);
+    assert.match(upload.innerHTML,/2020/);
+    assert.equal(comment.innerHTML,undefined);
+    console.log('[PASS] 原站黑名单占位恢复、解除后旧标记失效、仅翻译详情上传时间');
+}
+{
+    const messages = [];
+    const toast = context.showToast;
+    context.showToast = msg => messages.push(msg);
+    const event = { preventDefault(){}, stopPropagation(){}, currentTarget:{dataset:{tagId:1}} };
+    for (const status of [401,403,429,0]) {
+        context.fetch = async () => {
+            if (!status) throw Error('offline');
+            return {ok:false,status,json:async()=>({})};
+        };
+        await context.handleQuickBlacklistToggle(event);
+        assert.match(messages.at(-1),status === 429 ? /频繁/ : status ? /权限/ : /网络/);
+    }
+    const calls = [];
+    context.document.createElement = () => ({setAttribute(){},dataset:{},style:{},classList:{add(){}},
+        children:[],appendChild(el){this.children.push(el);},remove(){this.removed=true;}});
+    context.buildThumbCandidateUrls = () => [];
+    const make = path => scroll.buildGalleryListContainerFromEntries([{id:123}],path).children[0];
+    assert.equal(make('/users/1/favorites').children.length,1);
+    const gallery = make('/user/favorites/');
+    const button = gallery.children[1];
+    assert.match(button.className,/remove-button/);
+    context.fetch = async (endpoint,init) => {
+        calls.push([endpoint,init.method,init.credentials]);
+        return calls.length===1 ? {ok:false,status:403,json:async()=>({})} : new Response(null,{status:204});
+    };
+    await Promise.all([button.onclick(event),button.onclick(event)]);
+    assert.deepEqual(calls,[['/api/v2/galleries/123/favorite','DELETE','same-origin']]);
+    assert.ok(!button.disabled && !gallery.removed);
+    assert.match(messages.at(-1),/权限/);
+    await button.onclick(event);
+    assert.ok(gallery.removed);
+    context.showToast = toast;
+    context.fetch = originalFetch;
+    console.log('[PASS] 取消收藏防重复与失败恢复、快捷屏蔽错误分类');
+}
 
 // 故意让旧请求晚于路由、清理和新种子返回。
 for (const name of ['core-cache', 'gallery-normalize', 'gallery-meta-core', 'gallery-meta-resolver']) {
@@ -178,9 +636,10 @@ assert.equal(await store.clear(), false);
 
 const timers = new Map();
 const revoked = [];
+let workerBlob;
 const sandbox = vm.createContext({
     Blob, document: {}, console: { warn() {} },
-    URL: { createObjectURL: () => 'blob:local', revokeObjectURL: url => revoked.push(url) },
+    URL: { createObjectURL: blob => { workerBlob=blob; return 'blob:local'; }, revokeObjectURL: url => revoked.push(url) },
     Worker: class { postMessage() {} terminate() { this.closed = true; } },
     indexedDB: { open: () => ({}) },
     setTimeout(fn, ms) { timers.set(ms, fn); return ms; },
@@ -200,8 +659,70 @@ await DB.probePrimary(now + 86399999);
 assert.equal(probes, 1);
 await DB.probePrimary(now + 86400000);
 assert.equal(probes, 2);
-DB.data = { tag: {} };
+DB.data = { tag: { sky:'星空', special:'__proto__', reserved:'constructor' }, artist: { north:'北方' } };
+DB.rebuildCnIndex();
+assert.equal(Object.getPrototypeOf(DB.cnByNs.tag),null);
+assert.equal(Object.getPrototypeOf(DB.cnToItem),null);
+assert.equal(DB.lookupCnItem('__proto__').value,'special');
+assert.equal(DB.lookupCnItem('constructor').value,'reserved');
+assert.equal(DB.lookupCnItem('星空','artist',true),null);
+assert.equal(DB.lookupCnItem('星空','tag',true).value,'sky');
+vm.runInContext(fs.readFileSync('src/modules/search-ui.js','utf8'),sandbox);
+assert.equal(sandbox.normalizeSearchNamespace('__proto__'),'');
+assert.equal(sandbox.normalizeSearchNamespace('constructor'),'');
+assert.equal(sandbox.normalizeSearchNamespace('artists'),'artist');
+{
+    const input = {dataset:{}, isConnected:true, getAttribute(){}, addEventListener(k,fn){this[k]=fn;}};
+    const form = {style:{}, children:[], classList:{remove(){},toggle(){}}, querySelector:()=>input,
+        addEventListener(k,fn){this[k]=fn;},appendChild(box){this.box=box;}};
+    input.parentNode=form;
+    const document = {addEventListener(){}, querySelector:()=>form, querySelectorAll:()=>[],
+        createElement:()=>({dataset:{},addEventListener(){},setAttribute(){},appendChild(item){this.item=item;}})};
+    let run;
+    Object.assign(sandbox,{document,window:{addEventListener(){}},AbortController,
+        getSettingsLanguage:()=>'zh',Config:{get:key=>key==='enableSuggestions'},
+        NS_PLURAL_MAP:{tag:'tags'}, TOKEN_REGEX:vm.runInContext('TOKEN_REGEX',context),
+        debounce:fn=>token=>{run=()=>fn(token);}});
+    sandbox.setupSearchUI();
+    input.value='artist: 星空 __proto__:星空 tag:星空';
+    form.submit();
+    assert.equal(input.value,'artist:星空 __proto__:星空 tags:"sky"');
+    const search=DB.search;
+    DB.indexReady=true;
+    DB.search=async()=>[{display:'sky',originalMatch:'星',finalValue:'tags:"sky"'}];
+    document.activeElement=input;
+    input.value='星';
+    input.selectionStart=input.selectionEnd=1;
+    input.input();
+    await run();
+    const stale=form.box.item;
+    input.value='星图新字';
+    input.input();
+    stale.onclick({});
+    assert.equal(input.value,'星图新字');
+    DB.indexReady=false;
+    DB.search=search;
+    console.log('[PASS] 搜索旧联想不吞字、无原型索引和严格命名空间');
+}
 DB.ensureWorker();
+{
+    let reply;
+    const self = { postMessage(message) { reply = message; } };
+    vm.runInNewContext(await workerBlob.text(), { self });
+    self.onmessage({data:{type:'init',data:DB.data}});
+    const suggestions = query => {
+        self.onmessage({data:{type:'search',query}});
+        return Array.from(reply.results, item => item.finalValue);
+    };
+    for (const query of ['artist:星空','artist: 星空','-artists: 星空','artist: "星空','artist:"星空"','artist: "星空"',
+        'tags:"sky" artist:星空','artist:other 星空','all:星空','constructor:星空','__proto__:星空']) {
+        assert.deepEqual(suggestions(query),[],query);
+    }
+    assert.deepEqual(suggestions('星空'),['tags:"sky"']);
+    assert.deepEqual(suggestions('artists: 北方'),['artists:"north"']);
+    assert.deepEqual(suggestions('-tag:星空'),['-tags:"sky"']);
+    console.log('[PASS] 执行实际 Worker，显式命名空间与冒号后空格均不跨类别');
+}
 timers.get(15000)();
 assert.equal(DB.worker, null);
 DB.ensureWorker();
@@ -225,7 +746,68 @@ const observers = vm.createContext({
     refreshGalleryEnhancements(nodes) { observers.refreshed = nodes; }
 });
 const bootstrap = fs.readFileSync('src/modules/bootstrap.js', 'utf8');
+// 首次详情页没有任何登录线索，直到黑名单重试结束后才插入右侧账号链接。
+for (const hasApp of [false,true]) {
+    const timers = new Map();
+    let nav = null, loggedIn = false, requests = 0;
+    const buttons = [];
+    const link = {
+        getAttribute: () => '/tag/sky/',
+        insertAdjacentElement(position,button) { buttons.push(button); this.nextElementSibling=button; }
+    };
+    const container = {isConnected:true, querySelectorAll: selector => selector.startsWith('a.tag') ? [link] : []};
+    const document = {
+        querySelector: selector => selector === 'nav' ? nav : loggedIn && selector.includes('/logout') ? link : null,
+        querySelectorAll: selector => selector === '#tags .tag-container' ? [container] : [],
+        documentElement:{classList:{toggle(){}}}, getElementById:()=>null,
+        createElement:()=>({dataset:{},classList:{toggle(){},contains:()=>true},addEventListener(){},setAttribute(){}})
+    };
+    const env = vm.createContext({
+        document, URL, window:{location:new URL('https://local.invalid/g/101/'),
+            _n_app:hasApp ? {options:{blacklisted_tags:[]}} : null},
+        MutationObserver:class {constructor(fn){this.fire=fn;} disconnect(){}},
+        setTimeout(fn,ms){timers.set(ms,fn);return ms;}, clearTimeout(ms){timers.delete(ms);},
+        requestAnimationFrame:()=>1, NAVBAR_TOGGLE_SELECTOR:'.toggle',
+        Config:{get:()=>true}, GALLERY_SELECTORS:{gallery:'.gallery'}, API_ENDPOINTS:{blacklistIds:'/ids'},
+        NhentaiUserscriptBridge:{getData:()=>({})}, mapTagHeaders:{}, getUIText:key=>key,
+        setupSearchUI(){}, updatePageSettingsButton(){}, setupLanguageFilterUI(){},runUITranslation(){},
+        GalleryMeta:{get:async()=>({tags:[{id:17,type:'tag',url:'/tag/sky/'}]})}
+    });
+    for (const name of ['dom-utils','gallery-runtime-bridge','detail-blacklist']) {
+        vm.runInContext(fs.readFileSync('src/modules/'+name+'.js','utf8'),env);
+    }
+    vm.runInContext(bootstrap.slice(0, bootstrap.indexOf('    function initDynamicObservers')),env);
+    env.requestNhentaiApiJson=async()=>{requests++;return [];};
+    const site=vm.runInContext('SiteBlacklist',env);
+    site.maxSyncAttempts=1;
+    site.init();
+    const observer=env.createNavbarObserver();
+    await env.refreshDetailQuickBlacklistButtons();
+    await timers.get(120)();
+    assert.equal(site.hasSyncedOnce,false);
+    assert.equal(buttons.length,0);
+    assert.equal(requests,0);
+    const menu={textContent:'Home',childElementCount:1};
+    nav={querySelector:()=>menu,querySelectorAll:()=>[]};
+    timers.get(80)();
+    timers.delete(80);
+    loggedIn=true;
+    observer.fire([{target:{matches:()=>true},addedNodes:[link],removedNodes:[]}]);
+    timers.get(80)();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(site.hasSyncedOnce,true);
+    assert.equal(requests,hasApp ? 0 : 1);
+    assert.equal(buttons.length,1);
+    assert.equal(buttons[0].className,'nh-tag-blacklist-btn');
+    assert.equal(buttons[0].dataset.tagId,'17');
+}
+console.log('[PASS] 空黑名单和无应用数据两种详情页，导航晚挂载后同步并补挂快捷屏蔽');
 vm.runInContext(bootstrap.slice(0, bootstrap.indexOf('    function initDynamicObservers')), observers);
+let badgeContext;
+Object.assign(observers,{CDN:{ensure(){}},GalleryMeta:{refresh(){}},InfiniteScroll:{init(){}},
+    initPreviewUI(){},queryAll:()=>[],applyReadingProgressBadges:root=>{badgeContext=root;}});
+observers.initPageMetaFeatures();
+assert.equal(badgeContext,observers.document);
 const gallery = new observers.Node();
 gallery.matches = () => false;
 const leaf = { matches: () => true, parentElement: gallery };
@@ -283,7 +865,7 @@ Object.assign(observers, {
     getComputedStyle: node => ({visibility:'visible', flexDirection:node.direction || 'row'}),
     ResizeObserver:Watcher, MutationObserver:Watcher,
     requestAnimationFrame(fn) { return frames.push(fn); },
-    setupSearchUI() {}, refreshNavbarUI() { refreshes++; }
+    setupSearchUI() {}, isUserLoggedIn: () => false, refreshNavbarUI() { refreshes++; }
 });
 observers.document.querySelector = () => bar.root;
 observers.document.getElementById = id => id === 'drawer' ? bar.drawer : null;

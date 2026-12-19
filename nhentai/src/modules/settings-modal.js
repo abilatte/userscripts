@@ -11,10 +11,6 @@
         return a === b;
     }
 
-    function hasSettingsChanges(patch) {
-        return Object.keys(patch).some(key => !isSettingValueEqual(Config.get(key), patch[key]));
-    }
-
     function setupSettingsSelects(overlay, modal) {
         const body = modal.querySelector('.nh-modal-body');
         let active = null;
@@ -194,19 +190,15 @@
     }
 
     // 凭据不进入备份，恢复默认时也保留。
-    const SETTINGS_BACKUP_EXCLUDED_KEYS = ['apiKey', 'apiKeyTestStatus', 'apiKeyTestedAt'];
-
     function exportableSettings() {
-        const settings = { ...Config.settings };
-        SETTINGS_BACKUP_EXCLUDED_KEYS.forEach(key => delete settings[key]);
-        return settings;
+        return Config.snapshot();
     }
 
     // 只接受 DEFAULT_CONFIG 里存在且类型一致的键；取值范围由刷新后的 Config.load 统一规整。
     const pickImportedSettings = (imported) => {
         const patch = {};
         Object.keys(DEFAULT_CONFIG).forEach(key => {
-            if (SETTINGS_BACKUP_EXCLUDED_KEYS.includes(key) || !(key in imported)) return;
+            if (CREDENTIAL_FIELDS.includes(key) || !(key in imported)) return;
             const value = imported[key];
             const fallback = DEFAULT_CONFIG[key];
             if (key === 'readingModePreloadAhead') {
@@ -227,12 +219,14 @@
     };
 
     // draft：切换界面语言时带上尚未保存的表单值；activeTab：重建后停留的标签页。
-    function showSettingsModal({ draft = null, activeTab = 'browse', apiKeyDraft = '' } = {}) {
+    function showSettingsModal({ draft = null, activeTab = 'browse', apiKeyDraft = '',
+        session = { draftValues: new Map(), pendingCacheClear: false, pendingKeys: new Set() } } = {}) {
         if (document.getElementById('nh-settings-overlay')) return;
         const overlay = document.createElement('div');
         overlay.id = 'nh-settings-overlay';
         const pick = (key) => (draft && key in draft ? draft[key] : Config.get(key));
 
+        const forcedButton = !GMCompat.capabilities.menuCommand;
         const config = {
             mode: pick('translationMode'),
             timeMode: pick('uploadTimeDisplayMode'),
@@ -258,13 +252,25 @@
             quickBlacklist: pick('enableDetailQuickBlacklist'),
             blacklistFilterTools: pick('enableUserSettingsBlacklistFilter'),
             devPanel: pick('showDevPanel'),
+            autoDbUpdate: !pick('disableAutoDbUpdate'),
             metaCache: pick('enableMetaPersistentCache'),
             apiKeyConfigured: Boolean(String(Config.get('apiKey') || '').trim()),
             apiKeyTestStatus: Config.get('apiKeyTestStatus')
         };
 
-        let lang = Config.get('settingsLanguage') || 'zh';
-        const t = (k) => SettingsUIDict[lang][k] || k;
+        const lang = draft?.settingsLanguage ?? getSettingsLanguage();
+        const t = k => getUIText(k, lang);
+        const confirmPersistence = async (...saves) => {
+            if ((await Promise.all(saves)).every(Boolean)) return true;
+            showToast(t('storage_write_failed'), { type: 'error' });
+            return false;
+        };
+        const clearGalleryCache = async () => {
+            session.pendingCacheClear = !await GalleryMetaStore.clear().catch(() => false);
+            if (!session.pendingCacheClear) return true;
+            showToast(t('cache_clear_failed'), { type: 'error' });
+            return false;
+        };
         const formatApiKeyTestStatus = (status) => {
             if (status === 'success') return t('api_key_test_success');
             if (status === 'failure') return t('api_key_test_failure');
@@ -333,9 +339,9 @@
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
                             <span class="nh-setting-label">${t('lbl_btn')}</span>
-                            <div class="nh-info-text">${t('desc_btn')}</div>
+                            <div class="nh-info-text">${t(forcedButton ? 'desc_btn_forced_no_menu' : 'desc_btn')}</div>
                         </div>
-                        <label class="nh-switch"><input type="checkbox" id="cfg-page-btn" ${config.pageBtn ? 'checked' : ''}><span class="nh-slider"></span></label>
+                        <label class="nh-switch"><input type="checkbox" id="cfg-page-btn" ${forcedButton ? 'checked disabled' : config.pageBtn ? 'checked' : ''}><span class="nh-slider"></span></label>
                     </div>
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
@@ -380,11 +386,6 @@
                             </div>
                         </div>
                     </div>
-                    ${readingSelect('background', 'readingModeBackground', Object.keys(ReaderSettings.backgrounds))}
-                    ${readingRow('corner', `<label class="nh-switch"><input type="checkbox" id="cfg-reading-mode-corner" ${pick('readingModeShowCornerPage') ? 'checked' : ''}><span class="nh-slider"></span></label>`)}
-                    ${readingNumber('preload', 'readingModePreloadAhead', t('reading_mode_pages'))}
-                    ${readingSelect('concurrency', 'readingModeImageConcurrency', [0, 1, 2, 3, 4, 5, 6])}
-                    ${readingNumber('step', 'readingModeScrollStepPercent', '%')}
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
                             <span class="nh-setting-label">${t('lbl_reading_mode')}</span>
@@ -392,6 +393,11 @@
                         </div>
                         <label class="nh-switch"><input type="checkbox" id="cfg-reading-mode" ${config.readingMode ? 'checked' : ''}><span class="nh-slider"></span></label>
                     </div>
+                    ${readingSelect('background', 'readingModeBackground', Object.keys(ReaderSettings.backgrounds))}
+                    ${readingRow('corner', `<label class="nh-switch"><input type="checkbox" id="cfg-reading-mode-corner" ${pick('readingModeShowCornerPage') ? 'checked' : ''}><span class="nh-slider"></span></label>`)}
+                    ${readingNumber('preload', 'readingModePreloadAhead', t('reading_mode_pages'))}
+                    ${readingSelect('concurrency', 'readingModeImageConcurrency', [0, 1, 2, 3, 4, 5, 6])}
+                    ${readingNumber('step', 'readingModeScrollStepPercent', '%')}
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
                             <span class="nh-setting-label">${t('lbl_reading_mode_width')}</span>
@@ -568,6 +574,13 @@
                         </div>
                         <label class="nh-switch"><input type="checkbox" id="cfg-meta-cache" ${config.metaCache ? 'checked' : ''}><span class="nh-slider"></span></label>
                     </div>
+                        <div class="nh-setting-item">
+                            <div class="nh-setting-content">
+                                <span class="nh-setting-label">${t('lbl_auto_db_update')}</span>
+                                <div class="nh-info-text">${t('desc_auto_db_update')}</div>
+                            </div>
+                            <label class="nh-switch"><input type="checkbox" id="cfg-auto-db-update" ${config.autoDbUpdate ? 'checked' : ''}><span class="nh-slider"></span></label>
+                        </div>
                     <div class="nh-info-text">${t('desc_mirror')}</div>
                     <div class="nh-force-update-wrap">
                         <button type="button" class="nh-btn nh-btn-secondary nh-btn-block" id="nh-force-update"><i class="fa fa-refresh"></i> ${t('btn_update')}</button>
@@ -621,7 +634,25 @@
 
         const modal = overlay.querySelector('#nh-settings-modal');
         const selects = setupSettingsSelects(overlay, modal);
+        function bindDependentControls(id, selector) {
+            const master = document.getElementById(id);
+            const sync = () => {
+                overlay.querySelectorAll(selector).forEach(control => {
+                    control.disabled = !master.checked;
+                    control.closest('.nh-setting-item').classList.toggle('nh-disabled', control.disabled);
+                    if (control.nextElementSibling?.matches('.nh-select-trigger')) {
+                        control.nextElementSibling.disabled = control.disabled;
+                    }
+                });
+            };
+            master.addEventListener('change', sync);
+            sync();
+        }
+        bindDependentControls('cfg-reading-mode', '[id^="cfg-reading-mode-"]');
+        bindDependentControls('cfg-suggestions', '#cfg-suggestion-mode');
+        let isSaving = false;
         const handleModalKeydown = (event) => {
+            if (isSaving && event.key === 'Escape') return;
             if (selects.keydown(event)) return;
             trapModalTab(event, overlay);
             const currentTab = event.target === modal ? modal.querySelector('.nh-tab-btn.active') : event.target;
@@ -637,7 +668,9 @@
             event.preventDefault();
             closeModal();
         };
-        const closeModal = () => {
+        const closeModal = ({ rebuilding = false } = {}) => {
+            if (isSaving) return;
+            if (!rebuilding) Config.rollbackDraft(session.draftValues);
             selects.destroy();
             document.removeEventListener('keydown', handleModalKeydown);
             confirmTimers.forEach(clearTimeout);
@@ -704,13 +737,16 @@
             if(document.getElementById('lf-jp').checked) newFilters.push('6346');
 
             return {
+                settingsLanguage: lang,
+                disableAutoDbUpdate: !document.getElementById('cfg-auto-db-update').checked,
                 enableTranslation: document.getElementById('cfg-trans').checked,
                 translationMode: document.getElementById('cfg-trans-mode').value,
                 uploadTimeDisplayMode: document.getElementById('cfg-upload-time-mode').value,
                 enableSuggestions: document.getElementById('cfg-suggestions').checked,
                 searchSuggestionMode: document.getElementById('cfg-suggestion-mode').value,
                 enableQuickTags: qtSwitch.checked,
-                showPageSettingsButton: document.getElementById('cfg-page-btn').checked,
+                showPageSettingsButton: forcedButton ? Config.get('showPageSettingsButton')
+                    : document.getElementById('cfg-page-btn').checked,
                 showLangDropDown: document.getElementById('cfg-show-lang-dropdown').checked,
                 showPageNumbers: document.getElementById('cfg-page-numbers').checked,
                 previewMode: selectedMode(),
@@ -753,8 +789,10 @@
             button.onclick = () => {
                 if (button.dataset.armed === '1') {
                     clearTimeout(timer);
-                    onConfirm();
-                    return;
+                    delete button.dataset.armed;
+                    button.innerHTML = idleHtml;
+                    setDataMessage('');
+                    return onConfirm();
                 }
                 button.dataset.armed = '1';
                 button.textContent = t('btn_confirm_again');
@@ -813,24 +851,17 @@
                 return;
             }
             const patch = pickImportedSettings(payload.settings);
-            Config.setMany(patch);
+            const saved = Config.setMany(patch, session.draftValues);
             ReadingModeStorage.merge(payload.readingProgress);
-            if (patch.enableMetaPersistentCache === false) await GalleryMetaStore.clear();
-            await GMCompat.flush();
+            if (!await confirmPersistence(saved, GMCompat.flush())) return;
+            if (patch.enableMetaPersistentCache === false && !await clearGalleryCache()) return;
             location.reload();
         };
 
         armConfirm(document.getElementById('nh-settings-reset'), t('confirm_reset'), async () => {
-            const preserved = { settingsLanguage: Config.get('settingsLanguage') };
-            SETTINGS_BACKUP_EXCLUDED_KEYS.forEach(key => { preserved[key] = Config.get(key); });
-            Config.settings = {
-                ...DEFAULT_CONFIG,
-                quickTagsSettings: { ...DEFAULT_CONFIG.quickTagsSettings },
-                langFilter: [],
-                ...preserved
-            };
-            Config.save();
-            await GMCompat.flush();
+            const defaults = pickImportedSettings(DEFAULT_CONFIG);
+            delete defaults.settingsLanguage;
+            if (!await confirmPersistence(Config.setMany(defaults, session.draftValues))) return;
             location.reload();
         });
 
@@ -846,100 +877,108 @@
             apiKeyMessage.dataset.state = state;
         };
 
-        document.getElementById('nh-api-key-save').onclick = () => {
-            const nextApiKey = apiKeyInput.value.trim();
-            if (!nextApiKey) {
-                setApiKeyMessage(t('api_key_empty'), 'failure');
-                return;
-            }
-            Config.setMany({
-                apiKey: nextApiKey,
-                apiKeyTestStatus: '',
-                apiKeyTestedAt: 0
-            });
-            apiKeyInput.value = '';
-            apiKeyState.textContent = t('api_key_configured');
-            apiKeyTestState.textContent = '—';
-            setApiKeyMessage(t('api_key_saved'), 'success');
+        const saveButton = document.getElementById('nh-api-key-save');
+        const clearButton = document.getElementById('nh-api-key-clear');
+        const setKeyBusy = busy => {
+            saveButton.disabled = clearButton.disabled = apiKeyTestButton.disabled = apiKeyInput.disabled = busy;
         };
-
-        document.getElementById('nh-api-key-clear').onclick = () => {
-            Config.setMany({
-                apiKey: '',
-                apiKeyTestStatus: '',
-                apiKeyTestedAt: 0
-            });
-            apiKeyInput.value = '';
-            apiKeyState.textContent = t('api_key_not_configured');
-            apiKeyTestState.textContent = '—';
-            setApiKeyMessage(t('api_key_cleared'), 'success');
+        const saveKey = async nextApiKey => {
+            setKeyBusy(true);
+            try {
+                const saved = Config.setMany({ apiKey: nextApiKey, apiKeyTestStatus: '', apiKeyTestedAt: 0 });
+                if (!await confirmPersistence(saved)) return setApiKeyMessage(t('storage_write_failed'), 'failure');
+                apiKeyInput.value = '';
+                apiKeyState.textContent = t(nextApiKey ? 'api_key_configured' : 'api_key_not_configured');
+                apiKeyTestState.textContent = '—';
+                setApiKeyMessage(t(nextApiKey ? 'api_key_saved' : 'api_key_cleared'), 'success');
+            } finally {
+                setKeyBusy(false);
+            }
+        };
+        clearButton.onclick = () => saveKey('');
+        saveButton.onclick = () => {
+            const key = apiKeyInput.value.trim();
+            if (!key) return setApiKeyMessage(t('api_key_empty'), 'failure');
+            return saveKey(key);
         };
 
         apiKeyTestButton.onclick = async () => {
+            setKeyBusy(true);
+            await Config.refreshCredentials();
             const testKey = apiKeyInput.value.trim() || String(Config.get('apiKey') || '').trim();
             if (!testKey) {
+                setKeyBusy(false);
                 setApiKeyMessage(t('api_key_empty'), 'failure');
                 return;
             }
-            apiKeyTestButton.disabled = true;
+            const testingSaved = testKey === Config.get('apiKey');
             apiKeyTestButton.textContent = t('api_key_testing');
             setApiKeyMessage(t('api_key_testing'));
             try {
-                const result = await testConfiguredApiKey(testKey);
-                const nextStatus = result.ok ? 'success' : 'failure';
-                Config.setMany({
-                    apiKeyTestStatus: nextStatus,
-                    apiKeyTestedAt: Date.now()
-                });
+                const result = await testConfiguredApiKey(testKey).catch(() => null);
+                const nextStatus = result?.ok ? 'success' : 'failure';
+                if (testingSaved && testKey === Config.get('apiKey')) {
+                    const saved = Config.setMany({ apiKeyTestStatus: nextStatus, apiKeyTestedAt: Date.now() });
+                    if (!await confirmPersistence(saved)) return setApiKeyMessage(t('storage_write_failed'), 'failure');
+                }
                 apiKeyTestState.textContent = formatApiKeyTestStatus(nextStatus);
                 setApiKeyMessage(formatApiKeyTestStatus(nextStatus), nextStatus);
-            } catch (error) {
-                Config.setMany({
-                    apiKeyTestStatus: 'failure',
-                    apiKeyTestedAt: Date.now()
-                });
-                apiKeyTestState.textContent = t('api_key_test_failure');
-                setApiKeyMessage(t('api_key_test_failure'), 'failure');
             } finally {
-                apiKeyTestButton.disabled = false;
+                setKeyBusy(false);
                 apiKeyTestButton.textContent = t('btn_api_key_test');
             }
         };
 
         // 切换界面语言时带上未保存的表单值和当前标签页，重建后不丢改动。
-        document.getElementById('nh-lang-switch').onclick = () => {
+        const langSwitch = document.getElementById('nh-lang-switch');
+        langSwitch.onclick = () => {
+            if (isSaving) return;
             const nextOptions = {
-                draft: readSettingsForm(),
+                session,
+                draft: { ...readSettingsForm(), settingsLanguage: lang === 'zh' ? 'en' : 'zh' },
                 activeTab: overlay.querySelector('.nh-tab-btn.active')?.dataset.tab || 'browse',
                 apiKeyDraft: apiKeyInput.value
             };
-            Config.set('settingsLanguage', lang === 'zh' ? 'en' : 'zh');
-            closeModal();
+            closeModal({ rebuilding: true });
             showSettingsModal(nextOptions);
         };
 
-        document.getElementById('nh-settings-cancel').onclick = () => closeModal();
+        const settingsCancel = document.getElementById('nh-settings-cancel');
+        settingsCancel.onclick = () => closeModal();
         overlay.onclick = (e) => { if (e.target === overlay) closeModal(); };
 
         const RELOAD_REQUIRED_KEYS = new Set([
+            'settingsLanguage',
             'enableTranslation',
             'enableInfiniteScroll'
         ]);
 
-        document.getElementById('nh-settings-save').onclick = async () => {
+        const settingsSave = document.getElementById('nh-settings-save');
+        settingsSave.onclick = async () => {
+            if (isSaving) return;
             const patch = readSettingsForm();
-            closeModal();
             // 没有改动时不刷新页面，保留无限滚动已加载的内容和滚动位置。
-            if (!hasSettingsChanges(patch)) return;
-            const changedKeys = Object.keys(patch).filter(key => !isSettingValueEqual(Config.get(key), patch[key]));
-            const needsReload = changedKeys.some(key => RELOAD_REQUIRED_KEYS.has(key));
-            const disablingMetaCache = Config.get('enableMetaPersistentCache') !== false
-                && patch.enableMetaPersistentCache === false;
-            Config.setMany(patch);
-            // 关闭持久缓存时先清空已缓存的数据。
-            if (disablingMetaCache) await GalleryMetaStore.clear();
-            if (needsReload) {
-                await GMCompat.flush();
+            const edits = Object.keys(patch).filter(key =>
+                (session.draftValues.has(key) && Config.dirty.has(key)) || !isSettingValueEqual(Config.get(key), patch[key]));
+            if (!edits.length && !session.pendingCacheClear) return closeModal();
+            const shouldClear = !patch.enableMetaPersistentCache
+                && (session.pendingCacheClear || Config.committedSettings.enableMetaPersistentCache !== false);
+            isSaving = true;
+            settingsSave.disabled = settingsCancel.disabled = langSwitch.disabled = true;
+            try {
+                if (edits.length) {
+                    const changes = Object.fromEntries(edits.map(key => [key, patch[key]]));
+                    if (!await confirmPersistence(Config.setMany(changes, session.draftValues))) return;
+                    edits.forEach(key => session.pendingKeys.add(key));
+                }
+                if (shouldClear && !await clearGalleryCache()) return;
+            } finally {
+                isSaving = false;
+                settingsSave.disabled = settingsCancel.disabled = langSwitch.disabled = false;
+            }
+            const changedKeys = [...session.pendingKeys];
+            closeModal();
+            if (changedKeys.some(key => RELOAD_REQUIRED_KEYS.has(key))) {
                 location.reload();
                 return;
             }

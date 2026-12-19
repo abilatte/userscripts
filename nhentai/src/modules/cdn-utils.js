@@ -3,20 +3,15 @@
         imageServers: ['https://i1.nhentai.net', 'https://i2.nhentai.net', 'https://i3.nhentai.net', 'https://i4.nhentai.net'],
         thumbServers: ['https://t1.nhentai.net', 'https://t2.nhentai.net', 'https://t3.nhentai.net', 'https://t4.nhentai.net'],
         loadPromise: null,
-        ensure() {
+        ensure(timeoutMs = 5000) {
             if (this.loadPromise) return this.loadPromise;
             if (NhentaiUserscriptBridge.syncCdnFromPageData()) {
                 this.loadPromise = Promise.resolve(this.imageServers);
                 return this.loadPromise;
             }
-            this.loadPromise = fetch(API_ENDPOINTS.cdnConfig, {
-                headers: buildNhentaiApiHeaders(API_ENDPOINTS.cdnConfig)
-            })
-                .then(res => {
-                    if (!res.ok) throw new Error(res.statusText || `HTTP ${res.status}`);
-                    return res.json();
-                })
+            this.loadPromise = requestNhentaiApiJson(API_ENDPOINTS.cdnConfig, { timeoutMs })
                 .then(data => {
+                    if (!data || typeof data !== 'object') throw new Error('Invalid CDN response');
                     if (Array.isArray(data.image_servers) && data.image_servers.length) {
                         this.imageServers = data.image_servers;
                     }
@@ -26,6 +21,7 @@
                     return this.imageServers;
                 })
                 .catch(err => {
+                    this.loadPromise = null;
                     console.warn('[nHentai Pro] Failed to load CDN config, fallback to default image server:', err);
                     return this.imageServers;
                 });

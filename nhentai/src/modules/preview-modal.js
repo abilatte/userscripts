@@ -51,13 +51,14 @@
         function close(reason) {
             const s = active;
             if (!s) return;
+            if (s.openingReader && ReadingMode.pendingOpen?.source === 'preview') ReadingMode.cancelOpen();
             active = null;
             s.controller.abort();
             releasePreviewImages(s);
             s.root.close();
             s.root.remove();
             document.documentElement.classList.remove('nh-preview-open');
-            if (s.btn.isConnected) s.btn.focus({ preventScroll: true });
+            if (reason !== 'reader' && s.btn.isConnected) s.btn.focus({ preventScroll: true });
             if (!reason && history.state?.nhPreviewSessionId === s.sessionId && location.href === s.route) history.back();
         }
 
@@ -129,7 +130,7 @@
                 root.setAttribute('aria-busy', String(!wait.hidden));
             };
             function show(page, force = false) {
-                if (!current() || !s.meta) return;
+                if (!current() || !s.meta || s.openingReader) return;
                 page = clampPreviewPage(page, s.meta.pages.length);
                 if (!force && page === s.curr) return;
                 s.curr = page;
@@ -182,12 +183,26 @@
                 tags.setAttribute('aria-expanded', String(!drawer.hidden));
             };
             read.onclick = async () => {
+                if (read.disabled || !current()) return;
                 const reuseHistory = history.state?.nhPreviewSessionId === sessionId;
-                close('reader');
-                const ok = await ReadingMode.openGallery({
-                    galleryId: id, startPage: s.curr, source: 'preview', returnFocus: btn, reuseHistory
-                });
-                if (!ok && history.state?.nhPreviewSessionId === sessionId && location.href === s.route) history.back();
+                const label = read.textContent;
+                s.openingReader = read.disabled = seek.disabled = true;
+                read.textContent = t('preview_loading');
+                try {
+                    const ok = await ReadingMode.openGallery({
+                        galleryId: id, startPage: s.curr, source: 'preview', returnFocus: btn, reuseHistory
+                    });
+                    if (ok && active === s) {
+                        close('reader');
+                        // 模态框关闭前，页面中的阅读器无法获得焦点。
+                        ReadingMode.overlay?.focus({ preventScroll: true });
+                    }
+                } finally {
+                    if (active === s) {
+                        s.openingReader = read.disabled = seek.disabled = false;
+                        read.textContent = label;
+                    }
+                }
             };
             const turn = delta => { if (tip.hidden) show(s.curr + delta); };
             prev.onclick = () => turn(-1);

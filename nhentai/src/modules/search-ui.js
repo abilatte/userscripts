@@ -16,7 +16,8 @@
             character: 'character', characters: 'character',
             language: 'language', languages: 'language'
         };
-        return map[String(rawNs || '').trim().toLowerCase()] || '';
+        const key = String(rawNs || '').trim().toLowerCase();
+        return Object.hasOwn(map, key) ? map[key] : '';
     }
 
     function clearSearchSuggestionBox() {
@@ -108,7 +109,9 @@
         form.style.position = 'relative';
         searchUiActiveForm = form;
         searchUiActiveInput = input;
+        const internalInput = Symbol('nh-helper-input');
         let lastSuggestions = [];
+        let suggestionSnapshot = null;
         let activeSearchToken = 0;
         let loadingCheckInterval = null;
         let loadingBox = null;
@@ -121,6 +124,7 @@
             document.addEventListener('keyup', (e) => {
                 if (e.key === 'Shift') document.body.classList.remove('nh-shift-pressed');
             });
+            window.addEventListener('blur', () => document.body.classList.remove('nh-shift-pressed'));
             document.addEventListener('click', (e) => {
                 const activeForm = searchUiActiveForm;
                 const activeQuickTags = searchUiActiveQuickTags;
@@ -140,6 +144,15 @@
                     if (quickTags) quickTags.style.display = 'none';
                 }
             });
+        }
+
+        function fillSearchInput(value, caret) {
+            input.value = value;
+            input.focus();
+            input.setSelectionRange(caret, caret);
+            const event = new Event('input', { bubbles: true });
+            event[internalInput] = true;
+            input.dispatchEvent(event);
         }
 
         const createQuickTags = () => {
@@ -185,18 +198,17 @@
                 btn.type = 'button';
                 btn.className = 'nh-helper-tag-btn';
                 btn.textContent = t.label;
+                if (t.ns === 'pages') btn.dataset.noExclude = '1';
                 btn.onclick = (e) => {
                     e.preventDefault();
                     e.stopPropagation();
                     const val = input.value.trim();
-                    let suffix = t.suffix || ':""';
-                    let prefix = e.shiftKey ? '-' : '';
-                    if (t.ns === 'pages') prefix = '';
+                    const suffix = t.suffix || ':""';
+                    const prefix = e.shiftKey && !btn.dataset.noExclude ? '-' : '';
                     const append = prefix + t.ns + suffix;
-                    input.value = val ? val + ' ' + append : append;
-                    input.focus();
+                    const value = val ? val + ' ' + append : append;
                     const pad = suffix.endsWith('""') ? 1 : 0;
-                    input.setSelectionRange(input.value.length - pad, input.value.length - pad);
+                    fillSearchInput(value, value.length - pad);
                 };
                 container.appendChild(btn);
             });
@@ -214,7 +226,14 @@
             const tokens = [];
             let match;
             TOKEN_REGEX.lastIndex = 0;
-            while ((match = TOKEN_REGEX.exec(raw)) !== null) tokens.push(match[0]);
+            while ((match = TOKEN_REGEX.exec(raw)) !== null) {
+                // 先合并冒号后的独立词，防止它被当作无命名空间的词全局转换。
+                if (tokens.length && /^-?\w+:$/.test(tokens[tokens.length - 1])) {
+                    tokens[tokens.length - 1] += match[0];
+                } else {
+                    tokens.push(match[0]);
+                }
+            }
             if (!tokens.length) return;
             const processed = tokens.map(token => {
                 const clean = token.replace(/^"|"$/g, '');
@@ -222,11 +241,11 @@
                 const lookupTerm = isExcluded ? clean.substring(1) : clean;
                 const nsMatch = lookupTerm.match(/^([a-zA-Z0-9_]+):(.*)$/);
                 let item = null;
-                let userNs = '';
                 if (nsMatch) {
-                    userNs = normalizeSearchNamespace(nsMatch[1]);
+                    const userNs = normalizeSearchNamespace(nsMatch[1]);
+                    if (!userNs) return token;
                     const namespacedKey = nsMatch[2].replace(/^"|"$/g, '').trim().toLowerCase();
-                    if (namespacedKey) item = DB.lookupCnItem(namespacedKey, userNs);
+                    if (namespacedKey) item = DB.lookupCnItem(namespacedKey, userNs, true);
                 } else {
                     item = DB.lookupCnItem(lookupTerm);
                 }
@@ -237,20 +256,26 @@
                 }
                 return token;
             });
-            const merged = [];
-            for (let i = 0; i < processed.length; i++) {
-                const curr = processed[i];
-                const next = processed[i + 1];
-                if (curr.endsWith(':') && next) {
-                    merged.push(curr + next);
-                    i++;
-                } else {
-                    merged.push(curr);
-                }
-            }
-            input.value = merged.join(' ');
+            input.value = processed.join(' ');
         }, { signal });
-        const handleInput = () => scheduleSearch(++activeSearchToken);
+        function invalidateSuggestions() {
+            activeSearchToken++;
+            lastSuggestions = [];
+            suggestionSnapshot = null;
+            clearSearchSuggestionBox();
+        }
+        function matchesSnapshot(snapshot) {
+            return snapshot && snapshot.value === input.value && snapshot.caret === getInputCaret()
+                && snapshot.start === input.selectionStart && snapshot.revision === DB.revision;
+        }
+        const handleInput = (event) => {
+            invalidateSuggestions();
+            if (event?.[internalInput]) {
+                clearLoadingWatcher();
+                return;
+            }
+            scheduleSearch(activeSearchToken);
+        };
         const scheduleSearch = debounce(async searchToken => {
             if (signal.aborted || searchToken !== activeSearchToken || document.activeElement !== input) return;
             if (!DB.indexReady || !Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') {
@@ -259,21 +284,24 @@
                 return;
             }
             form.classList.remove('nh-helper-cn-suggestion-active');
-            const revision = DB.revision;
-            const fullValue = input.value;
+            const snapshot = {
+                value: input.value, caret: getInputCaret(), start: input.selectionStart, revision: DB.revision
+            };
             // 只对光标之前的内容做联想，在已有查询中间编辑时也能命中正在输入的词。
-            const query = fullValue.slice(0, getInputCaret());
+            const query = snapshot.value.slice(0, snapshot.caret);
             const suggestions = await DB.search(query);
-            if (signal.aborted || searchToken !== activeSearchToken || input.value !== fullValue
-                || !input.isConnected || document.activeElement !== input || revision !== DB.revision) return;
+            if (signal.aborted || searchToken !== activeSearchToken || !matchesSnapshot(snapshot)
+                || !input.isConnected || document.activeElement !== input) return;
             const helperState = resolveHelperSuggestions(form, suggestions);
             lastSuggestions = helperState.items;
             clearSearchSuggestionBox();
             if (!lastSuggestions.length) return;
+            suggestionSnapshot = snapshot;
             form.classList.toggle('nh-helper-cn-suggestion-active', helperState.suppressOfficial);
             const box = document.createElement('div');
             box.className = 'nh-helper-suggestion-box';
             box.setAttribute('role', 'listbox');
+            const excludeHint = getSettingsLanguage() === 'en' ? ' (Exclude)' : ' (排除)';
             // 默认不预选：Enter 直接搜索，方向键选中后 Enter 才填入。
             lastSuggestions.forEach((item, index) => {
                 const div = document.createElement('div');
@@ -282,8 +310,11 @@
                 div.setAttribute('role', 'option');
                 div.setAttribute('aria-selected', 'false');
                 div.innerHTML = item.display;
-                div.onmousedown = (e) => e.preventDefault();
-                div.onclick = (e) => applySuggestion(item, e);
+                div.dataset.excludeHint = excludeHint;
+                div.addEventListener('pointerdown', e => e.preventDefault());
+                div.onclick = (e) => {
+                    if (suggestionSnapshot === snapshot && matchesSnapshot(snapshot)) applySuggestion(item, e);
+                };
                 box.appendChild(div);
             });
             input.parentNode.style.position = 'relative';
@@ -317,10 +348,7 @@
             const nextHead = lastIndex !== -1
                 ? head.substring(0, lastIndex) + finalValue + ' '
                 : head + (!head || head.endsWith(' ') ? '' : ' ') + finalValue + ' ';
-            input.value = nextHead + tail;
-            clearSearchSuggestionBox();
-            input.focus();
-            input.setSelectionRange(nextHead.length, nextHead.length);
+            fillSearchInput(nextHead + tail, nextHead.length);
         }
         input.addEventListener('input', handleInput, { signal });
         const clearLoadingWatcher = () => {
@@ -337,9 +365,8 @@
             form, input, signature,
             dispose() {
                 controller.abort();
-                activeSearchToken++;
                 clearLoadingWatcher();
-                clearSearchSuggestionBox();
+                invalidateSuggestions();
                 qtContainer?.remove();
                 delete input.dataset.nhSearchEnhanced;
                 searchUiActiveForm = searchUiActiveInput = searchUiActiveQuickTags = searchUiActiveSuggestionHost = null;
@@ -384,24 +411,26 @@
         input.addEventListener('focus', onFocus, { signal });
         if (document.activeElement === input) onFocus();
         input.addEventListener('blur', () => {
-            activeSearchToken++;
             clearLoadingWatcher();
-            clearSearchSuggestionBox();
+            invalidateSuggestions();
         }, { signal });
         input.addEventListener('keydown', (e) => {
             // 输入法组字中的 Enter/方向键属于输入法，不能当作选择联想项。
             if (e.isComposing || e.keyCode === 229) return;
             const box = document.querySelector('.nh-helper-suggestion-box');
             if (e.key === 'Escape') {
-                activeSearchToken++;
                 clearLoadingWatcher();
-                if (box) clearSearchSuggestionBox();
+                invalidateSuggestions();
                 if (searchUiActiveQuickTags) searchUiActiveQuickTags.style.display = 'none';
                 return;
             }
             if (!box) return;
             const items = box.querySelectorAll('.nh-helper-suggestion-item');
             if (!items.length) return;
+            if (!matchesSnapshot(suggestionSnapshot)) {
+                invalidateSuggestions();
+                return;
+            }
             let activeIdx = Array.from(items).findIndex(el => el.classList.contains('active'));
             if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                 e.preventDefault();
@@ -428,7 +457,7 @@
                         shiftKey: e.shiftKey
                     });
                 } else {
-                    clearSearchSuggestionBox();
+                    invalidateSuggestions();
                 }
             } else if (e.key === 'Tab') {
                 // Tab 填入选中项；未选中时填入第一项。

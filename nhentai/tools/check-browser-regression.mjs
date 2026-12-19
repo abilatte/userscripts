@@ -113,6 +113,45 @@ async function checkNavbar(page, report, prefix) {
     return geometry;
 }
 
+async function checkLateNavbarBlacklist(page) {
+    await page.goto('https://offline.invalid/g/101/?lateNav');
+    await page.locator('#nh-reading-mode-btn').waitFor();
+    await page.waitForTimeout(350);
+    const action = page.locator('#tags .nh-tag-blacklist-btn');
+    const card = page.locator('.gallery.blacklisted');
+    assert.equal(await action.count(), 0);
+    assert.equal(await card.count(), 1);
+    assert.ok(await card.isHidden());
+    await page.evaluate(() => document.body.prepend(lab.nav));
+    await action.waitFor();
+    await page.evaluate(() => {
+        window._n_app.options.blacklisted_tags.push(19);
+        document.querySelector('#content').insertAdjacentHTML('beforeend',
+            '<div class="gallery blacklisted" data-tags="19">Still blocked</div>' +
+            '<div class="gallery blacklisted">Pending metadata</div>');
+    });
+    const related = card.first();
+    await card.nth(1).waitFor({state:'attached'});
+    assert.equal(await card.count(),3);
+    for (const blocked of [true,false,true,false]) {
+        await action.tap();
+        await page.waitForFunction(state =>
+            document.querySelector('#tags .nh-tag-blacklist-btn')?.dataset.blacklisted === String(state), blocked);
+        assert.equal(await related.evaluate(node => {
+            const style = getComputedStyle(node);
+            return style.display !== 'none' && style.visibility === 'visible' && node.getClientRects().length > 0;
+        }), !blocked);
+        assert.equal(await related.isVisible(), !blocked);
+        for (const index of [1,2]) {
+            assert.ok(await card.nth(index).isHidden());
+            assert.equal(await card.nth(index).getAttribute('data-nh-unblacklisted'), null);
+        }
+        assert.ok(await page.locator('html.nh-full-blacklist-hide').count());
+    }
+    assert.deepEqual(await page.evaluate(() => lab.errors), []);
+    console.log('PASS late login navbar and native blacklisted card visibility after unblock');
+}
+
 async function checkUserscripts(page, report, prefix) {
     await page.goto('https://offline.invalid/g/101/');
     assert.deepEqual(await page.evaluate(() => Object.getOwnPropertyNames(window).filter(k => k.startsWith('GM_'))), []);
@@ -126,12 +165,14 @@ async function checkUserscripts(page, report, prefix) {
     await page.locator('nav .hamburger').tap();
     const settings = page.locator('#nh-web-settings-btn a');
     await settings.tap();
-    assert.equal(await page.locator('#cfg-page-btn').isChecked(), false);
+    assert.equal(await page.locator('#cfg-page-btn').isChecked(), true);
+    assert.equal(await page.locator('#cfg-page-btn').isDisabled(), true);
     assert.equal(await page.locator('#cfg-reading-mode-fit').inputValue(), 'height');
     assert.equal(await page.locator('#cfg-page-numbers').isChecked(), false);
     await page.locator('#cfg-page-numbers + .nh-slider').tap();
     await page.locator('#nh-settings-save').tap();
     await page.waitForFunction(() => JSON.parse(lab.gm.user_settings).showPageNumbers === true);
+    await page.locator('#nh-settings-overlay').waitFor({state:'detached'});
     assert.ok(await settings.isVisible());
     await page.locator('nav .hamburger').tap();
     await entry.tap();
@@ -176,6 +217,7 @@ async function regression() {
                 return route.fulfill({contentType:'text/html; charset=utf-8',body:fixture({gm4})});
             });
             if (gm4) {
+                await checkLateNavbarBlacklist(page);
                 report[prefix] = await checkUserscripts(page, report, prefix);
                 console.log(prefix, JSON.stringify(report[prefix]));
                 await page.close();

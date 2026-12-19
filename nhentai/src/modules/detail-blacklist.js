@@ -1,8 +1,7 @@
     const DetailQuickBlacklistState = {
         galleryId: '',
         metaPromise: null,
-        pendingTagIds: new Set(),
-        blacklistReadyPromise: null
+        pendingTagIds: new Set()
     };
 
     function isGalleryDetailRoute(pathname = window.location.pathname) {
@@ -101,72 +100,76 @@
         return headers;
     }
 
-    async function testConfiguredApiKey(apiKey) {
-        const normalizedKey = String(apiKey || '').trim();
-        if (!normalizedKey) {
-            return { ok: false, status: 0 };
-        }
-        const response = await fetch('/api/v2/user', {
-            credentials: 'same-origin',
-            headers: buildNhentaiApiHeaders('/api/v2/user', {
-                headers: { Authorization: `Key ${normalizedKey}` }
-            })
-        });
-        let payload = null;
+    // 超时覆盖响应体解析。即使 fetch 实现忽略 abort，也要让调用方结束等待。
+    async function fetchNhentaiJson(endpoint, options = {}) {
+        const { timeoutMs = 15000, signal, ...init } = options;
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        if (signal?.aborted) abort();
+        else signal?.addEventListener('abort', abort, { once: true });
+        let timer;
         try {
-            payload = await response.json();
-        } catch (error) {
-            payload = null;
+            const request = async () => {
+                if (isNhentaiApiV2Endpoint(endpoint)) await Config.refreshCredentials?.();
+                const response = await fetch(endpoint, {
+                    credentials: 'same-origin', ...init,
+                    headers: buildNhentaiApiHeaders(endpoint, init),
+                    signal: controller.signal
+                });
+                let payload = null;
+                try {
+                    payload = await response.json();
+                } catch (error) {
+                    if (controller.signal.aborted) throw error;
+                }
+                return { response, payload };
+            };
+            return await Promise.race([
+                request(),
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => {
+                        reject(new Error('API request timeout'));
+                        abort();
+                    }, timeoutMs);
+                })
+            ]);
+        } finally {
+            clearTimeout(timer);
+            signal?.removeEventListener('abort', abort);
         }
+    }
+
+    async function testConfiguredApiKey(apiKey, { timeoutMs } = {}) {
+        const normalizedKey = String(apiKey || '').trim();
+        if (!normalizedKey) return { ok: false, status: 0 };
+        const { response, payload } = await fetchNhentaiJson('/api/v2/user', {
+            timeoutMs, headers: { Authorization: `Key ${normalizedKey}` }
+        });
         return {
-            ok: response.ok,
+            ok: response.ok && !!payload && typeof payload === 'object' && !Array.isArray(payload),
             status: response.status,
             payload
         };
     }
 
     async function requestNhentaiApiJson(endpoint, options = {}) {
-        const headers = buildNhentaiApiHeaders(endpoint, options);
-        const response = await fetch(endpoint, {
-            credentials: 'same-origin',
-            ...options,
-            headers
-        });
-        let payload = null;
-        try {
-            payload = await response.json();
-        } catch (error) {
-            payload = null;
-        }
-        if (!response.ok) {
+        const { response, payload } = await fetchNhentaiJson(endpoint, options);
+        // 登录失效时可能被重定向到 200 HTML，不能当作已完成的收藏或黑名单操作。
+        const html = response.headers?.get('Content-Type')?.includes('text/html');
+        if (!response.ok || html) {
             const message = payload?.detail || payload?.error || `${response.status} ${response.statusText}`.trim();
             const error = new Error(message || 'Request failed');
-            error.status = response.status;
+            error.status = response.ok && html && response.redirected ? 401 : response.status;
+            error.headers = response.headers;
             throw error;
         }
         return payload;
     }
 
-    function ensureBlacklistReady() {
-        if (SiteBlacklist.hasSyncedOnce) {
-            return Promise.resolve();
-        }
-        if (DetailQuickBlacklistState.blacklistReadyPromise) {
-            return DetailQuickBlacklistState.blacklistReadyPromise;
-        }
-        DetailQuickBlacklistState.blacklistReadyPromise = (async () => {
-            if (!isUserLoggedIn()) return;
-            const syncedFromPage = SiteBlacklist.syncFromPage();
-            if (syncedFromPage) {
-                SiteBlacklist.apply(document);
-                return;
-            }
-            await SiteBlacklist.syncFromApi();
-            SiteBlacklist.apply(document);
-        })().finally(() => {
-            DetailQuickBlacklistState.blacklistReadyPromise = null;
-        });
-        return DetailQuickBlacklistState.blacklistReadyPromise;
+    function getApiFailureText(action, status) {
+        if (status === 401 || status === 403) return getUIText(action + '_auth');
+        if (status === 429) return getUIText(action + '_limited');
+        return getUIText(action + '_error');
     }
 
     function getBlacklistButtonState(tagId) {
@@ -243,7 +246,7 @@
             await updateQuickBlacklist(tagId, shouldBlacklist);
         } catch (error) {
             console.error('[nHentai Pro] Failed to update quick blacklist:', error);
-            showToast(getUIText('quick_blacklist_error'), { type: 'error' });
+            showToast(getApiFailureText('quick_blacklist', error.status), { type: 'error' });
         } finally {
             DetailQuickBlacklistState.pendingTagIds.delete(tagId);
             refreshRenderedQuickBlacklistButtons(document);
@@ -286,7 +289,7 @@
         }
 
         const galleryId = getCurrentGalleryIdFromLocation();
-        await ensureBlacklistReady();
+        await SiteBlacklist.sync();
         if (galleryId !== getCurrentGalleryIdFromLocation()) return;
         const meta = await getDetailBlacklistMeta(galleryId);
         if (!meta?.tags?.length || galleryId !== getCurrentGalleryIdFromLocation()
