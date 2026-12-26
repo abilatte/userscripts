@@ -139,45 +139,33 @@
         );
     }
 
+    function getPreviewCoverImage(gallery) {
+        return gallery?.querySelector?.(GALLERY_SELECTORS.coverImage + ':not(.inline-preview-ui *, .tag-popup *)');
+    }
+
     function getGalleryCoverPlaceholderSrc(gallery) {
-        const coverImage = gallery?.querySelector?.(GALLERY_SELECTORS.coverImage);
+        const coverImage = getPreviewCoverImage(gallery);
         if (!coverImage) return '';
         const dataSrc = coverImage.getAttribute('data-src') || coverImage.dataset?.src || '';
         const src = coverImage.getAttribute('src') || '';
-        return dataSrc || src || '';
-    }
-
-    // 缩略图与封面同域；内联预览会替换封面 src，因此首次取到后缓存在节点上。
-    function getGalleryThumbOrigin(gallery) {
-        if (!gallery) return '';
-        if (gallery.dataset.nhThumbOrigin) return gallery.dataset.nhThumbOrigin;
-        try {
-            const parsed = new URL(getGalleryCoverPlaceholderSrc(gallery), location.href);
-            if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
-            gallery.dataset.nhThumbOrigin = parsed.origin;
-            return parsed.origin;
-        } catch (error) {
-            return '';
-        }
+        return trustedImageUrl(dataSrc) || trustedImageUrl(src);
     }
 
     // 内联预览尺寸接近封面：缩略图像素足够覆盖显示尺寸（含设备像素比）时优先缩略图，否则用原图。
     function buildInlineThumbnailUrl(gallery, img, pageData) {
-        const origin = getGalleryThumbOrigin(gallery);
-        const thumbPath = String(pageData?.thumbnail || '');
+        const thumbPath = pageData?.thumbnail;
         const thumbWidth = Number(pageData?.thumbnailWidth) || 0;
         const neededWidth = (img?.clientWidth || 0) * (window.devicePixelRatio || 1);
         if (!thumbPath || !thumbWidth || !neededWidth || neededWidth > thumbWidth * 1.15) return '';
-        if (/^https?:\/\//.test(thumbPath)) return thumbPath;
-        const official = typeof buildThumbCandidateUrls === 'function' ? buildThumbCandidateUrls(thumbPath)[0] : '';
-        return official || (origin ? `${origin}/${thumbPath.replace(/^\/+/, '')}` : '');
+        if (typeof thumbPath !== 'string') return '';
+        if (/^(?:[a-z][a-z\d+.-]*:|\/)/i.test(thumbPath.trim())) return trustedImageUrl(thumbPath);
+        return trustedImageUrl(buildThumbCandidateUrls(thumbPath)[0]);
     }
 
-    function renderPreviewLoadingState(root, gallery = null) {
+    function renderPreviewLoadingState({ root, image: popupImage, tagPopup, barFill, tip }, gallery = null) {
         if (!root) return;
         root.classList.add('is-visible');
 
-        const popupImage = root.querySelector('.nh-preview-image');
         if (popupImage) {
             popupImage.style.aspectRatio = '';
             const placeholderSrc = getGalleryCoverPlaceholderSrc(gallery);
@@ -190,18 +178,15 @@
             }
         }
 
-        const popup = root.querySelector('.tag-popup');
-        if (popup) {
-            popup.innerHTML = `<div class="nh-tag-popup-state">${getUIText('preview_loading', getSettingsLanguage())}</div>`;
-            popup.classList.remove('is-loaded');
+        if (tagPopup) {
+            tagPopup.innerHTML = `<div class="nh-tag-popup-state">${getUIText('preview_loading', getSettingsLanguage())}</div>`;
+            tagPopup.classList.remove('is-loaded');
         }
 
-        const barFill = root.querySelector('.seek-fill');
         if (barFill) {
             barFill.style.width = '0%';
         }
 
-        const tip = root.querySelector('.seek-tooltip');
         if (tip) {
             tip.textContent = `${getUIText('preview_page_prefix', getSettingsLanguage())}1`;
         }
@@ -325,8 +310,7 @@
         return buildPreviewImageCandidateUrls(meta, pageData, usePopupMode)[0] || '';
     }
 
-    function ensurePreviewTagsLoaded(root, meta, state) {
-        const popup = root?.querySelector?.('.tag-popup');
+    function ensurePreviewTagsLoaded(popup, meta, state) {
         if (!popup) return;
         if (!state.tagsHtml) {
             state.tagsHtml = buildTagList(meta.tags || []);
@@ -335,11 +319,10 @@
         popup.classList.add('is-loaded');
     }
 
-    function updatePreviewProgress(gallery, root, currentPage, totalPages, usePopupMode) {
+    function updatePreviewProgress(gallery, barFill, currentPage, totalPages, usePopupMode) {
         if (!usePopupMode && currentPage !== 1) {
             gallery.classList.add(GALLERY_STATE_CLASSES.previewing);
         }
-        const barFill = root?.querySelector?.('.seek-fill');
         if (barFill) {
             barFill.style.width = `${(currentPage / totalPages) * 100}%`;
         }
@@ -472,7 +455,7 @@
         beginPopupPreviewSession(gallery);
         applyPopupFrameSize(popup.root, state);
         positionPreviewPopup(gallery);
-        renderPreviewLoadingState(popup.root, gallery);
+        renderPreviewLoadingState(popup, gallery);
         if (resetToFirstPage) {
             state.curr = 1;
         }
@@ -637,10 +620,10 @@
         const state = getPreviewState(id);
         const usePopupMode = isPopupPreviewModeEnabled();
         const popup = usePopupMode ? ensurePreviewPopup() : null;
-        const root = usePopupMode ? popup.root : gallery;
-        const img = usePopupMode ? popup.image : gallery.querySelector(GALLERY_SELECTORS.coverImage);
+        const controls = usePopupMode ? popup : binding.inline;
+        const img = usePopupMode ? popup.image : getPreviewCoverImage(gallery);
         const popupSessionSerial = usePopupMode ? previewPopupState.sessionSerial : 0;
-        if (!img) return Promise.resolve(null);
+        if (!img || !controls) return Promise.resolve(null);
 
         if (usePopupMode) {
             clearPreviewPopupHideTimer();
@@ -672,11 +655,11 @@
             }
             let next = isJump ? val : state.curr + val;
             next = clampPreviewPage(next, meta.total);
-            ensurePreviewTagsLoaded(root, meta, state);
+            ensurePreviewTagsLoaded(controls.tagPopup, meta, state);
             if (next === state.curr && !isJump && val !== 0) return meta;
             state.curr = next;
             const reqId = ++state.req;
-            updatePreviewProgress(gallery, root, state.curr, meta.total, usePopupMode);
+            updatePreviewProgress(gallery, controls.barFill, state.curr, meta.total, usePopupMode);
             const pageData = meta.pages[state.curr - 1];
             if (!pageData) return meta;
             const sources = buildPreviewImageCandidateUrls(meta, pageData, usePopupMode);
@@ -691,6 +674,58 @@
             }
             return meta;
         });
+    }
+
+    function bindInlineTags(gallery, { root, tagPopup, tagTrigger: trigger }) {
+        let pinned = false;
+        const show = open => {
+            if (open === root.classList.contains('is-tags-open')) return;
+            root.classList.toggle('is-tags-open', open);
+            trigger.setAttribute('aria-expanded', String(open));
+            if (open) {
+                clearHoverTimeout();
+                updatePreview(gallery, 0);
+            }
+        };
+        const consume = event => {
+            event.preventDefault();
+            event.stopPropagation();
+        };
+        const toggle = event => {
+            consume(event);
+            if (event.repeat) return;
+            pinned = !pinned;
+            if (pinned) trigger.focus({ preventScroll: true });
+            show(pinned);
+        };
+        trigger.onclick = toggle;
+        const dismiss = event => {
+            if (event.key !== 'Escape' || !root.classList.contains('is-tags-open')) return;
+            consume(event);
+            pinned = false;
+            trigger.focus({ preventScroll: true });
+            show(false);
+        };
+        trigger.onkeydown = event => {
+            if (event.key === 'Enter' || event.key === ' ') toggle(event);
+            else dismiss(event);
+        };
+        // 点击面板时焦点仍留在自建控件内，不能在 click 到达前因按钮失焦而露出封面链接。
+        tagPopup.tabIndex = -1;
+        tagPopup.onkeydown = dismiss;
+        tagPopup.onclick = consume;
+        root.onfocusout = event => {
+            if (root.contains(event.relatedTarget)) return;
+            pinned = false;
+            show(false);
+        };
+        // 鼠标可悬停预览，点击后固定。触屏不响应合成的鼠标悬停。
+        trigger.onpointerenter = event => {
+            if (event.pointerType === 'mouse') show(true);
+        };
+        trigger.onpointerleave = tagPopup.onpointerleave = event => {
+            if (!pinned && event.relatedTarget !== trigger && !tagPopup.contains(event.relatedTarget)) show(false);
+        };
     }
 
     function initPreviewUI(gallery) {
@@ -720,8 +755,9 @@
             const pagePrefix = getUIText('preview_page_prefix', uiLang);
             const ui = document.createElement('div');
             ui.className = 'inline-preview-ui';
+            ui.dataset.nhOwned = '1';
             ui.innerHTML = `
-                <div class="tag-trigger">${getUIText('preview_tags', uiLang)}</div>
+                <button type="button" class="tag-trigger" aria-expanded="false">${getUIText('preview_tags', uiLang)}</button>
                 <div class="tag-popup"><div class="nh-tag-popup-state">${getUIText('preview_loading', uiLang)}</div></div>
                 <div class="hotzone hotzone-left"></div>
                 <div class="hotzone hotzone-right"></div>
@@ -746,17 +782,15 @@
                 updatePreview(gallery, 1);
             };
 
-            const tagTrigger = ui.querySelector('.tag-trigger');
-            tagTrigger.onmouseenter = () => {
-                clearHoverTimeout();
-                updatePreview(gallery, 0);
-            };
-
             const seek = ui.querySelector('.seek-container');
-            const tip = ui.querySelector('.seek-tooltip');
+            binding.inline = {
+                root: ui, tagTrigger: ui.querySelector('.tag-trigger'), tagPopup: ui.querySelector('.tag-popup'),
+                barFill: ui.querySelector('.seek-fill'), tip: ui.querySelector('.seek-tooltip')
+            };
+            bindInlineTags(gallery, binding.inline);
             const inlineSeekController = createPreviewSeekController({
                 seek,
-                tip,
+                tip: binding.inline.tip,
                 getContext: () => ({ gallery, id }),
                 getPagePrefix: () => pagePrefix,
                 requestPreview: ({ gallery: currentGallery }, page) => updatePreview(currentGallery, page, true),
@@ -832,8 +866,8 @@
                 return;
             }
             if (inlinePointerId !== null) return;
-            stopPreviewPreload(gallery);
             hoveredGallery = null;
+            if (!binding.inline.root.classList.contains('is-tags-open')) stopPreviewPreload(gallery);
         }, { signal });
     }
 

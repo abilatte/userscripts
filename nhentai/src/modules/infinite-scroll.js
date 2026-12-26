@@ -72,6 +72,7 @@
         touchHandler: null,
         retryTimer: null,
         failureStatus: 0,
+        accountError: '',
         middleClickHandler: null,
         generation: 0,
         requestSerial: 0,
@@ -396,6 +397,7 @@
             clearTimeout(this.retryTimer);
             this.retryTimer = null;
             this.failureStatus = 0;
+            this.accountError = '';
             this.consecutiveErrors = 0;
             this.retryNotBefore = 0;
             this.manualRetryRequired = false;
@@ -406,10 +408,42 @@
             this.pausedForEmptyPages = false;
         },
 
+        scheduleRetry() {
+            clearTimeout(this.retryTimer);
+            if (!this.sentinel) return;
+            const generation = this.generation;
+            const delay = Math.max(0, this.retryNotBefore - Date.now());
+            this.retryTimer = setTimeout(() => {
+                if (generation !== this.generation || !this.sentinel?.isConnected || this.isLoadingState()) return;
+                if (this.pauseForRateLimit()) return;
+                this.syncStatusByNextUrl();
+                if (!this.manualRetryRequired && this.hasNextPage()) this.observe();
+            }, this.failureStatus === 429 ? Math.min(1000, delay + 20) : delay + 20);
+        },
+
+        pauseForRateLimit() {
+            const now = Date.now();
+            const shared = GalleryMeta.getRateLimitRemainingMs?.() || 0;
+            if (!shared && !(this.failureStatus === 429 && this.retryNotBefore > now)) return false;
+            this.failureStatus = 429;
+            this.retryNotBefore = Math.max(this.retryNotBefore, now + shared);
+            this.setStatus('error');
+            this.disconnectObserver();
+            this.scheduleRetry();
+            return true;
+        },
+
+        assertCanFetch(session) {
+            assertPageSession(session);
+            if (GalleryMeta.getRateLimitRemainingMs?.() > 0) {
+                throw Object.assign(new Error('Pagination cooldown'), { cooldown: true });
+            }
+        },
+
         // 就绪时也可直接点击。手动重试同样遵守服务端退避。
         handleSentinelClick() {
             if (this.isLoadingState() || !this.hasNextPage() || this.hasReadingOverlay()) return;
-            if (this.failureStatus === 429 && Date.now() < this.retryNotBefore) return;
+            if (this.pauseForRateLimit()) return;
             this.resetRetryState();
             this.resetEmptyPageState();
             this.lastAttemptAt = 0;
@@ -444,7 +478,7 @@
             }
             this.sentinel.disabled = limited || this.isLoadingState() || !this.hasNextPage() || state === 'syncing';
             if (!this.sentinel.disabled) this.sentinel.classList.add('is-actionable');
-            this.sentinel.textContent = getUIText(key)
+            this.sentinel.textContent = (!limited && this.accountError) || getUIText(key)
                 .replace('{count}', String(this.consecutiveEmptyPages))
                 .replace('{seconds}', String(seconds));
         },
@@ -542,6 +576,7 @@
 
         checkSentinelVisibility(source = 'manual-check') {
             if (!this.sentinel || !this.hasNextPage() || this.isLoadingState() || !this.hasUserScrollActivation()) return;
+            if (this.pauseForRateLimit() || Date.now() < this.retryNotBefore) return;
             const rect = this.sentinel.getBoundingClientRect();
             if (rect.top <= window.innerHeight + 520) {
                 this.markActivationSource(source);
@@ -680,7 +715,7 @@
             return { entries, pagination };
         },
 
-        async resolveApiTagId(namespace, slug, requestToken) {
+        async resolveApiTagId(namespace, slug, requestToken, session) {
             const key = `${namespace}:${slug}`;
             if (this.tagIdBySlugCache.has(key)) return this.tagIdBySlugCache.get(key);
             const currentTag = NhentaiUserscriptBridge.getCurrentTag();
@@ -695,7 +730,7 @@
                 return tagId;
             }
             const payload = await requestNhentaiApiJson(`/api/v2/tags/${encodeURIComponent(namespace)}/${encodeURIComponent(slug)}`, {
-                method: 'GET'
+                method: 'GET', beforeFetch: () => this.assertCanFetch(session)
             });
             if (!this.isRequestTokenActive(requestToken)) return 0;
             const tagId = Number(payload?.id || payload?.result?.id || payload?.data?.id || 0);
@@ -707,7 +742,9 @@
         },
 
         createRemoveFavoriteButton(gallery, id) {
-            const generation = currentPageSession().generation;
+            const session = currentPageSession();
+            const generation = session.generation;
+            const ownerId = session.verifiedUserId || session.siteId;
             const button = document.createElement('button');
             button.type = 'button';
             button.className = 'remove-button nh-unfavorite';
@@ -722,12 +759,12 @@
                 try {
                     let state;
                     if (typeof FavoriteService !== 'undefined') {
-                        state = await FavoriteService.remove(id, generation);
+                        state = await FavoriteService.remove(id, generation, ownerId);
                     } else {
                         const owner = currentPageSession();
                         if (owner.generation !== generation) throw Object.assign(new Error('Account changed'), { accountChanged: true });
-                        await verifyPageSessionOwner(owner);
-                        state = await requestFavoriteState(id, 'DELETE', owner, () => assertPageSession(owner));
+                        const userId = await verifyPageSessionOwner(owner, { ownerId });
+                        state = await requestFavoriteState(id, 'DELETE', owner, () => assertAccountOwner(owner, userId, ownerId));
                     }
                     if (state === 'unfavorited' && currentPageSession().generation === generation) gallery.remove();
                 } catch (error) {
@@ -768,7 +805,7 @@
 
                 const cover = document.createElement('a');
                 cover.className = 'cover';
-                cover.href = `/g/${id}/`;
+                cover.href = new URL('/g/' + id + '/', window.location.origin).href;
                 const tw = Number(entry.thumbnail_width) || 0;
                 const th = Number(entry.thumbnail_height) || 0;
                 const paddingRatio = (tw > 0 && th > 0) ? ((th / tw) * 100).toFixed(2).replace(/\.00$/, '') : '140';
@@ -799,30 +836,39 @@
             return container;
         },
 
-        async fetchNextPageViaApi(requestUrl, requestToken) {
+        async fetchNextPageViaApi(requestUrl, requestToken, session = currentPageSession()) {
             const parsed = new URL(requestUrl, location.origin);
             const pathname = parsed.pathname;
             const page = this.getPageNumberFromUrl(requestUrl);
             const sort = parsed.searchParams.get('sort') || 'date';
             let endpoint = '';
+            const beforeFetch = () => {
+                this.assertCanFetch(session);
+                if (requestToken && !this.isRequestTokenActive(requestToken)) throw new Error('Stale pagination request');
+            };
+            beforeFetch();
+            const privateFavorites = /^\/user\/favorites\/?$/.test(pathname);
 
             if (pathname === '/') {
                 endpoint = `/api/v2/galleries?page=${page}`;
             } else if (/^\/search\/?$/.test(pathname)) {
                 const query = parsed.searchParams.get('q') || '';
                 endpoint = `/api/v2/search?query=${encodeURIComponent(query)}&sort=${encodeURIComponent(sort)}&page=${page}`;
-            } else if (/^\/user\/favorites\/?$/.test(pathname)) {
+            } else if (privateFavorites) {
                 const query = parsed.searchParams.get('q') || '';
                 endpoint = `/api/v2/favorites?q=${encodeURIComponent(query)}&sort=${encodeURIComponent(sort)}&page=${page}`;
             } else {
                 const nsMatch = pathname.match(/^\/(tag|artist|group|parody|character|language|category)\/([^/]+)\/?$/);
                 if (!nsMatch) return null;
-                const tagId = await this.resolveApiTagId(nsMatch[1], decodeURIComponent(nsMatch[2]), requestToken);
+                const tagId = await this.resolveApiTagId(nsMatch[1], decodeURIComponent(nsMatch[2]), requestToken, session);
                 if (!tagId || !this.isRequestTokenActive(requestToken)) return null;
                 endpoint = `/api/v2/galleries/tagged?tag_id=${tagId}&sort=${encodeURIComponent(sort)}&page=${page}`;
             }
 
-            const payload = await requestNhentaiApiJson(endpoint, { method: 'GET' });
+            const payload = privateFavorites
+                ? await requestPrivateFavoritesPage(endpoint, session, { beforeFetch })
+                : await requestNhentaiApiJson(endpoint, { method: 'GET', beforeFetch });
+            assertPageSession(session);
             const entries = Array.isArray(payload?.result)
                 ? payload.result
                 : (Array.isArray(payload?.galleries) ? payload.galleries : []);
@@ -839,10 +885,13 @@
             };
         },
 
-        appendLoadedPage(contentRoot, entries, pagination, pageNumber, pathname) {
+        appendLoadedPage(contentRoot, entries, pagination, pageNumber, pathname, session = currentPageSession()) {
+            assertPageSession(session);
             const container = this.buildGalleryListContainerFromEntries(entries, pathname);
             if (!container.childElementCount) throw new Error('No valid galleries in pagination response');
+            assertPageSession(session);
             rememberGalleryListEntries(entries);
+            assertPageSession(session);
             this.removeExistingPagination(contentRoot);
             const shouldWrapSearchGrid = container.matches?.('.gallery-grid') && !contentRoot.matches('.container');
             const pageMarker = this.markInfiniteAppended(this.createPageMarker(pageNumber));
@@ -923,25 +972,22 @@
         handleLoadError(error) {
             this.clearScheduledVisibilityChecks();
             this.clearScheduledNextUrlRecovery();
+            if (error.cooldown && this.pauseForRateLimit()) return;
             this.consecutiveErrors += 1;
             this.failureStatus = error?.status || 0;
+            this.accountError = error.accountMismatch || error.accountChanged ? accountErrorText(error) : '';
+            if (this.accountError) showToast(this.accountError, { type: 'error' });
+            if (this.failureStatus === 429) GalleryMeta.noteRateLimit(error.headers, 429);
             const now = Date.now();
-            const backoff = this.failureStatus === 429
-                ? GalleryMeta.getRateLimitBackoffMs(error.headers, now, 2147483647 - 20) : 0;
-            const auth = [401, 403].includes(this.failureStatus);
+            const backoff = this.failureStatus === 429 ? GalleryMeta.getRateLimitRemainingMs() : 0;
+            const auth = !!this.accountError || [401, 403].includes(this.failureStatus);
             this.manualRetryRequired = auth || this.consecutiveErrors >= this.maxAutoRetries;
             const retryDelay = auth ? 0 : backoff || this.retryBaseDelayMs * (2 ** (this.consecutiveErrors - 1));
             this.retryNotBefore = now + retryDelay;
             this.setStatus('error');
             this.disconnectObserver();
             clearTimeout(this.retryTimer);
-            if (!this.sentinel || auth) return;
-            const generation = this.generation;
-            this.retryTimer = setTimeout(() => {
-                if (generation !== this.generation || !this.sentinel?.isConnected || this.isLoadingState()) return;
-                this.syncStatusByNextUrl();
-                if (!this.manualRetryRequired && this.hasNextPage()) this.observe();
-            }, retryDelay + 20);
+            if (!auth) this.scheduleRetry();
         },
 
         handleDuplicateNextUrl(contentRoot, requestUrl) {
@@ -1049,6 +1095,7 @@
 
         async loadNextPage({ manual = false } = {}) {
             if (this.isLoadingState() || !this.hasNextPage() || this.hasReadingOverlay()) return;
+            if (this.pauseForRateLimit()) return;
             const initialUrl = location.href;
             if (!manual && (this.manualRetryRequired || this.pausedForEmptyPages)) return;
 
@@ -1080,12 +1127,14 @@
                     throw new Error('Invalid pagination URL');
                 }
                 const session = currentPageSession();
+                const privateFavorites = /^\/user\/favorites\/?$/.test(target.pathname);
                 // 优先走 /api/v2/* 列表 JSON：规避 Cloudflare 对 fetch(HTML) 的 403 拦截，且自带页数与标签元数据。
                 let apiResult = null;
                 try {
-                    apiResult = await this.fetchNextPageViaApi(requestUrl, requestToken);
+                    apiResult = await this.fetchNextPageViaApi(requestUrl, requestToken, session);
                 } catch (apiError) {
-                    if ([401, 403, 429].includes(apiError?.status)) throw apiError;
+                    if (privateFavorites || apiError.accountMismatch || apiError.accountChanged || apiError.cooldown
+                        || [401, 403, 429].includes(apiError?.status)) throw apiError;
                     apiResult = null;
                 }
                 if (!this.isRequestTokenActive(requestToken)) return;
@@ -1094,16 +1143,19 @@
                 let pagination = null;
                 let entries = apiResult?.entries;
                 if (!apiResult) {
+                    // 私人 API 的授权可能来自 Key，HTML 则始终使用浏览器 Cookie，不能切换凭据回退。
+                    if (privateFavorites) throw new Error('No valid private favorites in pagination response');
+                    this.assertCanFetch(session);
                     const res = await fetch(target.href, { mode: 'same-origin', credentials: 'same-origin' });
-                    if (!this.isRequestTokenActive(requestToken)) return;
-                    const finalUrl = getSameOriginUrl(res.url);
-                    if (!finalUrl) throw new Error('Invalid pagination response URL');
                     if (!res.ok) {
                         const error = new Error(res.statusText || `HTTP ${res.status}`);
                         error.status = res.status;
                         error.headers = res.headers;
                         throw error;
                     }
+                    if (!this.isRequestTokenActive(requestToken)) return;
+                    const finalUrl = getSameOriginUrl(res.url);
+                    if (!finalUrl) throw new Error('Invalid pagination response URL');
 
                     const htmlText = await res.text();
                     if (!this.isRequestTokenActive(requestToken)) return;
@@ -1119,7 +1171,8 @@
                     return;
                 }
                 const pageNumber = this.getPageNumberFromUrl(requestUrl);
-                this.appendLoadedPage(latestContentRoot, entries, pagination, pageNumber, target.pathname);
+                assertPageSession(session);
+                this.appendLoadedPage(latestContentRoot, entries, pagination, pageNumber, target.pathname, session);
                 if (!this.isRequestTokenActive(requestToken)) return;
                 this.loadedUrls.add(requestUrl);
                 this.lastLoadedPageUrl = requestUrl;
@@ -1137,7 +1190,10 @@
                 this.syncRouteAfterAppend(requestUrl, initialUrl);
                 this.finishLoadWithObserver();
             } catch (error) {
-                if (!this.isRequestTokenActive(requestToken)) return;
+                if (!this.isRequestTokenActive(requestToken)) {
+                    if (error.status === 429) GalleryMeta.noteRateLimit(error.headers, 429);
+                    return;
+                }
                 this.handleLoadError(error);
             }
         },

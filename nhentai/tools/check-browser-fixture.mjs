@@ -1215,13 +1215,13 @@ export async function exercise() {
     await wait(()=>$(reader) && !$(modal),'favorites reader');
     const readerUrl=location.href, readerState=JSON.stringify(history.state);
     lab.releaseFavorites();
-    await wait(()=>$('a.cover[href="/g/777/"]'),'favorites pagination');
+    await wait(()=>$('a.cover[href$="/g/777/"]'),'favorites pagination');
     check(location.href===readerUrl && JSON.stringify(history.state)===readerState,'pagination preserves reader history');
     await close();
     check(location.href===readerUrl,'favorites back stack');
     result.backoffMs=Math.round(lab.attempts[1]-lab.attempts[0]);
     check(lab.attempts.length===2 && result.backoffMs>=1990,'429 Retry-After backoff');
-    const appended=$('a.cover[href="/g/777/"]').parentElement;
+    const appended=$('a.cover[href$="/g/777/"]').parentElement;
     const removeFavorite=appended.querySelector('.remove-button');
     await wait(()=>appended.querySelector(launch),'favorite preview');
     await sleep(100);

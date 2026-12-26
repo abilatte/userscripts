@@ -49,8 +49,12 @@
             }
         },
 
+        getRateLimitRemainingMs() {
+            return Math.max(0, this.rateLimitedUntil - GalleryMetaTransport.now());
+        },
+
         isRateLimited() {
-            return this.rateLimitedUntil > GalleryMetaTransport.now();
+            return this.getRateLimitRemainingMs() > 0;
         },
 
         async waitForWindowSlot() {
@@ -76,10 +80,12 @@
                 const current = cache.get(id);
                 if (current) return current;
                 if (!stored || storeGeneration !== GalleryMetaStore.generation) return null;
-                cache.set(id, stored);
-                PageMetaResolver.rememberResolvedMeta(id, stored, generation);
+                // 旧版 IDB 记录可能含有其他账号的屏蔽状态。
+                const { blacklisted, ...meta } = stored;
+                cache.set(id, meta);
+                PageMetaResolver.rememberResolvedMeta(id, meta, generation);
                 RuntimeMetrics.storeHit++;
-                return stored;
+                return meta;
             }).finally(() => {
                 if (this.storeReads.get(id)?.promise === promise) this.storeReads.delete(id);
             });
@@ -89,12 +95,14 @@
 
         // 视口预取直接调用 enqueue。公开 get 显式传入 normal 或 interactive。
         enqueue(id, { priority = 'prefetch' } = {}) {
+            const session = currentPageSession();
             const pending = this.lookups.get(id) || this.queuedMap.get(id);
+            const active = this.inFlight.get(id);
             const cached = cache.get(id);
             const decision = GalleryMetaQueuePolicy.decideEnqueue(id, {
                 cached,
                 pageCached: !cached && PageMetaResolver.resolveLocal(id),
-                inFlight: this.inFlight.get(id) || null,
+                inFlight: active?.promise,
                 queued: pending?.promise
             });
 
@@ -104,12 +112,13 @@
                 return Promise.resolve(decision.value);
             }
             if (decision.action === 'share-inflight' || decision.action === 'share-queued') {
+                if (priority !== 'prefetch') (active || pending).passive = false;
                 if (priority === 'interactive') this.prioritize(id);
                 else if (priority === 'normal' && pending?.priority === 'prefetch') pending.priority = priority;
                 return decision.promise;
             }
 
-            const task = { id, priority, storeGeneration: GalleryMetaStore.generation };
+            const task = { id, priority, passive: priority === 'prefetch', session, storeGeneration: GalleryMetaStore.generation };
             this.lookups.set(id, task);
             task.promise = this.resolveOrQueue(task);
             return task.promise;
@@ -121,9 +130,11 @@
             try {
                 const stored = await this.readStored(id);
                 if (stored) return stored;
+                if (this.shouldSkip(task)) return null;
                 // 预取已执行 prewarm。429 期间的详情未命中直接排队，不旁路发起列表请求。
-                if (task.priority !== 'prefetch' && !this.isRateLimited()) {
+                if (!task.passive && !this.isRateLimited()) {
                     const meta = await PageMetaResolver.resolve(id);
+                    if (this.shouldSkip(task)) return null;
                     if (isCompleteMeta(meta, id)) {
                         RuntimeMetrics.cacheHit++;
                         cache.set(id, meta);
@@ -145,6 +156,11 @@
             });
         },
 
+        shouldSkip(task) {
+            return task.session !== currentPageSession()
+                || (task.passive && (isViewportNetworkPaused() || task.session.accountMismatch));
+        },
+
         prioritize(id) {
             const lookup = this.lookups.get(id);
             if (lookup) lookup.priority = 'interactive';
@@ -162,7 +178,7 @@
             console.warn('[nHentai Pro] Gallery meta requests are being rate-limited (HTTP 429), queue has slowed down.');
         },
 
-        handleRateLimitedResponse(res, now = GalleryMetaTransport.now()) {
+        handleRateLimitedResponse(res, now = GalleryMetaTransport.now(), maxHeaderBackoffMs = this.maxHeaderBackoffMs) {
             RuntimeMetrics.fetch429++;
             RuntimeMetrics.recordFailure(now);
             this.last429At = now;
@@ -172,7 +188,7 @@
                 minInterval: this.minInterval,
                 maxInterval: this.maxInterval,
                 rateLimitedUntil: this.rateLimitedUntil,
-                maxHeaderBackoffMs: this.maxHeaderBackoffMs
+                maxHeaderBackoffMs
             });
             this.minInterval = next.minInterval;
             this.lastRateLimitDelayMs = next.lastRateLimitDelayMs || 5000;
@@ -180,7 +196,7 @@
             this.logRateLimitWarning(now);
         },
 
-        async fetchMeta(id, storeGeneration = GalleryMetaStore.generation) {
+        async fetchMeta(id, task) {
             const generation = PageMetaResolver.generation;
             const controller = GalleryMetaTransport.createAbortController();
             let timeoutId;
@@ -192,16 +208,18 @@
                 let data = null;
 
                 for (let index = 0; index < endpoints.length; index++) {
-                    const endpoint = endpoints[index];
+                    const endpoint = resolveNhentaiApiUrl(endpoints[index]);
                     if (index === 0) await Config.refreshCredentials();
                     // 每一次 HTTP 都占用窗口额度，等待配额不消耗响应超时。
                     do {
                         await this.waitForWindowSlot();
                     } while (this.isRateLimited());
+                    if (this.shouldSkip(task)) return null;
                     this.lastRequestTime = GalleryMetaTransport.now();
                     this.recentRequests.push(this.lastRequestTime);
                     timeoutId = setTimeout(() => controller.abort(), this.requestTimeoutMs);
                     const res = await GalleryMetaTransport.fetch(endpoint, {
+                        mode: 'same-origin',
                         signal: controller.signal,
                         headers: buildNhentaiApiHeaders(endpoint)
                     });
@@ -215,6 +233,7 @@
                     }
                     if (!res.ok) throw new Error(res.statusText || `HTTP ${res.status}`);
                     data = await res.json();
+                    if (task.session !== currentPageSession()) return null;
                     break;
                 }
 
@@ -226,7 +245,8 @@
                 if (!isCompleteMeta(meta, id)) throw new Error('Incomplete gallery metadata');
                 cache.set(id, meta);
                 PageMetaResolver.rememberResolvedMeta(id, meta, generation);
-                void GalleryMetaStore.put(id, meta, storeGeneration);
+                const { blacklisted, ...publicMeta } = meta;
+                void GalleryMetaStore.put(id, publicMeta, task.storeGeneration);
                 RuntimeMetrics.fetchOk++;
                 return meta;
             } catch (e) {
@@ -270,11 +290,10 @@
                     continue;
                 }
 
-                const requestPromise = this.fetchMeta(id, queued.storeGeneration);
-                this.inFlight.set(id, requestPromise);
+                this.inFlight.set(id, queued);
 
                 try {
-                    const meta = await requestPromise;
+                    const meta = await this.fetchMeta(id, queued);
                     queued.resolve(meta);
                 } finally {
                     this.inFlight.delete(id);

@@ -2,7 +2,6 @@
     const FavoriteService = (() => {
         const listeners = new Map();
         const mounted = new Map();
-        const identityUrl = '/api/v2/user';
         const maxEntries = 200;
         let retryAt = 0;
         let account = null;
@@ -71,14 +70,14 @@
             }
         }
 
-        function replaceAccount(session, expired = false) {
+        function replaceAccount(session) {
             const previous = account;
             const { auth, siteId, guest } = session;
             const key = auth.startsWith('Key ');
             account = {
-                session, auth, siteId, eligible: key || (!!auth && !guest),
-                expired, entries: new Map(), controller: new AbortController(),
-                userId: expired || key ? '' : siteId
+                session, siteId, eligible: key || (!guest && (!!auth || session.loggedIn)),
+                expired: session.expired, entries: new Map(), controller: new AbortController(),
+                userId: session.verifiedUserId
             };
             if (previous) {
                 previous.controller.abort();
@@ -103,21 +102,6 @@
         function checkRequest(owner) {
             assertPageSession(owner.session);
             if (Date.now() < retryAt) throw Object.assign(new Error('Favorite cooldown'), { status: 429, cooldown: true });
-        }
-
-        // 无可靠页面 ID（或 API Key 拥有者可能不同）时，所有挂载共享一次身份确认。
-        async function identify(owner) {
-            if (owner.userId) return;
-            owner.identifying ??= requestNhentaiApiJson(identityUrl, {
-                method: 'GET', signal: owner.controller.signal, beforeFetch: () => checkRequest(owner)
-            }).then(user => {
-                if (user?.error || !/^[1-9]\d*$/.test(String(user?.id)) || !Number.isSafeInteger(Number(user.id))) {
-                    throw new Error('Invalid user');
-                }
-                owner.userId = String(user.id);
-                owner.expired = false;
-            }).finally(() => { owner.identifying = null; });
-            await owner.identifying;
         }
 
         function touch(owner, id) {
@@ -167,10 +151,10 @@
             };
         }
 
-        function run(id, change, remove = false) {
+        function run(id, change, remove = false, originalOwnerId = '') {
             id = String(id);
             const owner = currentAccount();
-            if ((!owner.eligible && !(remove && owner.session.loggedIn)) || !/^[1-9]\d*$/.test(id)) {
+            if (!owner.eligible || !/^[1-9]\d*$/.test(id)) {
                 if (remove) report({ status: 401 });
                 return Promise.resolve('unknown');
             }
@@ -184,7 +168,7 @@
                 if (remove && entry.method === 'GET') {
                     return entry.flight.then(state => {
                         if (owner !== currentAccount()) return 'unknown';
-                        return state === 'favorited' ? run(id, true, true) : state;
+                        return state === 'favorited' ? run(id, true, true, originalOwnerId) : state;
                     });
                 }
                 return entry.flight;
@@ -206,22 +190,29 @@
             // 未知时点击只能重新查询。进行中的点击合并，绝不排队反向写入。
             const method = remove ? 'DELETE' : !change || entry.state === 'unknown' ? 'GET'
                 : entry.state === 'favorited' ? 'DELETE' : 'POST';
+            const ownerId = originalOwnerId || owner.userId || owner.session.verifiedUserId || owner.siteId;
             entry.method = method;
             entry.state = 'pending';
             entry.flight = Promise.resolve().then(async () => {
                 let next = 'unknown';
                 try {
                     checkRequest(owner);
-                    await identify(owner);
+                    const userId = await verifyRequestOwner(owner.session, {
+                        ownerId, requireIdentity: owner.expired,
+                        signal: owner.controller.signal, beforeFetch: () => checkRequest(owner)
+                    });
+                    owner.userId = userId;
+                    owner.expired = false;
                     const beforeFetch = () => {
                         checkRequest(owner);
-                        if (method !== 'GET' || owner.auth.startsWith('Key ')) assertAccountOwner(owner.session, owner.userId);
+                        assertAccountOwner(owner.session, userId, ownerId);
                     };
                     beforeFetch();
                     next = await requestFavoriteState(id, method, owner.session, beforeFetch, owner.controller.signal);
                 } catch (error) {
                     if (owner !== currentAccount()) {
-                        if (error.accountChanged && method !== 'GET') report(error);
+                        if (error.accountMismatch || error.status === 401) report(error);
+                        else if (method !== 'GET') report({ accountChanged: true });
                         return 'unknown';
                     }
                     if (error.status === 429 && !error.cooldown) {
@@ -231,7 +222,7 @@
                     }
                     report(error);
                     if (error.status === 401) {
-                        replaceAccount(owner.session, true);
+                        expirePageSession(owner.session);
                         return 'unknown';
                     }
                 }
@@ -269,8 +260,15 @@
             };
             const unsubscribe = subscribe(id, render);
             button.onclick = () => {
+                if (button.disabled) return;
+                const shownAccount = account;
                 const shown = button.dataset.state;
-                if (button.disabled || shown !== getState(id)) return;
+                const current = getState(id);
+                if (shownAccount !== account) {
+                    report({ accountChanged: true });
+                    return 'unknown';
+                }
+                if (shown !== current) return;
                 return run(id, true);
             };
             button.dispose = () => {
@@ -288,12 +286,12 @@
             return button;
         }
 
-        function remove(id, generation) {
+        function remove(id, generation, ownerId) {
             if (generation !== undefined && generation !== currentPageSession().generation) {
                 report({ accountChanged: true });
                 return Promise.resolve('unknown');
             }
-            return run(id, true, true);
+            return run(id, true, true, ownerId);
         }
 
         return { getState, subscribe, mountButton, remove, refresh: id => run(id, false), toggle: id => run(id, true) };

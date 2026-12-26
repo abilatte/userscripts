@@ -827,38 +827,36 @@
 
     let langFilterOutsideClickBound = false;
 
+    const NAVBAR_MENU_SELECTOR = 'nav, header, .menu, .dropdown-menu, #site-menu';
+    const HIDDEN_PROMO_SELECTOR = 'li[data-nh-promo-hidden="1"]';
+
     function isNavbarPromotion(link) {
-        return /(^|\.)tsyndicate\.com\.?$/i.test(link.hostname || '')
-            || /AI\s*Sluts/i.test(link.textContent);
+        // HTMLAnchorElement.hostname 已经解析过 URL，不匹配查询串、路径或相似域名。
+        if (/(^|\.)tsyndicate\.com\.?$/i.test(link.hostname || '')) return true;
+        const text = link.textContent.replace(/[\p{P}\p{S}\u200d\ufe0f]+/gu, '').trim().replace(/\s+/g, ' ');
+        if (/^ai\s*(?:sluts|jerk\s*off|porn)$/i.test(text)) return true;
+        return /(^|\.)(twitter|x)\.com\.?$/i.test(link.hostname || '') && link.matches('ul.menu.left > li > a')
+            && (/^(twitter|x)$/i.test(text) || (!text && !!link.querySelector('.fa-twitter')));
     }
 
     function hideNavbarPromotions(context) {
-        // 桌面和抽屉菜单可同时存在，嵌套菜单只隐藏链接所在的那一行。
-        const selector = 'nav li a, .menu li a, .dropdown-menu li a, li.desktop a, li a[href*="tsyndicate.com" i]';
-        for (const link of context.querySelectorAll(selector)) {
-            if (isNavbarPromotion(link)) link.closest('li')?.classList.add(GALLERY_STATE_CLASSES.hidden);
+        const scope = context.closest?.(NAVBAR_MENU_SELECTOR) || context;
+        const hidden = GALLERY_STATE_CLASSES.hidden;
+        const previous = new Set(scope.querySelectorAll(HIDDEN_PROMO_SELECTOR));
+        if (scope.matches?.(HIDDEN_PROMO_SELECTOR)) previous.add(scope);
+        // 按最近的菜单行处理。一个条目可能有多个链接，不能由最后一个链接决定是否恢复。
+        for (const link of scope.querySelectorAll(':is(' + NAVBAR_MENU_SELECTOR + ') :is(a, button)')) {
+            const item = link.closest('li');
+            if (!item?.closest(NAVBAR_MENU_SELECTOR) || !isNavbarPromotion(link)) continue;
+            previous.delete(item);
+            if (item.classList.contains(hidden)) continue;
+            item.dataset.nhPromoHidden = '1';
+            item.classList.add(hidden);
         }
-    }
-
-    function cleanNavbarPromoItems(container) {
-        if (!container) return;
-        Array.from(container.children).forEach(child => {
-            const link = child.querySelector(':scope > a, :scope > button');
-            if (child.matches('li.dropdown') && link?.querySelector('.fa-bars') && child.querySelector(':scope > .dropdown-menu')) {
-                child.remove();
-                return;
-            }
-            if (!link) return;
-            const text = link.textContent.trim().toLowerCase();
-            const host = link.hostname || '';
-
-            const isAI = text.includes('ai jerk off') || text.includes('ai porn') || isNavbarPromotion(link);
-            const isTwitter = /(^|\.)(twitter|x)\.com$/i.test(host) || link.querySelector('.fa-twitter');
-
-            if (isAI || isTwitter) {
-                child.remove();
-            }
-        });
+        for (const item of previous) {
+            item.classList.remove(hidden);
+            delete item.dataset.nhPromoHidden;
+        }
     }
 
     const navbarLanguages = [
@@ -886,7 +884,7 @@
         const navLeft = document.querySelector('ul.menu.left');
         if (!navLeft) return;
 
-        cleanNavbarPromoItems(navLeft);
+        hideNavbarPromotions(navLeft);
 
         if (!Config.get('showLangDropDown') || document.getElementById('nh-lang-filter')) {
             syncNavbarLayout();

@@ -153,7 +153,7 @@ const escape = mode => mode.handleKeydown({ key: 'Escape', preventDefault() {} }
         }];
         let dialogs = launch, settings;
         env.document.getElementById = id => id === 'nh-settings-overlay' ? settings : dialogs.find(node => node.id === id);
-        env.document.querySelectorAll = selector => selector === 'dialog[open]' ? dialogs : [];
+        env.document.querySelectorAll = selector => selector === 'dialog:modal' || selector.includes('dialog[open]') ? dialogs : [];
         for (const blocker of ['settings', 'nh-library-overlay', 'nh-preview-modal', 'blacklist', 'replacement']) {
             const pending = Promise.withResolvers();
             let started = false;

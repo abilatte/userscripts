@@ -12,6 +12,8 @@
         fullscreenChangeHandler: null,
         closeWatcher: null,
         sessionId: null,
+        openedAt: null,
+        lastPageChangeAt: null,
         source: '',
         initialPage: 1,
         progressChanged: false,
@@ -107,7 +109,9 @@
             if (preserve && (this.currentPage === 1 || ReadingModeStorage.get(this.currentGalleryId))) return;
             ReadingModeStorage.set(this.currentGalleryId, {
                 page: this.currentPage,
-                total: this.totalPages
+                total: this.totalPages,
+                // 防抖和退出都可能晚于其他标签页的删除，沿用实际阅读动作的时间。
+                updatedAt: this.hasChangedPage ? this.lastPageChangeAt : this.openedAt
             }, preserve);
             this.progressChanged = true;
         },
@@ -513,8 +517,20 @@
         },
 
         hasBlockingModalAboveReader(sourceDialog = null) {
-            return !!document.getElementById('nh-settings-overlay') || queryAll(document, 'dialog[open]')
-                .some(dialog => dialog !== sourceDialog && !this.overlay?.contains(dialog));
+            const aboveReader = dialog => dialog !== sourceDialog && !this.overlay?.contains(dialog);
+            // 宿主的非模态 dialog 也有 open 属性，只有 :modal 能说明它占用了顶层。
+            let modals = [];
+            try {
+                modals = queryAll(document, 'dialog:modal');
+            } catch {
+                // 旧浏览器不支持 :modal 时，仍检查脚本自己的弹窗。
+            }
+            if (modals.some(aboveReader)) return true;
+            const settings = document.getElementById('nh-settings-modal');
+            if (document.getElementById('nh-settings-overlay')
+                || (settings && !settings.hidden && settings.getClientRects?.().length)) return true;
+            return queryAll(document, '#nh-settings-modal[open], #nh-preview-modal[open], '
+                + '#nh-reading-library[open], #nh-library-overlay[open], #nh-block-manager[open]').some(aboveReader);
         },
 
         bindCloseWatcher() {
@@ -788,13 +804,16 @@
         },
 
         setCurrentPage(page) {
-            this.currentPage = page;
+            // 翻回起始页也是一次翻页，同页定位则不刷新时间。
+            if (page !== this.currentPage) {
+                this.currentPage = page;
+                this.hasChangedPage = true;
+                this.lastPageChangeAt = Date.now();
+            }
             if (!this.isDraggingScrollbar && this.jumpDestination != null && Math.abs(page - this.jumpDestination) >= 3) {
                 this.jumpDestination = null;
                 this.view.showJumpBack(null);
             }
-            // 只记实际页码变化。翻回起始页也仍然属于已翻页会话。
-            if (page !== this.initialPage) this.hasChangedPage = true;
         },
 
         capturePosition() {
@@ -938,6 +957,7 @@
             this.initialPage = this.currentPage;
             this.progressChanged = false;
             this.hasChangedPage = false;
+            this.lastPageChangeAt = this.openedAt;
             // 仅打开不改写旧进度。
             this.clearSaveTimer();
             this.scrollContainer.scrollLeft = (this.scrollContainer.scrollWidth - this.scrollContainer.clientWidth) / 2;
@@ -1327,6 +1347,7 @@
                 this.currentPage = 1;
 
                 this.sessionId = crypto.randomUUID();
+                this.openedAt = Date.now();
                 OverlayScrollLock.acquire('reader', { anchor: this.returnFocus?.closest?.('.gallery') || this.returnFocus });
                 this.buildOverlay(meta);
                 OverlayScrollLock.ensurePosition();

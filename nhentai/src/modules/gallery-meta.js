@@ -1,5 +1,7 @@
     // GalleryMeta 是画廊元数据能力的唯一外部 interface。
     // Resolver、RequestQueue、PrefetchManager 与缓存均属于内部 implementation。
+    let fallbackRateLimitedUntil = 0;
+
     const GalleryMeta = {
         get(id, { priority = 'normal' } = {}) {
             const targetId = String(id || '').trim();
@@ -9,6 +11,7 @@
         },
 
         refresh(context = document, data = NhentaiUserscriptBridge.getData()) {
+            if (typeof currentPageSession === 'function') currentPageSession();
             const pageContext = PageMetaResolver.getContext();
             const seeded = PageMetaResolver.seedFromUserscriptContext(pageContext, data);
             if (!seeded && Array.isArray(data?.galleries) && data.galleries.length) {
@@ -20,7 +23,28 @@
             PrefetchManager.scheduleScan(60);
         },
 
-        // 分页与详情共用响应头解析，分页不改变详情队列的退避状态。
+        pruneDetached() {
+            if (typeof PrefetchManager !== 'undefined') PrefetchManager.pruneDetached();
+        },
+
+        // 分页、列表和详情共用一个截止时间，调用方不持有队列或时钟。
+        getRateLimitRemainingMs() {
+            if (typeof RequestQueue !== 'undefined') return RequestQueue.getRateLimitRemainingMs();
+            return Math.max(0, fallbackRateLimitedUntil - Date.now());
+        },
+
+        noteRateLimit(headers, status = 429) {
+            // 保留分页原有的长 Retry-After 上限，让队列也等待完整的分页冷却时间。
+            if (status !== 429) return;
+            if (typeof RequestQueue !== 'undefined') {
+                RequestQueue.handleRateLimitedResponse({ headers }, GalleryMetaTransport.now(), 2147483647 - 20);
+                return;
+            }
+            const now = Date.now();
+            const delay = GalleryMetaQueuePolicy.getRateLimitBackoffMs(headers, now, 2147483647 - 20);
+            fallbackRateLimitedUntil = Math.max(fallbackRateLimitedUntil, now + delay);
+        },
+
         getRateLimitBackoffMs(headers, now, maxDelayMs) {
             return GalleryMetaQueuePolicy.getRateLimitBackoffMs(headers, now, maxDelayMs);
         },

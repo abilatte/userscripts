@@ -258,6 +258,9 @@
             CREDENTIAL_FIELDS.forEach(key => delete values[key]);
             return JSON.parse(JSON.stringify(values));
         },
+        normalizeSettings(raw) {
+            return this.normalize(parseSettingsRecord(raw));
+        },
         load() {
             this.dirty.clear();
             this.deferredKeys.clear();

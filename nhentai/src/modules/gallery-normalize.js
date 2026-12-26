@@ -1,5 +1,14 @@
     // ===== 3.5 画廊元数据归一化与列表辅助 =====
     const galleryListMetaCache = new LRUCache(1500);
+    // bridge 在切号后可能再次交出同一批旧对象。只复用公共字段，不重新认领屏蔽标记。
+    const galleryBlacklistGenerations = new WeakMap();
+
+    function galleryBlacklistFlag(entry) {
+        if (typeof entry.blacklisted !== 'boolean') return undefined;
+        const generation = (pageSession || currentPageSession()).generation;
+        if (!galleryBlacklistGenerations.has(entry)) galleryBlacklistGenerations.set(entry, generation);
+        return galleryBlacklistGenerations.get(entry) === generation ? entry.blacklisted : undefined;
+    }
 
     function normalizeGalleryTagIds(data) {
         const source = Array.isArray(data?.tag_ids) ? data.tag_ids
@@ -56,7 +65,7 @@
             total: Number(data.num_pages ?? data.total_pages ?? pages.length),
             tag_ids: tagIds,
             tagIds,
-            blacklisted: typeof data.blacklisted === 'boolean' ? data.blacklisted : undefined,
+            blacklisted: galleryBlacklistFlag(data),
             tags: Array.isArray(data.tags) ? data.tags : [],
             thumbnail,
             thumbnailWidth: Number(data.thumbnail_width || data.thumbnail?.width || data.cover?.width) || 0,
@@ -73,7 +82,7 @@
         entries.forEach(entry => {
             const id = String(entry?.id || entry?.galleryId || '');
             if (!id) return;
-            const meta = entry.galleryId ? { ...entry } : normalizeGalleryMeta(entry);
+            const meta = entry.galleryId ? { ...entry, blacklisted: galleryBlacklistFlag(entry) } : normalizeGalleryMeta(entry);
             const previous = galleryListMetaCache.get(id);
             // 缺失仅代表这次没有返回，显式的 [] / false 才能清除已有证据。
             if (!Array.isArray(meta.tag_ids)) meta.tag_ids = previous?.tag_ids;

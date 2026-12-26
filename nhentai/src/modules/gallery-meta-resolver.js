@@ -154,15 +154,22 @@
             return this.storeEntries(context.signature, entries);
         },
 
-        async fetchJson(endpoint) {
+        async fetchJson(endpoint, session, { passive = false, privateFavorites = false } = {}) {
             const beforeFetch = () => {
-                if (RequestQueue.isRateLimited()) throw new Error('Gallery metadata cooldown');
+                assertPageSession(session);
+                if (passive && isViewportNetworkPaused()) {
+                    throw Object.assign(new Error('Passive metadata paused'), { paused: true });
+                }
+                if (RequestQueue.isRateLimited()) throw Object.assign(new Error('Gallery metadata cooldown'), { paused: true });
             };
             beforeFetch();
-            return requestNhentaiApiJson(endpoint, { method: 'GET', beforeFetch });
+            if (privateFavorites) return requestPrivateFavoritesPage(endpoint, session, { beforeFetch });
+            const payload = await requestNhentaiApiJson(endpoint, { method: 'GET', beforeFetch });
+            assertPageSession(session);
+            return payload;
         },
 
-        async resolveNamespaceTagId(context) {
+        async resolveNamespaceTagId(context, session, passive) {
             const key = `${context.namespace}:${context.slug}`;
             if (this.tagIdCache.has(key)) return this.tagIdCache.get(key);
             const userscriptTagId = NhentaiUserscriptBridge.getCurrentTagId(context);
@@ -170,7 +177,8 @@
                 this.tagIdCache.set(key, userscriptTagId);
                 return userscriptTagId;
             }
-            const payload = await this.fetchJson(`/api/v2/tags/${context.namespace}/${context.slug}`);
+            const endpoint = `/api/v2/tags/${context.namespace}/${context.slug}`;
+            const payload = await this.fetchJson(endpoint, session, { passive });
             const tagInfo = this.unwrapObject(payload);
             const tagId = Number(tagInfo?.id || 0);
             if (tagId > 0) {
@@ -180,26 +188,29 @@
             return 0;
         },
 
-        async fetchPageEntries(context) {
+        async fetchPageEntries(context, session = currentPageSession(), passive = false) {
             if (!context) return [];
+            const fetchList = async endpoint => this.unwrapList(await this.fetchJson(endpoint, session, {
+                passive, privateFavorites: context.type === 'favorites'
+            }));
             if (context.type === 'home') {
-                return this.unwrapList(await this.fetchJson(`/api/v2/galleries?page=${context.page}`));
+                return fetchList(`/api/v2/galleries?page=${context.page}`);
             }
             if (context.type === 'search') {
                 const query = encodeURIComponent(context.query || '');
                 const sort = encodeURIComponent(context.sort || 'date');
-                return this.unwrapList(await this.fetchJson(`/api/v2/search?query=${query}&sort=${sort}&page=${context.page}`));
+                return fetchList(`/api/v2/search?query=${query}&sort=${sort}&page=${context.page}`);
             }
             if (context.type === 'favorites' && /^\/user\/favorites\/?$/.test(context.pathname)) {
                 const query = encodeURIComponent(context.query);
                 const sort = encodeURIComponent(context.sort);
-                return this.unwrapList(await this.fetchJson(`/api/v2/favorites?q=${query}&sort=${sort}&page=${context.page}`));
+                return fetchList(`/api/v2/favorites?q=${query}&sort=${sort}&page=${context.page}`);
             }
             if (context.type === 'namespace') {
-                const tagId = await this.resolveNamespaceTagId(context);
+                const tagId = await this.resolveNamespaceTagId(context, session, passive);
                 if (!tagId) return [];
                 const sort = encodeURIComponent(context.sort || 'date');
-                return this.unwrapList(await this.fetchJson(`/api/v2/galleries/tagged?tag_id=${tagId}&sort=${sort}&page=${context.page}`));
+                return fetchList(`/api/v2/galleries/tagged?tag_id=${tagId}&sort=${sort}&page=${context.page}`);
             }
             return [];
         },
@@ -209,7 +220,7 @@
             const normalized = [];
             for (const entry of entries) {
                 if (!entry?.id && !entry?.galleryId) continue;
-                const meta = entry.galleryId ? entry : normalizeGalleryMeta(entry);
+                const meta = entry.galleryId ? { ...entry, blacklisted: galleryBlacklistFlag(entry) } : normalizeGalleryMeta(entry);
                 const id = String(meta.galleryId || '');
                 if (!id) continue;
                 const complete = isCompleteMeta(meta, id);
@@ -233,16 +244,19 @@
             return stored;
         },
 
-        async ensurePopularEntries() {
-            if (RequestQueue.isRateLimited()) return null;
+        async ensurePopularEntries({ passive = false } = {}) {
+            const session = currentPageSession();
+            const sessionGeneration = session.generation;
+            if (RequestQueue.isRateLimited() || (passive && isViewportNetworkPaused())) return null;
             if ((Date.now() - this.popularFetchedAt) < this.popularCacheTtlMs) {
                 return null;
             }
             if (this.popularInFlightPromise) {
                 return this.popularInFlightPromise;
             }
-            this.popularInFlightPromise = this.fetchJson(API_ENDPOINTS.popularGalleries)
+            const request = this.fetchJson(API_ENDPOINTS.popularGalleries, session, { passive })
                 .then(payload => {
+                    if (currentPageSession().generation !== sessionGeneration) return null;
                     const entries = this.unwrapList(payload);
                     this.storeInlineEntries(entries);
                     this.popularFetchedAt = Date.now();
@@ -253,12 +267,15 @@
                     return null;
                 })
                 .finally(() => {
-                    this.popularInFlightPromise = null;
+                    if (this.popularInFlightPromise === request) this.popularInFlightPromise = null;
                 });
-            return this.popularInFlightPromise;
+            this.popularInFlightPromise = request;
+            return request;
         },
 
-        async ensureContextEntries(targetIds = []) {
+        async ensureContextEntries(targetIds = [], { passive = false } = {}) {
+            const session = currentPageSession();
+            const sessionGeneration = session.generation;
             const context = this.getContext();
             if (!context) return null;
             if (this.hasRecentFailure(context.signature)) return null;
@@ -273,17 +290,25 @@
             // 当前页列表已就绪时缺失的 id 不属于这一页（如无限滚动后地址栏已切到下一页），重复请求同一页也拿不到。
             if (seededEntry) return seededEntry;
             if (this.isFresh(cachedEntry)) return cachedEntry;
-            if (RequestQueue.isRateLimited()) return cachedEntry;
+            if (RequestQueue.isRateLimited() || (passive && isViewportNetworkPaused())) return cachedEntry;
             if (this.inFlightPromise && this.inFlightSignature === context.signature
                 && this.inFlightGeneration === this.generation) return this.inFlightPromise;
 
             RuntimeMetrics.pageListFetch++;
             const generation = ++this.generation;
             this.inFlightGeneration = generation;
-            const requestPromise = this.fetchPageEntries(context)
-                .then(entries => this.storeEntries(context.signature, entries, generation))
+            const requestPromise = this.fetchPageEntries(context, session, passive)
+                .then(entries => {
+                    if (currentPageSession().generation !== sessionGeneration) return null;
+                    return this.storeEntries(context.signature, entries, generation);
+                })
                 .catch(error => {
-                    if (error?.status === 429) RequestQueue.handleRateLimitedResponse(error);
+                    if (error?.status === 429) {
+                        RequestQueue.handleRateLimitedResponse(error);
+                        return null;
+                    }
+                    if (error.paused || error.accountChanged || error.accountMismatch
+                        || currentPageSession().generation !== sessionGeneration) return null;
                     if (generation !== this.generation || context.signature !== this.getContext()?.signature) return null;
                     this.rememberFailure(context.signature);
                     if (Config.get('showDevPanel')) {
@@ -316,7 +341,8 @@
             return this.getStoredMeta(this.getActiveEntry(), targetId, allowPartial);
         },
 
-        async resolve(id, { allowPartial = false } = {}) {
+        async resolve(id, { allowPartial = false, passive = false } = {}) {
+            const session = currentPageSession();
             const targetId = String(id || '');
             if (!targetId) return null;
             const local = this.resolveLocal(targetId, { allowPartial });
@@ -332,26 +358,29 @@
                 return this.getStoredMeta(cachedEntry, targetId, allowPartial);
             }
 
-            const entry = await this.ensureContextEntries([targetId]);
+            const entry = await this.ensureContextEntries([targetId], { passive });
+            if (session !== currentPageSession() || session.accountMismatch) return null;
             const resolved = this.getStoredMeta(entry, targetId, allowPartial);
             if (resolved) return resolved;
 
             if (allowPartial && context.type === 'home' && !RequestQueue.isRateLimited()) {
-                await this.ensurePopularEntries();
+                await this.ensurePopularEntries({ passive });
+                if (session !== currentPageSession()) return null;
                 return this.getListMeta(targetId);
             }
             return null;
         },
 
         prewarm(galleryIds = []) {
+            currentPageSession();
             const missingIds = galleryIds
                 .map(id => String(id || ''))
                 .filter(id => id && !this.resolveLocal(id, { allowPartial: true }));
             if (!missingIds.length) return;
-            if (RequestQueue.isRateLimited()) {
+            if (RequestQueue.isRateLimited() || isViewportNetworkPaused()) {
                 return Promise.all(missingIds.map(id => RequestQueue.readStored(id)));
             }
-            return this.ensureContextEntries(missingIds);
+            return this.ensureContextEntries(missingIds, { passive: true });
         },
 
         rememberResolvedMeta(id, meta, generation = this.generation) {
@@ -381,3 +410,19 @@
             return normalized;
         }
     };
+
+    // 页面签名可以在切号前后完全相同。新会话不能等待旧单飞、沿用失败/热门 TTL，
+    // 或把旧账号的 false 当作可解除当前卡片屏蔽的证据。
+    sessionListeners.add(() => {
+        PageMetaResolver.generation++;
+        PageMetaResolver.activeEntry = null;
+        PageMetaResolver.activeSignature = '';
+        PageMetaResolver.inFlightPromise = null;
+        PageMetaResolver.inFlightSignature = '';
+        PageMetaResolver.popularInFlightPromise = null;
+        PageMetaResolver.popularFetchedAt = 0;
+        PageMetaResolver.failedSignature = '';
+        for (const store of [galleryListMetaCache, partialCache, cache]) {
+            for (const meta of store.cache.values()) delete meta.blacklisted;
+        }
+    });

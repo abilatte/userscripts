@@ -300,7 +300,10 @@
             let resume = null;
             const prev = $('.nh-light-prev'), next = $('.nh-light-next');
             title.textContent = link.closest('.gallery').querySelector('.caption')?.textContent || '#' + id;
-            $('a').href = '/g/' + id + '/';
+            // 详情入口只使用当前站点，不能让页面的 <base> 决定目标站点。
+            if (window.location?.origin) {
+                $('.nh-light-detail').href = new URL('/g/' + id + '/', window.location.origin).href;
+            }
             tags.setAttribute('aria-controls', drawer.id);
             tags.setAttribute('aria-expanded', 'false');
             actions.hidden = !ReadingMode.isEnabled();

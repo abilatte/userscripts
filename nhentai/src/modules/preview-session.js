@@ -104,21 +104,11 @@
 
     const ownedInlinePreview = '.inline-preview-ui[data-nh-owned="1"]';
     function bindPreviewOwnership() {
-        // 内联进度条在自建容器插入封面之前初始化，此时能准确取得所属节点。
-        const createSeek = createPreviewSeekController;
-        createPreviewSeekController = options => {
-            const ui = options.seek.parentElement;
-            if (ui?.classList.contains('inline-preview-ui')) ui.dataset.nhOwned = '1';
-            return createSeek(options);
-        };
-
         // 画廊复用时，旧的统一清理还会在 dispose 后查询一次封面。两条路径遵守同一归属约束。
         const selectAll = queryAll;
-        queryAll = (root, selector) => {
-            const nodes = selectAll(root, selector);
-            if (!selector.includes('.inline-preview-ui')) return nodes;
-            return nodes.filter(node => !node.matches('.inline-preview-ui') || node.matches(ownedInlinePreview));
-        };
+        queryAll = (root, selector) => selectAll(root, selector.includes('.inline-preview-ui')
+            ? selector.replace(/\.inline-preview-ui(?=\s*(?:,|$))/g, ownedInlinePreview)
+            : selector);
     }
 
     function remountPreviews() {

@@ -15,10 +15,15 @@
         const previews = new Map();
         const readErrors = new Set();
         let initialization;
-        let writes = Promise.resolve();
         let readTimeout = 2500;
+        let writeTimeout = 10000;
         let batch = { ok: true };
-        const pending = new Set();
+        const keyQueues = new Map();
+        // Config 先迁移旧凭据再清理设置，先提交空凭据再写清除时间。
+        const prerequisites = new Map([
+            ['user_settings', 'nh_api_credentials_legacy_v1'],
+            ['nh_api_credentials_cleared_v1', 'nh_api_credentials_v1']
+        ]);
         const revisions = new Map();
         const watchers = new Map();
         const refreshErrors = new Set();
@@ -40,9 +45,30 @@
         }
 
         function watchValues(keys, callback) {
-            const listener = (key, oldValue, value, remote) => {
-                if (remote === false) return;
-                notify(key, value);
+            const listener = (key, oldValue, newValue, remote) => {
+                if (remote === false || capabilities.storage === 'memory') return;
+                // 事件可能迟到，载荷只代表过去一次写入。新通知和本地提交都会使旧读失效。
+                const version = Symbol();
+                revisions.set(key, version);
+                const accept = value => {
+                    if (revisions.get(key) === version) notify(key, value);
+                };
+                const failed = () => {
+                    if (revisions.get(key) === version) refreshErrors.add(key);
+                };
+                const reload = () => {
+                    if (revisions.get(key) !== version) return;
+                    try {
+                        const value = readStorage(key);
+                        return typeof value?.then === 'function' ? value.then(accept, failed) : accept(value);
+                    } catch {
+                        failed();
+                    }
+                };
+                // 部分管理器会在 setValue 返回前等待监听回调，不从回调返回写队列本身。
+                const queued = keyQueues.get(key);
+                if (queued) void queued.then(reload);
+                else return reload();
             };
             for (const key of keys) {
                 watchers.set(key, callback);
@@ -74,16 +100,20 @@
             watchers.get(keys[0])?.();
         }
 
-        function boundedRead(result) {
-            if (typeof result?.then !== 'function') return result;
-            capabilities.storage = 'async';
+        function bounded(result, timeout, message) {
             let timer;
             return Promise.race([
                 Promise.resolve(result),
                 new Promise((_, reject) => {
-                    timer = setTimeout(() => reject(new Error('GM read timeout')), readTimeout);
+                    timer = setTimeout(() => reject(new Error(message)), timeout);
                 })
             ]).finally(() => clearTimeout(timer));
+        }
+
+        function boundedRead(result) {
+            if (typeof result?.then !== 'function') return result;
+            capabilities.storage = 'async';
+            return bounded(result, readTimeout, 'GM read timeout');
         }
 
         function readFailed(key) {
@@ -120,7 +150,33 @@
             }
         }
 
-        function persist(key, operation, transaction = false) {
+        async function withLock(locks, key, operation) {
+            const name = 'nh-pro:' + key;
+            // 原生 Web Locks 可取消排队。仅支持双参数的管理器也不能在超时后执行旧操作。
+            const controller = typeof LockManager !== 'undefined' && locks instanceof LockManager
+                ? new AbortController() : null;
+            let timer, expired = false;
+            const deadline = new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                    expired = true;
+                    controller?.abort();
+                    reject(new Error('GM lock timeout'));
+                }, writeTimeout);
+            });
+            const acquired = () => {
+                clearTimeout(timer);
+                if (!expired) return operation(true);
+            };
+            try {
+                const request = controller ? locks.request(name, { signal: controller.signal }, acquired)
+                    : locks.request(name, acquired);
+                return await Promise.race([request, deadline]);
+            } finally {
+                clearTimeout(timer);
+            }
+        }
+
+        function persist(key, operation, transaction = false, refreshBefore = []) {
             if (batch.flushing) batch = { ok: true };
             const group = batch;
             const failed = () => {
@@ -132,36 +188,44 @@
             if (capabilities.storage === 'memory' || (!transaction && readErrors.has(key))) return failed();
             const locks = globalThis.navigator?.locks;
             const locked = typeof locks?.request === 'function' && (transaction || capabilities.storage === 'async');
-            if (capabilities.storage === 'sync' && !locked && !pending.size) {
+            const previous = [key, prerequisites.get(key), ...refreshBefore]
+                .map(k => keyQueues.get(k)).filter(Boolean);
+            let result;
+            if (capabilities.storage === 'sync' && !locked && !previous.length) {
                 try {
-                    const result = operation(false);
+                    result = operation(false);
                     if (typeof result?.then !== 'function') return true;
-                    capabilities.storage = 'async';
-                    writes = Promise.resolve(result);
                 } catch {
                     return failed();
                 }
             } else {
-                writes = writes.then(() => {
+                result = Promise.all(previous).then(() => {
                     if (!transaction && readErrors.has(key)) throw new Error('GM read failed');
                     // 本页队列保证操作次序，Web Locks 让同源标签页的读改写互斥。
-                    return locked ? locks.request('nh-pro:' + key, () => operation(true)) : operation(false);
+                    return locked ? withLock(locks, key, operation) : operation(false);
                 });
             }
-            const task = writes = writes.then(() => true, failed);
-            pending.add(task);
-            task.then(() => pending.delete(task));
+            const task = Promise.resolve(result).then(() => true, failed);
+            keyQueues.set(key, task);
+            task.then(() => {
+                if (keyQueues.get(key) === task) keyQueues.delete(key);
+            });
             return task;
         }
 
-        function write(key, value) {
-            const result = capabilities.storage === 'async' && gm?.setValue
-                ? gm.setValue(key, value)
-                : legacySet ? legacySet(key, value) : gm.setValue(key, value);
+        function checkedWrite(result) {
             const check = status => {
                 if (status === false) throw new Error('GM write rejected');
             };
-            return typeof result?.then === 'function' ? Promise.resolve(result).then(check) : check(result);
+            if (typeof result?.then !== 'function') return check(result);
+            capabilities.storage = 'async';
+            return bounded(result, writeTimeout, 'GM write timeout').then(check);
+        }
+
+        function write(key, value) {
+            return checkedWrite(capabilities.storage === 'async' && gm?.setValue
+                ? gm.setValue(key, value)
+                : legacySet ? legacySet(key, value) : gm.setValue(key, value));
         }
 
         // updater 返回 undefined 表示跳过写入。进度允许先在缓存预演，持久化时仍以最新值为准。
@@ -170,7 +234,7 @@
         } = {}) {
             let preview;
             if (capabilities.storage === 'memory' || (optimistic && (capabilities.storage === 'async'
-                || readErrors.has(key) || globalThis.navigator?.locks || pending.size))) {
+                || readErrors.has(key) || globalThis.navigator?.locks || keyQueues.has(key)))) {
                 try {
                     const next = updater(GMCompat.getValue(key));
                     if (next !== undefined) {
@@ -208,32 +272,59 @@
 
             function update(locked) {
                 const revision = revisions.get(key);
-                function commit(current, next) {
-                    if (revision === revisions.get(key)) gmValues.set(key, current);
-                    const saved = () => {
-                        discardPreview();
-                        const changed = revision !== revisions.get(key);
-                        // 使尚未完成的旧 refresh 失效。远端通知可能早于或晚于本地落盘，
-                        // 此时重读最终值，不能仅因版本变化而丢弃本次成功的提交。
-                        remember(key, next === undefined ? current : next);
-                        if (capabilities.storage === 'async') {
-                            if (refreshAfter.length) return refreshValues(refreshAfter);
-                            if (changed || (optimistic && next !== undefined)) return refreshValues([key]);
+                function verify(next) {
+                    return then(read(), actual => {
+                        // GM4 可能在不同任务内依次完成两笔已发出的写入。首次核对命中时，
+                        // 再让出一轮事件循环，避免双方都只看到自己刚写的值。
+                        if (capabilities.storage === 'async' && Object.is(actual, next)) {
+                            return new Promise(resolve => setTimeout(resolve, 0)).then(read);
                         }
-                        watchers.get(key)?.();
-                    };
-                    return next === undefined ? saved() : then(write(key, next), saved);
+                        return actual;
+                    });
                 }
-                return then(read(), current => {
-                    const next = updater(current);
-                    if (locked) return commit(current, next);
-                    // 无原子 CAS 时尽量缩短窗口。第二次读取变了，就在新快照上重放本次操作。
-                    return then(read(), latest => commit(latest, Object.is(current, latest) ? next : updater(latest)));
-                });
+                function saved(value) {
+                    discardPreview();
+                    const changed = revision !== revisions.get(key);
+                    remember(key, value);
+                    if (capabilities.storage === 'async') {
+                        if (refreshAfter.length) return refreshValues(refreshAfter);
+                        if (changed || (locked && optimistic)) return refreshValues([key]);
+                    }
+                    watchers.get(key)?.();
+                }
+                function commit(current, next, retries) {
+                    if (revision === revisions.get(key)) gmValues.set(key, current);
+                    if (next === undefined || (retries && Object.is(current, next))) return saved(current);
+                    return then(write(key, next), () => {
+                        if (locked) return saved(next);
+                        // 两页可能都已读完旧快照才开始写。核对落盘值，让出微任务后重放。
+                        return then(verify(next), actual => {
+                            if (Object.is(actual, next)) return saved(actual);
+                            if (retries >= 5) {
+                                notify(key, actual);
+                                throw new Error('GM write conflict');
+                            }
+                            return Promise.resolve().then(() => attempt(actual, retries + 1));
+                        });
+                    });
+                }
+                function attempt(current, retries = 0) {
+                    const replay = retries > 0;
+                    const apply = () => {
+                        const next = updater(current, replay);
+                        if (locked || (replay && next === undefined)) return commit(current, next, retries);
+                        // 让出期间也可能发生写入，每轮都以第二次读取为准。
+                        return then(read(), latest =>
+                            commit(latest, Object.is(current, latest) ? next : updater(latest, replay), retries));
+                    };
+                    // 取得主记录后再复核关联键，避免等待读取摘要时漏掉新进度。重放也须重新复核。
+                    return refreshBefore.length && capabilities.storage === 'async'
+                        ? refreshValues(refreshBefore).then(apply) : apply();
+                }
+                return then(read(), attempt);
             }
 
-            const result = persist(key, locked => refreshBefore.length && capabilities.storage === 'async'
-                ? refreshValues(refreshBefore).then(() => update(locked)) : update(locked), true);
+            const result = persist(key, update, true, refreshBefore);
             if (preview) then(result, ok => {
                 if (ok || previews.get(key) !== preview) return;
                 discardPreview();
@@ -250,8 +341,11 @@
             capabilities,
             async init(keys = ['user_settings', 'nh_api_credentials_v1', 'nh_api_credentials_cleared_v1',
                 'nh_api_credentials_legacy_v1', 'nh_api_credentials_test_v1', 'nh_reading_mode_layout_preset_v2',
-                'nh_reading_mode_progress_v1'], timeoutMs = 2500) {
-                if (!initialization) readTimeout = timeoutMs;
+                'nh_reading_mode_progress_v1'], timeoutMs = 2500, writeTimeoutMs = 10000) {
+                if (!initialization) {
+                    readTimeout = timeoutMs;
+                    writeTimeout = writeTimeoutMs;
+                }
                 initialization ??= Promise.all(keys.map(async key => {
                     const revision = revisions.get(key);
                     const value = await getValueAsync(key, undefined);
@@ -290,20 +384,20 @@
             },
             updateValue,
             setValue(key, value) {
-                revisions.delete(key);
+                revisions.set(key, Symbol());
                 gmValues.set(key, value);
                 return persist(key, () => write(key, value));
             },
             deleteValue(key) {
-                revisions.delete(key);
+                revisions.set(key, Symbol());
                 gmValues.delete(key);
-                return persist(key, () => legacyDelete ? legacyDelete(key) : gm.deleteValue(key));
+                return persist(key, () => checkedWrite(legacyDelete ? legacyDelete(key) : gm.deleteValue(key)));
             },
             async flush() {
                 const group = batch;
                 // 同一批的保存方和调用方都能看到失败。后续写入单独计入下一批。
                 group.flushing = true;
-                const results = await Promise.all(pending);
+                const results = await Promise.all(keyQueues.values());
                 if (group === batch) batch = { ok: true };
                 return group.ok && results.every(Boolean);
             },

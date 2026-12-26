@@ -357,6 +357,12 @@
         };
     }
 
+    const GalleryRuntimeBridge = {
+        isPassiveNetworkPaused() {
+            return typeof GalleryFilters !== 'undefined' && GalleryFilters.isPassiveNetworkPaused();
+        }
+    };
+
     // 观察器、延时检查、resize 和滚动兜底共用这一入口。只在筛选条首次挂载时接入，
     // 点击哨兵仍由 InfiniteScroll 自己处理，包括 429 退避和手动重试。
     function guardGalleryAutoRefill(isSuppressed) {

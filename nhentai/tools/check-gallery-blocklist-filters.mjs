@@ -137,7 +137,7 @@ async function tab(gm4, gm, lang = 'zh', locks) {
     const network = url => {
         stats.requests++;
         stats.urls.push(url);
-        if (String(url).startsWith('/api/v2/galleries?')) return { ok: false, status: 403, json: async () => ({}) };
+        if (new URL(url, window.location.origin).pathname === '/api/v2/galleries') return { ok: false, status: 403, json: async () => ({}) };
         throw new Error('unexpected network');
     };
     const getValue = (key, fallback) => {
@@ -160,11 +160,18 @@ async function tab(gm4, gm, lang = 'zh', locks) {
         },
         window, document, location: window.location, AbortController, URL, queueMicrotask, requestAnimationFrame: fn => fn(),
         console: { ...console, warn: (...args) => stats.warnings.push(args) },
-        setTimeout(fn, delay) { stats.timers.push(delay); return setTimeout(fn, delay).unref(); }, clearTimeout,
+        setTimeout(fn, delay) {
+            stats.timers.push(delay);
+            const timer = setTimeout(fn, delay);
+            return delay ? timer.unref() : timer;
+        }, clearTimeout,
         Option: class extends Element { constructor(label, value) { super('option', '', label); this.value = value; } },
         MutationObserver: class { constructor(callback) { stats.mutate = callback; } observe() {} },
         ...gm4 ? { GM: { getValue: async (...args) => getValue(...args),
-            setValue: async (...args) => setValue(...args), addValueChangeListener: listen } }
+            async setValue(...args) {
+                if (stats.waitForWrite) await stats.waitForWrite(...args);
+                return setValue(...args);
+            }, addValueChangeListener: listen } }
             : { GM_getValue: getValue, GM_setValue: setValue, GM_addValueChangeListener: listen },
         filtersCss: read('src/styles/filters.css'),
         NhentaiUserscriptBridge: { getData: () => ({}) },
@@ -179,7 +186,7 @@ async function tab(gm4, gm, lang = 'zh', locks) {
         'settings-navbar', 'detail-blacklist', 'gallery-normalize', 'gallery-runtime-bridge', 'reader-progress',
         'infinite-scroll', 'gallery-blocklist', 'gallery-filters', 'detail-explore'];
     for (const name of modules) vm.runInContext(source(name), env, { filename: name + '.js' });
-    const api = vm.runInContext('({ GMCompat, Config, GalleryBlocklist, GalleryFilters, SiteBlacklist, InfiniteScroll, '
+    const api = vm.runInContext('({ GMCompat, Config, GalleryBlocklist, GalleryFilters, GalleryRuntimeBridge, SiteBlacklist, InfiniteScroll, '
         + 'ReadingLibrary, ReadingModeStorage, OverlayScrollLock, remember: entries => rememberGalleryListEntries(entries), runLanguageFilter, '
         + 'resetSingleGalleryEnhancementState, refreshGalleryEnhancements, applyReadingProgressBadges })', env);
     await api.GMCompat.init();
@@ -196,9 +203,10 @@ async function tab(gm4, gm, lang = 'zh', locks) {
     function remote(key, value) {
         const old = gm[key];
         gm[key] = value;
-        events.get(key)(key, old, value, true);
+        return events.get(key)(key, old, value, true);
     }
-    return { ...api, document, grid, cards, stats, window, remote, $: sel => document.querySelector(sel),
+    const deliver = (key, value) => events.get(key)(key, undefined, value, true);
+    return { ...api, document, grid, cards, stats, window, remote, deliver, $: sel => document.querySelector(sel),
         visible: () => cards.map(node => !!node.offsetParent) };
 }
 
@@ -226,7 +234,7 @@ for (const gm4 of [false, true]) {
     const other = await tab(gm4, gm);
     assert(other.GalleryBlocklist.has(11));
     await other.GalleryBlocklist.restore(11);
-    env.remote(blockKey, gm[blockKey]);
+    await env.remote(blockKey, gm[blockKey]);
     assert(!blocks.has(11));
     await other.GalleryBlocklist.block(22, 'North');
     env.window.dispatchEvent(new Event('focus'));
@@ -447,6 +455,55 @@ for (const gm4 of [false, true]) {
     pass((gm4 ? 'GM4' : 'GM') + ' · 组合筛选、标签翻译、未知数据补齐、拉黑优先、空页熔断、节点复用与零额外请求');
 }
 
+for (const separateTasks of [false, true]) {
+    const gm = {};
+    const [a, b] = await Promise.all([tab(true, gm), tab(true, gm)]);
+    const gate = Promise.withResolvers(), writes = [];
+    a.stats.waitForWrite = b.stats.waitForWrite = (key, raw) => {
+        assert.equal(key, blockKey);
+        writes.push(Object.keys(JSON.parse(raw)));
+        if (writes.length === 2) gate.resolve();
+        return separateTasks ? gate.promise.then(tick) : gate.promise;
+    };
+    assert.deepEqual(await Promise.all([a.GalleryBlocklist.block(11), b.GalleryBlocklist.block(22)]), [true, true]);
+    assert.deepEqual(writes, [['11'], ['22'], ['11', '22']]);
+    assert.deepEqual(Object.keys(JSON.parse(gm[blockKey])), ['11', '22']);
+    assert(a.GalleryBlocklist.has(11) && a.GalleryBlocklist.has(22));
+    assert.deepEqual(Object.keys(await b.GalleryBlocklist.exportData()), ['11','22']);
+    pass('无锁双页黑名单都完成两次读取后才放行写入，重放收敛为 [11, 22] / '
+        + (separateTasks ? '分次落盘' : '同轮落盘'));
+}
+
+for (const gm4 of [false, true]) {
+    const gm = {};
+    let tail = Promise.resolve();
+    const locks = { request(name, operation) {
+        assert.equal(name, 'nh-pro:' + blockKey);
+        return tail = tail.then(operation);
+    } };
+    const a = await tab(gm4, gm, 'zh', locks), b = await tab(gm4, gm, 'zh', locks);
+    assert(await b.GalleryBlocklist.block(22));
+    const stale = gm[blockKey];
+    assert.deepEqual(Object.keys(JSON.parse(stale)), ['22']);
+    assert(await a.GalleryBlocklist.block(11));
+    const committed = gm[blockKey];
+    assert.deepEqual(Object.keys(JSON.parse(committed)), ['11', '22']);
+    const late = a.deliver(blockKey, stale);
+    assert(a.GalleryBlocklist.has(11), '监听回调内也不能短暂采用旧载荷');
+    await late;
+    assert.equal(a.GMCompat.getValue(blockKey), committed);
+    assert(a.GalleryBlocklist.has(11) && a.GalleryBlocklist.has(22));
+    assert.deepEqual(a.visible(), [false, false, true, true]);
+    a.stats.rejectRead = blockKey;
+    await a.deliver(blockKey, stale);
+    assert(a.GalleryBlocklist.has(11), '读取失败不能降级采用旧载荷');
+    assert(a.GMCompat.hasReadError(blockKey));
+    a.stats.rejectRead = null;
+    await a.deliver(blockKey, stale);
+    assert(!a.GMCompat.hasReadError(blockKey));
+    pass((gm4 ? 'GM4' : 'GM') + ' · B 写 [22]、A 持锁合并 [11, 22] 后投递旧通知，缓存和卡片不回退');
+}
+
 for (const gm4 of [false, true]) {
     const gm = {};
     const original = { 33: { id: '33', title: 'Original', blockedAt: 1 } };
@@ -521,7 +578,7 @@ for (const gm4 of [false, true]) {
         })
     });
     const { document, grid, cards, window, $, stats, visible, GalleryFilters: filters,
-        GalleryBlocklist: blocks, InfiniteScroll: scroll, ReadingModeStorage: progress } = env;
+        GalleryBlocklist: blocks, InfiniteScroll: scroll, ReadingModeStorage: progress, GalleryRuntimeBridge: bridge } = env;
     env.applyReadingProgressBadges(cards);
     assert(cards[0].querySelector('.nh-read-progress.is-finished'));
     assert(!cards[1].querySelector('.nh-read-progress'));
@@ -536,6 +593,7 @@ for (const gm4 of [false, true]) {
     scroll.ensureFallbackListener();
     scroll.sentinel.getBoundingClientRect = () => ({ top: 600 });
     assert(scroll.hasUserScrollActivation(), '筛选前保留无滚动条补页');
+    assert.equal(bridge.isPassiveNetworkPaused(), false);
     window.scrollY = 220;
     scroll.inputIntentSinceInit = scroll.userScrolledSinceInit = true;
     const menu = $('#nh-filter-panel select');
@@ -543,6 +601,7 @@ for (const gm4 of [false, true]) {
     menu.onchange();
     assert.deepEqual(visible(), [true, false, false, true], '阅读状态只使用保存的进度，不用列表元数据改判');
     assert(filters.isSuppressingAutoRefill());
+    assert.equal(bridge.isPassiveNetworkPaused(), true);
     scroll.observe();
     stats.intersect([{ isIntersecting: true }]);
     window.scrollY = 0;
@@ -551,35 +610,52 @@ for (const gm4 of [false, true]) {
     for (const delay of [120, 360, 900]) scroll.checkSentinelVisibility('visibility-' + delay);
     await tick();
     assert.deepEqual(stats.urls, []);
+    assert(bridge.isPassiveNetworkPaused(), '重排触发的 scroll / resize 不得恢复被动请求');
     assert(!scroll.isLoadingState() && !scroll.hasUserScrollActivation());
     window.dispatchEvent(Object.assign(new Event('wheel'), { deltaY: 100 }));
     await tick();
-    assert.deepEqual(stats.urls, ['/api/v2/galleries?page=2']);
+    assert.deepEqual(stats.urls, ['https://local.invalid/api/v2/galleries?page=2']);
     assert(!filters.isSuppressingAutoRefill());
+    assert(!bridge.isPassiveNetworkPaused());
     scroll.resetRetryState();
     scroll.lastAttemptAt = 0;
     filters.change({ reading: 'reading' });
+    assert(bridge.isPassiveNetworkPaused());
     assert.deepEqual(visible(), [false, false, true, false]);
     scroll.checkSentinelVisibility();
     assert.equal(stats.requests, 1);
     await scroll.handleSentinelClick();
     assert.equal(stats.requests, 2);
     assert(!filters.isSuppressingAutoRefill());
+    assert(!bridge.isPassiveNetworkPaused());
     scroll.cleanup();
     filters.change({ reading: 'all' });
     await blocks.block(11);
     blocks.setReveal(true);
     assert(blocks.revealBlocked && cards[0].offsetParent);
+    window.location.hash = 'local';
+    env.runLanguageFilter();
+    assert(blocks.revealBlocked && cards[0].offsetParent);
+    for (const route of ['/search/?q=sky', '/search/?q=moon', '/search/?q=moon&page=2']) {
+        window.location.href = new URL(route, window.location).href;
+        env.runLanguageFilter(cards[1]); // SPA 首批增量更新可能不含之前临时显示的卡片。
+        assert(!blocks.revealBlocked && !cards[0].offsetParent);
+        assert(!cards[0].classList.contains('nh-block-revealed'));
+        assert.equal($('.nh-filter-reveal')['aria-pressed'], 'false');
+        blocks.setReveal(true);
+        assert(cards[0].offsetParent);
+    }
     grid.id = 'related-container';
     cards[0].before(new Element('h2'));
     window.location.pathname = '/g/88/';
     env.runLanguageFilter();
     assert(!blocks.revealBlocked && !cards[0].offsetParent && !$('#nh-gallery-filters'));
+    assert(!bridge.isPassiveNetworkPaused());
     assert(!cards[0].classList.contains('nh-block-revealed'));
     $('.nh-related-read').click();
     assert.deepEqual(cards.map(card => card.classList.contains('nh-explore-read')), [true, false, false, true]);
     assert.equal(stats.requests, 2);
-    pass((gm4 ? 'GM4' : 'GM') + ' · 1/1 进度、角标与推荐一致，真实分页入口零补页，滚轮与点击恢复，详情页复位');
+    pass((gm4 ? 'GM4' : 'GM') + ' · 1/1 进度一致，筛选暂停被动网络，零补页，滚轮与点击恢复，搜索、翻页和详情复位');
 }
 
 {
@@ -587,6 +663,14 @@ for (const gm4 of [false, true]) {
         id: String(10000 + i), title: 'Gallery ' + i, blockedAt: i
     }));
     const { GalleryBlocklist: blocks, $, stats } = await tab(true, {});
+    for (const id of ['1234567890123456789012345', '9007199254740992', Number.MAX_SAFE_INTEGER + 1, [11], '011']) {
+        assert.equal(await blocks.block(id), false);
+        assert.equal(await blocks.merge([{ id, blockedAt: 1 }]), 0);
+        assert.equal(blocks.has(id), false);
+    }
+    assert(await blocks.block(Number.MAX_SAFE_INTEGER));
+    assert(blocks.has(String(Number.MAX_SAFE_INTEGER)));
+    assert(await blocks.restore(Number.MAX_SAFE_INTEGER));
     assert.equal(await blocks.merge([...records, { id: [99], blockedAt: 1 }, { id: '0', blockedAt: null }]), 5001);
     assert.equal(Object.keys(await blocks.exportData()).length, 5001);
     blocks.openManager();
@@ -608,16 +692,18 @@ for (const gm4 of [false, true]) {
 assert.match(read('src/styles/base.css'), /\.nh-helper-hidden\s*\{\s*display:\s*none !important/);
 {
     const css = read('src/styles/filters.css');
+    assert.doesNotMatch(css, /\.inline-preview-ui(?!\[data-nh-owned="1"\])/);
+    assert.equal(css.match(/\.inline-preview-ui\[data-nh-owned="1"\] \.tag-trigger/g).length, 2);
     assert.match(css, /:is\(#nh-gallery-filters, #nh-block-manager\) button, #nh-block-detail, \.gallery > \.nh-block-gallery-btn\s*\{\s*appearance: none;/);
     const badge = css.match(/\.gallery > \.nh-preferred-badge\s*\{([^}]+)\}/)[1];
-    const popup = css.match(/\.inline-preview-ui \.tag-popup\s*\{([^}]+)\}/)[1];
+    const popup = css.match(/\.inline-preview-ui\[data-nh-owned="1"\] \.tag-popup\s*\{([^}]+)\}/)[1];
     const preview = read('src/styles/preview.css').match(/\.inline-preview-ui(?:\[data-nh-owned="1"\])?\s*\{([^}]+)\}/)[1];
     const zIndex = rule => Number(rule.match(/z-index:\s*(\d+)/)[1]);
     const top = rule => Number(rule.match(/top:\s*(\d+)px/)[1]);
     assert(zIndex(badge) < zIndex(preview));
     assert(top(badge) + 22 <= top(popup));
     assert.match(popup, /max-width:\s*calc\(100% - 10px\)/);
-    pass('筛选及拉黑按钮外观、偏好星标与内联预览层级和宽度规则');
+    pass('筛选及拉黑按钮外观、偏好星标与内联预览层级、宽度和 data-nh-owned 样式隔离');
 }
 for (const file of ['gallery-blocklist', 'gallery-filters', 'gallery-runtime-bridge']) {
     assert.doesNotMatch(source(file), /\bGalleryMeta\.get\s*\(/);

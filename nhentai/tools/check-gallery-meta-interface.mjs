@@ -57,7 +57,7 @@ if (!failures.length) {
 }
 
 const publicModule = read('src/modules/gallery-meta.js');
-for (const method of ['get', 'refresh', 'snapshot', 'getRateLimitBackoffMs']) {
+for (const method of ['get', 'refresh', 'snapshot', 'getRateLimitBackoffMs', 'getRateLimitRemainingMs', 'noteRateLimit', 'pruneDetached']) {
     if (new RegExp(`\\n\\s{8}${method}\\(`).test(publicModule)) {
         pass(`GalleryMeta.${method} interface 存在`);
     } else {
@@ -102,35 +102,46 @@ for (const endpoint of ['API_ENDPOINTS.galleryV2', 'API_ENDPOINTS.legacyGallery'
 }
 
 const tick = () => new Promise(resolve => setImmediate(resolve));
+const origin = 'https://nhentai.net';
 const detail = id => ({ id, media_id: '88', num_pages: 1, pages: [{ path: '88/1.jpg' }] });
 
 function createRuntime(overrides = {}) {
     const requests = [];
     const scope = vm.createContext({
         location: new URL('https://nhentai.net/g/1/'), URL, URLSearchParams, AbortController,
-        document: {}, window: {}, IntersectionObserver: class { unobserve() {} }, setTimeout, clearTimeout,
-        GALLERY_SELECTORS: { coverLink: 'a.cover' }, queryAll: () => [],
+        document: {}, window: new EventTarget(), setTimeout, clearTimeout,
+        IntersectionObserver: class {
+            constructor(fn) { this.fire = entries => fn(entries, this); }
+            observed = new Set();
+            observe(el) { this.observed.add(el); }
+            unobserve(el) { this.observed.delete(el); }
+            disconnect() { this.observed.clear(); }
+        },
+        GALLERY_SELECTORS: { coverLink: 'a.cover' }, debounce: fn => fn,
+        getSettingsLanguage: () => 'zh', getUIText: key => key === 'infinite_limited' ? '429 {seconds}' : key,
         getComputedStyle: () => ({ position: 'relative' }),
         console: { warn() {}, error: console.error },
         Config: { get: key => key === 'previewMode' ? 'inline' : undefined, async refreshCredentials() {} },
         API_ENDPOINTS: { galleryV2: id => '/api/v2/galleries/' + id, legacyGallery: id => '/api/gallery/' + id,
             popularGalleries: '/api/v2/galleries/popular' },
-        buildNhentaiApiHeaders: () => ({}),
         async fetch(url) {
             requests.push(url);
-            return { ok: true, json: async () => detail(url.split('/').at(-1)) };
+            return Response.json(/\/galleries\/\d+$/.test(url) ? detail(url.split('/').at(-1)) : []);
         },
-        async requestNhentaiApiJson(url) { requests.push(url); return []; },
         ...overrides
     });
-    for (const name of ['core-cache.js', 'gallery-normalize.js', 'nhentai-bridge.js', ...expectedOrder]) {
+    scope.window.location = scope.location;
+    for (const name of ['core-cache.js', 'dom-utils.js', 'nhentai-bridge.js', 'gallery-normalize.js',
+        'detail-blacklist.js', 'gallery-runtime-bridge.js', 'infinite-scroll.js', ...expectedOrder]) {
         const filename = 'src/modules/' + name;
         vm.runInContext(read(filename), scope, { filename });
     }
+    if (overrides.requestNhentaiApiJson) scope.requestNhentaiApiJson = overrides.requestNhentaiApiJson;
     const api = vm.runInContext(`({
         meta: GalleryMeta, store: GalleryMetaStore, queue: RequestQueue, resolver: PageMetaResolver,
         prefetch: PrefetchManager, transport: GalleryMetaTransport, normalize: normalizeGalleryMeta,
-        remember: rememberGalleryListEntries, loadPageCount, list: galleryListMetaCache, sync: syncGalleryNodeMetaState
+        remember: rememberGalleryListEntries, loadPageCount, list: galleryListMetaCache, sync: syncGalleryNodeMetaState,
+        scroll: InfiniteScroll, site: SiteBlacklist, pageObserver, initPrefetch: PrefetchManager.init.bind(PrefetchManager)
     })`, scope);
     api.prefetch.init = api.prefetch.scheduleScan = () => {};
     api.prefetch.getGalleryId = node => node.id;
@@ -163,11 +174,152 @@ function createRuntime(overrides = {}) {
 }
 
 function pageCard(id) {
-    const badges = [];
+    const badges = [], classes = new Set();
     const cover = { dataset: {}, getAttribute: () => '/g/' + id + '/',
         querySelector: () => badges[0], appendChild: badge => badges.push(badge) };
-    return { id, isConnected: true, badges, querySelector: () => cover,
+    return { id, isConnected: true, badges, dataset: {}, querySelector: () => cover,
+        classList: { contains: name => classes.has(name), toggle: (name, on) => on ? classes.add(name) : classes.delete(name) },
         contains: node => node === cover, addEventListener() {}, removeEventListener() {} };
+}
+
+const viewportConfig = {
+    get: key => key === 'previewMode' ? 'inline' : ['showPageNumbers', 'enableFullBlacklistHide'].includes(key),
+    async refreshCredentials() {}
+};
+
+function observeCards(prefetch, cards) {
+    prefetch.observedGalleries = cards.slice();
+    cards.forEach((card, index) => {
+        prefetch.observedIndexes.set(card, index);
+        prefetch.activeGalleries.add(card);
+        prefetch.observer?.observe(card);
+    });
+}
+
+{
+    const { resolver, prefetch, loadPageCount, list, scope, store, location, requests } = createRuntime({
+        Config: { ...viewportConfig, get: key => key === 'apiKey' ? 'wrong-key' : viewportConfig.get(key) }
+    });
+    location.pathname = '/user/favorites/';
+    scope.window.nhentai_data_v1 = { user: { id: 7 } };
+    let notifications = 0;
+    scope.observeGalleryListEntries(() => { notifications++; });
+    scope.fetch = async (url, options) => {
+        requests.push([url, options.method, options.headers.Authorization]);
+        return Response.json({ id: 8 });
+    };
+    store.get = async () => null;
+    const card = pageCard('77');
+    observeCards(prefetch, [card]);
+    await Promise.all([resolver.prewarm(['77']), resolver.resolve('77', { allowPartial: true }),
+        prefetch.dispatchPrefetch(), loadPageCount(card)]);
+    await resolver.ensureContextEntries(['78']);
+    await tick();
+    assert.deepEqual(requests, [[origin + '/api/v2/user', 'GET', 'Key wrong-key']]);
+    assert.equal(list.size, 0);
+    assert.equal(resolver.activeEntry, null);
+    assert.equal(notifications, 0);
+    assert.deepEqual(card.badges, []);
+    pass('私人收藏 Resolver、角标与预热共用身份守卫，Key 错配仅查一次身份，零列表、详情、缓存及卡片通知');
+}
+
+{
+    const { resolver, location, scope, requests, list } = createRuntime();
+    location.pathname = '/user/favorites/';
+    scope.window.nhentai_data_v1 = { user: { id: 7 } };
+    scope.document.cookie = 'access_token=old';
+    let refreshes = 0;
+    scope.Config.refreshCredentials = async () => {
+        if (++refreshes === 2) scope.document.cookie = 'access_token=new';
+    };
+    scope.fetch = async url => {
+        requests.push(url);
+        return Response.json({ id: 7 });
+    };
+    await resolver.prewarm(['77']);
+    assert.deepEqual(requests, [origin + '/api/v2/user']);
+    assert.equal(list.size, 0);
+    assert.equal(resolver.activeEntry, null);
+    pass('私人收藏补查在实际发送前发现 Cookie 切换即中止');
+}
+
+for (const kind of ['home', 'search', 'namespace', 'favorites', 'popular']) {
+    const { scope, location, resolver, site, list, requests, remember } = createRuntime({
+        Config: viewportConfig, GALLERY_STATE_CLASSES: { blacklisted: 'nh-site-blacklisted' }
+    });
+    location.pathname = { search: '/search/', namespace: '/tag/sky/', favorites: '/user/favorites/' }[kind] || '/';
+    const login = id => {
+        scope.document.cookie = 'access_token=token-' + id;
+        scope.window.nhentai_data_v1 = { user: { id }, page: 'tagDetail', tag: { id: 123, type: 'tag', slug: 'sky' } };
+    };
+    login(7);
+    scope.currentPageSession();
+    const old = Promise.withResolvers(), fresh = Promise.withResolvers();
+    scope.fetch = async (url, { headers }) => {
+        const id = headers.Authorization === 'User token-7' ? 7 : 8;
+        if (url === origin + '/api/v2/user') return Response.json({ id });
+        requests.push([url, id]);
+        return id === 7 ? old.promise : fresh.promise;
+    };
+    const oldBridgeEntry = { id: 90, num_pages: 9, tag_ids: [2], blacklisted: false };
+    resolver.storeInlineEntries([oldBridgeEntry]);
+    assert.equal(resolver.getListMeta('90').blacklisted, false);
+    const start = () => kind === 'popular' ? resolver.ensurePopularEntries() : resolver.ensureContextEntries(['77']);
+    const staleRequest = start();
+    await tick();
+    assert.equal(requests.length, 1);
+    login(8);
+    const newRequest = start();
+    await tick();
+    assert.equal(list.get('90').blacklisted, undefined);
+    assert.equal(resolver.getListMeta('90').blacklisted, undefined);
+    remember([oldBridgeEntry]);
+    assert.equal(list.get('90').blacklisted, undefined, '同一 bridge 对象不可重新带回旧账号 false');
+    assert.deepEqual(requests.map(([, id]) => id), [7, 8]);
+    const card = pageCard('77');
+    remember([{ id: 77, blacklisted: true }]);
+    site.applyToGallery(card);
+    assert.ok(card.classList.contains('nh-site-blacklisted'));
+    let notifications = 0;
+    scope.observeGalleryListEntries(() => { notifications++; site.applyToGallery(card); });
+    old.resolve(Response.json({ result: [{ ...detail(77), blacklisted: false }, detail(78)] }));
+    assert.equal(await staleRequest, null);
+    assert.equal(notifications, 0);
+    assert.equal(list.has('78'), false);
+    assert.equal(resolver.activeEntry, null);
+    assert.equal(resolver.popularFetchedAt, 0);
+    assert.equal(list.get('77').blacklisted, true);
+    site.applyToGallery(card);
+    assert.ok(card.classList.contains('nh-site-blacklisted'));
+    const shared = start();
+    await tick();
+    assert.equal(requests.length, 2, '旧请求 finally 不得清掉新会话的单飞');
+    fresh.resolve(Response.json({ result: [{ id: 77, tag_ids: [2], num_pages: 7, blacklisted: true }] }));
+    await Promise.all([newRequest, shared]);
+    assert.equal(notifications, 1);
+    assert.equal(list.get('77').total, 7);
+    assert.ok(card.classList.contains('nh-site-blacklisted'));
+    scope.document.cookie = '';
+    delete scope.window.nhentai_data_v1.user;
+    scope.currentPageSession();
+    assert.equal(list.get('77').blacklisted, undefined);
+    assert.equal(resolver.activeEntry, null);
+    assert.equal(resolver.popularFetchedAt, 0);
+    pass(kind + ' 切号隔离在途、缓存和通知，旧 false 无法解除 nh-site-blacklisted，登出清理账号状态');
+}
+
+{
+    const { store, scope, meta, normalize } = createRuntime();
+    store.get = async id => id === '77' ? normalize({ ...detail(77), blacklisted: false }) : null;
+    let saved;
+    store.put = async (_, data) => { saved = data; };
+    scope.fetch = async () => Response.json({ ...detail(78), blacklisted: true });
+    assert.equal((await meta.get('77')).blacklisted, undefined);
+    assert.equal((await meta.get('78')).blacklisted, true);
+    assert.ok(saved && !Object.hasOwn(saved, 'blacklisted'));
+    scope.document.cookie = 'access_token=changed';
+    assert.equal((await meta.get('78')).blacklisted, undefined);
+    pass('详情在 IDB 读写两端剥离账号屏蔽字段，内存缓存切号后只复用公共信息');
 }
 
 {
@@ -192,6 +344,110 @@ function pageCard(id) {
     assert.equal(meta.snapshot().queue.pageListFetch, 0);
     assert.equal(queue.storeReads.size, 0);
     pass('冷却期间角标、预热、热门、详情共享本地结果，首页列表和热门请求均为零');
+}
+
+function scrollRuntime() {
+    const clock = { now: Date.now() };
+    const timers = new Map();
+    const runtime = createRuntime({
+        Config: { ...viewportConfig },
+        Date: class extends Date { static now() { return clock.now; } },
+        setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+        clearTimeout(fn) { timers.delete(fn); },
+        document: { createElement: () => ({}) }
+    });
+    const { scope, scroll, store, location } = runtime;
+    location.pathname = '/';
+    scope.window.innerHeight = 800;
+    const sentinel = { classList: { add() {}, remove() {} }, isConnected: true,
+        getBoundingClientRect: () => ({ top: 300 }) };
+    const root = {};
+    Object.assign(scroll, {
+        nextUrl: origin + '/?page=2', sentinel, inputIntentSinceInit: true,
+        hasReadingOverlay: () => false, getContentRoot: () => root
+    });
+    store.get = async () => null;
+    return { ...runtime, clock, timers, sentinel };
+}
+
+for (const source of ['home', 'popular', 'detail']) {
+    const { resolver, scope, scroll, sentinel, meta, requests, clock, timers, queue } = scrollRuntime();
+    scope.fetch = async url => {
+        requests.push(url);
+        return requests.length === 1
+            ? new Response(null, { status: 429, headers: { 'Retry-After': '4' } })
+            : new Response(null, { status: 403 });
+    };
+    if (source === 'home') await resolver.ensureContextEntries();
+    if (source === 'popular') await resolver.ensurePopularEntries();
+    if (source === 'detail') await queue.enqueue('99');
+    assert.equal(meta.getRateLimitRemainingMs(), 4000);
+    scroll.checkSentinelVisibility();
+    assert.equal(sentinel.textContent, '429 4');
+    assert.ok(sentinel.disabled);
+    const retry = scroll.retryTimer;
+    assert.equal(timers.get(retry), 1000);
+    clock.now += 1000;
+    retry();
+    assert.equal(sentinel.textContent, '429 3');
+    clock.now += 2999;
+    await scroll.handleSentinelClick();
+    await scroll.loadNextPage({ manual: true });
+    assert.equal(requests.length, 1);
+    assert.equal(meta.snapshot().queue.fetch429, 1, '等待已有冷却不得重复计入 429');
+    clock.now++;
+    await scroll.handleSentinelClick();
+    assert.deepEqual(requests.slice(1), [origin + '/api/v2/galleries?page=2']);
+    assert.equal(scroll.failureStatus, 403);
+    pass(source + ' 的 429 阻止分页可见性检查、手动加载和点击重试，哨兵倒计时到期恢复');
+}
+
+for (const html of [false, true]) {
+    const { scope, scroll, resolver, meta, requests, loadPageCount, store, normalize, prefetch, clock } = scrollRuntime();
+    if (html) scroll.nextUrl = origin + '/list/?page=2';
+    scope.fetch = async url => {
+        requests.push(url);
+        return new Response(null, { status: 429, headers: html ? {} : { 'RateLimit-Reset': '7' } });
+    };
+    await scroll.loadNextPage();
+    const delay = html ? 5000 : 7000;
+    assert.equal(scroll.retryNotBefore, clock.now + delay);
+    assert.equal(meta.getRateLimitRemainingMs(), delay);
+    assert.equal(meta.snapshot().queue.fetch429, 1);
+    meta.noteRateLimit(new Headers({ 'Retry-After': '99' }), 403);
+    assert.equal(meta.getRateLimitRemainingMs(), delay);
+    const card = pageCard('33');
+    observeCards(prefetch, [card]);
+    store.get = async id => normalize(detail(id));
+    await Promise.all([resolver.ensureContextEntries(), resolver.ensurePopularEntries(), resolver.prewarm(['33']),
+        prefetch.dispatchPrefetch(), loadPageCount(card), meta.get('33')]);
+    assert.equal(card.badges[0].textContent, '1P');
+    assert.equal(requests.length, 1);
+    assert.equal(meta.snapshot().queue.pageListFetch, 0);
+    clock.now += delay - 1;
+    assert.equal(meta.getRateLimitRemainingMs(), 1);
+    await scroll.loadNextPage({ manual: true });
+    assert.equal(requests.length, 1);
+    clock.now++;
+    scope.fetch = async url => { requests.push(url); return Response.json([]); };
+    await resolver.ensurePopularEntries();
+    assert.equal(requests[1], origin + '/api/v2/galleries/popular');
+    pass((html ? 'HTML' : 'API') + ' 分页 429 反向冷却列表、热门、角标与预热，期间可复用 IDB');
+}
+
+{
+    const { scope, scroll, meta, requests, sentinel } = scrollRuntime();
+    const credentials = Promise.withResolvers();
+    scope.Config.refreshCredentials = () => credentials.promise;
+    const pending = scroll.loadNextPage();
+    meta.noteRateLimit(new Headers({ 'Retry-After': '901' }));
+    meta.noteRateLimit(new Headers({ 'Retry-After': '2' }));
+    credentials.resolve();
+    await pending;
+    assert.deepEqual(requests, []);
+    assert.equal(sentinel.textContent, '429 901');
+    assert.equal(meta.snapshot().queue.fetch429, 2);
+    pass('分页等待凭据时若共享冷却推进，发送前拦截且不回退 HTML，短冷却不能缩短原截止时间');
 }
 
 for (const source of ['popular', 'home']) {
@@ -254,7 +510,7 @@ for (const source of ['popular', 'home']) {
     await resolver.prewarm(['70']);
     await meta.get('70');
     assert.deepEqual(delays, [1000, 2000]);
-    assert.deepEqual(requests, ['/api/v2/galleries/70']);
+    assert.deepEqual(requests, [origin + '/api/v2/galleries/70']);
     pass('详情队列睡眠期间冷却延长，唤醒后再次检查截止时间');
 }
 
@@ -280,7 +536,7 @@ for (const source of ['popular', 'home']) {
         assert.equal(card.badges[0]?.textContent, '1P');
     }
     assert.deepEqual(reads, ids);
-    assert.deepEqual(requests, ['/api/v2/galleries/74']);
+    assert.deepEqual(requests, [origin + '/api/v2/galleries/74']);
     const signature = resolver.getContext().signature;
     resolver.storeEntries(signature, Array.from({ length: 501 }, (_, i) => detail(i + 100)));
     const { byId } = resolver.activeEntry;
@@ -316,6 +572,133 @@ for (const source of ['popular', 'home']) {
     pass('增量预取释放脱离 DOM 的节点并压紧索引，存活节点不重复注册');
 }
 
+for (const trigger of ['pruneDetached', 'prefetchObserver', 'pageObserver']) {
+    const { prefetch, meta, pageObserver, initPrefetch } = createRuntime();
+    initPrefetch();
+    const cards = Array.from({ length: 100 }, (_, i) => pageCard(String(i + 1)));
+    observeCards(prefetch, cards);
+    for (const card of cards) {
+        pageObserver.observe(card);
+        prefetch.deferredPageCounts.add(card);
+        prefetch.pendingAppends.add(card);
+        card.isConnected = false;
+    }
+    const entries = [{ isIntersecting: false, target: cards[99] }];
+    if (trigger === 'pruneDetached') meta.pruneDetached();
+    if (trigger === 'prefetchObserver') prefetch.observer.fire(entries);
+    if (trigger === 'pageObserver') pageObserver.fire(entries);
+    assert.equal(prefetch.observedIndexes.size, 0);
+    assert.equal(prefetch.observedGalleries.length, 0);
+    assert.equal(prefetch.activeGalleries.size, 0);
+    assert.equal(prefetch.pendingAppends.size, 0);
+    assert.equal(prefetch.deferredPageCounts.size, 0);
+    assert.equal(pageObserver.observed.size + prefetch.observer.observed.size, 0);
+    prefetch.teardown();
+    pass(trigger + ' 在纯删除 100 节点后立即清空视口索引、观察器与待处理集合');
+}
+
+{
+    let paused = true;
+    const { scope, location, requests, initPrefetch, prefetch, pageObserver, loadPageCount, meta, store, normalize, resolver } =
+        createRuntime({ Config: viewportConfig, document: { createElement: () => ({}) },
+            GalleryFilters: { isPassiveNetworkPaused: () => paused } });
+    location.pathname = '/';
+    initPrefetch();
+    const cards = ['31', '32', '33'].map(pageCard);
+    observeCards(prefetch, cards);
+    const reads = [];
+    resolver.storeInlineEntries([{ id: 31, num_pages: 12, tag_ids: [1] }]);
+    store.get = async id => { reads.push(id); return id === '32' ? normalize(detail(id)) : null; };
+    scope.fetch = async url => {
+        requests.push(url);
+        return Response.json({ result: [{ id: 33, num_pages: 23, tag_ids: [2] }] });
+    };
+    await Promise.all([prefetch.dispatchPrefetch(), ...cards.map(loadPageCount)]);
+    await tick();
+    assert.deepEqual(reads, ['32', '33']);
+    assert.deepEqual(requests, []);
+    assert.equal(meta.snapshot().queue.pageListFetch, 0);
+    assert.equal(meta.snapshot().prefetch.prefetchScheduled, 0);
+    assert.deepEqual(cards.map(card => card.badges[0]?.textContent), ['12P', '1P', undefined]);
+    assert.ok(prefetch.deferredPageCounts.has(cards[2]));
+    assert.equal(cards[2].querySelector().dataset.pageProcessed, undefined);
+    paused = false;
+    await prefetch.dispatchPrefetch();
+    assert.ok(pageObserver.observed.has(cards[2]));
+    pageObserver.fire([{ target: cards[2], isIntersecting: true }]);
+    await tick();
+    assert.equal(cards[2].badges[0].textContent, '23P');
+    assert.deepEqual(requests, [origin + '/api/v2/galleries?page=1']);
+    prefetch.teardown();
+    pass('筛选暂停时角标和视口预热仅命中内存或 IDB，未命中零远程请求，解除暂停后重扫补齐');
+}
+
+for (const source of ['list', 'detail']) {
+    let paused = false;
+    const gate = Promise.withResolvers();
+    const { location, requests, loadPageCount, store, prefetch } = createRuntime({
+        Config: { ...viewportConfig, refreshCredentials: () => gate.promise },
+        GalleryFilters: { isPassiveNetworkPaused: () => paused }
+    });
+    if (source === 'list') location.pathname = '/';
+    store.get = async () => null;
+    const card = pageCard('37');
+    const pending = loadPageCount(card);
+    await tick();
+    paused = true;
+    gate.resolve();
+    await pending;
+    assert.deepEqual(requests, []);
+    assert.ok(prefetch.deferredPageCounts.has(card));
+    pass(source + ' 等待凭据期间筛选暂停，已排队的被动请求仍在发送前停止');
+}
+
+{
+    let paused = false;
+    const gate = Promise.withResolvers();
+    const { meta, queue, requests, store } = createRuntime({
+        Config: { ...viewportConfig, refreshCredentials: () => gate.promise },
+        GalleryFilters: { isPassiveNetworkPaused: () => paused }
+    });
+    store.get = async () => null;
+    store.put = async () => {};
+    const active = queue.enqueue('61');
+    await tick();
+    assert.equal(meta.snapshot().queue.inFlight, 1);
+    const pending = queue.enqueue('62');
+    await tick();
+    queue.prioritize('62');
+    paused = true;
+    const click = meta.get('61', { priority: 'interactive' });
+    gate.resolve();
+    assert.equal(await active, await click);
+    assert.equal((await click).total, 1);
+    assert.equal(await pending, null);
+    assert.deepEqual(requests, [origin + '/api/v2/galleries/61']);
+    pass('筛选暂停只阻止被动请求，悬停提优仍受限，主动打开可接管同一在途请求');
+}
+
+{
+    const errors = [];
+    const { meta, store, scope, requests } = createRuntime({
+        document: { baseURI: 'https://evil.invalid/base/' },
+        console: { error: (...args) => errors.push(args), warn() {} }
+    });
+    store.get = async () => null;
+    store.put = async () => {};
+    scope.fetch = async (url, { mode }) => {
+        requests.push([url, mode]);
+        return url.includes('/v2/') ? new Response(null, { status: 404 }) : Response.json(detail(91));
+    };
+    assert.equal((await meta.get('91')).total, 1);
+    scope.API_ENDPOINTS.galleryV2 = () => '//evil.invalid/api/v2/galleries/92';
+    assert.equal(await meta.get('92'), null);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0][1].message, /same-origin/);
+    assert.deepEqual(requests, [[origin + '/api/v2/galleries/91', 'same-origin'], [origin + '/api/gallery/91', 'same-origin']]);
+    pass('跨源 base 下详情 v2 和 legacy 均使用同源绝对 URL，显式跨源端点零请求');
+}
+
 for (const capacity of [1, 2]) {
     const { queue, meta, transport, store } = createRuntime();
     const requests = [], waits = [];
@@ -331,7 +714,7 @@ for (const capacity of [1, 2]) {
     store.put = async () => {};
     queue.maxRequestsPerWindow = capacity;
     assert.equal((await meta.get('75')).total, 1);
-    assert.deepEqual(requests, ['/api/v2/galleries/75', '/api/gallery/75']);
+    assert.deepEqual(requests, [origin + '/api/v2/galleries/75', origin + '/api/gallery/75']);
     assert.deepEqual(waits, capacity === 1 ? [queue.requestWindowMs + 10] : []);
     assert.equal(queue.recentRequests.length, capacity);
 }
@@ -373,7 +756,7 @@ pass('v2 404 后 legacy 单独计入窗口，额度耗尽先等窗口释放');
     assert.equal(meta.snapshot().queue.storeHit, 1);
     sleep.resolve();
     assert.equal((await miss).galleryId, '10');
-    assert.deepEqual(requests, ['/api/v2/galleries/10']);
+    assert.deepEqual(requests, [origin + '/api/v2/galleries/10']);
     pass('429 休眠期间先查 IDB，预取和交互共享查询，命中不发列表或详情请求');
 }
 
@@ -425,13 +808,13 @@ pass('v2 404 后 legacy 单独计入窗口，额度耗尽先等窗口释放');
     assert.deepEqual(requests, []);
     const full = await meta.get('22');
     assert.equal(full.pages[0].path, '88/1.jpg');
-    assert.deepEqual(requests, ['/api/v2/galleries/22']);
+    assert.deepEqual(requests, [origin + '/api/v2/galleries/22']);
     meta.refresh({}, { galleries: Array.from({ length: 501 }, (_, i) => detail(i + 1000)) });
     assert.equal((await meta.get('1000')).galleryId, 1000, '详情 LRU 淘汰后仍复用完整列表记录');
-    assert.deepEqual(requests, ['/api/v2/galleries/22']);
+    assert.deepEqual(requests, [origin + '/api/v2/galleries/22']);
     meta.refresh({}, { galleries: [{ id: 25, num_pages: 0, tags: [] }] });
     await Promise.all([resolver.prewarm(['21', '25']), resolver.prewarm(['25'])]);
-    assert.deepEqual(requests, ['/api/v2/galleries/22', '/api/v2/galleries?page=3']);
+    assert.deepEqual(requests, [origin + '/api/v2/galleries/22', origin + '/api/v2/galleries?page=3']);
     pass('无限滚动复用页数与标签，详情单独补全，缺失列表数据仍按页去重');
 }
 

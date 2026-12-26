@@ -12,7 +12,8 @@
     }
 
     function validReadingId(value) {
-        return (typeof value === 'string' || Number.isSafeInteger(value)) && /^[1-9]\d*$/.test(value);
+        return (typeof value === 'string' || typeof value === 'number')
+            && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
     }
 
     const ReadingModeStorage = {
@@ -39,6 +40,7 @@
             const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
             if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
             const all = {};
+            if (includeDeleted && validReadingTimestamp(data._meta?.floor)) all._meta = { floor: data._meta.floor };
             for (const [id, record] of Object.entries(data)) {
                 if (!validReadingId(id)) continue;
                 if (record?.deletedAt != null) {
@@ -66,15 +68,15 @@
         set(galleryId, record, preserveExisting = false) {
             if (!validReadingId(galleryId)) return 0;
             const id = String(galleryId);
-            const next = this.normalize({ ...record, updatedAt: record?.updatedAt ?? Date.now() });
-            if (!next) return 0;
-
             // close 会再次提交当前页。hasChangedPage 在首次翻页后一直为真，
             // 因而还要比较本会话上次提交的页码，不能用远端页码的大小判断回读。
             const active = typeof ReadingMode !== 'undefined' && ReadingMode.sessionId
                 && String(ReadingMode.currentGalleryId) === id;
+            const actionAt = active ? (ReadingMode.hasChangedPage ? ReadingMode.lastPageChangeAt : ReadingMode.openedAt) : null;
+            const next = this.normalize({ ...record, updatedAt: record?.updatedAt ?? actionAt ?? Date.now() });
+            if (!next) return 0;
             const sessionId = active ? ReadingMode.sessionId : null;
-            const save = { sessionId, id, page: next.page };
+            const save = { sessionId, id, page: next.page, actionAt: record.updatedAt ?? actionAt };
             if (active) preserveExisting ||= !ReadingMode.hasChangedPage;
             else if (record.updatedAt == null) preserveExisting ||= this.get(id)?.page === next.page;
             return this.merge({ [id]: next }, preserveExisting, save);
@@ -84,20 +86,46 @@
         trim(all) {
             const entries = Object.entries(all);
             const recent = field => entries.filter(([, item]) => item[field] != null)
-                .sort((a, b) => b[1][field] - a[1][field]).slice(0, READING_RECORD_LIMIT);
-            return Object.fromEntries([...recent('updatedAt'), ...recent('deletedAt')]);
+                .sort((a, b) => b[1][field] - a[1][field]);
+            const deleted = recent('deletedAt');
+            const kept = Object.fromEntries([...recent('updatedAt').slice(0, READING_RECORD_LIMIT),
+                ...deleted.slice(0, READING_RECORD_LIMIT)]);
+            // 按时间倒序，首个淘汰项就是本次淘汰的最大删除时间。旧数据没有下界，仍接受时间 0。
+            const evicted = deleted[READING_RECORD_LIMIT];
+            if (evicted) kept._meta = { floor: Math.max(all._meta?.floor ?? 0, evicted[1].deletedAt) };
+            else if (all._meta) kept._meta = all._meta;
+            return kept;
         },
 
-        async erase(ids = null) {
-            const ok = await GMCompat.updateValue(READING_MODE_PROGRESS_KEY, raw => {
+        // 单条和全清沿用 ID 接口，分组清空传入确认时的快照，只返回最终事务实际删除的版本。
+        async erase(targets = null, tab = null) {
+            const expected = tab === 'finished' ? 'finished' : 'reading';
+            let removed;
+            const ok = await GMCompat.updateValue(READING_MODE_PROGRESS_KEY, (raw, replay) => {
                 const all = this.parse(raw, true);
                 const deletedAt = Date.now();
-                for (const id of ids ?? Object.keys(all)) {
-                    if (validReadingId(id) && all[id]?.deletedAt == null) all[id] = { deletedAt };
+                const previous = removed;
+                removed = new Map();
+                let changed = false;
+                for (const target of targets ?? Object.keys(all)) {
+                    const id = tab ? target.id : target;
+                    if (!validReadingId(id)) continue;
+                    const latest = all[id];
+                    if (latest?.deletedAt != null) {
+                        if (replay && previous.get(id) === latest.deletedAt) removed.set(id, latest.deletedAt);
+                        continue;
+                    }
+                    if (tab && (!latest || latest.updatedAt !== target.updatedAt
+                        || latest.page !== target.page || latest.total !== target.total
+                        || this.getReadingState(latest) !== expected)) continue;
+                    all[id] = { deletedAt };
+                    removed.set(id, deletedAt);
+                    changed = true;
                 }
-                return JSON.stringify(this.trim(all));
+                if (changed) return JSON.stringify(this.trim(all));
             });
             if (!ok) throw new Error('Reading progress write failed');
+            return removed;
         },
 
         // 只提交本次阅读或导入的记录，避免把旧缓存中已淘汰的作品带回来。
@@ -106,16 +134,22 @@
             const incoming = this.parse(records);
             if (!Object.keys(incoming).length) return 0;
             let merged = 0;
-            const result = GMCompat.updateValue(READING_MODE_PROGRESS_KEY, raw => {
+            const result = GMCompat.updateValue(READING_MODE_PROGRESS_KEY, (raw, replay) => {
                 const all = this.parse(raw, true);
+                const floor = all._meta?.floor;
                 // 上一次保存可能仍在排队。到实际提交时才知道是否需要重试。
-                const repeated = save && this.lastSave?.sessionId === save.sessionId
-                    && this.lastSave.id === save.id && this.lastSave.page === save.page;
+                const repeated = save?.sessionId && this.lastSave?.sessionId === save.sessionId
+                    && this.lastSave.id === save.id && this.lastSave.page === save.page
+                    && this.lastSave.actionAt === save.actionAt;
                 merged = 0;
                 for (const [galleryId, record] of Object.entries(incoming)) {
                     const existing = all[galleryId];
-                    if (existing && (preserveExisting || repeated || existing.updatedAt > record.updatedAt
-                        || existing.deletedAt > record.updatedAt || (!save && existing.deletedAt === record.updatedAt))) continue;
+                    // 墓碑淘汰后无法再区分首次打开和旧页退出，只有新的主动翻页可以重建。
+                    if (repeated || (preserveExisting && (existing || floor != null))) continue;
+                    if (record.updatedAt <= floor || existing?.deletedAt >= record.updatedAt
+                        || existing?.updatedAt > record.updatedAt) continue;
+                    if (replay && existing?.updatedAt === record.updatedAt && existing.page === record.page
+                        && existing.total === record.total) continue;
                     all[galleryId] = record;
                     merged++;
                 }
@@ -205,15 +239,15 @@
             return parse(raw);
         }
 
-        async function update(edit) {
+        async function update(edit, options) {
             let result;
-            const ok = await GMCompat.updateValue(key, raw => {
+            const ok = await GMCompat.updateValue(key, (raw, replay) => {
                 const state = parse(raw);
-                result = edit(state);
+                result = edit(state, replay);
                 if (result === undefined) return;
                 state.entries = Object.fromEntries(recent(state).map(item => [item.galleryId, item]));
                 return JSON.stringify(state);
-            });
+            }, options);
             if (!ok) throw new Error('Reading library write failed');
             return result;
         }
@@ -243,26 +277,36 @@
                     return true;
                 }) ?? false;
             },
-            clearTab(ids, tab) {
+            async clearTab(snapshots, tab) {
+                if (!['continue', 'finished', 'later'].includes(tab)) return;
+                const removed = tab === 'later' ? null : await ReadingModeStorage.erase(snapshots, tab);
+                if (removed && !removed.size) return;
                 return update(({ entries }) => {
+                    // 两个键分开提交。等待阅读库写入期间可能又有翻页，摘要仅随本次墓碑删除。
+                    let progress;
+                    if (removed) {
+                        const raw = GMCompat.getValue(READING_MODE_PROGRESS_KEY);
+                        if (GMCompat.hasReadError(READING_MODE_PROGRESS_KEY)) throw new Error('Reading progress read failed');
+                        progress = ReadingModeStorage.parse(raw, true);
+                    }
                     let changed = false;
-                    for (const id of ids) {
+                    for (const { id, lastOpenedAt, readLaterAt } of snapshots) {
                         if (!validReadingId(id)) continue;
                         const item = entries[id];
                         if (!item) continue;
-                        // 弹窗只提供目标 ID。是否仍需保留摘要以本次事务里的标记为准。
                         if (tab === 'later') {
-                            if (!item.readLater) continue;
+                            if (!item.readLater || item.readLaterAt !== readLaterAt) continue;
                             item.readLater = false;
                             item.readLaterAt = Math.max(Date.now(), item.readLaterAt + 1);
                         } else {
-                            if (item.readLater) continue;
+                            if (!removed.has(id) || progress[id]?.deletedAt !== removed.get(id)
+                                || item.readLater || item.lastOpenedAt !== lastOpenedAt) continue;
                             delete entries[id];
                         }
                         changed = true;
                     }
                     return changed || undefined;
-                });
+                }, { refreshBefore: removed ? [READING_MODE_PROGRESS_KEY] : [] });
             },
             clear() {
                 return update(state => {
@@ -285,18 +329,26 @@
             },
             async toggleReadLater(galleryId, summary = {}) {
                 if (!validReadingId(galleryId)) return null;
-                return await update(({ entries }) => {
+                let change, applied;
+                return await update(({ entries }, replay) => {
                     const current = entries[galleryId];
-                    const item = normalize({
-                        ...summary, ...current, galleryId,
-                        lastOpenedAt: current?.lastOpenedAt ?? 0,
+                    // 两次写前读取可以重新决定切换方向，写后重放只能补回同一次操作。
+                    if (!replay) change = {
                         readLater: !current?.readLater,
                         readLaterAt: Math.max(Date.now(), (current?.readLaterAt ?? 0) + 1)
+                    };
+                    if (replay && current?.readLaterAt >= change.readLaterAt) {
+                        applied = current.readLater;
+                        return;
+                    }
+                    const item = normalize({
+                        ...summary, ...current, galleryId, ...change,
+                        lastOpenedAt: current?.lastOpenedAt ?? 0
                     });
                     if (!item) return;
                     entries[galleryId] = item;
                     return item.readLater;
-                }) ?? null;
+                }) ?? applied ?? null;
             },
             async isReadLater(galleryId) {
                 return (await this.get(galleryId))?.readLater === true;

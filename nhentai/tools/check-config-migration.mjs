@@ -16,8 +16,12 @@ const context = vm.createContext({
     GM_setValue: (key, value) => storage.set(key, value),
     fetch: async endpoint => {
         requests.push(endpoint);
-        if (endpoint === '/api/v2/blacklist') {
+        const pathname = new URL(endpoint, location.origin).pathname;
+        if (pathname === '/api/v2/blacklist') {
             return { ok: true, json: async () => [{ id: 17, type: 'artist', name: 'A B', slug: 'a-b' }] };
+        }
+        if (pathname === '/api/v2/user') {
+            return { ok: true, json: async () => ({ id: 42 }) };
         }
         return { status: 429, ok: false, headers: new Headers({'Retry-After':'4'}), json: async () => ({ detail: 'slow down' }) };
     }
@@ -100,6 +104,10 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
     vm.runInContext(fs.readFileSync('src/modules/settings-navbar.js', 'utf8'), context);
     const {zh, en} = vm.runInContext('SettingsUIDict', context);
     assert.deepEqual(Object.keys(zh).sort(),Object.keys(en).sort());
+    for (const key of Object.keys(zh)) {
+        assert.ok(zh[key].trim() && en[key].trim(), key);
+        assert.deepEqual(zh[key].match(/{\w+}/g)?.sort(), en[key].match(/{\w+}/g)?.sort(), key);
+    }
     console.log('[PASS] SettingsUIDict 中英文对等，共 ' + Object.keys(zh).length + ' 个键');
     vm.runInContext('showSettingsModal()', context);
     const html = node('div').innerHTML;
@@ -343,6 +351,47 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         for (const key of ['PreviewModal','ReadingLibraryUI','GalleryBlocklist','trapModalTab']) delete context[key];
         console.log('[PASS] 设置先收起灯箱、阅读中心和黑名单管理窗口，全屏阅读器保留，Esc 只释放设置锁');
     }
+    {
+        // 不让阅读器或另一个窗口的锁掩盖旧窗口释放与设置接管之间的间隙。
+        const lock = vm.runInContext('OverlayScrollLock', context);
+        const html = context.document.documentElement, previous = html.classList;
+        const classes = new Set(), transitions = [];
+        html.classList = {
+            add(name) {
+                if (name === 'nh-scroll-locked' && !classes.has(name)) transitions.push('lock');
+                classes.add(name);
+            },
+            remove(name) {
+                if (classes.delete(name) && name === 'nh-scroll-locked') transitions.push('unlock');
+            }
+        };
+        for (const [owner, module, method] of [
+            ['preview','PreviewModal','close'], ['library','ReadingLibraryUI','close'],
+            ['blocklist','GalleryBlocklist','closeManager']
+        ]) {
+            transitions.length = 0;
+            lock.acquire(owner);
+            let closed = false;
+            context[module] = { [method]() {
+                lock.release(owner);
+                closed = true;
+                assert.ok(lock.isLocked() && classes.has('nh-scroll-locked'), owner);
+            }};
+            openSettings();
+            assert.ok(closed);
+            assert.deepEqual(transitions, ['lock']);
+            node('nh-settings-cancel').onclick();
+            assert.deepEqual(transitions, ['lock', 'unlock']);
+            assert.ok(!lock.isLocked());
+            delete context[module];
+        }
+        context.PreviewModal = { close() { throw Error('close failed'); } };
+        assert.throws(() => openSettings(), /close failed/);
+        assert.ok(!lock.isLocked() && !classes.has('nh-scroll-locked'));
+        delete context.PreviewModal;
+        html.classList = previous;
+        console.log('[PASS] 单独从灯箱、阅读中心或黑名单接管时滚动锁连续，关闭异常不泄漏设置锁');
+    }
     for (const sync of [true, false]) {
         // 走真实的导出按钮、下载 Blob 和文件导入事件。GM4 首次预读不含扩展数据。
         const progress = 'nh_reading_mode_progress_v1', library = 'nh_reading_library_v1';
@@ -386,10 +435,31 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         openSettings(page);
         node('a').click = () => {};
         const download = node('nh-settings-export');
+        // A 已打开表单且有草稿。B 共享存储，独立的 GM4 缓存，不派发跨窗口通知。
+        const other = vm.createContext({
+            window: context.window, setTimeout, clearTimeout,
+            GM_getValue: page.GM_getValue, GM_setValue: page.GM_setValue, GM: page.GM
+        });
+        for (const name of ['gm-compat','reader-policy','config-foundation']) {
+            vm.runInContext(fs.readFileSync('src/modules/' + name + '.js', 'utf8'), other);
+        }
+        const remote = vm.runInContext('Config', other);
+        await vm.runInContext('GMCompat.init()', other);
+        remote.load();
+        node('cfg-reading-mode-background').value = 'warm';
+        const localSettings = config.snapshot(), baseline = config.baseline;
+        assert.ok(await remote.setMany({previewMode:'hover', readingModeBackground:'gray'}));
+        assert.equal(config.get('previewMode'), 'click');
         await download.onclick();
         const text = await exported.text();
         assert.ok(!text.includes(secret) && !text.includes('apiKey'));
         const backup = JSON.parse(text);
+        assert.equal(backup.settings.previewMode, 'hover');
+        assert.equal(backup.settings.readingModeBackground, 'gray');
+        assert.equal(node('cfg-reading-mode-background').value, 'warm');
+        assert.deepEqual(config.snapshot(), localSettings);
+        assert.equal(config.baseline, baseline);
+        console.log('[PASS] 窗口 B 保存后窗口 A 直接导出最新 user_settings，保留本地草稿和基线 / ' + (sync ? '同步 GM' : 'GM4'));
         assert.equal(backup.readingLibrary.paused, true);
         assert.equal(backup.readingLibrary.entries[0].title, 'old');
         assert.equal(backup.blockedGalleries['2'].blockedAt, 2);
@@ -441,11 +511,21 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         await upload({...legacy,libraryHideCovers:false});
         assert.equal(disk.get(covers),false);
         assert.equal(reloadCount,3);
-        unavailable = tags;
-        exported = null;
+        for (unavailable of [tags, 'user_settings']) {
+            exported = null;
+            await download.onclick();
+            assert.equal(exported,null);
+            assert.equal(node('nh-data-message').dataset.state,'failure');
+        }
+        unavailable = undefined;
+        disk.set('user_settings', '{');
         await download.onclick();
-        assert.equal(exported,null);
-        assert.equal(node('nh-data-message').dataset.state,'failure');
+        assert.equal(exported, null);
+        disk.set('user_settings', JSON.stringify({enableHoverPreview:true, readingModePreloadAhead:100}));
+        await download.onclick();
+        const normalized = JSON.parse(await exported.text()).settings;
+        assert.equal(normalized.previewMode, 'inline');
+        assert.equal(normalized.readingModePreloadAhead, 15);
         node('nh-settings-cancel').onclick();
         console.log('[PASS] 全量备份排除凭据，按时间合并、搜索去重限额、旧格式兼容，读写失败不下载或刷新 / ' + (sync ? '同步 GM' : 'GM4'));
     }
@@ -523,7 +603,11 @@ let failure;
 scroll.handleLoadError = error => { failure = error; };
 await scroll.loadNextPage();
 assert.equal(failure?.status, 429);
-assert.deepEqual(requests, ['/api/v2/blacklist', '/api/v2/favorites?q=a%20b&sort=date&page=2']);
+assert.deepEqual(requests, [
+    'https://local.invalid/api/v2/blacklist',
+    'https://local.invalid/api/v2/user',
+    'https://local.invalid/api/v2/favorites?q=a%20b&sort=date&page=2'
+]);
 assert.equal(failure.headers.get('Retry-After'), '4');
 const sentinel = { classList: {add(){},remove(){}}, isConnected:true, getBoundingClientRect:()=>({top:200}) };
 const list = Object.assign(Object.create(scroll), {handleLoadError:handleError, sentinel, status:'idle',
@@ -538,6 +622,7 @@ for (const [headers,ms] of [[failure.headers,4000],[new Headers({'RateLimit-Rese
     assert.equal(list.status,'error');
     list.resetRetryState();
 }
+vm.runInContext('fallbackRateLimitedUntil = 0', context);
 for (const status of [401,403,0]) {
     list.handleLoadError({status});
     assert.equal(list.manualRetryRequired,!!status);
@@ -855,11 +940,14 @@ console.log('[PASS] 覆盖层和路由切换隔离分页、API Key JSON 校验�
     const button = gallery.children[1];
     assert.match(button.className,/remove-button/);
     context.fetch = async (endpoint,init) => {
+        if (new URL(endpoint, location.origin).pathname === '/api/v2/user') {
+            return {ok:true,json:async()=>({id:42})};
+        }
         calls.push([endpoint,init.method,init.credentials]);
         return calls.length===1 ? {ok:false,status:403,json:async()=>({})} : new Response(null,{status:204});
     };
     await Promise.all([button.onclick(event),button.onclick(event)]);
-    assert.deepEqual(calls,[['/api/v2/galleries/123/favorite','DELETE','same-origin']]);
+    assert.deepEqual(calls,[['https://local.invalid/api/v2/galleries/123/favorite','DELETE','same-origin']]);
     assert.ok(!button.disabled && !gallery.removed);
     assert.match(messages.at(-1),/权限/);
     await button.onclick(event);
@@ -1019,25 +1107,51 @@ const observers = vm.createContext({
     MutationObserver: class { constructor(callback) { this.fire = callback; } },
     clearTimeout() {}, setTimeout(callback) { observers.flush = callback; return 1; },
     GALLERY_SELECTORS: { coverLink: 'a.cover', gallery: '.gallery' },
-    resetSingleGalleryEnhancementState() {},
+    resetSingleGalleryEnhancementState() {}, disposeGalleryPreview: assert.fail,
     runUITranslation() {}, runContentTranslation() {}, ReadingMode: { refresh() {} },
     refreshGalleryEnhancements(nodes) { observers.refreshed = nodes; }
 });
 const bootstrap = fs.readFileSync('src/modules/bootstrap.js', 'utf8');
 {
     // 关闭汉化、没有左侧语言菜单时，桌面和移动下拉仍须各自净化。
-    const makeLink = (textContent, hostname) => {
-        const li = {classList:{add(name) { assert.equal(name,'nh-helper-hidden'); li.hidden = true; }}};
-        return {textContent, hostname, li, closest(selector) { assert.equal(selector,'li'); return li; }};
-    };
-    const desktop = makeLink('AI Sluts😈', 'ads.tsyndicate.com');
-    const mobile = makeLink('aISlUtS😈', 'elsewhere.invalid');
-    const domain = makeLink('More', 'tsyndicate.com');
-    const ordinary = makeLink('More', 'tsyndicate.com.example.org');
+    const hidden = 'nh-helper-hidden', rows = [];
+    const menu = { closest: sel => sel.includes('.dropdown-menu') ? menu : null };
+    function makeLink(textContent, href, parent = menu) {
+        const classes = new Set();
+        const li = {
+            dataset:{}, parent, matches: () => false,
+            closest: selector => selector.includes('nav') ? li.parent : null,
+            classList: {
+                add: name => classes.add(name), remove: name => classes.delete(name),
+                contains: name => classes.has(name)
+            },
+            get hidden() { return classes.has(hidden); },
+            remove: assert.fail
+        };
+        const link = {
+            textContent, href, li, get hostname() { return new URL(this.href, location).hostname; },
+            closest: selector => selector === 'li' ? li : li.closest(selector)
+        };
+        li.links = [link];
+        rows.push(li);
+        return link;
+    }
+    const desktop = makeLink('AI Sluts😈', '/promo');
+    const mobile = makeLink('aISlUtS😈', '/more');
+    const domain = makeLink('More', 'https://ads.tsyndicate.com./offer');
+    const ordinary = makeLink('More', 'https://tsyndicate.com.example.org');
+    const body = makeLink('AI Sluts', 'https://tsyndicate.com', null);
+    const about = makeLink('About AI Sluts filters', '/help?q=tsyndicate.com');
+    const help = makeLink('AI Porn filter', '/faq');
+    const alreadyHidden = makeLink('AI Sluts', '/');
+    alreadyHidden.li.classList.add(hidden);
     const document = {querySelectorAll(selector) {
-        assert.ok(selector.includes('.dropdown-menu') && selector.includes('nav li'));
-        return [desktop, mobile, domain, ordinary];
+        const candidates = rows.filter(row => this !== menu || row.parent === menu);
+        if (selector === 'li[data-nh-promo-hidden="1"]') return candidates.filter(row => row.dataset.nhPromoHidden === '1');
+        assert.match(selector, /^:is\(nav, header, \.menu, \.dropdown-menu, #site-menu\) :is\(a, button\)$/);
+        return candidates.filter(row => row.parent).flatMap(row => row.links);
     }};
+    menu.querySelectorAll = document.querySelectorAll;
     const page = vm.createContext({document, Config:{get:()=>false}, LANG_IDS:{},
         GALLERY_STATE_CLASSES:{hidden:'nh-helper-hidden'},
         MutationObserver:class {constructor(fn) { this.fire = fn; }}});
@@ -1045,15 +1159,30 @@ const bootstrap = fs.readFileSync('src/modules/bootstrap.js', 'utf8');
         vm.runInContext(fs.readFileSync('src/modules/'+name+'.js','utf8'),page);
     }
     page.runUITranslation();
-    assert.ok([desktop,mobile,domain].every(link => link.li.hidden));
-    assert.ok(!ordinary.li.hidden);
+    assert.ok([desktop,mobile,domain].every(link => link.li.hidden && link.li.dataset.nhPromoHidden === '1'));
+    assert.ok([ordinary, body, about, help].every(link => !link.li.hidden));
     vm.runInContext(bootstrap.slice(0,bootstrap.indexOf('    function initCoreUI')),page);
-    const late = makeLink('AI  Sluts😈','elsewhere.invalid');
-    const menu = {querySelectorAll:()=>[late]};
-    const target = {closest:selector=>selector.includes('.dropdown-menu') ? menu : null};
-    page.createContentObserver().fire([{type:'childList',target,addedNodes:[],removedNodes:[]}]);
+    const late = makeLink('🔥 A.I. —  Sluts😈!', '/new');
+    const observer = page.createContentObserver();
+    const updateMenu = () => observer.fire([{type:'childList',target:menu,addedNodes:[],removedNodes:[]}]);
+    updateMenu();
     assert.ok(late.li.hidden);
-    console.log('[PASS] 桌面和移动菜单隐藏 AI Sluts😈、无空格变体和推广域名，关闭翻译、晚挂载和相似域名均符合预期');
+    domain.href = '/news?from=tsyndicate.com';
+    observer.fire([{type:'attributes', attributeName:'href', target:domain}]);
+    assert.ok(!domain.li.hidden && !('nhPromoHidden' in domain.li.dataset));
+    desktop.textContent = 'About AI Sluts filters';
+    observer.fire([{type:'characterData',target:{parentElement:desktop}}]);
+    assert.ok(!desktop.li.hidden && !('nhPromoHidden' in desktop.li.dataset));
+    late.li.links = [];
+    alreadyHidden.textContent = 'Home';
+    mobile.li.links.push({ ...about, closest: mobile.closest });
+    updateMenu();
+    assert.ok(!late.li.hidden && mobile.li.hidden && alreadyHidden.li.hidden);
+    assert.ok(!('nhPromoHidden' in alreadyHidden.li.dataset));
+    mobile.li.parent = null;
+    page.runUITranslation();
+    assert.ok(!mobile.li.hidden && !body.li.hidden);
+    console.log('[PASS] 关闭翻译和晚挂载时仅隐藏导航推广，正文、相似域名、About AI Sluts filters 不受影响，SPA 复用恢复');
 }
 // 首次详情页没有任何登录线索，直到黑名单重试结束后才插入右侧账号链接。
 for (const hasApp of [false,true]) {
@@ -1086,7 +1215,11 @@ for (const hasApp of [false,true]) {
         vm.runInContext(fs.readFileSync('src/modules/'+name+'.js','utf8'),env);
     }
     vm.runInContext(bootstrap.slice(0, bootstrap.indexOf('    function initDynamicObservers')),env);
-    env.requestNhentaiApiJson=async()=>{requests++;return [];};
+    env.requestNhentaiApiJson=async endpoint=>{
+        if (String(endpoint).includes('/api/v2/user')) return { id: 42 };
+        requests++;
+        return [];
+    };
     const site=vm.runInContext('SiteBlacklist',env);
     site.maxSyncAttempts=1;
     site.init();
@@ -1111,6 +1244,8 @@ for (const hasApp of [false,true]) {
     assert.equal(buttons[0].dataset.tagId,'17');
 }
 console.log('[PASS] 空黑名单和无应用数据两种详情页，导航晚挂载后同步并补挂快捷屏蔽');
+observers.LANG_IDS = vm.runInContext('LANG_IDS', context);
+vm.runInContext(fs.readFileSync('src/modules/settings-navbar.js','utf8'), observers);
 vm.runInContext(bootstrap.slice(0, bootstrap.indexOf('    function initDynamicObservers')), observers);
 let badgeContext;
 Object.assign(observers,{CDN:{ensure(){}},GalleryMeta:{refresh(){}},InfiniteScroll:{init(){}},
@@ -1123,6 +1258,19 @@ const leaf = { matches: () => true, parentElement: gallery };
 observers.processObservedNodes([leaf, leaf]);
 assert.equal(observers.refreshed.length, 1);
 const observer = observers.createContentObserver();
+{
+    let pruned = 0;
+    const detached = { nodeType:1, isConnected:false, matches:()=>false, querySelectorAll:()=>[] };
+    const mutation = {type:'childList', target:gallery, addedNodes:[], removedNodes:[detached]};
+    observer.fire([mutation]); // W4-A 尚未提供清理接口时仍可工作
+    observers.GalleryMeta.pruneDetached = () => pruned++;
+    observer.fire([mutation, mutation]);
+    assert.equal(pruned, 1);
+    observer.fire([{...mutation, removedNodes:[{...detached, isConnected:true}]}]);
+    assert.equal(pruned, 1);
+    assert.equal(observers.flush, undefined);
+    console.log('[PASS] 仅移除节点的批次同步清理一次预取索引，已重新挂载的节点不触发清理');
+}
 const managed = { closest: sel => sel.includes('.nh-tag-blacklist-btn') };
 observer.fire([{ target: managed, type: 'childList', addedNodes: [{}] }]);
 assert.equal(observers.flush, undefined);
@@ -1170,7 +1318,6 @@ function makeNavbar() {
 let bar = makeNavbar();
 let refreshes = 0;
 Object.assign(observers, {
-    LANG_IDS: vm.runInContext('LANG_IDS', context),
     getComputedStyle: node => ({visibility:'visible', flexDirection:node.direction || 'row'}),
     ResizeObserver:Watcher, MutationObserver:Watcher,
     requestAnimationFrame(fn) { return frames.push(fn); },
@@ -1178,7 +1325,6 @@ Object.assign(observers, {
 });
 observers.document.querySelector = () => bar.root;
 observers.document.getElementById = id => id === 'drawer' ? bar.drawer : null;
-vm.runInContext(fs.readFileSync('src/modules/settings-navbar.js','utf8'), observers);
 const changes = observers.createNavbarObserver();
 const [resize, attributes] = watchers;
 observers.flush();
@@ -1293,6 +1439,7 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
     });
     const $ = key => controls.get(key);
     const doc = {
+        baseURI: 'https://outside.invalid/redirect/',
         addEventListener() {},
         documentElement: { clientWidth: 1600, classList: { add() {}, remove() {} } },
         body: { append(node) { root = node; } },
@@ -1301,6 +1448,10 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
             if (type === 'img') images.push(el);
             if (type !== 'dialog') return el;
             controls.clear();
+            controls.set('.nh-light-detail', {
+                set href(value) { this.targetUrl = new URL(value, doc.baseURI).href; },
+                get href() { return this.targetUrl; }
+            });
             controls.set('img', { ...control(), hidden: true });
             controls.set('aside', { ...control(), hidden: true, id: 'nh-light-drawer', contains: () => false });
             controls.set('.nh-light-slider span', { ...control(), hidden: true });
@@ -1327,12 +1478,13 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
         }
     };
     const win = {
+        location: new URL('https://local.invalid/'),
         addEventListener() {}, innerWidth: 1600, innerHeight: 720, scrollY: 421, scrollX: 0,
         scrollTo({ top }) { this.scrollY = top; }
     };
     const meta = { pages: Array.from({ length: 9 }, (_, i) => ({ path: 'p' + (i + 1) })), total: 9 };
     const env = vm.createContext({
-        document: doc, window: win, location: new URL('https://local.invalid/'), crypto,
+        document: doc, window: win, location: win.location, URL, crypto,
         history: { replaceState: assert.fail, pushState: assert.fail, back: assert.fail },
         AbortController, clearTimeout,
         setTimeout(fn, ms) {
@@ -1432,7 +1584,8 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
         while (raf.length) raf.shift()();
     };
     await launch();
-    assert.equal($('a').href, '/g/1/');
+    assert.equal($('.nh-light-detail').href, 'https://local.invalid/g/1/');
+    console.log('[PASS] 跨源 <base> 与站外封面链接不会改变灯箱详情链接的来源');
     const previous = root, sessionId = modal.sessionId;
     const pending = $('img');
     const actions = $('.nh-light-actions');
@@ -1548,18 +1701,39 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
         hasPointerCapture(id) { return id === this.captured; },
         releasePointerCapture() { this.captured = null; }
     };
-    const ui = { ...control(), dataset: {}, classList: {
-        contains(name) { return ui.className === name; }, toggle(_, on) { ui.dragging = on; }
-    },
+    const makeClasses = () => {
+        const names = new Set();
+        return {
+            contains: name => names.has(name), add: name => names.add(name), remove: name => names.delete(name),
+            toggle: (name, on) => on ? names.add(name) : names.delete(name)
+        };
+    };
+    const trigger = control(), inlineTags = {...control(), classList:makeClasses(), contains:()=>false};
+    const fill = control(), tip = control();
+    const parts = {'.tag-trigger':trigger, '.tag-popup':inlineTags, '.seek-container':seek, '.seek-fill':fill, '.seek-tooltip':tip};
+    const ui = { ...control(), dataset: {}, classList: makeClasses(), contains: node => Object.values(parts).includes(node),
+        get dragging() { return this.classList.contains('is-dragging'); },
         remove() { this.isConnected = false; },
-        querySelector: key => key === '.seek-container' ? seek : control() };
+        querySelector: key => parts[key] || control() };
     seek.parentElement = ui;
     env.bindPreviewOwnership();
     doc.createElement = () => ui;
-    const link = { href: '/g/12/', style: {}, appendChild() {} };
-    const gallery = { ...control(), dataset: {}, id: '12', querySelector: () => link };
-    env.GALLERY_SELECTORS = { coverLink: 'a.cover' };
+    const link = { href: '/g/12/', style: {}, appendChild(node) { assert.equal(node, ui); node.parentElement = this; } };
+    const written = [], subscriptions = [];
+    const cover = { ...control(), clientWidth:100, classList:makeClasses(),
+        getAttribute: name => name === 'src' ? cover.src : null,
+        set src(value) { written.push(value); }, get src() { return written.at(-1) || '/cover.png'; }
+    };
+    const foreign = { className: 'inline-preview-ui', matches: selector => selector === '.inline-preview-ui', remove: assert.fail };
+    const host = {'.inline-preview-ui':foreign, '.tag-popup':{innerHTML:'host',classList:{add:assert.fail}},
+        '.seek-fill':{style:{width:'17%'}}, '.seek-tooltip':{textContent:'host tip'}};
+    const gallery = { ...control(), classList:makeClasses(), dataset:{nhThumbOrigin:'https://outside.invalid'}, id:'12',
+        querySelector: key => key === 'a.cover' ? link
+            : key === 'a.cover img:not(.inline-preview-ui *, .tag-popup *)' ? cover : host[key] };
+    env.GALLERY_SELECTORS = { coverLink: 'a.cover', coverImage:'a.cover img' };
+    env.GALLERY_STATE_CLASSES = { previewing: 'is-previewing' };
     const jumps = [];
+    const update = env.updatePreview;
     env.updatePreview = (_, page) => jumps.push(page);
     env.initPreviewUI(gallery);
     assert.equal(ui.dataset.nhOwned, '1');
@@ -1584,14 +1758,96 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
     assert.deepEqual(jumps, [9]);
     assert.ok(!ui.dragging && !seek.hasPointerCapture(8));
     console.log('[PASS] 内联拖动区分多指、取消、丢失捕获与正常松手，元数据晚返回时只提交有效跳页');
+    env.updatePreview = update;
+    vm.runInContext(fs.readFileSync('src/modules/cdn-utils.js', 'utf8'), env);
+    env.NhentaiUserscriptBridge = {
+        getThumbUrl: () => 'https://outside.invalid/bridge-thumb',
+        getImageUrl: () => 'https://outside.invalid/bridge-image'
+    };
+    const cdn = vm.runInContext('CDN', env);
+    cdn.thumbServers = ['https://outside.invalid','https://thumbs.nhentai.net/'];
+    env.ImageLoader.subscribe = urls => {
+        subscriptions.push(...urls);
+        return {promise: Promise.resolve(urls[0]), cancel() {}};
+    };
+    const rejected = ['https://outside.invalid/p', 'https://t1.nhentai.net.example.org/p', 'https://other.nhentai.net/p',
+        'https://user:pw@t1.nhentai.net/p', 'https://user@local.invalid/p', 'http://i1.nhentai.net/p',
+        'https://t2.nhentai.net:8443/p', 'https://t1.nhentai.net:bad/p', '//outside.invalid/p', '/\\outside.invalid/p',
+        'https://@t2.nhentai.net/p', 'https://t2.nhentai.net:/p', 'https://t2.nhentai.net:65536/p',
+        'data:image/png;base64,AA==', 'blob:https://local.invalid/id', 'javascript:void(0)', 'https://[', null, {}];
+    for (const thumbnail of rejected) {
+        const page = {thumbnail,thumbnailWidth:200};
+        assert.equal(env.buildInlineThumbnailUrl(gallery,cover,page),'');
+        meta.pages[0] = page;
+        await update(gallery, 1, true);
+    }
+    assert.deepEqual(subscriptions, []);
+    assert.deepEqual(written, []);
+    for (const value of ['/img.jpg', 'https://local.invalid/img.jpg','https://t.nhentai.net/p',
+        'https://i2.nhentai.net/p','https://thumbs.nhentai.net/p']) {
+        assert.equal(env.buildInlineThumbnailUrl(gallery,cover,{thumbnail:value,thumbnailWidth:200}),new URL(value,win.location).href);
+    }
+    meta.pages[1] = {thumbnail:'galleries/12/2t.jpg',thumbnailWidth:200,path:'galleries/12/2.jpg'};
+    await update(gallery, 2, true);
+    assert.deepEqual(written, ['https://thumbs.nhentai.net/galleries/12/2t.jpg']);
+    meta.pages[1].thumbnail = rejected[0];
+    await update(gallery, 2, true);
+    assert.equal(written.at(-1),'https://i1.nhentai.net/galleries/12/2.jpg');
+    assert.ok(subscriptions.every(url => new URL(url).hostname.endsWith('.nhentai.net')));
+    console.log('[PASS] 站外、非法端口、用户信息、非 HTTP(S) 和恶意 CDN 候选不订阅、不写入 img.src，正常缩略图和原图回退可用');
+    assert.ok(inlineTags.classList.contains('is-loaded') && inlineTags.innerHTML.includes('preview_no_tags'));
+    assert.equal(fill.style.width, (2 / 9 * 100) + '%');
+    assert.equal(tip.textContent, 'preview_page_prefix9');
+    assert.equal(host['.tag-popup'].innerHTML, 'host');
+    assert.equal(host['.seek-fill'].style.width, '17%');
+    assert.equal(host['.seek-tooltip'].textContent, 'host tip');
+    console.log('[PASS] 宿主同名 inline-preview-ui、tag-popup、seek-fill、seek-tooltip 保持原样');
+    assert.match(ui.innerHTML, /<button type="button" class="tag-trigger" aria-expanded="false">/);
+    const activate = (fn, key) => {
+        let prevented = false, stopped = false;
+        fn({key, preventDefault() { prevented = true; }, stopPropagation() { stopped = true; }});
+        assert.ok(prevented && stopped);
+    };
+    const expanded = open => {
+        assert.equal(trigger['aria-expanded'], String(open));
+        assert.equal(ui.classList.contains('is-tags-open'), open);
+    };
+    trigger.onpointerenter({pointerType:'touch'});
+    assert.ok(!ui.classList.contains('is-tags-open'));
+    for (const key of [undefined, 'Enter', ' ']) {
+        const fn = key ? trigger.onkeydown : trigger.onclick;
+        activate(fn, key);
+        expanded(true);
+        activate(inlineTags.onclick);
+        activate(fn, key);
+        expanded(false);
+    }
+    trigger.onpointerenter({pointerType:'mouse'});
+    expanded(true);
+    trigger.onpointerleave({relatedTarget:null});
+    expanded(false);
+    activate(trigger.onclick);
+    ui.onfocusout({relatedTarget:inlineTags});
+    expanded(true);
+    activate(inlineTags.onkeydown, 'Escape');
+    expanded(false);
+    activate(trigger.onclick);
+    ui.onfocusout({relatedTarget:null});
+    expanded(false);
+    activate(trigger.onclick);
+    activate(trigger.onkeydown, 'Escape');
+    expanded(false);
+    await tick();
+    const previewCss = fs.readFileSync('src/styles/preview.css','utf8');
+    assert.doesNotMatch(previewCss, /^\.gallery\s*\{/m);
+    assert.match(previewCss, /\.is-tags-open \.tag-popup\s*\{[^}]*display: block/);
+    console.log('[PASS] 标签按钮轻触、Enter、Space 切换并阻止封面跳转，支持鼠标悬停与 Esc 收起');
     vm.runInContext(fs.readFileSync('src/modules/gallery-runtime-bridge.js', 'utf8'), env);
-    const foreign = { className: 'inline-preview-ui', matches: selector => selector === '.inline-preview-ui', remove: assert.fail };
-    gallery.classList = { remove() {} };
-    env.GALLERY_STATE_CLASSES = { previewing: 'is-previewing' };
     link.dataset = {};
     link.querySelectorAll = gallery.querySelectorAll = selector => {
         if (!selector.includes('.inline-preview-ui')) return [];
-        return selector.includes('.inline-preview-ui[data-nh-owned="1"]') ? (ui.isConnected ? [ui] : []) : [foreign];
+        assert.ok(selector.includes('.inline-preview-ui[data-nh-owned="1"]'), selector);
+        return ui.isConnected ? [ui] : [];
     };
     env.resetSingleGalleryEnhancementState(gallery);
     assert.ok(!ui.isConnected);

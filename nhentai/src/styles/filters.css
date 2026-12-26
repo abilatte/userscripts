@@ -143,8 +143,8 @@
 .gallery > .nh-block-gallery-btn:focus-visible,
 .gallery.nh-block-revealed > .nh-block-gallery-btn { opacity: 1; pointer-events: auto; }
 .gallery > .nh-block-gallery-btn:hover { background: var(--nh-color-accent, #ed2553); color: #fff; }
-.gallery:has(> .nh-block-gallery-btn) .inline-preview-ui .tag-trigger { top: 41px; }
-.gallery:has(> .nh-block-gallery-btn) .inline-preview-ui .tag-popup {
+.gallery:has(> .nh-block-gallery-btn) .inline-preview-ui[data-nh-owned="1"] .tag-trigger { top: 41px; }
+.gallery:has(> .nh-block-gallery-btn) .inline-preview-ui[data-nh-owned="1"] .tag-popup {
     top: 61px;
     box-sizing: border-box;
     max-width: calc(100% - 10px);
@@ -215,7 +215,7 @@
 #nh-block-manager .nh-block-bulk { background: #bd2046; color: #fff; margin-left: auto; }
 @media (pointer: coarse) {
     .nh-quick-block .gallery:not(.nh-block-revealed) > .nh-block-gallery-btn { width: 36px; height: 36px; }
-    .nh-quick-block .gallery:has(> .nh-block-gallery-btn) .inline-preview-ui .tag-trigger { top: 45px; }
+    .nh-quick-block .gallery:has(> .nh-block-gallery-btn) .inline-preview-ui[data-nh-owned="1"] .tag-trigger { top: 45px; }
     .nh-quick-block .gallery > .nh-preferred-badge { left: 48px; top: 13px; }
 }
 @media (max-width: 720px) {

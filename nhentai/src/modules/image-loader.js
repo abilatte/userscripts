@@ -9,6 +9,7 @@
         let readerActive = 0;
         let readerPaused = false;
         let active = 0;
+        let retryOrder = 0;
 
         function setReaderLimit(value) {
             const next = ReaderSettings.number('concurrency', value);
@@ -29,6 +30,14 @@
             job.running = false;
             active--;
             if (job.reader) readerActive--;
+        }
+
+        function canRun(job, deviceLimit = limit()) {
+            if (job.reader && readerPaused) return false;
+            // 切换备用源时旧槽位仍计入活跃数。交接或调低上限后，已有请求可结束，但不能超额续用。
+            const extra = job.running ? 0 : 1;
+            if (!readerLimit) return active + extra <= deviceLimit;
+            return job.reader ? readerActive + extra <= readerLimit : active - readerActive + extra <= deviceLimit;
         }
 
         function finish(job, url) {
@@ -56,8 +65,10 @@
                 cleanup(true);
                 if (job.index < job.urls.length) {
                     stats.fallbacks++;
-                    if (readerPaused && job.reader) {
+                    if (!canRun(job)) {
                         releaseSlot(job);
+                        // jobs 同时保存等待和在途任务，保留下一 URL 索引，插回同优先级队头。
+                        job.retryOrder = ++retryOrder;
                         pump();
                     } else attempt(job);
                 } else {
@@ -77,12 +88,13 @@
 
         function pump() {
             // 默认共享原总上限。手动指定阅读并发时，预览仍按设备上限调度。
-            while (readerLimit || active < limit()) {
+            const deviceLimit = limit();
+            while (readerLimit || active < deviceLimit) {
                 let next;
                 for (const job of jobs.values()) {
-                    if (job.running || (readerPaused && job.reader)) continue;
-                    if (readerLimit && (job.reader ? readerActive >= readerLimit : active - readerActive >= limit())) continue;
-                    if (!next || job.rank > next.rank) next = job;
+                    if (job.running || !canRun(job, deviceLimit)) continue;
+                    if (!next || job.rank > next.rank
+                        || (job.rank === next.rank && job.retryOrder > next.retryOrder)) next = job;
                 }
                 if (!next) break;
                 next.running = true;
@@ -99,7 +111,7 @@
             let job = jobs.get(key);
             if (job) stats.shared++;
             else {
-                job = { key, urls: candidates, clients: new Set(), index: 0, rank: 0, reader };
+                job = { key, urls: candidates, clients: new Set(), index: 0, rank: 0, retryOrder: 0, reader };
                 jobs.set(key, job);
             }
             const client = { rank: priorities[priority] || 1, reader };

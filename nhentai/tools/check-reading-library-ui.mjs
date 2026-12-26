@@ -37,6 +37,8 @@ function sandbox(asyncGM, store = new Map()) {
         }
         setAttribute(k, v) { this.attrs[k] = String(v); }
         removeAttribute(k) { delete this.attrs[k]; }
+        set href(value) { this.attrs.href = value; }
+        get href() { return new URL(this.attrs.href, document.head.querySelector('base')?.attrs.href ?? location.href).href; }
         set src(value) { if (!value.startsWith('data:image/')) requests.push(value); }
         append(...nodes) { for (const node of nodes) this.appendChild(node); }
         appendChild(node) { node.remove(); this.children.push(node); node.parent = this; }
@@ -77,12 +79,16 @@ function sandbox(asyncGM, store = new Map()) {
     document.append(document.head, document.body);
     document.createElement = tag => new Element(tag);
     document.getElementById = id => document.querySelector('#' + id);
-    const location = { href: 'https://offline.invalid/', assign(url) { this.assigned = url; } };
-    const window = { addEventListener() {}, removeEventListener() {}, scrollTo() {}, scrollX: 0, scrollY: 0, location };
+    const location = new URL('https://offline.invalid/');
+    location.assign = url => { location.assigned = url; };
+    const window = Object.assign(new EventTarget(), { scrollTo() {}, scrollX: 0, scrollY: 0, location });
     const context = vm.createContext({
-        document, window, location, libraryCss: css, AbortController, requestAnimationFrame: fn => fn(),
+        document, window, location, URL, libraryCss: css, AbortController, requestAnimationFrame: fn => fn(),
         console: { ...console, warn: (...args) => warnings.push(args) },
-        setTimeout: (...args) => setTimeout(...args).unref(), clearTimeout,
+        setTimeout(fn, delay, ...args) {
+            const timer = setTimeout(fn, delay, ...args);
+            return delay ? timer.unref() : timer;
+        }, clearTimeout,
         getCurrentGalleryIdFromLocation: () => '',
         fetch: url => requests.push(url), GM_xmlhttpRequest: details => requests.push(details.url),
         ...asyncGM ? { GM: { getValue: async (...a) => get(...a), setValue: async (...a) => set(...a) } }
@@ -90,7 +96,7 @@ function sandbox(asyncGM, store = new Map()) {
     });
     const api = vm.runInContext(source + '\n({ReadingLibraryUI, ReadingLibrary, ReadingModeStorage, ' +
         'ReadingMode, OverlayScrollLock, GMCompat, Config, SettingsUIDict})', context);
-    return { ...api, document, location, store, requests, warnings, reject: key => { rejectKey = key; } };
+    return { ...api, document, window, location, store, requests, warnings, reject: key => { rejectKey = key; } };
 }
 
 for (const asyncGM of [false, true]) {
@@ -108,6 +114,9 @@ for (const asyncGM of [false, true]) {
     const dict = asyncGM ? en : zh;
     const trigger = document.createElement('button');
     document.body.append(trigger);
+    const base = document.createElement('base');
+    base.href = 'https://other.invalid/subdir/';
+    document.head.append(base);
     const now = Date.now();
     store.set(progressKey, JSON.stringify({
         101: { page: 126, total: 432, updatedAt: now - 120000 },
@@ -145,8 +154,8 @@ for (const asyncGM of [false, true]) {
     assert.deepEqual(ids(), ['101', '103']);
     assert.equal($('pages').textContent, '126 / 432 · 29%');
     assert.equal($('title').textContent, 'Coast <img>');
-    assert.equal($('title').href, '/g/101/');
-    assert.equal($('cover').href, '/g/101/');
+    assert.equal($('title').href, 'https://offline.invalid/g/101/');
+    assert.equal($('cover').href, 'https://offline.invalid/g/101/');
     assert($('time').textContent);
     const firstCard = $('card');
     search('COAst');
@@ -219,13 +228,13 @@ for (const asyncGM of [false, true]) {
     mode.openGallery = async () => undefined;
     await ui.open('finished', trigger);
     await $('read').click();
-    assert.equal(location.assigned, '/g/102/');
+    assert.equal(location.assigned, 'https://offline.invalid/g/102/');
     checkClosed();
     location.assigned = null;
     env.Config.settings.enableReadingMode = false;
     await ui.open('finished', trigger);
     await $('read').click();
-    assert.equal(location.assigned, '/g/102/');
+    assert.equal(location.assigned, 'https://offline.invalid/g/102/');
     checkClosed();
 
     await ui.open('finished', trigger);
@@ -259,7 +268,7 @@ for (const asyncGM of [false, true]) {
     ui.close();
     checkClosed();
     assert.deepEqual(env.requests, []);
-    console.log('[PASS] 中英文对等、页签、搜索、封面、暂停、稍后阅读、删除、清空、写入失败、阅读器与锁焦点 / ' +
+    console.log('[PASS] 中英文对等、页签、搜索、封面、跨域 <base> 下同源链接、暂停、稍后阅读、删除、清空、写入失败、阅读器与锁焦点 / ' +
         (asyncGM ? 'GM4' : '同步 GM'));
 }
 
@@ -332,6 +341,100 @@ for (const asyncGM of [false, true]) {
     assert(!ui.isOpen() && !lock.isLocked() && !overlay());
     assert.deepEqual(env.requests, []);
     console.log('[PASS] 1/1 与未读分组、跨页标记复核、原生关闭及迟到事件隔离 / ' + (asyncGM ? 'GM4' : '同步 GM'));
+}
+
+for (const asyncGM of [false, true]) for (const marked of [false, true]) {
+    const version = { page: 7, total: 500, updatedAt: 100 };
+    const ids = [11, 12, 13, 14, 15, 16, 17];
+    const store = new Map([[progressKey, JSON.stringify(Object.fromEntries(ids.map(id => [id, version])))]]);
+    const a = sandbox(asyncGM, store), b = sandbox(asyncGM, store);
+    const { ReadingLibraryUI: ui, ReadingLibrary: db, ReadingModeStorage: progress, document } = a;
+    const click = name => document.querySelector('.nh-library-' + name).click();
+    const visible = () => document.querySelectorAll('.nh-library-card').map(node => node.dataset.galleryId).sort();
+    await Promise.all([a.GMCompat.init(), b.GMCompat.init()]);
+    await db.merge(ids.map(galleryId => ({ galleryId, title: 'Book ' + galleryId, lastOpenedAt: 20 })));
+    if (marked) await db.toggleReadLater(11);
+    await ui.open('continue');
+    assert.deepEqual(visible(), ids.map(String));
+    click('clear');
+    const move = (id, page, updatedAt, total = 500) =>
+        b.ReadingModeStorage.set(id, { page, total, updatedAt });
+    move(11, 500, 200);
+    move(13, 7, 201); // 仍在同组但版本更新。
+    move(14, 500, 100); // 同一毫秒内读完。
+    move(15, 8, 100);
+    move(17, 7, 100, 501);
+    move(18, 8, 202);
+    assert.ok(await b.GMCompat.flush());
+    await b.ReadingLibrary.upsert({ galleryId: 16, title: 'Reopened', lastOpenedAt: 200 });
+    if (marked) {
+        // 另一窗口返回时会重新渲染列表，确认框的候选和版本必须保持不变。
+        a.window.dispatchEvent(new Event('focus'));
+        await new Promise(resolve => setImmediate(resolve));
+        assert(visible().includes('18'));
+        assert(!document.querySelector('.nh-library-confirm').hidden);
+    }
+    await click('accept');
+    assert.deepEqual(visible(), ['13', '15', '17', '18']);
+    assert.deepEqual({ ...progress.get(11) }, { page: 500, total: 500, updatedAt: 200 });
+    assert.equal((await db.get(11)).title, 'Book 11');
+    assert.equal(await db.isReadLater(11), marked);
+    assert.equal(progress.get(12), null);
+    assert.equal(await db.get(12), null);
+    assert.equal(progress.get(16), null);
+    assert.equal((await db.get(16)).title, 'Reopened');
+    for (const id of [13, 14, 15, 17]) assert.equal((await db.get(id)).title, 'Book ' + id);
+    document.getElementById('nh-library-tab-finished').click();
+    assert.deepEqual(visible(), ['11', '14']);
+    click('clear');
+    move(11, 10, 300);
+    assert.ok(await b.GMCompat.flush());
+    await click('accept');
+    assert.deepEqual(visible(), []);
+    assert.equal(progress.get(11).page, 10);
+    assert.equal((await db.get(11)).title, 'Book 11');
+    assert.equal(await db.get(14), null);
+    if (marked) {
+        document.getElementById('nh-library-tab-later').click();
+        click('clear');
+        await b.ReadingLibrary.toggleReadLater(11);
+        await b.ReadingLibrary.toggleReadLater(11);
+        await click('accept');
+        assert.deepEqual(visible(), ['11'], '取消后重新添加的稍后阅读不属于原快照');
+        assert.equal(progress.get(11).page, 10);
+    }
+    ui.close();
+    assert.deepEqual(a.warnings, []);
+    console.log('[PASS] 清空快照保护 7/500 → 500/500、回读、同毫秒变更及重新打开的摘要 / '
+        + (asyncGM ? 'GM4' : '同步 GM') + (marked ? ' + 稍后阅读' : ' + 无标记'));
+}
+
+for (const asyncGM of [false, true]) {
+    const store = new Map([[progressKey, '{"11":{"page":7,"total":500,"updatedAt":100}}']]);
+    const a = sandbox(asyncGM, store), b = sandbox(false, store);
+    const click = name => a.document.querySelector('.nh-library-' + name).click();
+    await a.GMCompat.init();
+    await a.ReadingLibrary.upsert({ galleryId: 11, title: 'New progress' });
+    await a.ReadingLibraryUI.open('continue');
+    click('clear');
+    const get = store.get.bind(store);
+    let moved = false;
+    store.get = key => {
+        if (key === 'nh_reading_library_v1' && !moved) {
+            const { deletedAt } = JSON.parse(get(progressKey))[11];
+            assert(deletedAt);
+            moved = true;
+            b.ReadingModeStorage.set(11, { page: 500, total: 500, updatedAt: deletedAt + 1 });
+        }
+        return get(key);
+    };
+    await click('accept');
+    assert(moved);
+    assert.equal(a.ReadingModeStorage.get(11).page, 500);
+    assert.equal((await a.ReadingLibrary.get(11))?.title, 'New progress');
+    assert.deepEqual(a.warnings, []);
+    a.ReadingLibraryUI.close();
+    console.log('[PASS] 写入墓碑后、读取摘要时发生新翻页，保留新进度对应的摘要 / ' + (asyncGM ? 'GM4' : '同步 GM'));
 }
 
 // 与 check-reader-interface 一样可传入本地 jsdom，额外验证实际节点、事件和两种导航排列。

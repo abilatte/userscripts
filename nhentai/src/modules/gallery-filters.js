@@ -391,5 +391,6 @@
         }
 
         return { mount, apply, progress, updateCounts, setPreferredTags, change,
-            suppressAutoRefill, isSuppressingAutoRefill, getState: () => ({ ...state }) };
+            suppressAutoRefill, isSuppressingAutoRefill, isPassiveNetworkPaused: isSuppressingAutoRefill,
+            getState: () => ({ ...state }) };
     })();

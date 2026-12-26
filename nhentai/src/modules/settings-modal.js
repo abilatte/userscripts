@@ -190,8 +190,8 @@
     }
 
     // 凭据不进入备份，恢复默认时也保留。
-    function exportableSettings() {
-        return pickImportedSettings(Config.snapshot());
+    function exportableSettings(settings = Config.snapshot()) {
+        return pickImportedSettings(settings);
     }
 
     // 只接受 DEFAULT_CONFIG 里存在且类型一致的键；取值范围由刷新后的 Config.load 统一规整。
@@ -238,14 +238,16 @@
 
         async function snapshot() {
             if (!await GMCompat.flush()) throw new Error('Pending writes failed');
-            const keys = [blocksKey, tagsKey, coversKey, SavedSearches.key, READING_MODE_PROGRESS_KEY];
+            const keys = ['user_settings', blocksKey, tagsKey, coversKey, SavedSearches.key, READING_MODE_PROGRESS_KEY];
             await GMCompat.refreshValues(keys);
+            // 仅规整本次导出的持久化副本，不能用 Config.load() 重置当前窗口的草稿和保存基线。
+            const settings = Config.normalizeSettings(GMCompat.getValue('user_settings', '{}'));
             const [entries, paused, blockedGalleries] = await Promise.all([
                 ReadingLibrary.getAll(), ReadingLibrary.isPaused(), GalleryBlocklist.exportData()
             ]);
             const backup = {
                 app, version: '__NH_VERSION__', exportedAt: new Date().toISOString(),
-                settings: exportableSettings(),
+                settings: exportableSettings(settings),
                 readingProgress: ReadingModeStorage.parse(GMCompat.getValue(READING_MODE_PROGRESS_KEY)),
                 readingLibrary: { entries, paused },
                 blockedGalleries,
@@ -253,7 +255,7 @@
                 savedSearches: searches(GMCompat.getValue(SavedSearches.key)),
                 libraryHideCovers: GMCompat.getValue(coversKey) === true
             };
-            if (GMCompat.hasReadError('user_settings') || keys.some(key => GMCompat.hasReadError(key))) {
+            if (keys.some(key => GMCompat.hasReadError(key))) {
                 throw new Error('Backup read failed');
             }
             return backup;
@@ -329,7 +331,6 @@
     function showSettingsModal({ draft = null, activeTab = 'browse', apiKeyDraft = '',
         session = { draftValues: new Map(), pendingCacheClear: false, pendingKeys: new Set() } } = {}) {
         if (document.getElementById('nh-settings-overlay')) return;
-        closeTransientDialogs();
         const overlay = document.createElement('div');
         overlay.id = 'nh-settings-overlay';
         const pick = (key) => (draft && key in draft ? draft[key] : Config.get(key));
@@ -742,14 +743,23 @@
             </div>
         </div>`;
 
-        const trigger = document.activeElement;
-        const confirmTimers = new Set();
+        // 先接管滚动锁，再让旧窗口归还焦点，保留首次打开时的滚动位置。
         OverlayScrollLock.acquire('settings');
-        document.documentElement.classList.add('nh-settings-open');
-        // 全屏阅读器也在顶层，其同级元素无法覆盖它。
-        const fullscreen = document.fullscreenElement;
-        const host = fullscreen?.id === 'nh-reading-overlay' ? fullscreen : document.body;
-        host.appendChild(overlay);
+        let trigger, host;
+        try {
+            closeTransientDialogs();
+            trigger = document.activeElement;
+            document.documentElement.classList.add('nh-settings-open');
+            // 全屏阅读器也在顶层，其同级元素无法覆盖它。
+            const fullscreen = document.fullscreenElement;
+            host = fullscreen?.id === 'nh-reading-overlay' ? fullscreen : document.body;
+            host.appendChild(overlay);
+        } catch (error) {
+            document.documentElement.classList.remove('nh-settings-open');
+            OverlayScrollLock.release('settings');
+            throw error;
+        }
+        const confirmTimers = new Set();
         const leaveFullscreen = () => {
             if (document.fullscreenElement !== host) document.body.appendChild(overlay);
         };

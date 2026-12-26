@@ -4,9 +4,9 @@
         const t = galleryUIText;
         const store = createGalleryStore(key, normalize, changed);
         let revealBlocked = false;
+        let route = location.pathname + location.search;
         let manager, undoToast;
-        const has = id => Object.hasOwn(store.get(), id);
-        const validId = id => /^[1-9]\d*$/.test(id);
+        const has = id => validReadingId(id) && Object.hasOwn(store.get(), id);
         const titleOf = text => typeof text === 'string' ? text.trim().slice(0, 512) : '';
 
         function normalize(raw) {
@@ -15,9 +15,9 @@
             for (const [index, item] of Object.entries(raw ?? {})) {
                 if (!item || typeof item !== 'object') continue;
                 const inputId = item.id ?? (Array.isArray(raw) ? '' : index);
-                if (typeof inputId !== 'string' && !Number.isSafeInteger(inputId)) continue;
+                if (!validReadingId(inputId)) continue;
                 const id = String(inputId);
-                if (!validId(id) || (!Array.isArray(raw) && id !== index)) continue;
+                if (!Array.isArray(raw) && id !== index) continue;
                 const blockedAt = item.blockedAt;
                 if (!Number.isSafeInteger(blockedAt) || blockedAt < 0 || blockedAt > latest) continue;
                 if (!records[id] || blockedAt > records[id].blockedAt) {
@@ -40,7 +40,8 @@
         }
 
         function restore(ids) {
-            const targets = Array.isArray(ids) ? ids : [ids];
+            const targets = (Array.isArray(ids) ? ids : [ids]).filter(validReadingId);
+            if (!targets.length) return Promise.resolve(false);
             return store.update(records => {
                 for (const id of targets) delete records[id];
                 return records;
@@ -48,8 +49,8 @@
         }
 
         function block(id, title = '') {
+            if (!validReadingId(id) || has(id)) return Promise.resolve(false);
             id = String(id);
-            if (!validId(id) || has(id)) return Promise.resolve(false);
             const item = { id, title: titleOf(title), blockedAt: Date.now() };
             const save = store.update(records => {
                 records[id] = item;
@@ -101,7 +102,7 @@
             setGalleryClass(gallery, 'nh-gallery-blocked', blocked);
             setGalleryClass(gallery, 'nh-block-revealed', revealed);
             let button = gallery.querySelector('.nh-block-gallery-btn');
-            if (!validId(id)) {
+            if (!validReadingId(id)) {
                 button?.remove();
                 return false;
             }
@@ -130,9 +131,19 @@
         }
 
         function mountDetail() {
-            if (/^\/g\/\d+/.test(location.pathname)) revealBlocked = false;
+            // 列表与详情的路由刷新都先挂载控件，再同步筛选条和卡片。锚点变化保留当前选择。
+            const current = location.pathname + location.search;
+            if (route !== current) {
+                route = current;
+                if (revealBlocked) {
+                    revealBlocked = false;
+                    // 路由的第一次增量刷新可能只包含新卡片，复用的旧卡片也要立即恢复隐藏。
+                    const revealed = document.querySelectorAll('.gallery.nh-block-revealed');
+                    if (revealed.length) applyGalleryVisibility(revealed);
+                }
+            }
             const id = getCurrentGalleryIdFromLocation();
-            const group = id && (document.querySelector('#bigcontainer .buttons.btn-group')
+            const group = validReadingId(id) && (document.querySelector('#bigcontainer .buttons.btn-group')
                 || document.querySelector('#bigcontainer .buttons') || document.querySelector('#info .buttons'));
             let button = document.getElementById('nh-block-detail');
             if (!group) {

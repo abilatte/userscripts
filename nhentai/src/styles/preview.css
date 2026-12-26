@@ -1,9 +1,10 @@
 /* Preview Feature Styles */
 .gallery.is-previewing .cover { padding-bottom: 0 !important; height: auto !important; display: flex; flex-direction: column; }
-.gallery.is-previewing .cover img { position: relative !important; height: auto !important; width: 100% !important; max-height: none !important; object-fit: contain; }
-.inline-preview-ui[data-nh-owned="1"] { display: none; position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10; }
-.gallery:hover .inline-preview-ui[data-nh-owned="1"], .gallery.is-previewing .inline-preview-ui[data-nh-owned="1"] { display: block; }
-.gallery { vertical-align: top !important; }
+.gallery.is-previewing .cover img:not(.inline-preview-ui *, .tag-popup *) { position: relative !important; height: auto !important; width: 100% !important; max-height: none !important; object-fit: contain; }
+.inline-preview-ui[data-nh-owned="1"] { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10; pointer-events: none; }
+.gallery:is(:hover, .is-previewing) .inline-preview-ui[data-nh-owned="1"] { pointer-events: auto; }
+.gallery.is-previewing { vertical-align: top !important; }
+.gallery:not(:hover, .is-previewing) .inline-preview-ui[data-nh-owned="1"]:not(.is-dragging) :is(.hotzone, .seek-container) { visibility: hidden; }
 .inline-preview-ui[data-nh-owned="1"] .hotzone { position: absolute; top: 0; height: calc(100% - 15px); width: 40%; cursor: default; z-index: 20; }
 .inline-preview-ui[data-nh-owned="1"] .hotzone-left { left: 0; } .inline-preview-ui[data-nh-owned="1"] .hotzone-right { right: 0; }
 :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .seek-container { position: absolute; bottom: 0; left: 0; width: 100%; height: 20px; z-index: 40; cursor: pointer; display: flex; align-items: flex-end; }
@@ -18,7 +19,24 @@
 :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .tag-trigger { position: absolute; top: 5px; left: 5px; background: rgba(0,0,0,0.6); color: #fff; font-size: 10px; padding: 2px 6px; border-radius: .3em; cursor: help; z-index: 50; font-family: var(--nh-font-family); opacity: 0.7; border: 1px solid rgba(255,255,255,0.2); transition: all 0.2s; }
 :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .tag-trigger:hover { opacity: 1; background: var(--nh-color-accent); border-color: var(--nh-color-accent); }
 :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .tag-popup { display: none; position: absolute; top: 25px; left: 5px; width: 215px; max-height: 250px; overflow-y: auto; background: rgba(15,15,15,0.95); color: #ddd; border: 1px solid var(--nh-color-border); border-radius: .3em; padding: 8px; font-size: 11px; z-index: 60; box-shadow: var(--nh-shadow-sm); text-align: left; line-height: 1.4; }
-:where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .tag-trigger:hover + .tag-popup, :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .tag-popup:hover { display: block; }
+.nh-preview-popup .tag-trigger:hover + .tag-popup, .nh-preview-popup .tag-popup:hover { display: block; }
+.inline-preview-ui[data-nh-owned="1"] .tag-trigger {
+    appearance: none; box-sizing: border-box; height: 24px; min-width: 32px; margin: 0;
+    line-height: 1; cursor: pointer; pointer-events: auto;
+}
+@media (hover: hover) and (pointer: fine) {
+    .gallery:not(:hover, :focus-within, .is-previewing) .inline-preview-ui[data-nh-owned="1"] .tag-trigger {
+        opacity: 0; pointer-events: none;
+    }
+}
+.inline-preview-ui[data-nh-owned="1"] .tag-popup { top: 29px; }
+.gallery:has(> .nh-block-gallery-btn) .inline-preview-ui[data-nh-owned="1"] .tag-popup { top: 65px; }
+.inline-preview-ui[data-nh-owned="1"].is-tags-open .tag-popup { display: block; pointer-events: auto; }
+@media (pointer: coarse) {
+    .inline-preview-ui[data-nh-owned="1"] .tag-trigger { height: 36px; min-width: 44px; }
+    .inline-preview-ui[data-nh-owned="1"] .tag-popup { top: 41px; }
+    .gallery:has(> .nh-block-gallery-btn) .inline-preview-ui[data-nh-owned="1"] .tag-popup { top: 81px; }
+}
 :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup, #nh-light-drawer) .tag-category { color: var(--nh-color-accent); font-weight: bold; margin-bottom: 2px; margin-top: 6px; font-size: 10px; text-transform: uppercase; }
 :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup, #nh-light-drawer) .tag-category:first-child { margin-top: 0; }
 :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup, #nh-light-drawer) .tag-pill { display: inline-block; transition: all 0.2s; background: var(--nh-color-border); padding: 1px 4px; margin: 1px; border-radius: .3em; color: var(--nh-color-text-soft); }

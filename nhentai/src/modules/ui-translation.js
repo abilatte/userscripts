@@ -452,6 +452,7 @@
     }
 
     function runUITranslation(context = document) {
+        // 菜单净化独立于汉化，增量更新同样需要恢复被复用的推广行。
         hideNavbarPromotions(context);
         if (!Config.get('enableTranslation')) return;
         const loc = window.location.href;

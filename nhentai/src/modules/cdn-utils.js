@@ -26,20 +26,32 @@
                     return this.imageServers;
                 });
             return this.loadPromise;
-        },
-        buildImageUrl(path = '') {
-            if (!path) return '';
-            const base = (this.imageServers[0] || 'https://i1.nhentai.net').replace(/\/+$/, '');
-            const normalizedPath = String(path).replace(/^\/+/, '');
-            return `${base}/${normalizedPath}`;
-        },
-        buildThumbUrl(path = '') {
-            if (!path) return '';
-            const base = (this.thumbServers[0] || 'https://t1.nhentai.net').replace(/\/+$/, '');
-            const normalizedPath = String(path).replace(/^\/+/, '');
-            return `${base}/${normalizedPath}`;
         }
     };
+
+    // 元数据、页面 CDN 接口和封面属性都可能给出完整 URL。用当前页解析，绝不依赖 <base>。
+    function trustedImageUrl(candidate) {
+        if (typeof candidate !== 'string' || /[\\\x00-\x1f]/.test(candidate)) return '';
+        const value = candidate.trim();
+        if (!value || value.startsWith('//')) return '';
+        if (/^[a-z][a-z\d+.-]*:/i.test(value)) {
+            const authority = value.match(/^https?:\/\/([^/?#]+)/i)?.[1];
+            if (!authority || authority.includes('@') || authority.endsWith(':')) return '';
+        }
+        try {
+            const url = new URL(value, location.href);
+            if (!/^https?:$/.test(url.protocol) || url.username || url.password) return '';
+            if (url.origin === location.origin) return url.href;
+            if (url.protocol !== 'https:' || url.port) return '';
+            if (/^[it]\d*\.nhentai\.net$/.test(url.hostname)) return url.href;
+            // 页面也能提供 CDN 列表，不能据此信任任意第三方域名。
+            if (!url.hostname.endsWith('.nhentai.net')) return '';
+            const configured = server => typeof server === 'string' && server.replace(/\/+$/, '') === url.origin;
+            return CDN.thumbServers.some(configured) || CDN.imageServers.some(configured) ? url.href : '';
+        } catch {
+            return '';
+        }
+    }
 
     const PREFERRED_IMAGE_SERVERS = [
         'https://i.nhentai.net',
@@ -49,68 +61,33 @@
         'https://i4.nhentai.net'
     ];
 
-    function buildImageUrlFromServer(server, path = '') {
-        if (!server || !path) return '';
-        return `${String(server).replace(/\/+$/, '')}/${String(path).replace(/^\/+/, '')}`;
-    }
+    function buildCdnCandidateUrls(path, thumbnail) {
+        // 先排除伪装成路径的站外 URL，再逐项校验页面接口及配置生成的候选。
+        const direct = trustedImageUrl(path);
+        if (!direct) return [];
+        path = path.trim();
+        if (/^https?:/i.test(path)) return [direct];
 
-    function buildPreferredImageUrls(path = '') {
-        if (!path) return [];
-        return PREFERRED_IMAGE_SERVERS.map(server => buildImageUrlFromServer(server, path));
-    }
-
-    function buildOfficialImageUrls(path = '') {
-        if (!path) return [];
-        const urls = [];
-        const pushUrl = (url) => {
-            if (!url || urls.includes(url)) return;
-            urls.push(url);
-        };
-
-        const attempts = Math.max(3, CDN.imageServers.length || 4);
+        const servers = thumbnail ? CDN.thumbServers : CDN.imageServers;
+        const urls = new Set();
+        const attempts = Math.max(3, servers.length || 4);
         for (let attempt = 0; attempt < attempts; attempt += 1) {
-            pushUrl(NhentaiUserscriptBridge.getImageUrl(path, attempt));
+            urls.add(thumbnail ? NhentaiUserscriptBridge.getThumbUrl(path, attempt)
+                : NhentaiUserscriptBridge.getImageUrl(path, attempt));
         }
-
-        CDN.imageServers.forEach(server => {
-            pushUrl(buildImageUrlFromServer(server, path));
-        });
-
-        pushUrl(CDN.buildImageUrl(path));
-        return urls;
+        const suffix = '/' + path.replace(/^\/+/, '');
+        const fallback = thumbnail ? ['https://t1.nhentai.net'] : PREFERRED_IMAGE_SERVERS;
+        for (const server of [...servers, ...fallback]) {
+            if (typeof server !== 'string' || !/^https?:\/\//i.test(server)) continue;
+            urls.add(server.replace(/\/+$/, '') + suffix);
+        }
+        return [...new Set([...urls].map(trustedImageUrl).filter(Boolean))];
     }
 
     function buildImageCandidateUrls(path = '') {
-        if (!path) return [];
-        const urls = [];
-        const pushUrl = (url) => {
-            if (!url || urls.includes(url)) return;
-            urls.push(url);
-        };
-
-        buildOfficialImageUrls(path).forEach(pushUrl);
-        buildPreferredImageUrls(path).forEach(pushUrl);
-        return urls;
+        return buildCdnCandidateUrls(path, false);
     }
 
     function buildThumbCandidateUrls(path = '') {
-        if (!path) return [];
-        if (/^(https?:)?\/\//.test(path)) return [path];
-        const urls = [];
-        const pushUrl = (url) => {
-            if (!url || urls.includes(url)) return;
-            urls.push(url);
-        };
-
-        const attempts = Math.max(3, CDN.thumbServers.length || 4);
-        for (let attempt = 0; attempt < attempts; attempt += 1) {
-            pushUrl(NhentaiUserscriptBridge.getThumbUrl(path, attempt));
-        }
-
-        CDN.thumbServers.forEach(server => {
-            pushUrl(buildImageUrlFromServer(server, path));
-        });
-
-        pushUrl(CDN.buildThumbUrl(path));
-        return urls;
+        return buildCdnCandidateUrls(path, true);
     }

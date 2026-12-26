@@ -148,6 +148,65 @@ assert.equal(timers.size, 0);
     console.log('[PASS] 预览与阅读器共享任务在排队、下载中双向交接并发槽位');
 }
 
+// 移动端预览先占两槽，P1 排队。阅读器另起 P4 后，预览退出把两个在途请求交给阅读器。
+{
+    mobile = true;
+    images.length = 0;
+    loader.setReaderLimit(1);
+    const pages = ['P2', 'P3', 'P1'];
+    const previews = pages.map(page => loader.subscribe(page, 'preload'));
+    const readers = [...pages, 'P4'].map(page => loader.subscribe(page, 'current', true));
+    previews.forEach(task => task.cancel());
+    await Promise.resolve();
+    const [p2, p3, p4] = images;
+    assert.deepEqual(images.map(image => image.url), ['P2/0', 'P3/0', 'P4/0']);
+    assert.equal(loader.snapshot().readerActive, 3);
+    assert.ok(readers[2].queued);
+
+    // P4 后入队，重试时仍要插到同优先级的 P2 和尚未下载的 P1 前面。
+    for (const [image, remaining] of [[p2, 2], [p4, 1]]) {
+        image.onerror();
+        await Promise.resolve();
+        assert.equal(images.length, 3, '交接超额期间不应启动备用源');
+        assert.equal(loader.snapshot().readerActive, remaining);
+        assert.equal(timers.size, remaining);
+    }
+    p3.onerror();
+    const pending = () => images.filter(image => image.onload);
+    for (const expected of ['P3/1', 'P4/1', 'P2/1', 'P1/0']) {
+        assert.deepEqual(pending().map(image => image.url), [expected]);
+        assert.equal(loader.snapshot().readerActive, 1);
+        assert.equal(timers.size, 1);
+        pending()[0].onload();
+    }
+    assert.deepEqual(await Promise.all(readers.map(task => task.promise)), ['P2/1', 'P3/1', 'P1/0', 'P4/1']);
+    assert.equal(loader.snapshot().active + loader.snapshot().queued + timers.size, 0);
+    loader.setReaderLimit(0);
+    console.log('[PASS] 移动端预览交接 3 个在途主源，readerLimit=1 时备用源逐个下载');
+}
+
+// 恢复自动并发后，预览和阅读器重新共用设备上限。超时与 onerror 走同一条回退路径。
+{
+    mobile = true;
+    images.length = 0;
+    loader.setReaderLimit(2);
+    const tasks = [true, true, false, false].map((reader, i) => loader.subscribe('cap' + i, 'current', reader));
+    loader.setReaderLimit(0);
+    [...timers][0]();
+    images[2].onerror();
+    assert.equal(images.length, 4);
+    assert.equal(loader.snapshot().active, 2);
+    assert.ok(tasks[0].queued && tasks[2].queued);
+    tasks[0].cancel();
+    images[1].onload();
+    assert.equal(images.at(-1).url, 'cap2/1');
+    assert.equal(timers.size, 2);
+    tasks.forEach(task => task.cancel());
+    await Promise.resolve();
+    assert.equal(loader.snapshot().subscribers + timers.size, 0);
+    console.log('[PASS] 恢复自动上限后，超时和失败回退共用移动端两槽，排队重试可取消');
+}
+
 for (mobile of [false,true]) {
     const cap = mobile ? 2 : 4;
     loader.setReaderLimit(1);

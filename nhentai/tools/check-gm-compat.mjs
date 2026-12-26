@@ -178,7 +178,8 @@ function sandbox(globals = {}) {
     assert.equal(JSON.parse(store.get(progress))['102'], undefined);
     assert.equal(await gm.flush(), false);
     assert.equal(await gm.flush(), true);
-    assert.deepEqual(writes.slice(1,5), [['x',1],['fail',2],['x',3],['x']]);
+    assert.deepEqual(writes.filter(([key]) => key === 'x'), [['x',1],['x',3],['x']]);
+    assert.deepEqual(writes.filter(([key]) => key === 'fail'), [['fail',2]]);
     assert.ok(!store.has('x'));
     assert.equal(JSON.parse(store.get(settings)).readingModeBackground, 'warm');
     assert.equal(JSON.parse(store.get(legacyKey)).apiKey, 'synthetic');
@@ -341,6 +342,191 @@ for (const remoteLast of [false, true]) {
     console.log('[PASS] GM4 远端通知与写入交错后按持久化快照收敛 / ' + (remoteLast ? '远端最后写' : '本页最后写'));
 }
 
+// 两页先完成两轮读取，等两个 setValue 都到达后再让它们依次落盘。
+for (const separateTasks of [false, true]) for (const key of [progress, libraryKey]) {
+    const store = new Map(), writes = [];
+    const bothWriting = Promise.withResolvers();
+    const tab = () => sandbox({ GM: {
+        getValue: async k => store.get(k),
+        async setValue(k, next) {
+            assert.equal(k, key);
+            writes.push(next);
+            if (writes.length === 2) bothWriting.resolve();
+            await bothWriting.promise;
+            if (separateTasks) await delay(0);
+            store.set(k, next);
+        }
+    } });
+    const a = tab(), b = tab();
+    await Promise.all([a.gm.init(), b.gm.init()]);
+    if (key === progress) {
+        a.reader.set(11, { page: 3, total: 50 });
+        b.reader.set(22, { page: 5, total: 50 });
+    } else {
+        assert.deepEqual(await Promise.all([a.library.toggleReadLater(11), b.library.toggleReadLater(22)]), [true, true]);
+    }
+    assert.deepEqual(await Promise.all([a.gm.flush(), b.gm.flush()]), [true, true]);
+    const entries = raw => key === progress ? JSON.parse(raw) : JSON.parse(raw).entries;
+    assert.deepEqual(writes.slice(0, 2).map(raw => Object.keys(entries(raw))), [['11'], ['22']]);
+    const result = entries(store.get(key));
+    assert.deepEqual(Object.keys(result), ['11', '22']);
+    assert.equal(writes.length, 3);
+    if (key === progress) assert.deepEqual([result[11].page, result[22].page], [3, 5]);
+    else assert(result[11].readLater && result[22].readLater);
+    console.log('[PASS] 无锁双页同时写入 [11]、[22]，写后重放收敛为 [11, 22] / '
+        + (key === progress ? '进度' : '稍后阅读') + (separateTasks ? ' · 分次落盘' : ' · 同轮落盘'));
+}
+
+{
+    let raw, writes = 0;
+    const { library, gm } = sandbox({ GM: {
+        getValue: async () => raw,
+        async setValue(_, next) {
+            const state = JSON.parse(next);
+            if (!writes++) state.entries[22] = { galleryId: '22', readLater: true, readLaterAt: 1 };
+            raw = JSON.stringify(state);
+        }
+    } });
+    assert.equal(await library.toggleReadLater(11), true);
+    assert.ok(await gm.flush());
+    assert((await library.isReadLater(11)) && (await library.isReadLater(22)));
+    assert.equal(writes, 1);
+    console.log('[PASS] 远端已合并本页稍后阅读，重放不会再次反转标记');
+}
+
+{
+    let value = 0, writes = 0;
+    const { gm } = sandbox({ GM: {
+        getValue: async () => value,
+        async setValue(_, next) { writes++; value = next + 1; }
+    } });
+    assert.equal(await gm.updateValue('contended', current => current + 1), false);
+    assert.equal(await gm.flush(), false);
+    assert.equal(writes, 6);
+    assert.equal(gm.getValue('contended'), value);
+    assert.equal(await gm.flush(), true);
+    console.log('[PASS] 无锁持续冲突最多重试 5 次，保留最后读值并报告失败');
+}
+
+{
+    const store = new Map(), writes = [];
+    const pending = Promise.withResolvers();
+    let first = true;
+    const { gm } = sandbox({ GM: {
+        getValue: async key => store.get(key),
+        async setValue(key, next) {
+            writes.push([key, next]);
+            if (key === 'slow' && first) {
+                first = false;
+                await pending.promise;
+            }
+            store.set(key, next);
+        }
+    } });
+    await gm.init([], 2500, 100);
+    const slow = gm.setValue('slow', 1);
+    const queued = gm.setValue('slow', 2);
+    const fast = gm.updateValue('fast', () => 3);
+    let flushed = false;
+    const batch = gm.flush().then(ok => { flushed = true; return ok; });
+    await delay(0);
+    assert.equal(store.get('fast'), 3);
+    assert.deepEqual(writes, [['slow', 1], ['fast', 3]]);
+    assert.equal(flushed, false);
+    assert.deepEqual(await Promise.all([slow, queued, fast, batch]), [false, true, true, false]);
+    assert.equal(store.get('slow'), 2);
+    assert.ok(await gm.flush());
+    console.log('[PASS] 分键队列互不阻塞，挂起写入超时，同键继续执行，flush 等待并报告失败');
+}
+
+{
+    const store = new Map();
+    let late;
+    const { gm } = sandbox({
+        navigator: { locks: { request(name, fn) {
+            if (!late) {
+                late = fn;
+                return new Promise(() => {});
+            }
+            return Promise.resolve().then(fn);
+        } } },
+        GM: { getValue: async k => store.get(k), setValue: async (k,v) => store.set(k,v) }
+    });
+    await gm.init([], 2500, 30);
+    const first = gm.updateValue('lock', () => 1);
+    const next = gm.updateValue('lock', () => 2);
+    assert.deepEqual(await Promise.all([first, next, gm.flush()]), [false, true, false]);
+    await late();
+    assert.equal(store.get('lock'), 2);
+    assert.ok(await gm.flush());
+    console.log('[PASS] 等锁超时放行后继事务，迟到的授锁回调不能执行旧写入');
+}
+
+{
+    const store = new Map([[progress, '{"11":{"page":3,"total":9}}']]);
+    let waiting, stalled = true;
+    class LockManager {
+        request(name, { signal }, run) {
+            if (name !== 'nh-pro:held') return run();
+            waiting = signal;
+            return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
+        }
+    }
+    const { gm, reader } = sandbox({ LockManager, navigator: { locks: new LockManager() }, GM: {
+        getValue: async k => store.get(k),
+        setValue: async (k, v) => stalled ? new Promise(() => {}) : store.set(k, v)
+    } });
+    await gm.init([progress], 2500, 30);
+    const blocked = gm.updateValue('held', () => 1);
+    reader.set(11, { page: 4, total: 9 });
+    assert.equal(reader.get(11).page, 4);
+    assert.deepEqual(await Promise.all([blocked, gm.flush()]), [false, false]);
+    assert(waiting.aborted);
+    assert.equal(reader.get(11).page, 3);
+    assert.equal(reader.lastSave, null);
+    stalled = false;
+    reader.set(11, { page: 4, total: 9 });
+    assert.ok(await gm.flush());
+    assert.equal(JSON.parse(store.get(progress))[11].page, 4);
+    console.log('[PASS] 支持 AbortSignal 时取消等锁，锁内写入超时回滚预演并可重试');
+}
+
+{
+    const events = eventHub();
+    const store = new Map();
+    let gate;
+    const { gm } = sandbox({ GM: {
+        addValueChangeListener: events.on,
+        async getValue(key) {
+            const snapshot = store.get(key);
+            if (gate) await gate.promise;
+            return snapshot;
+        },
+        setValue: async (key, value) => store.set(key, value)
+    } });
+    const seen = [];
+    gm.watchValues(['watched'], () => seen.push(gm.getValue('watched')));
+    const fire = () => events.emit('watched', 'watched', null, 'stale-payload', true);
+    store.set('watched', 1);
+    const held = gate = Promise.withResolvers();
+    const old = fire();
+    gate = null;
+    store.set('watched', 2);
+    await fire();
+    held.resolve();
+    await old;
+    assert.deepEqual(seen, [2]);
+    const paused = gate = Promise.withResolvers();
+    const beforeCommit = fire();
+    gate = null;
+    assert.ok(await gm.updateValue('watched', () => 3));
+    paused.resolve();
+    await beforeCommit;
+    assert.deepEqual(seen, [2, 3]);
+    assert.equal(gm.getValue('watched'), 3);
+    console.log('[PASS] 乱序 GM4 监听重读不能覆盖更新的通知或本地提交');
+}
+
 for (const sync of [true, false]) {
     const store = new Map([[progress, '{"11":{"page":3,"total":9}}']]);
     let unreadable = true, reject = true;
@@ -385,6 +571,7 @@ for (const sync of [true, false]) {
     reader.merge({ 11: { page: 2, updatedAt: 1 } });
     assert.ok(await gm.flush());
     assert.equal(store.get(progress), deleted, '旧备份不能复活记录');
+    await delay(2); // 明确在删除时间之后翻页，同一毫秒以删除为准。
     mode.currentPage = 7;
     mode.persistProgress();
     assert.ok(await gm.flush());
@@ -400,12 +587,20 @@ for (const sync of [true, false]) {
 
 {
     const store = new Map();
-    const { reader } = sandbox({ GM_getValue: k => store.get(k), GM_setValue: (k,v) => store.set(k,v) });
-    for (const id of ['0', '001', '-1', '1.5', '1x', ' 1', [1], null, false]) {
+    const { reader, library } = sandbox({ GM_getValue: k => store.get(k), GM_setValue: (k,v) => store.set(k,v) });
+    for (const id of ['0', '001', '-1', '1.5', '1x', ' 1', [1], null, false,
+        Number.MAX_SAFE_INTEGER + 1, '9007199254740992', '1234567890123456789012345']) {
         assert.equal(reader.set(id, { page: 7 }), 0);
         assert.equal(reader.get(id), null);
+        assert.equal(await library.upsert({ galleryId: id }), null);
+        assert.equal(await library.toggleReadLater(id), null);
+        assert.equal(await library.get(id), null);
     }
     assert.equal(store.size, 0);
+    assert.equal(reader.merge({ '99999999999999999999': { page: 8 } }), 0);
+    assert.equal(await library.merge([{ galleryId: '99999999999999999999' }]), 0);
+    assert.equal(reader.set(String(Number.MAX_SAFE_INTEGER), { page: 3 }), 1);
+    assert.equal((await library.upsert({ galleryId: Number.MAX_SAFE_INTEGER })).galleryId, '9007199254740991');
     const records = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [i+1, { page: 2, updatedAt: i }]));
     for (let i = 0; i < 205; i++) records['0' + i] = { page: 9, updatedAt: 999 };
     store.set(progress, JSON.stringify({ ...records, 999: { deletedAt: Date.now() } }));
@@ -415,6 +610,68 @@ for (const sync of [true, false]) {
     assert(!JSON.parse(store.get(progress))['001']);
     assert(JSON.parse(store.get(progress))[999].deletedAt);
     console.log('[PASS] 进度 ID 严格规范化，非法 ID 与墓碑不挤占 200 本有效进度');
+}
+
+for (const sync of [true, false]) {
+    let now = 1000, scheduled;
+    const store = new Map([[progress, '{"11":{"page":3,"total":9,"updatedAt":900}}']]);
+    const get = key => store.get(key), set = (key, value) => store.set(key, value);
+    const tab = () => sandbox({ Date: class extends Date { static now() { return now; } },
+        setTimeout(fn, ms) {
+            if (ms === 120) { scheduled = fn; return 1; }
+            return setTimeout(fn, ms);
+        },
+        ...sync ? { GM_getValue: get, GM_setValue: set }
+            : { GM: { getValue: async k => get(k), setValue: async (k,v) => set(k,v) } }
+    });
+    const a = tab(), b = tab();
+    await Promise.all([a.gm.init(), b.gm.init()]);
+    const turned = { page: 4, total: 9, updatedAt: now };
+    // 模拟阅读器在实际翻页时记录时间，执行生产的 120ms 防抖回调。
+    Object.assign(a.mode, { sessionId: 'debounce', source: 'detail', currentGalleryId: '11', currentPage: 4,
+        totalPages: 9, hasChangedPage: true, lastPageChangeAt: now, openedAt: 900 });
+    a.mode.scheduleSaveProgress();
+    now += 60;
+    await b.reader.erase([11]);
+    const deletedAt = now;
+    now += 60;
+    scheduled();
+    assert.ok(await a.gm.flush());
+    assert.deepEqual(JSON.parse(get(progress))[11], { deletedAt }, '120ms 防抖期间被删除，旧翻页不得复活');
+    a.mode.sessionId = null;
+    a.reader.set(11, { ...turned, updatedAt: deletedAt });
+    assert.ok(await a.gm.flush());
+    assert.equal(a.reader.get(11), null);
+
+    const ids = Array.from({ length: 200 }, (_, i) => 100 + i);
+    await b.reader.erase(ids.slice(0, 199));
+    assert(!Object.hasOwn(JSON.parse(get(progress)), '_meta'));
+    now++;
+    await b.reader.erase([ids.at(-1)]);
+    const trimmed = JSON.parse(get(progress));
+    assert.equal(trimmed[11], undefined);
+    assert.equal(trimmed._meta.floor, deletedAt);
+    assert.equal(Object.values(trimmed).filter(item => item.deletedAt).length, 200);
+    assert.deepEqual(Object.keys(a.reader.parse(get(progress))), []);
+    a.reader.set(11, turned);
+    a.reader.set(11, { ...turned, updatedAt: now }, true);
+    a.reader.merge({ 12: { page: 3, updatedAt: deletedAt } });
+    assert.ok(await a.gm.flush());
+    assert.deepEqual(JSON.parse(get(progress)), trimmed, '淘汰后旧进度、未翻页退出和旧备份均不得复活');
+    const fresh = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [i + 400, { page: 5, updatedAt: now }]));
+    a.reader.merge(fresh);
+    assert.ok(await a.gm.flush());
+    assert.equal(Object.keys(a.reader.readAll()).length, 200);
+    assert.equal(JSON.parse(get(progress))._meta.floor, deletedAt);
+    now++;
+    await a.reader.erase([400, 401]);
+    assert.equal(JSON.parse(get(progress))._meta.floor, 1120);
+    a.reader.set(11, { ...turned, updatedAt: now });
+    assert.ok(await a.gm.flush());
+    assert.equal(a.reader.get(11).page, 4);
+    assert.equal(JSON.parse(get(progress))._meta.floor, 1120);
+    assert(!Object.hasOwn(a.reader.readAll(), '_meta'));
+    console.log('[PASS] 120ms 防抖、200 墓碑淘汰下界、未翻页退出、配额和后续翻页 / ' + (sync ? 'GM' : 'GM4'));
 }
 
 // 两个完全独立的页面只共享管理器存储与浏览器同源锁。

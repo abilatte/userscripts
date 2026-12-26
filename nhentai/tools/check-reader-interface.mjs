@@ -84,6 +84,146 @@ assert.equal(findReadingPage(pages.slice(0, 1), 0, 900, 900), 1);
 
 const readerSource = ['reader-policy', 'reader-view', 'reader-images', 'reading-mode']
     .map(name => fs.readFileSync('src/modules/' + name + '.js', 'utf8')).join('\n');
+
+function queryDialogs(dialogs, selector, supportsModal = true) {
+    if (selector === 'dialog:modal' && !supportsModal) throw new SyntaxError('unsupported :modal');
+    const selectors = selector.split(/,\s*/);
+    return dialogs.filter(dialog => dialog.open && (selectors.includes('dialog[open]')
+        || (dialog.modal && selectors.includes('dialog:modal')) || selectors.includes('#' + dialog.id + '[open]')));
+}
+
+// 通过真实打开、翻页、定时保存和退出路径提交给 ReadingModeStorage，仅替换视图和时钟。
+{
+    let now = 900, timer;
+    const submissions = [];
+    const save = ReadingModeStorage.set;
+    ReadingModeStorage.set = function (id, record, preserve) {
+        submissions.push({ id, ...record, preserve });
+        return save.call(this, id, record, preserve);
+    };
+    const root = { classList: { remove() {} }, contains: () => true };
+    const children = Array.from({ length: 10 }, (_, i) => ({
+        offsetTop: i * 500, offsetHeight: 500, dataset: { pageNumber: String(i + 1) }
+    }));
+    Object.assign(context, {
+        Date: { now: () => now }, crypto, location: { href: '/g/42/' }, window: new EventTarget(),
+        document: Object.assign(new EventTarget(), { body: root, documentElement: root, getElementById: () => null }),
+        getCurrentGalleryIdFromLocation: () => '42', queryAll: () => [], getGalleryNodes: () => [],
+        Styles: { ensureFeatureStyles() {} }, CDN: { ensure() {} }, GalleryMeta: { get: () => ({ pages: children }) },
+        OverlayScrollLock: { acquire() {}, ensurePosition() {}, release() {} },
+        ResizeObserver: class { observe() {} disconnect() {} },
+        setTimeout(callback, ms) {
+            assert.equal(ms, 120);
+            timer = { callback, due: now + ms };
+            return timer;
+        },
+        clearTimeout(id) { if (timer === id) timer = null; },
+        console, getUIText: key => key, showToast: assert.fail
+    });
+    const mode = vm.runInContext(fs.readFileSync('src/modules/reading-mode.js', 'utf8') + '\nReadingMode', context);
+    Object.assign(mode, {
+        buildOverlay() {
+            this.view = {
+                overlay: { remove() {}, contains: () => false }, adjustmentsNode: { hidden: true },
+                pagesRoot: { children }, updateActiveScrollbarItem() {},
+                scrollContainer: { clientHeight: 400, scrollHeight: 5000, scrollTo({ top }) { this.scrollTop = top; } }
+            };
+            this.images = { setupLazyObserver() {}, primeNearbyImages() {}, dispose() {} };
+        },
+        updateEntryButtonText() {}, updateStatus() {}, updateScrollbarThumb() {}, showTools() {}
+    });
+    store.set(key, JSON.stringify({ 42: { page: 4, total: 10, updatedAt: 800 } }));
+    assert.equal(await mode.open(), true);
+    assert.equal(mode.currentPage, 4);
+    assert.equal(timer, null);
+    now = 1000;
+    mode.scrollContainer.scrollTop = children[4].offsetTop;
+    mode.syncCurrentPage();
+    assert.equal(mode.currentPage, 5);
+    assert.equal(timer.due, 1120);
+    now = 1080;
+    const deleted = JSON.stringify({ 42: { deletedAt: now } });
+    store.set(key, deleted); // 另一标签页已经删除。
+    now = timer.due;
+    timer.callback();
+    assert.deepEqual(submissions, [{ id: '42', page: 5, total: 10, updatedAt: 1000, preserve: false }]);
+    assert.equal(store.get(key), deleted);
+    now = 1200;
+    mode.scrollToPage(5);
+    mode.close();
+    assert.deepEqual(submissions[1], submissions[0], '同页定位、退出都不能刷新翻页时刻');
+    assert.equal(store.get(key), deleted);
+    assert.equal(timer, null);
+    console.log('[PASS] 4→5 翻页于 1000，1080 删除，1120 防抖保存及退出均保留墓碑');
+
+    now = 1300;
+    const entry = { galleryId: '43', source: 'library', startPage: 7 };
+    assert.equal(await mode.openGallery(entry), true);
+    assert.equal(mode.openedAt, 1300);
+    assert.equal(mode.lastPageChangeAt, mode.openedAt);
+    // 单条墓碑已被后续删除挤出时，存储层需要用打开时间与删除下界比较。
+    now = 1400;
+    await ReadingModeStorage.erase(['43']);
+    now = 1500;
+    await ReadingModeStorage.erase(Array.from({ length: 201 }, (_, i) => String(1000 + i)));
+    now = 2000;
+    mode.close();
+    assert.deepEqual(submissions.at(-1), { id: '43', page: 7, total: 10, updatedAt: 1300, preserve: true });
+    assert.equal(await mode.openGallery(entry), true);
+    now = 2100;
+    mode.scrollToPage(8);
+    assert.equal(mode.lastPageChangeAt, now);
+    now = 2200;
+    mode.scrollToPage(7);
+    now = 2300;
+    mode.close();
+    assert.deepEqual(submissions.at(-1), { id: '43', page: 7, total: 10, updatedAt: 2200, preserve: false });
+    ReadingModeStorage.set = save;
+    console.log('[PASS] 未翻页退出保留打开时刻，跳回起始页使用最后一次真实翻页时刻');
+
+    const host = { id: 'host', open: true, modal: false };
+    let dialogs = [host];
+    context.queryAll = (_, selector) => queryDialogs(dialogs, selector);
+    context.document.getElementById = id => dialogs.find(dialog => dialog.id === id);
+    context.isEditableKeyTarget = () => false;
+    mode.getFitMode = () => 'height';
+    const keydown = key => {
+        const event = Object.assign(new Event('keydown', { cancelable: true }), { key });
+        context.document.dispatchEvent(event);
+        return event.defaultPrevented;
+    };
+    assert.equal(await mode.open(), true, '宿主非模态 dialog 不应阻止打开');
+    assert.ok(keydown('ArrowRight'));
+    assert.equal(mode.currentPage, 2);
+    host.modal = true;
+    assert.ok(!keydown('Escape') && mode.isOpen());
+    host.modal = false;
+    assert.ok(keydown('Escape') && !mode.isOpen());
+    host.modal = true;
+    assert.equal(await mode.open(), false);
+    assert.ok(!mode.isOpen() && !mode.pendingOpen);
+    console.log('[PASS] 宿主非模态 dialog 允许打开、翻页和 Esc 退出，真正的模态 dialog 优先');
+
+    context.PreviewModal = { isSessionCurrent: () => true };
+    for (const [source, id] of [['library', 'nh-library-overlay'], ['preview', 'nh-preview-modal']]) {
+        const launch = { id, open: true, modal: true };
+        const options = { ...entry, source };
+        for (const blockers of [[launch, host], [launch, { id: 'nh-block-manager', open: true }], [{ ...launch }]]) {
+            dialogs = [launch];
+            const opening = mode.openGallery(options);
+            dialogs = blockers;
+            assert.equal(await opening, false);
+            assert.ok(!mode.isOpen() && !mode.pendingOpen && !mode.sessionId);
+        }
+        dialogs = [launch];
+        assert.equal(await mode.openGallery(options), true);
+        assert.ok(!keydown('Escape') && mode.isOpen());
+        dialogs = [];
+        assert.ok(keydown('Escape') && !mode.isOpen());
+    }
+    console.log('[PASS] 灯箱和阅读中心仅放行原交接节点，新增模态弹窗或同 ID 替换均中止打开');
+}
+
 {
     const frames = [];
     const saved = [];
@@ -370,15 +510,39 @@ const externalDialog = {}, internalDialog = {};
 reader.view.overlay.contains = node => node === internalDialog;
 readerContext.queryAll = (root, selector) => {
     assert.equal(root, readerContext.document);
-    assert.equal(selector, 'dialog[open]');
+    assert.equal(selector, 'dialog:modal');
     return [internalDialog, externalDialog];
 };
 for (const key of ['Escape', 'ArrowDown', 'PageUp', 'A', 'F', 'Tab']) press(key, {}, false);
 assert.deepEqual(events, []);
 readerContext.queryAll = () => [internalDialog];
 assert.equal(reader.hasBlockingModalAboveReader(), false);
+{
+    let dialog;
+    readerContext.queryAll = (_, selector) => queryDialogs([dialog], selector, false);
+    for (const id of ['nh-settings-modal', 'nh-preview-modal', 'nh-reading-library', 'nh-library-overlay', 'nh-block-manager']) {
+        dialog = { id, open: true };
+        press('Escape', {}, false);
+        press('ArrowRight', {}, false);
+        assert.equal(reader.hasBlockingModalAboveReader(dialog), false, '交接只放行来源节点');
+        assert.equal(reader.hasBlockingModalAboveReader({ ...dialog }), true, '同 ID 新弹窗仍须拦截');
+        dialog.open = false;
+        assert.equal(reader.hasBlockingModalAboveReader(), false);
+    }
+    const settings = { getClientRects: () => [1] };
+    readerContext.document.getElementById = id => id === 'nh-settings-modal' ? settings : null;
+    press('Escape', {}, false);
+    assert.deepEqual(events, []);
+    settings.hidden = true;
+    dialog = { id: 'host', open: true };
+    press('ArrowRight', {}, true);
+    press('Escape', {}, true);
+    assert.deepEqual(events, ['turn', 'close']);
+    events.length = 0;
+    readerContext.document.getElementById = () => null;
+}
 readerContext.queryAll = () => [];
-console.log('[PASS] 设置面板打开时阅读器不消费 Esc 和翻页键');
+console.log('[PASS] 不支持 :modal 时自有弹窗和可见设置面板优先处理 Esc，宿主非模态 dialog 不拦截');
 {
     const input = { closest: s => s === 'input' };
     const button = { closest: s => s === 'button', getClientRects: () => [1], focus() { this.focused = true; } };
@@ -400,7 +564,7 @@ console.log('[PASS] 设置面板打开时阅读器不消费 Esc 和翻页键');
         for (const key of ['ArrowDown', 'End', 'a']) press(key, { target: input }, false);
         assert.deepEqual(events, []);
         readerContext.queryAll = (root, selector) => {
-            if (selector === 'dialog[open]') return [];
+            if (root === readerContext.document) return [];
             assert.equal(root, panel);
             return [button];
         };

@@ -3,7 +3,7 @@
         '#nh-reading-overlay', '#nh-settings-overlay', '#nh-preview-modal', '.nh-preview-popup',
         '#nh-dev-panel', '#nh-toast-root', '.nh-tag-blacklist-btn', '#nh-infinite-sentinel', '.nh-scroll-page-marker',
         '#nh-library-overlay', '#nh-block-manager', '#nh-gallery-filters', '#nh-block-detail',
-        '.nh-explore-bar', '.nh-related-actions', '.nh-related-badge'
+        '.nh-explore-bar', '.nh-related-actions', '.nh-related-badge', '.inline-preview-ui[data-nh-owned="1"]'
     ].join(', ');
     const isManagedMutation = node => Boolean(node?.closest?.(managedObserverSelector));
 
@@ -70,18 +70,20 @@
 
         return new MutationObserver((mutations) => {
             const menus = new Set();
+            let detached = false;
             mutations.forEach(mutation => {
-                if (isManagedMutation(mutation.target)) return;
+                const target = mutation.type === 'characterData' ? mutation.target.parentElement : mutation.target;
+                if (!target || isManagedMutation(target)) return;
                 // 移动菜单可能单独挂载，左侧菜单的指纹不会随之变化。
-                if (mutation.type === 'childList' || mutation.attributeName === 'href') {
-                    const menu = mutation.target.closest?.('nav, .menu, .dropdown-menu');
+                if (mutation.type === 'characterData' || mutation.type === 'childList' || mutation.attributeName === 'href') {
+                    const menu = target.closest?.(NAVBAR_MENU_SELECTOR);
                     if (menu) menus.add(menu);
                 }
+                if (mutation.type === 'characterData') return;
                 if (mutation.type === 'childList' && mutation.target.matches?.('.acc-page .tag-list')) {
                     pendingNodes.add(mutation.target.closest('.acc-page'));
                 }
                 if (mutation.type === 'attributes') {
-                    const target = mutation.target;
                     const isGalleryClassMutation = mutation.attributeName === 'class' && target.classList?.contains('gallery');
                     const isCoverHrefMutation = mutation.attributeName === 'href' && target.matches?.(GALLERY_SELECTORS.coverLink);
                     const isIndexTagHrefMutation = mutation.attributeName === 'href' && target.matches?.('a.tag, a.tagchip');
@@ -112,6 +114,7 @@
 
                 for (const node of mutation.removedNodes) {
                     if (node.nodeType !== 1 || node.isConnected) continue;
+                    detached = true;
                     if (node.matches('.gallery')) disposeGalleryPreview(node);
                     node.querySelectorAll('.gallery[data-init]').forEach(disposeGalleryPreview);
                 }
@@ -127,13 +130,17 @@
                     // 无限滚动追加的节点已在 appendLoadedPage 中增强过，避免每追加一页都触发整页全量刷新。
                     if (node.dataset?.nhInfiniteAppended === '1') return;
                     if (isManagedMutation(node)) return;
-                    if (node.matches?.('.dropdown-menu, ul.menu')) menus.add(node);
+                    const menuSelector = NAVBAR_MENU_SELECTOR + ', ' + HIDDEN_PROMO_SELECTOR;
+                    if (node.matches?.(menuSelector) || node.querySelector?.(menuSelector)) menus.add(node);
                     if (node.nodeType === 1 && isGalleryRelatedNode(node)) {
                         pendingNodes.add(node);
                     }
                 });
             });
 
+            if (detached && typeof GalleryMeta !== 'undefined' && typeof GalleryMeta.pruneDetached === 'function') {
+                GalleryMeta.pruneDetached();
+            }
             for (const menu of menus) hideNavbarPromotions(menu);
             if (!pendingNodes.size) return;
             clearTimeout(observerTimeout);
@@ -290,6 +297,7 @@
         if (contentRoot) {
             observer.observe(contentRoot, {
                 childList: true,
+                characterData: true,
                 subtree: true,
                 attributes: true,
                 attributeFilter: ['class', 'href'],

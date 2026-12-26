@@ -1,11 +1,20 @@
+    function isViewportNetworkPaused() {
+        return typeof GalleryRuntimeBridge !== 'undefined' && !!GalleryRuntimeBridge.isPassiveNetworkPaused?.();
+    }
+
     const pageObserver = new IntersectionObserver((entries, obs) => {
+        let detached = false;
         entries.forEach(entry => {
-            if (entry.isIntersecting) {
+            if (!entry.target.isConnected) {
+                obs.unobserve(entry.target);
+                detached = true;
+            } else if (entry.isIntersecting) {
                 const gallery = entry.target;
                 obs.unobserve(gallery);
                 loadPageCount(gallery);
             }
         });
+        if (detached) PrefetchManager.pruneDetached();
     }, { rootMargin: '200px' });
 
     function cleanupLegacyPageBadges(gallery) {
@@ -35,7 +44,7 @@
             if (cover.querySelector('.nh-page-number')) return;
             delete cover.dataset.pageProcessed;
             if (Config.get('showPageNumbers')) pageObserver.observe(gallery);
-        }, PAGE_COUNT_RETRY_BASE_MS * attempts);
+        }, Math.max(PAGE_COUNT_RETRY_BASE_MS * attempts, RequestQueue.getRateLimitRemainingMs() + 20));
     }
 
     async function loadPageCount(gallery) {
@@ -49,20 +58,26 @@
         if (!href || !id) return;
 
         cover.dataset.pageProcessed = 'true';
+        const session = currentPageSession();
         const stillCurrent = () => gallery.isConnected && gallery.contains(cover)
             && cover.getAttribute('href') === href && Config.get('showPageNumbers');
 
         // Priority feature: Move to front of queue on hover
         const priorityHandler = () => {
-            if (RequestQueue) RequestQueue.prioritize(id);
+            if (!isViewportNetworkPaused()) RequestQueue.prioritize(id);
         };
         gallery.addEventListener('mouseenter', priorityHandler);
 
         let meta = null;
         try {
-            meta = await PageMetaResolver.resolve(id, { allowPartial: true });
+            meta = isViewportNetworkPaused()
+                ? PageMetaResolver.resolveLocal(id, { allowPartial: true })
+                : await PageMetaResolver.resolve(id, { allowPartial: true, passive: true });
             // 不在当前列表上下文里的画廊（如详情页“相似推荐”）回退到详情请求；与预取共享同一排队请求，不会重复发起。
-            if (!PageMetaResolver.hasPageCount(meta) && stillCurrent()) meta = await GalleryMeta.get(id);
+            if (!PageMetaResolver.hasPageCount(meta) && stillCurrent() && session === currentPageSession()) {
+                meta = isViewportNetworkPaused() || RequestQueue.isRateLimited() || session.accountMismatch
+                    ? await RequestQueue.readStored(id) : await RequestQueue.enqueue(id);
+            }
         } catch (error) {
             console.error(`[nHentai Pro] Failed to resolve page count for ${id}:`, error);
         } finally {
@@ -71,7 +86,17 @@
         }
 
         if (!stillCurrent()) return;
+        if (session !== currentPageSession() || session.accountMismatch) {
+            delete cover.dataset.pageProcessed;
+            return;
+        }
         if (!PageMetaResolver.hasPageCount(meta)) {
+            if (isViewportNetworkPaused()) {
+                // 暂停不消耗重试次数。下一次解除暂停的扫描重新观察，避免可见节点反复触发。
+                delete cover.dataset.pageProcessed;
+                PrefetchManager.deferredPageCounts.add(gallery);
+                return;
+            }
             schedulePageCountRetry(gallery, cover, href);
             return;
         }
@@ -117,6 +142,9 @@
         observedIndexes: new Map(),
         observedGalleries: [],
         pendingAppends: new Set(),
+        deferredPageCounts: new Set(),
+        deferredScan: false,
+        resumeEvents: ['scroll', 'wheel', 'touchmove', 'mousedown', 'keydown', 'click'],
         needsFullSync: true,
         initialized: false,
         scanTimer: null,
@@ -128,13 +156,17 @@
             if (this.initialized) return;
             this.initialized = true;
             this.observer = new IntersectionObserver((entries) => {
+                let detached = false;
                 entries.forEach(entry => {
-                    if (entry.isIntersecting && this.observedIndexes.has(entry.target)) {
+                    if (!entry.target.isConnected) {
+                        detached = true;
+                    } else if (entry.isIntersecting && this.observedIndexes.has(entry.target)) {
                         this.activeGalleries.add(entry.target);
                     } else {
                         this.activeGalleries.delete(entry.target);
                     }
                 });
+                if (detached) this.pruneDetached();
                 this.scheduleScan(40, false);
             }, {
                 rootMargin: '320px 0px 900px 0px',
@@ -142,10 +174,18 @@
             });
             this.resizeHandler = debounce(() => this.scheduleScan(80, false), 120);
             window.addEventListener('resize', this.resizeHandler, { passive: true });
+            this.resumeHandler = () => {
+                if (this.deferredScan || this.deferredPageCounts.size) this.scheduleScan(60, false);
+            };
+            this.resumeEvents.forEach(type => window.addEventListener(type, this.resumeHandler, { passive: true }));
             this.scheduleScan(30);
         },
 
         teardown() {
+            if (this.resumeHandler) {
+                this.resumeEvents.forEach(type => window.removeEventListener(type, this.resumeHandler));
+                this.resumeHandler = null;
+            }
             if (this.resizeHandler) {
                 window.removeEventListener('resize', this.resizeHandler);
                 this.resizeHandler = null;
@@ -163,6 +203,8 @@
             this.observedIndexes.clear();
             this.observedGalleries = [];
             this.pendingAppends.clear();
+            this.deferredPageCounts.clear();
+            this.deferredScan = false;
             this.needsFullSync = true;
             this.needsSync = false;
             this.initialized = false;
@@ -195,26 +237,37 @@
             return this.isVisibleGallery(gallery) && gallery.querySelector(GALLERY_SELECTORS.coverLink);
         },
 
+        // 纯删除和增量追加共用一次原地压缩，不重新查询整页或重复观察存活节点。
+        pruneDetached() {
+            for (const pending of [this.pendingAppends, this.deferredPageCounts]) {
+                for (const gallery of pending) {
+                    if (gallery.isConnected) continue;
+                    pageObserver.unobserve(gallery);
+                    pending.delete(gallery);
+                }
+            }
+            let next = 0;
+            for (const gallery of this.observedGalleries) {
+                if (!gallery.isConnected) {
+                    this.observer?.unobserve(gallery);
+                    pageObserver.unobserve(gallery);
+                    this.activeGalleries.delete(gallery);
+                    this.observedIndexes.delete(gallery);
+                    continue;
+                }
+                if (this.observedGalleries[next] !== gallery) {
+                    this.observedGalleries[next] = gallery;
+                    this.observedIndexes.set(gallery, next);
+                }
+                next++;
+            }
+            this.observedGalleries.length = next;
+        },
+
         syncObservedGalleries() {
             if (!this.observer) return;
             if (!this.needsFullSync && this.pendingAppends.size) {
-                // 增量追加也可能伴随旧页卸载。原地压紧索引，避免重新查询整页 DOM。
-                let next = 0;
-                for (const gallery of this.observedGalleries) {
-                    if (!gallery.isConnected) {
-                        this.observer.unobserve(gallery);
-                        pageObserver.unobserve(gallery);
-                        this.activeGalleries.delete(gallery);
-                        this.observedIndexes.delete(gallery);
-                        continue;
-                    }
-                    if (this.observedGalleries[next] !== gallery) {
-                        this.observedGalleries[next] = gallery;
-                        this.observedIndexes.set(gallery, next);
-                    }
-                    next++;
-                }
-                this.observedGalleries.length = next;
+                this.pruneDetached();
                 for (const gallery of this.pendingAppends) {
                     if (this.observedIndexes.has(gallery) || !this.isEligible(gallery)) continue;
                     this.observedIndexes.set(gallery, this.observedGalleries.length);
@@ -259,6 +312,14 @@
 
             try {
                 if (document.hidden) return;
+                const paused = isViewportNetworkPaused();
+                this.deferredScan = paused;
+                if (!paused && this.deferredPageCounts.size) {
+                    for (const gallery of this.deferredPageCounts) {
+                        if (gallery.isConnected && Config.get('showPageNumbers')) pageObserver.observe(gallery);
+                    }
+                    this.deferredPageCounts.clear();
+                }
                 const allowDetailPrefetch = ['inline', 'hover'].includes(Config.get('previewMode'));
                 if (!allowDetailPrefetch && !Config.get('showPageNumbers')) return;
                 if (RequestQueue.queue.length >= this.pauseQueueThreshold) return;
@@ -274,8 +335,13 @@
                 const capacity = Math.min(this.batchSize, Math.max(0, this.maxPending - this.pending.size));
                 if (capacity <= 0) return;
                 const nearby = galleries.slice(start, end + 1).filter(gallery => this.isVisibleGallery(gallery));
+                const session = currentPageSession();
                 await PageMetaResolver.prewarm(nearby.map(gallery => this.getGalleryId(gallery)));
-                if (RequestQueue.isRateLimited()) return;
+                if (paused || isViewportNetworkPaused()) {
+                    this.deferredScan = true;
+                    return;
+                }
+                if (session !== currentPageSession() || session.accountMismatch || RequestQueue.isRateLimited()) return;
                 if (!allowDetailPrefetch || !['inline', 'hover'].includes(Config.get('previewMode'))) return;
 
                 let dispatched = 0;

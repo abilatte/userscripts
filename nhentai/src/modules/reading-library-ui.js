@@ -11,6 +11,7 @@
         const hideKey = 'nh_library_hide_covers_v1';
         const tabs = ['continue', 'later', 'finished'];
         const t = key => getUIText('library_' + key);
+        const detailUrl = id => new URL('/g/' + id + '/', window.location.origin).href;
         let active = null;
 
         function element(tag, name, text) {
@@ -130,7 +131,7 @@
         function classify(entries, progress) {
             const rows = new Map(entries.map(item => [item.galleryId, { ...item, page: 0 }]));
             for (const [galleryId, saved] of Object.entries(progress)) {
-                if (!/^[1-9]\d*$/.test(galleryId)) continue;
+                if (!validReadingId(galleryId)) continue;
                 const item = rows.get(galleryId);
                 rows.set(galleryId, { ...item, galleryId, ...saved });
             }
@@ -156,7 +157,7 @@
 
         function coverLink(row, covers) {
             const cover = element('a', 'cover');
-            cover.href = '/g/' + row.galleryId + '/';
+            cover.href = detailUrl(row.galleryId);
             cover.tabIndex = -1;
             cover.setAttribute('aria-label', row.title || '#' + row.galleryId);
             // 不能把远程 thumbnail 赋给 src，即使 loading=lazy 也会请求可见行。
@@ -181,7 +182,7 @@
             if (covers) item.append(coverLink(row, covers));
             const info = element('div', 'info');
             const title = element('a', 'title', row.title || '#' + galleryId);
-            title.href = '/g/' + galleryId + '/';
+            title.href = detailUrl(galleryId);
             title.title = title.textContent;
             const meta = element('div', 'meta');
             const percent = total ? Math.min(100, Math.round(page / total * 100)) : 0;
@@ -234,8 +235,6 @@
             s.hide.textContent = t(s.hidden ? 'show' : 'hide');
             s.hide.setAttribute('aria-pressed', String(s.hidden));
             s.clear.disabled = !s.hasRecords;
-            s.current.disabled = !s.groups[s.tab].length;
-            s.current.textContent = t('current').replace('{tab}', t(s.tab)).replace('{count}', s.groups[s.tab].length);
             // 同一份记录上的搜索只重排已有节点，避免逐字重新解码封面、解析图标。
             s.list.replaceChildren(...visible.map(row => {
                 if (!s.cards.has(row)) s.cards.set(row, card(s, row, s.covers));
@@ -281,11 +280,16 @@
         }
 
         async function erase(rows, scope) {
-            const ids = rows.map(row => row.galleryId);
-            if (scope !== 'later') await ReadingModeStorage.erase(scope === 'all' ? null : ids);
-            if (scope === 'all') return ReadingLibrary.clear();
-            if (scope === 'single') return ReadingLibrary.remove(ids[0]);
-            return ReadingLibrary.clearTab(ids, scope);
+            if (scope === 'all') {
+                await ReadingModeStorage.erase();
+                return ReadingLibrary.clear();
+            }
+            if (scope === 'single') {
+                const id = rows[0].galleryId;
+                await ReadingModeStorage.erase([id]);
+                return ReadingLibrary.remove(id);
+            }
+            return ReadingLibrary.clearTab(rows, scope);
         }
 
         async function change(s, operation, reload = true) {
@@ -305,7 +309,7 @@
 
         async function launch(s, galleryId, control) {
             if (s.busy) return;
-            const detail = '/g/' + galleryId + '/';
+            const detail = detailUrl(galleryId);
             if (!ReadingMode.isEnabled()) {
                 close();
                 location.assign(detail);
@@ -346,6 +350,7 @@
         }
 
         function buildConfirmation(s) {
+            let snapshot;
             s.confirm = element('div', 'confirm');
             s.confirm.hidden = true;
             const scope = element('select', 'scope');
@@ -360,7 +365,7 @@
             question.setAttribute('role', 'status');
             scope.onchange = () => {
                 question.textContent = t(scope.value === 'all' ? 'confirm_all'
-                    : s.tab === 'later' ? 'confirm_later' : 'confirm_progress');
+                    : snapshot.tab === 'later' ? 'confirm_later' : 'confirm_progress');
             };
             const dismiss = () => {
                 s.confirm.hidden = true;
@@ -368,16 +373,23 @@
             };
             const cancel = button('cancel', getUIText('btn_cancel'), dismiss);
             const confirm = button('accept', t('confirm'), () => {
-                if (s.busy || !s.groups) return;
+                if (s.busy || !s.groups || s.confirm.hidden) return;
+                const { tab, entries } = snapshot;
                 dismiss();
-                const target = scope.value === 'all' ? 'all' : s.tab;
-                return change(s, () => erase(s.groups[s.tab], target));
+                return change(s, () => erase(entries, scope.value === 'all' ? 'all' : tab));
             });
             confirm.setAttribute('aria-describedby', question.id);
             s.confirm.append(scope, question, cancel, confirm);
             s.clear = button('clear', t('clear'), () => {
                 if (s.busy || !s.groups) return;
                 if (!s.confirm.hidden) return dismiss();
+                // 返回窗口时 focus 会刷新分组，不能把新出现的条目加入已经显示的确认范围。
+                const tab = s.tab;
+                const entries = s.groups[tab].map(({ galleryId: id, updatedAt, page, total, lastOpenedAt, readLaterAt }) =>
+                    ({ id, updatedAt, page, total, lastOpenedAt, readLaterAt }));
+                snapshot = { tab, entries };
+                s.current.disabled = !entries.length;
+                s.current.textContent = t('current').replace('{tab}', t(tab)).replace('{count}', entries.length);
                 scope.value = s.current.disabled ? 'all' : 'current';
                 scope.onchange();
                 s.confirm.hidden = false;
