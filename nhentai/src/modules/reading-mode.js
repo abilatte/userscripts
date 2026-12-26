@@ -741,10 +741,11 @@
             this.setCurrentPage(normalized);
             this.updateStatus();
             this.view.updateActiveScrollbarItem(normalized);
-            if (!this.isDraggingScrollbar) this.images.primeNearbyImages(normalized - 1, 'jump');
             this.scheduleSaveProgress();
             const scroller = this.scrollContainer;
             scroller.scrollTo({ top: target.offsetTop, behavior });
+            // 跳转后再按实际视口保留可见页，避免保留上一屏的排队请求。
+            if (!this.isDraggingScrollbar) this.images.primeNearbyImages(normalized - 1, 'jump');
             this.updateScrollbarThumb();
             this.layoutScrollTop = behavior === 'auto' ? scroller.scrollTop : null;
             this.rememberResizeAnchor();

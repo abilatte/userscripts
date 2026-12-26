@@ -96,6 +96,7 @@
             request.promise.then(url => {
                 if (this.pending.get(img) !== request) return;
                 this.pending.delete(img);
+                this.lazyObserver?.unobserve?.(img);
                 if (url) img.src = url;
                 else this.handleImageError({ target: img });
             });
@@ -105,27 +106,32 @@
             const preload = Config.get('readingModePreloadAhead');
             if (preload === this.preload) return;
             this.preload = preload;
-            // 缩小窗口时撤掉尚未发出的预取，保留在途下载，重新观察可见页。
-            for (const [img, request] of this.pending) {
-                if (!request.queuedPreload) continue;
-                request.cancel();
-                this.pending.delete(img);
-                img.dataset.loadState = 'wait';
-                delete img.dataset.loaded;
-                this.setFigureLoadState(img.closest('.nh-reading-page'), 'wait');
-                this.lazyObserver?.observe(img);
-            }
             this.primeNearbyImages(pageIndex);
+        }
+
+        // 优先级只决定调度顺序。即使曾是跳转目标，离开窗口后也只释放本页的排队订阅。
+        releaseOutsideWindow(img, request) {
+            if (!request.queued || this.nearby?.has(img)) return;
+            const figure = img.closest('.nh-reading-page');
+            const root = this.scrollContainer;
+            if (root && figure.offsetTop < root.scrollTop + root.clientHeight
+                && figure.offsetTop + figure.offsetHeight > root.scrollTop) return;
+            request.cancel();
+            this.pending.delete(img);
+            img.dataset.loadState = 'wait';
+            delete img.dataset.loaded;
+            this.setFigureLoadState(figure, 'wait');
+            this.lazyObserver?.observe(img);
         }
 
         primeNearbyImages(pageIndex, priority = 'current') {
             if (this.paused) return;
             const figures = this.pagesRoot.children;
             const offsets = nearbyReadingOffsets(ImageLoader.mobile(), Config.get('readingModePreloadAhead'));
-            for (const offset of offsets) {
-                const img = figures[pageIndex + offset]?.querySelector('img');
-                this.loadImage(img, offset === 0 ? priority : 'nearby');
-            }
+            const targets = offsets.map(offset => figures[pageIndex + offset]?.querySelector('img'));
+            this.nearby = new Set(targets);
+            for (const [img, request] of this.pending) this.releaseOutsideWindow(img, request);
+            targets.forEach((img, i) => this.loadImage(img, i === 0 ? priority : 'nearby'));
         }
 
         setupLazyObserver() {
@@ -135,10 +141,10 @@
             this.lazyObserver = new IntersectionObserver((entries, observer) => {
                 if (this.paused || observer !== this.lazyObserver) return;
                 entries.forEach(entry => {
-                    if (!entry.isIntersecting || entry.intersectionRatio <= 0) return;
                     const img = entry.target;
-                    this.loadImage(img, 'current');
-                    this.lazyObserver?.unobserve(img);
+                    // 多页同屏时，边缘页可能在当前页码未变时移出视口。
+                    if (entry.isIntersecting && entry.intersectionRatio > 0) this.loadImage(img, 'current');
+                    else if (this.pending.has(img)) this.releaseOutsideWindow(img, this.pending.get(img));
                 });
             }, {
                 root: this.scrollContainer,
@@ -147,7 +153,7 @@
             });
 
             queryAll(this.pagesRoot, 'img').forEach(img => {
-                if (img.dataset.loadState === 'wait') this.lazyObserver.observe(img);
+                if (img.dataset.loadState === 'wait' || this.pending.get(img)?.queued) this.lazyObserver.observe(img);
             });
         }
 

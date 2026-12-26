@@ -590,15 +590,9 @@
                 'character': 'characters',
                 'language': 'languages'
             };
-            const NS_ALIAS_MAP = {
-                'tag': 'tag', 'tags': 'tag',
-                'category': 'tag', 'categories': 'tag',
-                'artist': 'artist', 'artists': 'artist',
-                'group': 'group', 'groups': 'group',
-                'parody': 'parody', 'parodies': 'parody',
-                'character': 'character', 'characters': 'character',
-                'language': 'language', 'languages': 'language'
-            };
+            const TOKEN_REGEX = ${TOKEN_REGEX};
+            ${parseSearchTokens}
+            ${normalizeSearchNamespace}
 
             self.onmessage = function(e) {
                 const msg = e.data;
@@ -719,14 +713,18 @@
             }
 
             function getSuggestions(inputStr) {
-                const tokens = inputStr.match(/(-?[a-zA-Z0-9_]+:"[^"]*"|"[^"]*"|[^"\\s]+)/g) || [];
-                if (inputStr.trim() === '' || (inputStr.endsWith(' ') && tokens.length > 0 && inputStr.slice(inputStr.lastIndexOf(tokens[tokens.length - 1])).trim() === tokens[tokens.length - 1] && tokens[tokens.length - 1].endsWith('"'))) {
-                    return [];
-                }
+                const tokens = parseSearchTokens(inputStr);
+                const last = tokens.at(-1);
+                if (!last || (last.quoted && last.end < inputStr.length)) return [];
 
                 const matches = [];
-                const collectForSlice = (slice, searchNs, cleanTerm, lookBackSize, prefix) => {
-                    if (!cleanTerm || cleanTerm.length < 1) return;
+                const collectForSlice = (first, term, lookBackSize) => {
+                    const searchNs = normalizeSearchNamespace(first.namespace);
+                    if (first.namespace && !searchNs) return;
+                    const cleanTerm = term.toLowerCase();
+                    if (!cleanTerm) return;
+                    const slice = inputStr.slice(first.start);
+                    const prefix = first.prefix;
                     let targetIndex = index.all;
                     let targetSortedIndex = sortedIndex.all;
                     if (searchNs && Object.hasOwn(NS_PLURAL_MAP, searchNs) && Object.hasOwn(index, searchNs)) {
@@ -745,21 +743,19 @@
                     matches.push(...tempResults.slice(0, 20));
                 };
 
-                // 处理未闭合引号（例如点击快捷标签产生的 tags:" 或 parodies:"big b），避免按空格拆分丢失命名空间约束。
-                const quoted = inputStr.match(/(?:^|\\s)(-?([a-zA-Z0-9_]+):\\s*)?"([^"]*)"?$/);
-                // 显式前缀约束整个末尾词组，不能将冒号后的片段再作为全局查询。
-                const scoped = quoted || inputStr.trim().match(/(?:^|\\s)(-?([a-zA-Z0-9_]+):)\\s*([^":]*)$/);
-                if (scoped) {
-                    const rawNs = scoped[2]?.toLowerCase();
-                    const searchNs = rawNs ? (NS_ALIAS_MAP[rawNs] || rawNs) : null;
-                    collectForSlice(scoped[0].trimStart(), searchNs, scoped[3].trim().toLowerCase(),
-                        quoted ? 2 : 1, scoped[1] || '');
+                // 只规整检索词的空白，回填范围保留用户输入的空格与负号。
+                if (last.quoted) {
+                    collectForSlice(last, last.term, 2);
                 } else {
-                    const words = inputStr.trim().split(/\\s+/);
-                    const maxLookBack = 4;
-                    for (let i = Math.min(words.length, maxLookBack); i >= 1; i--) {
-                        const slice = words.slice(-i).join(' ');
-                        if (!slice.includes(':')) collectForSlice(slice, null, slice.toLowerCase(), i, '');
+                    let start = tokens.length - 1;
+                    while (start > 0 && !tokens[start].namespace && !tokens[start].prefix && !tokens[start - 1].quoted) start--;
+                    // 显式分类约束整个末尾词组，不能将分类内的片段作为全局查询。
+                    const scoped = tokens[start].namespace;
+                    const first = scoped ? start : Math.max(start, tokens.length - 4);
+                    for (let i = first; i < tokens.length; i++) {
+                        const term = tokens.slice(i).map(token => token.term).join(' ');
+                        collectForSlice(tokens[i], term, tokens.length - i);
+                        if (scoped) break;
                     }
                 }
 
@@ -775,6 +771,8 @@
                             item: m.item,
                             finalValue: finalVal,
                             originalMatch: m.originalMatch,
+                            start: inputStr.length - m.originalMatch.length,
+                            end: inputStr.length,
                             namespace: m.item.namespace,
                             value: m.item.value,
                             cn: m.item.cn || '',

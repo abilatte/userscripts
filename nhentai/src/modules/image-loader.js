@@ -93,7 +93,7 @@
             else finish(job, null);
             return {
                 promise,
-                get queuedPreload() { return !job.running && client.rank <= priorities.nearby && job.clients.has(client); },
+                get queued() { return !job.running && job.clients.has(client); },
                 promote(name) {
                     if (!job.clients.has(client)) return;
                     client.rank = Math.max(client.rank, priorities[name] || 1);

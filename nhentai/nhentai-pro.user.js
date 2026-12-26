@@ -3,7 +3,7 @@
 // @name:en nhentai Pro
 // @namespace https://github.com/abilatte
 // @homepageURL https://github.com/abilatte/userscripts
-// @version 3.0.3
+// @version 3.0.4
 // @description 中文搜索标签、全站标签汉化、封面悬停预览、卷轴阅读、无限滚动与语言筛选
 // @description:en Chinese tag search, site-wide tag translation, cover hover preview, scroll reader, infinite scroll and language filter.
 // @author abilatte
@@ -465,7 +465,7 @@
         previewing: 'is-previewing'
     };
 
-    const TOKEN_REGEX = /(-?)([a-zA-Z0-9_]+):("[^"]*"|[^"\s]+)|("[^"]*"|[^"\s]+)/g;
+    const TOKEN_REGEX = /(-?)([a-zA-Z0-9_]+):("[^"]*"|[^"\s]+)|(-?"[^"]*"|[^"\s]+)/g;
     const EXT_MAP = { 'j': 'jpg', 'p': 'png', 'g': 'gif', 'w': 'webp' };
 
     // ===== 2. 配置与文案字典 =====
@@ -526,6 +526,13 @@
         if (raw.enableHoverPreview === false) return 'off';
         if (raw.enablePopupHoverPreview === true) return 'hover';
         return 'enableHoverPreview' in raw || 'enablePopupHoverPreview' in raw ? 'inline' : 'click';
+    }
+
+    function normalizeLanguageFilter(raw) {
+        const values = Array.isArray(raw) ? raw : [raw];
+        const ids = values.filter(value => typeof value === 'string' || typeof value === 'number').map(String);
+        if (ids.includes(LANG_IDS.ALL)) return [];
+        return [...new Set(ids.filter(id => Object.hasOwn(LANG_LABELS, id)))];
     }
 
     const API_CREDENTIALS_KEY = 'nh_api_credentials_v1';
@@ -682,10 +689,11 @@
                 enableHoverPreview: ['inline', 'hover'].includes(previewMode),
                 enablePopupHoverPreview: previewMode === 'hover'
             };
-            settings.quickTagsSettings = {
-                ...DEFAULT_CONFIG.quickTagsSettings,
-                ...(parsed.quickTagsSettings || {})
-            };
+            settings.quickTagsSettings = { ...DEFAULT_CONFIG.quickTagsSettings };
+            for (const key of Object.keys(settings.quickTagsSettings)) {
+                const value = parsed.quickTagsSettings?.[key];
+                if (typeof value === 'boolean') settings.quickTagsSettings[key] = value;
+            }
             if (!['append', 'replace', 'clean', 'original'].includes(settings.translationMode)) {
                 settings.translationMode = DEFAULT_CONFIG.translationMode;
             }
@@ -696,15 +704,8 @@
                 settings.searchSuggestionMode = DEFAULT_CONFIG.searchSuggestionMode;
             }
 
-            if (typeof settings.langFilter === 'string') {
-                settings.langFilter = [settings.langFilter];
-            }
-            if (!Array.isArray(settings.langFilter)) {
-                settings.langFilter = [];
-            }
-            if (settings.langFilter.includes('0')) {
-                settings.langFilter = [];
-            }
+            // 导航会就地修改选项，避免污染默认数组，也避免重复 ID 误触发“显示全部”。
+            settings.langFilter = normalizeLanguageFilter(settings.langFilter);
             if (typeof settings.enableMetaPersistentCache !== 'boolean') {
                 settings.enableMetaPersistentCache = DEFAULT_CONFIG.enableMetaPersistentCache;
             }
@@ -4004,15 +4005,9 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 'character': 'characters',
                 'language': 'languages'
             };
-            const NS_ALIAS_MAP = {
-                'tag': 'tag', 'tags': 'tag',
-                'category': 'tag', 'categories': 'tag',
-                'artist': 'artist', 'artists': 'artist',
-                'group': 'group', 'groups': 'group',
-                'parody': 'parody', 'parodies': 'parody',
-                'character': 'character', 'characters': 'character',
-                'language': 'language', 'languages': 'language'
-            };
+            const TOKEN_REGEX = ${TOKEN_REGEX};
+            ${parseSearchTokens}
+            ${normalizeSearchNamespace}
 
             self.onmessage = function(e) {
                 const msg = e.data;
@@ -4133,14 +4128,18 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             }
 
             function getSuggestions(inputStr) {
-                const tokens = inputStr.match(/(-?[a-zA-Z0-9_]+:"[^"]*"|"[^"]*"|[^"\\s]+)/g) || [];
-                if (inputStr.trim() === '' || (inputStr.endsWith(' ') && tokens.length > 0 && inputStr.slice(inputStr.lastIndexOf(tokens[tokens.length - 1])).trim() === tokens[tokens.length - 1] && tokens[tokens.length - 1].endsWith('"'))) {
-                    return [];
-                }
+                const tokens = parseSearchTokens(inputStr);
+                const last = tokens.at(-1);
+                if (!last || (last.quoted && last.end < inputStr.length)) return [];
 
                 const matches = [];
-                const collectForSlice = (slice, searchNs, cleanTerm, lookBackSize, prefix) => {
-                    if (!cleanTerm || cleanTerm.length < 1) return;
+                const collectForSlice = (first, term, lookBackSize) => {
+                    const searchNs = normalizeSearchNamespace(first.namespace);
+                    if (first.namespace && !searchNs) return;
+                    const cleanTerm = term.toLowerCase();
+                    if (!cleanTerm) return;
+                    const slice = inputStr.slice(first.start);
+                    const prefix = first.prefix;
                     let targetIndex = index.all;
                     let targetSortedIndex = sortedIndex.all;
                     if (searchNs && Object.hasOwn(NS_PLURAL_MAP, searchNs) && Object.hasOwn(index, searchNs)) {
@@ -4159,21 +4158,19 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                     matches.push(...tempResults.slice(0, 20));
                 };
 
-                // 处理未闭合引号（例如点击快捷标签产生的 tags:" 或 parodies:"big b），避免按空格拆分丢失命名空间约束。
-                const quoted = inputStr.match(/(?:^|\\s)(-?([a-zA-Z0-9_]+):\\s*)?"([^"]*)"?$/);
-                // 显式前缀约束整个末尾词组，不能将冒号后的片段再作为全局查询。
-                const scoped = quoted || inputStr.trim().match(/(?:^|\\s)(-?([a-zA-Z0-9_]+):)\\s*([^":]*)$/);
-                if (scoped) {
-                    const rawNs = scoped[2]?.toLowerCase();
-                    const searchNs = rawNs ? (NS_ALIAS_MAP[rawNs] || rawNs) : null;
-                    collectForSlice(scoped[0].trimStart(), searchNs, scoped[3].trim().toLowerCase(),
-                        quoted ? 2 : 1, scoped[1] || '');
+                // 只规整检索词的空白，回填范围保留用户输入的空格与负号。
+                if (last.quoted) {
+                    collectForSlice(last, last.term, 2);
                 } else {
-                    const words = inputStr.trim().split(/\\s+/);
-                    const maxLookBack = 4;
-                    for (let i = Math.min(words.length, maxLookBack); i >= 1; i--) {
-                        const slice = words.slice(-i).join(' ');
-                        if (!slice.includes(':')) collectForSlice(slice, null, slice.toLowerCase(), i, '');
+                    let start = tokens.length - 1;
+                    while (start > 0 && !tokens[start].namespace && !tokens[start].prefix && !tokens[start - 1].quoted) start--;
+                    // 显式分类约束整个末尾词组，不能将分类内的片段作为全局查询。
+                    const scoped = tokens[start].namespace;
+                    const first = scoped ? start : Math.max(start, tokens.length - 4);
+                    for (let i = first; i < tokens.length; i++) {
+                        const term = tokens.slice(i).map(token => token.term).join(' ');
+                        collectForSlice(tokens[i], term, tokens.length - i);
+                        if (scoped) break;
                     }
                 }
 
@@ -4189,6 +4186,8 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                             item: m.item,
                             finalValue: finalVal,
                             originalMatch: m.originalMatch,
+                            start: inputStr.length - m.originalMatch.length,
+                            end: inputStr.length,
                             namespace: m.item.namespace,
                             value: m.item.value,
                             cn: m.item.cn || '',
@@ -5299,7 +5298,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 </div>
                 <div class="nh-modal-tools">
                     <button type="button" id="nh-lang-switch" class="nh-btn nh-btn-secondary nh-lang-switch-btn">${lang === 'zh' ? 'English' : '中文'}</button>
-                    <span class="version">v3.0.3</span>
+                    <span class="version">v3.0.4</span>
                 </div>
             </div>
 
@@ -5799,7 +5798,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             const settings = exportableSettings();
             const payload = {
                 app: SETTINGS_BACKUP_APP_ID,
-                version: '3.0.3',
+                version: '3.0.4',
                 exportedAt: new Date().toISOString(),
                 settings,
                 readingProgress: ReadingModeStorage.readAll()
@@ -6598,6 +6597,26 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         return Object.hasOwn(map, key) ? map[key] : '';
     }
 
+    // 表单与 Worker 共用分词。临时补齐未闭合的引号，原始范围始终指向真实输入。
+    function parseSearchTokens(raw) {
+        const text = raw.split('"').length % 2 === 0 ? raw + '"' : raw;
+        const tokens = [];
+        for (const match of text.matchAll(TOKEN_REGEX)) {
+            const previous = tokens.at(-1);
+            const attach = previous && /^-?\w+:$/.test(previous.value);
+            const start = attach ? tokens.pop().start : match.index;
+            const end = Math.min(raw.length, match.index + match[0].length);
+            const value = (attach ? previous.value : '') + raw.slice(match.index, end);
+            const [, prefix, namespace, term] = value.match(/^(-?)(?:(\w+):)?(.*)$/s);
+            tokens.push({
+                start, end, value, prefix, namespace,
+                quoted: term.startsWith('"'),
+                term: term.replace(/^"|"$/g, '').trim()
+            });
+        }
+        return tokens;
+    }
+
     function clearSearchSuggestionBox() {
         document.querySelectorAll('.nh-helper-suggestion-box').forEach(box => box.remove());
         // 只清理本脚本设置的 aria-activedescendant，不动官方联想自己的属性。
@@ -6800,39 +6819,15 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         form.addEventListener('submit', (e) => {
             // 中文转英文语法只依赖 cnToItem，不需要等搜索索引（Worker）就绪。
             if (!DB.data?.tag) return;
-            const raw = input.value;
-            const tokens = [];
-            let match;
-            TOKEN_REGEX.lastIndex = 0;
-            while ((match = TOKEN_REGEX.exec(raw)) !== null) {
-                // 先合并冒号后的独立词，防止它被当作无命名空间的词全局转换。
-                if (tokens.length && /^-?\w+:$/.test(tokens[tokens.length - 1])) {
-                    tokens[tokens.length - 1] += match[0];
-                } else {
-                    tokens.push(match[0]);
-                }
-            }
+            const tokens = parseSearchTokens(input.value);
             if (!tokens.length) return;
-            const processed = tokens.map(token => {
-                const clean = token.replace(/^"|"$/g, '');
-                const isExcluded = token.startsWith('-');
-                const lookupTerm = isExcluded ? clean.substring(1) : clean;
-                const nsMatch = lookupTerm.match(/^([a-zA-Z0-9_]+):(.*)$/);
-                let item = null;
-                if (nsMatch) {
-                    const userNs = normalizeSearchNamespace(nsMatch[1]);
-                    if (!userNs) return token;
-                    const namespacedKey = nsMatch[2].replace(/^"|"$/g, '').trim().toLowerCase();
-                    if (namespacedKey) item = DB.lookupCnItem(namespacedKey, userNs, true);
-                } else {
-                    item = DB.lookupCnItem(lookupTerm);
-                }
-                if (item) {
-                    const pluralNs = NS_PLURAL_MAP[item.namespace] || item.namespace;
-                    const prefix = isExcluded ? '-' : '';
-                    return `${prefix}${pluralNs}:"${item.value}"`;
-                }
-                return token;
+            const processed = tokens.map(({ value, prefix, namespace, term }) => {
+                const ns = normalizeSearchNamespace(namespace);
+                if (namespace && !ns) return value;
+                const item = DB.lookupCnItem(term, ns, !!ns);
+                if (!item) return value;
+                const pluralNs = NS_PLURAL_MAP[item.namespace] || item.namespace;
+                return `${prefix}${pluralNs}:"${item.value}"`;
             });
             input.value = processed.join(' ');
         }, { signal });
@@ -6911,21 +6906,17 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         // 只替换光标之前、离光标最近的那一处匹配，光标之后的内容原样保留。
         function applySuggestion(suggestionItem, event) {
             const raw = input.value;
-            const caret = getInputCaret();
-            const head = raw.slice(0, caret);
-            let tail = raw.slice(caret);
-            const matchStr = suggestionItem.originalMatch;
+            const { start, end, originalMatch: matchStr } = suggestionItem;
+            if (end !== getInputCaret() || raw.slice(start, end) !== matchStr) return;
+            let tail = raw.slice(end);
             const hasOpenQuote = ((String(matchStr || '').match(/"/g) || []).length % 2) === 1;
             if (hasOpenQuote && tail.startsWith('"')) {
                 tail = tail.slice(1);
             }
             tail = tail.replace(/^\s+/, '');
-            const lastIndex = head.lastIndexOf(matchStr);
             let finalValue = suggestionItem.finalValue;
             if (event && event.shiftKey && !finalValue.startsWith('-')) finalValue = '-' + finalValue;
-            const nextHead = lastIndex !== -1
-                ? head.substring(0, lastIndex) + finalValue + ' '
-                : head + (!head || head.endsWith(' ') ? '' : ' ') + finalValue + ' ';
+            const nextHead = raw.slice(0, start) + finalValue + ' ';
             fillSearchInput(nextHead + tail, nextHead.length);
         }
         input.addEventListener('input', handleInput, { signal });
@@ -11019,7 +11010,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             else finish(job, null);
             return {
                 promise,
-                get queuedPreload() { return !job.running && client.rank <= priorities.nearby && job.clients.has(client); },
+                get queued() { return !job.running && job.clients.has(client); },
                 promote(name) {
                     if (!job.clients.has(client)) return;
                     client.rank = Math.max(client.rank, priorities[name] || 1);
@@ -11455,6 +11446,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             request.promise.then(url => {
                 if (this.pending.get(img) !== request) return;
                 this.pending.delete(img);
+                this.lazyObserver?.unobserve?.(img);
                 if (url) img.src = url;
                 else this.handleImageError({ target: img });
             });
@@ -11464,27 +11456,32 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             const preload = Config.get('readingModePreloadAhead');
             if (preload === this.preload) return;
             this.preload = preload;
-            // 缩小窗口时撤掉尚未发出的预取，保留在途下载，重新观察可见页。
-            for (const [img, request] of this.pending) {
-                if (!request.queuedPreload) continue;
-                request.cancel();
-                this.pending.delete(img);
-                img.dataset.loadState = 'wait';
-                delete img.dataset.loaded;
-                this.setFigureLoadState(img.closest('.nh-reading-page'), 'wait');
-                this.lazyObserver?.observe(img);
-            }
             this.primeNearbyImages(pageIndex);
+        }
+
+        // 优先级只决定调度顺序。即使曾是跳转目标，离开窗口后也只释放本页的排队订阅。
+        releaseOutsideWindow(img, request) {
+            if (!request.queued || this.nearby?.has(img)) return;
+            const figure = img.closest('.nh-reading-page');
+            const root = this.scrollContainer;
+            if (root && figure.offsetTop < root.scrollTop + root.clientHeight
+                && figure.offsetTop + figure.offsetHeight > root.scrollTop) return;
+            request.cancel();
+            this.pending.delete(img);
+            img.dataset.loadState = 'wait';
+            delete img.dataset.loaded;
+            this.setFigureLoadState(figure, 'wait');
+            this.lazyObserver?.observe(img);
         }
 
         primeNearbyImages(pageIndex, priority = 'current') {
             if (this.paused) return;
             const figures = this.pagesRoot.children;
             const offsets = nearbyReadingOffsets(ImageLoader.mobile(), Config.get('readingModePreloadAhead'));
-            for (const offset of offsets) {
-                const img = figures[pageIndex + offset]?.querySelector('img');
-                this.loadImage(img, offset === 0 ? priority : 'nearby');
-            }
+            const targets = offsets.map(offset => figures[pageIndex + offset]?.querySelector('img'));
+            this.nearby = new Set(targets);
+            for (const [img, request] of this.pending) this.releaseOutsideWindow(img, request);
+            targets.forEach((img, i) => this.loadImage(img, i === 0 ? priority : 'nearby'));
         }
 
         setupLazyObserver() {
@@ -11494,10 +11491,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.lazyObserver = new IntersectionObserver((entries, observer) => {
                 if (this.paused || observer !== this.lazyObserver) return;
                 entries.forEach(entry => {
-                    if (!entry.isIntersecting || entry.intersectionRatio <= 0) return;
                     const img = entry.target;
-                    this.loadImage(img, 'current');
-                    this.lazyObserver?.unobserve(img);
+                    // 多页同屏时，边缘页可能在当前页码未变时移出视口。
+                    if (entry.isIntersecting && entry.intersectionRatio > 0) this.loadImage(img, 'current');
+                    else if (this.pending.has(img)) this.releaseOutsideWindow(img, this.pending.get(img));
                 });
             }, {
                 root: this.scrollContainer,
@@ -11506,7 +11503,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             });
 
             queryAll(this.pagesRoot, 'img').forEach(img => {
-                if (img.dataset.loadState === 'wait') this.lazyObserver.observe(img);
+                if (img.dataset.loadState === 'wait' || this.pending.get(img)?.queued) this.lazyObserver.observe(img);
             });
         }
 
@@ -12285,10 +12282,11 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.setCurrentPage(normalized);
             this.updateStatus();
             this.view.updateActiveScrollbarItem(normalized);
-            if (!this.isDraggingScrollbar) this.images.primeNearbyImages(normalized - 1, 'jump');
             this.scheduleSaveProgress();
             const scroller = this.scrollContainer;
             scroller.scrollTo({ top: target.offsetTop, behavior });
+            // 跳转后再按实际视口保留可见页，避免保留上一屏的排队请求。
+            if (!this.isDraggingScrollbar) this.images.primeNearbyImages(normalized - 1, 'jump');
             this.updateScrollbarThumb();
             this.layoutScrollTop = behavior === 'auto' ? scroller.scrollTop : null;
             this.rememberResizeAnchor();

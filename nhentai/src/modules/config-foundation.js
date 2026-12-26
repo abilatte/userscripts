@@ -91,7 +91,7 @@
         previewing: 'is-previewing'
     };
 
-    const TOKEN_REGEX = /(-?)([a-zA-Z0-9_]+):("[^"]*"|[^"\s]+)|("[^"]*"|[^"\s]+)/g;
+    const TOKEN_REGEX = /(-?)([a-zA-Z0-9_]+):("[^"]*"|[^"\s]+)|(-?"[^"]*"|[^"\s]+)/g;
     const EXT_MAP = { 'j': 'jpg', 'p': 'png', 'g': 'gif', 'w': 'webp' };
 
     // ===== 2. 配置与文案字典 =====
@@ -152,6 +152,13 @@
         if (raw.enableHoverPreview === false) return 'off';
         if (raw.enablePopupHoverPreview === true) return 'hover';
         return 'enableHoverPreview' in raw || 'enablePopupHoverPreview' in raw ? 'inline' : 'click';
+    }
+
+    function normalizeLanguageFilter(raw) {
+        const values = Array.isArray(raw) ? raw : [raw];
+        const ids = values.filter(value => typeof value === 'string' || typeof value === 'number').map(String);
+        if (ids.includes(LANG_IDS.ALL)) return [];
+        return [...new Set(ids.filter(id => Object.hasOwn(LANG_LABELS, id)))];
     }
 
     const API_CREDENTIALS_KEY = 'nh_api_credentials_v1';
@@ -308,10 +315,11 @@
                 enableHoverPreview: ['inline', 'hover'].includes(previewMode),
                 enablePopupHoverPreview: previewMode === 'hover'
             };
-            settings.quickTagsSettings = {
-                ...DEFAULT_CONFIG.quickTagsSettings,
-                ...(parsed.quickTagsSettings || {})
-            };
+            settings.quickTagsSettings = { ...DEFAULT_CONFIG.quickTagsSettings };
+            for (const key of Object.keys(settings.quickTagsSettings)) {
+                const value = parsed.quickTagsSettings?.[key];
+                if (typeof value === 'boolean') settings.quickTagsSettings[key] = value;
+            }
             if (!['append', 'replace', 'clean', 'original'].includes(settings.translationMode)) {
                 settings.translationMode = DEFAULT_CONFIG.translationMode;
             }
@@ -322,15 +330,8 @@
                 settings.searchSuggestionMode = DEFAULT_CONFIG.searchSuggestionMode;
             }
 
-            if (typeof settings.langFilter === 'string') {
-                settings.langFilter = [settings.langFilter];
-            }
-            if (!Array.isArray(settings.langFilter)) {
-                settings.langFilter = [];
-            }
-            if (settings.langFilter.includes('0')) {
-                settings.langFilter = [];
-            }
+            // 导航会就地修改选项，避免污染默认数组，也避免重复 ID 误触发“显示全部”。
+            settings.langFilter = normalizeLanguageFilter(settings.langFilter);
             if (typeof settings.enableMetaPersistentCache !== 'boolean') {
                 settings.enableMetaPersistentCache = DEFAULT_CONFIG.enableMetaPersistentCache;
             }

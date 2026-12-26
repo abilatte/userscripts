@@ -357,7 +357,7 @@ export async function exercise() {
     await shot('settings');
     const bounds=$('#nh-settings-modal').getBoundingClientRect();
     check(bounds.width<=(mobile?390:761) && bounds.bottom<=innerHeight+1 && bounds.top>=0,'settings bounds');
-    check($('#nh-settings-modal .version').textContent==='v3.0.3','version');
+    check($('#nh-settings-modal .version').textContent==='v3.0.4','version');
     const originalLanguage=JSON.parse(lab.gm.user_settings).settingsLanguage;
     for(const cancel of ['button','escape']){
         click('#nh-lang-switch');
@@ -598,6 +598,17 @@ export async function exercise() {
     stale.click();
     check(input.value==='星空新输入','stale click preserves typing');
     official.remove();
+    const head = 'star ma -star   ma';
+    search(head + ' pages:>30');
+    input.setSelectionRange(head.length, head.length);
+    await wait(()=>$('.nh-helper-suggestion-item'),'multi-space suggestion');
+    key('Tab',input);
+    check(input.value==='star ma -tags:"star map" pages:>30','replace only the fragment before the caret');
+    search('-"星空" pages:>30');
+    input.setSelectionRange(4,4);
+    await wait(()=>$('.nh-helper-suggestion-item'),'quoted exclusion suggestion');
+    key('Tab',input);
+    check(input.value==='-tags:"sky" pages:>30','preserve exclusion and consume closing quote');
     search('星');
     await wait(()=>$('.nh-helper-suggestion-item'),'suggestions after typing');
     input.setSelectionRange(0,0);

@@ -126,6 +126,7 @@ const requiredFiles = [
   'tools/check-config-migration.mjs',
   'tools/check-gm-compat.mjs',
   'tools/check-image-loader.mjs',
+  'tools/check-search-behavior.mjs',
   'src/modules/reader-policy.js',
   'src/modules/reader-progress.js',
   'src/modules/reader-view.js',
@@ -221,6 +222,7 @@ runSyntaxCheck(expectedMainScript, failures, `语法检查 ${expectedMainScript}
 await runNodeScriptCheck('tools/check-gm-compat.mjs', 'GM 同步与异步兼容性检查', failures);
 await runNodeScriptCheck('tools/check-config-migration.mjs', '配置与 DOM 兼容性检查', failures);
 await runNodeScriptCheck('tools/check-image-loader.mjs', '图片调度与阅读器检查', failures);
+await runNodeScriptCheck('tools/check-search-behavior.mjs', '搜索表单与联想行为检查', failures);
 await runNodeScriptCheck(
   'tools/check-reader-interface.mjs',
   '阅读器兼容性检查',

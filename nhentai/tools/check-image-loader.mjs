@@ -121,6 +121,78 @@ for (mobile of [false,true]) {
     assert.equal(timers.size,0);
 }
 
+// 单线程慢网下，连续跳页只留最新一组排队任务，不打断在途图片。
+{
+    mobile = false;
+    loader.setReaderLimit(1);
+    const figures = Array.from({ length: 100 }, (_, index) => {
+        const figure = element();
+        const img = element();
+        img.dataset = { path: 'img' + index, pageNumber: String(index + 1), loadState: 'wait' };
+        img.closest = () => figure;
+        figure.querySelector = () => img;
+        return figure;
+    });
+    const observed = new Set();
+    const session = Object.assign(Object.create(ReaderImages.prototype), {
+        pagesRoot: { children: figures }, view: { updateScrollbarItem() {} },
+        events: new AbortController(), pending: new Map(), preload: null,
+        lazyObserver: { observe: img => observed.add(img), unobserve: img => observed.delete(img), disconnect() {} }
+    });
+    const img = index => figures[index].querySelector();
+    session.primeNearbyImages(0);
+    const inFlight = images.at(-1);
+    session.primeNearbyImages(30, 'jump');
+    session.loadImage(img(31), 'current');
+    session.primeNearbyImages(65, 'jump');
+    assert.equal(loader.snapshot().queued, 5);
+    assert.equal(session.pending.size, 6);
+    assert.ok(!inFlight.cancelled);
+    for (const index of [1,2,3,29,30,31,32,33]) {
+        assert.ok(observed.has(img(index)));
+        assert.equal(img(index).dataset.loadState, 'wait');
+        assert.equal(figures[index].dataset.loadState, 'wait');
+    }
+    inFlight.onload();
+    assert.equal(images.at(-1).url, 'img65/0');
+    await Promise.resolve();
+    assert.equal(img(0).src, 'img0/0');
+    assert.equal(img(30).src, undefined);
+    const get = context.Config.get;
+    context.Config.get = () => 0;
+    session.updatePreload(65);
+    assert.equal(loader.snapshot().queued, 0);
+    session.loadImage(img(31), 'current');
+    images.at(-1).onload();
+    assert.equal(images.at(-1).url, 'img31/0');
+    // 预取为 0 时仍保留部分可见页。另一页退出窗口不能撤掉共享的预览订阅。
+    session.scrollContainer = { scrollTop: 3100, clientHeight: 150 };
+    Object.assign(figures[32], { offsetTop: 3200, offsetHeight: 100 });
+    session.loadImage(img(32), 'current');
+    session.loadImage(img(33), 'preload');
+    const shared = loader.subscribe('img33', 'preload');
+    session.primeNearbyImages(31);
+    assert.ok(session.pending.get(img(32)).queued);
+    assert.equal(img(33).dataset.loadState, 'wait');
+    assert.equal(img(33).dataset.loaded, undefined);
+    assert.ok(shared.queued);
+    session.scrollContainer.clientHeight = 100;
+    session.primeNearbyImages(31);
+    assert.equal(img(32).dataset.loadState, 'wait');
+    images.at(-1).onload();
+    assert.equal(images.at(-1).url, 'img33/0');
+    images.at(-1).onload();
+    assert.equal(await shared.promise, 'img33/0');
+    assert.equal(img(33).src, undefined);
+    context.Config.get = get;
+    session.dispose();
+    assert.equal(loader.snapshot().subscribers, 0);
+    assert.equal(timers.size, 0);
+    console.log('[PASS] 连续跳页撤销过期排队任务、保留在途请求、可见页可再次加载');
+}
+
+// 明确从移动端开始，避免依赖上一个用例的设备状态。
+mobile = true;
 const view = Object.assign(Object.create(ReaderView.prototype), {
     scrollbarTrack: element(), scrollbarItems: new Map(), pageStates: new Map(), totalPages: 501
 });
@@ -225,7 +297,7 @@ const children = Array.from({ length: 500 }, (_, index) => ({
     querySelector: () => index + 1
 }));
 const session = Object.assign(Object.create(ReaderImages.prototype), {
-    pagesRoot: { children }, scrollContainer: {}, loadImage: page => { if (page) requested.push(page); }
+    pagesRoot: { children }, scrollContainer: {}, pending: new Map(), loadImage: page => { if (page) requested.push(page); }
 });
 reader.view = { pagesRoot: session.pagesRoot, scrollContainer: session.scrollContainer };
 reader.images = session;

@@ -20,6 +20,26 @@
         return Object.hasOwn(map, key) ? map[key] : '';
     }
 
+    // 表单与 Worker 共用分词。临时补齐未闭合的引号，原始范围始终指向真实输入。
+    function parseSearchTokens(raw) {
+        const text = raw.split('"').length % 2 === 0 ? raw + '"' : raw;
+        const tokens = [];
+        for (const match of text.matchAll(TOKEN_REGEX)) {
+            const previous = tokens.at(-1);
+            const attach = previous && /^-?\w+:$/.test(previous.value);
+            const start = attach ? tokens.pop().start : match.index;
+            const end = Math.min(raw.length, match.index + match[0].length);
+            const value = (attach ? previous.value : '') + raw.slice(match.index, end);
+            const [, prefix, namespace, term] = value.match(/^(-?)(?:(\w+):)?(.*)$/s);
+            tokens.push({
+                start, end, value, prefix, namespace,
+                quoted: term.startsWith('"'),
+                term: term.replace(/^"|"$/g, '').trim()
+            });
+        }
+        return tokens;
+    }
+
     function clearSearchSuggestionBox() {
         document.querySelectorAll('.nh-helper-suggestion-box').forEach(box => box.remove());
         // 只清理本脚本设置的 aria-activedescendant，不动官方联想自己的属性。
@@ -222,39 +242,15 @@
         form.addEventListener('submit', (e) => {
             // 中文转英文语法只依赖 cnToItem，不需要等搜索索引（Worker）就绪。
             if (!DB.data?.tag) return;
-            const raw = input.value;
-            const tokens = [];
-            let match;
-            TOKEN_REGEX.lastIndex = 0;
-            while ((match = TOKEN_REGEX.exec(raw)) !== null) {
-                // 先合并冒号后的独立词，防止它被当作无命名空间的词全局转换。
-                if (tokens.length && /^-?\w+:$/.test(tokens[tokens.length - 1])) {
-                    tokens[tokens.length - 1] += match[0];
-                } else {
-                    tokens.push(match[0]);
-                }
-            }
+            const tokens = parseSearchTokens(input.value);
             if (!tokens.length) return;
-            const processed = tokens.map(token => {
-                const clean = token.replace(/^"|"$/g, '');
-                const isExcluded = token.startsWith('-');
-                const lookupTerm = isExcluded ? clean.substring(1) : clean;
-                const nsMatch = lookupTerm.match(/^([a-zA-Z0-9_]+):(.*)$/);
-                let item = null;
-                if (nsMatch) {
-                    const userNs = normalizeSearchNamespace(nsMatch[1]);
-                    if (!userNs) return token;
-                    const namespacedKey = nsMatch[2].replace(/^"|"$/g, '').trim().toLowerCase();
-                    if (namespacedKey) item = DB.lookupCnItem(namespacedKey, userNs, true);
-                } else {
-                    item = DB.lookupCnItem(lookupTerm);
-                }
-                if (item) {
-                    const pluralNs = NS_PLURAL_MAP[item.namespace] || item.namespace;
-                    const prefix = isExcluded ? '-' : '';
-                    return `${prefix}${pluralNs}:"${item.value}"`;
-                }
-                return token;
+            const processed = tokens.map(({ value, prefix, namespace, term }) => {
+                const ns = normalizeSearchNamespace(namespace);
+                if (namespace && !ns) return value;
+                const item = DB.lookupCnItem(term, ns, !!ns);
+                if (!item) return value;
+                const pluralNs = NS_PLURAL_MAP[item.namespace] || item.namespace;
+                return `${prefix}${pluralNs}:"${item.value}"`;
             });
             input.value = processed.join(' ');
         }, { signal });
@@ -333,21 +329,17 @@
         // 只替换光标之前、离光标最近的那一处匹配，光标之后的内容原样保留。
         function applySuggestion(suggestionItem, event) {
             const raw = input.value;
-            const caret = getInputCaret();
-            const head = raw.slice(0, caret);
-            let tail = raw.slice(caret);
-            const matchStr = suggestionItem.originalMatch;
+            const { start, end, originalMatch: matchStr } = suggestionItem;
+            if (end !== getInputCaret() || raw.slice(start, end) !== matchStr) return;
+            let tail = raw.slice(end);
             const hasOpenQuote = ((String(matchStr || '').match(/"/g) || []).length % 2) === 1;
             if (hasOpenQuote && tail.startsWith('"')) {
                 tail = tail.slice(1);
             }
             tail = tail.replace(/^\s+/, '');
-            const lastIndex = head.lastIndexOf(matchStr);
             let finalValue = suggestionItem.finalValue;
             if (event && event.shiftKey && !finalValue.startsWith('-')) finalValue = '-' + finalValue;
-            const nextHead = lastIndex !== -1
-                ? head.substring(0, lastIndex) + finalValue + ' '
-                : head + (!head || head.endsWith(' ') ? '' : ' ') + finalValue + ' ';
+            const nextHead = raw.slice(0, start) + finalValue + ' ';
             fillSearchInput(nextHead + tail, nextHead.length);
         }
         input.addEventListener('input', handleInput, { signal });
