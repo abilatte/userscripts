@@ -422,8 +422,8 @@
         },
 
         pauseForRateLimit() {
-            const now = Date.now();
             const shared = GalleryMeta.getRateLimitRemainingMs?.() || 0;
+            const now = Date.now();
             if (!shared && !(this.failureStatus === 429 && this.retryNotBefore > now)) return false;
             this.failureStatus = 429;
             this.retryNotBefore = Math.max(this.retryNotBefore, now + shared);
@@ -987,8 +987,8 @@
             this.accountError = error.accountMismatch || error.accountChanged ? accountErrorText(error) : '';
             if (this.accountError) showToast(this.accountError, { type: 'error' });
             if (this.failureStatus === 429 && !error.rateLimitNoted) GalleryMeta.noteRateLimit(error.headers, 429);
-            const now = Date.now();
             const backoff = this.failureStatus === 429 ? GalleryMeta.getRateLimitRemainingMs() : 0;
+            const now = Date.now();
             const auth = !!this.accountError || [401, 403].includes(this.failureStatus);
             this.manualRetryRequired = auth || this.consecutiveErrors >= this.maxAutoRetries;
             const retryDelay = auth ? 0 : backoff || this.retryBaseDelayMs * (2 ** (this.consecutiveErrors - 1));

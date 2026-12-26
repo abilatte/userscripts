@@ -15,8 +15,18 @@ const libraryKey = 'nh_reading_library_v1';
 const lockPrefix = 'nh_pro_lock_';
 const commitPrefix = 'nh_pro_commit_';
 const pendingPrefix = 'nh_pro_pending_';
-const businessKey = key => ![lockPrefix, commitPrefix, pendingPrefix].some(prefix => key.startsWith(prefix));
-const snapshot = (store, key) => JSON.parse(store.get(commitPrefix + key));
+const reservationsPrefix = 'nh_pro_reservations_';
+const credentialVersionPrefix = 'nh_pro_credential_version_';
+const versionKey = credentialVersionPrefix + credentials;
+const confirmedVersion = versionKey + '_confirmed';
+const businessKey = key => ![lockPrefix, commitPrefix, pendingPrefix, reservationsPrefix, credentialVersionPrefix]
+    .some(prefix => key.startsWith(prefix));
+const commitKeys = key => ['', '_1', '_2', '_3'].map(suffix => commitPrefix + key + suffix);
+const transactionKeys = key => [...commitKeys(key), pendingPrefix + key, reservationsPrefix + key];
+function snapshot(store, key) {
+    return commitKeys(key).filter(name => store.has(name)).map(name => JSON.parse(store.get(name)))
+        .sort((a, b) => b.seq - a.seq)[0];
+}
 const grants = fs.readFileSync('src/entry/header.js', 'utf8').matchAll(/^\/\/ @grant (\S+)/gm);
 assert.deepEqual([...grants].map(match => match[1]).sort(), [
     'GM_getValue', 'GM_setValue', 'GM_deleteValue', 'GM_xmlhttpRequest', 'GM_registerMenuCommand',
@@ -156,7 +166,7 @@ async function injectLateProgress(scenario) {
     const tombstone = { deletedAt: now };
     assert.deepEqual(writes, [['B', { 11: tombstone }]]);
     assert(!store.get(lock)?.owner);
-    const firstCommit = store.get(commitPrefix + progress);
+    const first = snapshot(store, progress);
     const third = { page: 7, total: 10, updatedAt: now + 1 };
     async function commitC() {
         const c = tab('C');
@@ -178,8 +188,7 @@ async function injectLateProgress(scenario) {
     const expected = interleave || web ? { 11: tombstone, 22: third } : { 11: tombstone };
     assert.deepEqual(JSON.parse(store.get(progress)), expected, '主键必须保留墓碑及后继提交');
     assert.deepEqual(deletions, [], '不能通过删除辅助键释放租约');
-    const first = JSON.parse(firstCommit);
-    assert.equal(first.seq, 1);
+    assert.equal(first.seq, 2, 'A 的主键挂起时已经预留序号 1');
     assert.deepEqual(JSON.parse(first.value), { 11: tombstone });
     const final = snapshot(store, progress);
     assert(final.seq > first.seq);
@@ -196,14 +205,854 @@ async function injectLateProgress(scenario) {
     }
 }
 
-for (const scenario of ['双方读到空租约', '挂起 120 秒后接管', '迟写落盘后第三页提交', 'Web Locks 超时后跨页提交']) {
-    const results = await Promise.allSettled(Array.from({ length: 5 }, () => injectLateProgress(scenario)));
+async function checkFiveTimes(scenario, run, outcome = '墓碑保留', label = 'BLOCK-01') {
+    const results = await Promise.allSettled(Array.from({ length: 5 }, run));
     const errors = results.filter(result => result.status === 'rejected');
-    console.log(`[${errors.length ? 'FAIL' : 'PASS'}] BLOCK-01 ${scenario}，墓碑保留 ${5 - errors.length}/5`);
+    console.log(`[${errors.length ? 'FAIL' : 'PASS'}] ${label} ${scenario}，${outcome} ${5 - errors.length}/5`);
     if (errors.length) {
         console.error(errors[0].reason);
         process.exitCode = 1;
     }
+}
+
+for (const scenario of ['双方读到空租约', '挂起 120 秒后接管', '迟写落盘后第三页提交', 'Web Locks 超时后跨页提交']) {
+    await checkFiveTimes(scenario, () => injectLateProgress(scenario));
+}
+
+function storageRace(web, target, timeout) {
+    const store = new Map(), landed = [], writes = [], deadlines = new Set();
+    const lockKeys = target === credentials ? [credentials, clearedKey] : [target];
+    let now = 1000, tail = Promise.resolve(), pause;
+    const locks = { request(name, run) {
+        assert.ok(lockKeys.some(key => name === 'nh-pro:' + key));
+        const task = tail.then(run);
+        tail = task.catch(() => {});
+        return task;
+    } };
+    function takeGate(method, key, value) {
+        if (!pause?.[method]?.(key, value)) return;
+        const gate = pause;
+        pause = null;
+        gate.started.resolve({ key, value });
+        return gate;
+    }
+    const tab = () => sandbox({
+        Date: class extends Date { static now() { return now; } },
+        navigator: web ? { locks } : {},
+        // 只推进默认 10 秒的写超时。拿到 Web Lock 时，等锁计时器应已撤销。
+        setTimeout(fn, ms) {
+            if (!timeout || ms !== 10000) return setTimeout(fn, ms);
+            deadlines.add(fn);
+            return fn;
+        },
+        clearTimeout(handle) { if (!deadlines.delete(handle)) clearTimeout(handle); },
+        GM: {
+            async getValue(key) {
+                const value = structuredClone(store.get(key));
+                const gate = takeGate('read', key, value);
+                if (gate) await gate.resume.promise;
+                return value;
+            },
+            async setValue(key, value) {
+                const gate = takeGate('write', key, value);
+                if (gate) {
+                    await gate.resume.promise;
+                    landed.push(key);
+                }
+                if (key === target) writes.push(value);
+                store.set(key, structuredClone(value));
+                if (gate?.finish) await gate.finish.promise;
+            },
+            async deleteValue(key) {
+                if (key === target) writes.push(undefined);
+                store.delete(key);
+            }
+        }
+    });
+    async function suspend(tab, start, matches, finish) {
+        const started = Promise.withResolvers(), resume = Promise.withResolvers();
+        const gate = typeof matches === 'function' ? { write: matches } : matches;
+        pause = { ...gate, started, resume, finish };
+        const result = start();
+        const flushed = tab.gm.flush();
+        const operation = await Promise.race([started.promise, flushed.then(() => assert.fail('未挂起目标操作'))]);
+        if (timeout) {
+            assert.equal(deadlines.size, 1);
+            now += 10000;
+            const [expire] = deadlines;
+            expire();
+            assert.equal(await flushed, false);
+            if (target === credentials) assert.equal(await result, false);
+            assert.equal(deadlines.size, 0);
+        } else {
+            now += 610;
+            assert.ok(store.get(lockPrefix + target).exp < now);
+        }
+        return { ...operation, release: resume.resolve, reject: () => resume.reject(Error('write rejected')), flushed, result };
+    }
+    return { store, landed, writes, tab, suspend, get now() { return now; }, tick(ms = 1) { now += ms; } };
+}
+
+function progressRace(web) {
+    const race = storageRace(web, progress, web);
+    const { suspend } = race;
+    race.suspend = (tab, page, matches, finish) => suspend(tab,
+        () => tab.reader.set(11, { page, total: 9, updatedAt: race.now }), matches, finish);
+    return race;
+}
+
+// Round 5：主键和快照各有一笔旧写。两笔在同一轮落盘，任何一页都来不及先修复另一份。
+async function doubleLateProgress({ history, web, samePage, wrap }) {
+    const race = progressRace(web);
+    const { store, landed, tab, suspend } = race;
+    const a = tab(), b = samePage ? a : tab(), c = tab();
+    if (history) {
+        c.reader.set(11, { page: 2, total: 9, updatedAt: race.now });
+        assert.equal(await c.gm.flush(), true);
+        assert.equal(snapshot(store, progress).value, store.get(progress));
+        race.tick();
+    }
+    const main = await suspend(a, 3, key => key === progress);
+    const commit = await suspend(b, 4, key => commitKeys(progress).includes(key));
+    assert.equal(JSON.parse(main.value)[11].page, 3);
+    assert.equal(JSON.parse(store.get(progress))[11].page, 4);
+    const delayed = JSON.parse(commit.value);
+    assert.equal(delayed.value, store.get(progress));
+    assert.equal(delayed.seq, history ? 3 : 2);
+    assert.equal(commit.key, commitKeys(progress)[delayed.seq % 4]);
+    if (wrap) {
+        // 不避让在途槽时，三次成功保存后的删除正好绕回 B 的槽。
+        for (const page of [5, 6, 7]) {
+            c.reader.set(11, { page, total: 9, updatedAt: race.now });
+            race.tick();
+            assert.equal(await c.gm.flush(), true);
+            assert.equal(JSON.parse(store.get(progress))[11].page, page);
+            assert.equal(store.has(commit.key), false);
+        }
+    }
+    assert.equal((await c.reader.erase([11])).get(11), race.now);
+    assert.equal(await c.gm.flush(), true);
+    const tombstone = store.get(progress);
+    assert.deepEqual(JSON.parse(tombstone), { 11: { deletedAt: race.now } });
+    const acknowledged = snapshot(store, progress);
+    assert.equal(acknowledged.value, tombstone);
+    if (wrap) assert.ok(acknowledged.seq > delayed.seq + 4);
+    else assert.equal(acknowledged.seq, delayed.seq + 1);
+    const slot = commitKeys(progress)[acknowledged.seq % 4];
+    assert.notEqual(commit.key, slot);
+
+    const order = history ? [commit, main] : [main, commit];
+    for (const write of order) write.release();
+    await Promise.resolve(); // 两笔写入均已落盘，原页尚未收到完成回调。
+    assert.deepEqual(landed, order.map(write => write.key));
+    assert.equal(store.get(progress), main.value);
+    assert.equal(store.get(commit.key), commit.value);
+    assert.deepEqual(snapshot(store, progress), acknowledged);
+    await delay(0);
+    if (!web) assert.deepEqual(await Promise.all(order.map(write => write.flushed)), [true, true]);
+    for (const page of new Set([a, b])) assert.equal(await page.gm.flush(), true);
+    const d = tab();
+    await d.gm.init([progress]);
+    assert.equal(d.gm.hasReadError(progress), false);
+    assert.equal(d.reader.get(11), null);
+    assert.equal(d.gm.getValue(progress), tombstone);
+    assert.equal(await d.gm.flush(), true);
+    assert.equal(store.get(progress), tombstone);
+    assert.equal(snapshot(store, progress).value, tombstone);
+    assert.deepEqual(JSON.parse(store.get(slot)), acknowledged, '原始删除提交本身必须完好');
+}
+
+await checkFiveTimes('无锁主键与快照同轮迟写', () => doubleLateProgress({}));
+await checkFiveTimes('无锁已有历史快照，反向放行双迟写', () => doubleLateProgress({ history: true }));
+await checkFiveTimes('无锁双迟写跨过一整圈', () => doubleLateProgress({ wrap: true }));
+for (const samePage of [true, false]) {
+    await checkFiveTimes(`Web Locks ${samePage ? '同页' : '跨页'}两次超时后双迟写`,
+        () => doubleLateProgress({ web: true, samePage }));
+}
+
+// Round 6：已完成的主键写入不能因为后续读取异常永久占用提交槽。
+async function failedReadbacks(web, cleanupFails = false, refresh = false) {
+    const store = new Map(), failed = [];
+    let now = 1000, failNext = false, metadataOffline = false, cleanupErrors = 0;
+    const tab = () => sandbox({
+        Date: class extends Date { static now() { return now; } },
+        navigator: web ? { locks: { request: (_, run) => run() } } : {},
+        GM: {
+            async getValue(key) {
+                if (key === progress && failNext) {
+                    failNext = false;
+                    failed.push(JSON.parse(store.get(key))[11].page);
+                    metadataOffline = cleanupFails;
+                    throw Error('post-write read failed');
+                }
+                if (metadataOffline && key === pendingPrefix + progress) {
+                    cleanupErrors++;
+                    throw Error('pending unavailable');
+                }
+                return structuredClone(store.get(key));
+            },
+            async setValue(key, value) {
+                store.set(key, structuredClone(value));
+                if (key === progress) failNext = [2, 3, 4].includes(JSON.parse(value)[11].page);
+            }
+        }
+    });
+    let { gm, reader } = tab();
+    const save = async page => {
+        metadataOffline = false;
+        reader.set(11, { page, total: 9, updatedAt: ++now });
+        return gm.flush();
+    };
+    assert.equal(await save(1), true);
+    for (const page of [2, 3, 4]) {
+        assert.equal(await save(page), false);
+        assert.equal(JSON.parse(store.get(progress))[11].page, page);
+        if (refresh) {
+            // 销毁本页的 deferredRetirements，下一页只能看到持久化的两份预留。
+            metadataOffline = false;
+            if (page === 4) now += 86400000;
+            ({ gm, reader } = tab());
+            await gm.init([progress]);
+            assert.equal(gm.hasReadError(progress), false);
+        }
+    }
+    assert.deepEqual(failed, [2, 3, 4]);
+    assert.equal(cleanupErrors, cleanupFails ? 3 : 0);
+    if (!cleanupFails) for (const prefix of [pendingPrefix, reservationsPrefix]) {
+        assert.deepEqual(JSON.parse(store.get(prefix + progress)).writes, [], '回读抛错后不应占用任何槽位');
+    }
+    const abandoned = JSON.parse(store.get(pendingPrefix + progress)).writes;
+    if (refresh) assert.deepEqual(abandoned.map(item => item.reserved), [2, 3, 4]);
+    for (const page of [5, 6, 7]) {
+        const previous = snapshot(store, progress);
+        assert.equal(await save(page), true);
+        const head = snapshot(store, progress);
+        assert.equal(JSON.parse(head.value)[11].page, page);
+        assert.equal(store.get(progress), head.value);
+        assert.deepEqual(JSON.parse(store.get(commitKeys(progress)[previous.seq % 4])), previous);
+        for (const prefix of [pendingPrefix, reservationsPrefix]) {
+            assert.deepEqual(JSON.parse(store.get(prefix + progress)).writes.map(item => item.id), [head.id]);
+        }
+    }
+    if (refresh) assert.deepEqual(abandoned.map(item => item.at), [1002, 1003, 1004]);
+    assert.equal((await reader.erase([11])).get(11), now);
+    assert.equal(await gm.flush(), true);
+    assert.equal(reader.get(11), null);
+    assert.deepEqual(JSON.parse(store.get(progress)), { 11: { deletedAt: now } });
+    assert.equal(snapshot(store, progress).value, store.get(progress));
+}
+
+for (const web of [false, true]) {
+    await checkFiveTimes(`${web ? 'Web Locks' : '无锁'} 连续三次主键成功、回读抛错`,
+        () => failedReadbacks(web), '第 5/6/7 页及删除均成功');
+    await checkFiveTimes(`${web ? 'Web Locks' : '无锁'} 回读及预留清理同时失败`,
+        () => failedReadbacks(web, true), '恢复后第 5/6/7 页及删除均成功');
+    await checkFiveTimes(`${web ? 'Web Locks' : '无锁'} 回读及清理双失败后逐页刷新，推进 24 小时`,
+        () => failedReadbacks(web, true, true), '回收失联预留，第 5/6/7 页及删除均成功');
+}
+
+// 较长写超时按六倍计算。Web Locks 页也要避让另一个管理器仍持有的对应租约。
+{
+    const race = storageRace(true, progress, false);
+    const { store, tab } = race;
+    const { gm } = tab();
+    await gm.init([], 2500, 20000);
+    assert.ok(await gm.setValue(progress, 'initial'));
+    const owner = 'active';
+    const writes = [2, 3, 4].map(reserved => ({ id: 'held-' + reserved, seq: 1, reserved, owner, at: race.now }));
+    for (const prefix of [pendingPrefix, reservationsPrefix]) {
+        store.set(prefix + progress, JSON.stringify({ rev: 2, writes }));
+    }
+    race.tick(120000);
+    assert.equal(await gm.setValue(progress, 'early'), false, '刚好到达 TTL 仍应避让');
+    assert.equal(await gm.flush(), false);
+    race.tick();
+    store.set(lockPrefix + progress, { owner, exp: race.now + 1 });
+    assert.equal(await gm.setValue(progress, 'busy'), false, '对应租约仍有效时不得回收');
+    assert.equal(await gm.flush(), false);
+    assert.equal(store.get(progress), 'initial');
+    race.tick();
+    assert.ok(await gm.setValue(progress, 'recovered'));
+    assert.ok(await gm.flush());
+    assert.equal(snapshot(store, progress).seq, 6, '跨过失联序号，并避开最高提交所在的槽 1');
+    assert.equal(store.get(progress), 'recovered');
+    console.log('[PASS] BLOCK-01 六倍写超时边界、有效租约保护及过期接管');
+}
+
+await checkFiveTimes('Web Locks 主键及快照超时后明确拒写', async () => {
+    const { store, tab, suspend } = progressRace(true);
+    const a = tab();
+    for (const target of [progress, commitKeys(progress)[1]]) {
+        const stalled = await suspend(a, 2, key => key === target);
+        const pending = () => JSON.parse(store.get(pendingPrefix + progress)).writes;
+        assert.equal(pending().length, 1, '超时未决时必须保留预留');
+        stalled.reject();
+        await delay(0);
+        assert.equal(await a.gm.flush(), true);
+        assert.deepEqual(pending(), []);
+    }
+}, '未决时保留，拒写后释放');
+
+async function latePendingProgress(frozen) {
+    const race = progressRace(true);
+    const { store, tab, suspend, landed } = race;
+    const a = tab(), b = tab(), c = tab();
+    const pending = pendingPrefix + progress;
+    const finish = frozen ? Promise.withResolvers() : null;
+    const old = await suspend(a, 2, key => key === pending, finish);
+    assert.equal(store.has(progress), false);
+    c.reader.set(11, { page: 3, total: 9, updatedAt: race.now });
+    assert.equal(await c.gm.flush(), true);
+    assert.equal(snapshot(store, progress).seq, 1);
+    assert.equal(JSON.parse(store.get(progress))[11].page, 3);
+    const commit = await suspend(b, 4, key => commitKeys(progress).includes(key));
+    const delayed = JSON.parse(commit.value);
+    assert.equal(delayed.seq, 2);
+    assert.equal(commit.key, commitKeys(progress)[2]);
+    assert.equal(JSON.parse(delayed.value)[11].page, 4);
+    assert.equal(delayed.value, store.get(progress));
+    assert.ok(JSON.parse(store.get(pending)).writes.some(item => item.id === delayed.id));
+    old.release();
+    await Promise.resolve();
+    assert.equal(store.get(pending), old.value, 'A 的旧登记已覆盖 B 的预留');
+    if (!frozen) {
+        await delay(0);
+        assert.equal(await a.gm.flush(), true);
+        assert.deepEqual(JSON.parse(store.get(pending)).writes.map(item => item.id), [delayed.id],
+            'A 迟到后的锁内补偿必须恢复 B 的在途预留');
+    }
+    assert.equal((await c.reader.erase([11])).get(11), race.now);
+    assert.equal(await c.gm.flush(), true);
+    const tombstone = snapshot(store, progress);
+    assert.deepEqual(JSON.parse(tombstone.value), { 11: { deletedAt: race.now } });
+    commit.release();
+    await Promise.resolve();
+    assert.deepEqual(landed, [pending, commit.key]);
+    assert.equal(store.get(commit.key), commit.value);
+    const afterLanding = snapshot(store, progress);
+    finish?.resolve();
+    await delay(0);
+    assert.deepEqual(await Promise.all([a.gm.flush(), b.gm.flush()]), [true, true]);
+    const fresh = tab();
+    await fresh.gm.init([progress]);
+    assert.equal(fresh.gm.hasReadError(progress), false);
+    assert.equal(fresh.reader.get(11), null);
+    assert.equal(await fresh.gm.flush(), true);
+    assert.ok(tombstone.seq > delayed.seq);
+    assert.notEqual(commitKeys(progress)[tombstone.seq % 4], commit.key);
+    assert.deepEqual(afterLanding, tombstone, 'B 落盘瞬间也不能覆盖删除提交');
+    assert.deepEqual(snapshot(store, progress), tombstone);
+    assert.equal(store.get(progress), tombstone.value);
+    assert.equal(fresh.gm.getValue(progress), tombstone.value);
+}
+
+for (const frozen of [false, true]) {
+    await checkFiveTimes('Web Locks 迟到 pending 覆写 → 删除 → 迟到快照' + (frozen ? '（A 回调冻结）' : ''),
+        () => latePendingProgress(frozen), '墓碑保留，新页读回 null', 'BLOCK-02');
+}
+
+async function clearStoredSecrets(sync, web) {
+    const store = new Map([[layout, true]]);
+    const get = key => structuredClone(store.get(key));
+    const set = (key, value) => { store.set(key, structuredClone(value)); };
+    const remove = key => { store.delete(key); };
+    const { gm, Config } = sandbox({
+        navigator: web ? { locks: { request: (_, run) => run() } } : {},
+        ...sync ? { GM_getValue: get, GM_setValue: set, GM_deleteValue: remove }
+            : { GM: { getValue: async k => get(k), setValue: async (k, v) => set(k, v),
+                deleteValue: async k => remove(k) } }
+    });
+    await gm.init();
+    Config.load();
+    const secret = 'synthetic-only-round-6';
+    function seedHistory(key) {
+        // 模拟旧版本留下的四个快照和租约内联记录。清理不能只覆盖下一个槽。
+        const value = store.get(key);
+        assert.ok(JSON.stringify(value).includes(secret));
+        const commit = { id: 'old', seq: 8, value };
+        for (const [i, name] of commitKeys(key).entries()) {
+            set(name, JSON.stringify({ id: 'old-' + i, seq: 4 + i, value }));
+        }
+        const pending = { writes: [], value };
+        set(pendingPrefix + key, JSON.stringify(pending));
+        set(reservationsPrefix + key, JSON.stringify({ rev: 1, ...pending }));
+        set(lockPrefix + key, { owner: null, exp: 0, journal: { commit, pending } });
+    }
+    function secretKeys() {
+        return [...store].filter(([, value]) => JSON.stringify(value)?.includes(secret)).map(([name]) => name);
+    }
+    assert.ok(await Config.set('apiKey', secret));
+    assert.equal(Config.get('apiKey'), secret);
+    assert.deepEqual(secretKeys(), [credentials], '保存凭据时只允许主键包含原值');
+    seedHistory(credentials);
+    assert.ok(await Config.set('apiKey', ''));
+    assert.equal(await gm.flush(), true);
+    assert.equal(Config.get('apiKey'), '');
+    assert.equal(JSON.parse(gm.getValue(credentials)).apiKey, '');
+    assert.equal(JSON.parse(store.get(credentials)).apiKey, '');
+    assert.deepEqual(secretKeys(), [], '清空凭据后主键、四槽、pending 和租约均不得残留原值');
+    assert.ok([...transactionKeys(credentials), lockPrefix + credentials].every(name => !store.has(name)));
+    // 删除可能先清掉缓存，随后排队中的保存才完成，不能再次把原值留在缓存中。
+    const queued = gm.updateValue(credentials, () => JSON.stringify({ apiKey: secret }), { optimistic: true });
+    const erased = gm.deleteValue(credentials);
+    assert.deepEqual(await Promise.all([queued, erased, gm.flush()]), [true, true, true]);
+    assert.equal(gm.getValue(credentials), undefined);
+    assert.equal(store.has(credentials), false);
+    assert.deepEqual(secretKeys(), []);
+    const replacement = JSON.stringify({ apiKey: 'synthetic-replacement' });
+    const replace = [gm.updateValue(credentials, () => secret), gm.deleteValue(credentials),
+        gm.setValue(credentials, replacement), gm.flush()];
+    assert.deepEqual(await Promise.all(replace), [true, true, true, true]);
+    assert.equal(gm.getValue(credentials), replacement);
+    assert.equal(store.get(credentials), replacement);
+    assert.ok(await gm.setValue(credentials, ''));
+    assert.equal(gm.getValue(credentials), '');
+    assert.equal(store.get(credentials), '');
+    assert.deepEqual(secretKeys(), []);
+    for (const key of [legacyKey, 'arbitrary']) {
+        for (let i = 0; i < 4; i++) assert.ok(await gm.setValue(key, secret + i));
+        if (key === legacyKey) assert.deepEqual(secretKeys(), [key], '凭据不应保留历史副本');
+        seedHistory(key);
+        assert.ok(await gm.deleteValue(key));
+        assert.equal(await gm.flush(), true);
+        assert.equal(store.has(key), false);
+        assert.equal(gm.getValue(key), undefined);
+        assert.equal(await gm.getValueAsync(key), undefined);
+        assert.deepEqual(secretKeys(), [], '删除任意键后全存储均不得残留原值');
+    }
+}
+
+for (const sync of [false, true]) for (const web of [false, true]) {
+    await checkFiveTimes(`${sync ? 'GM' : 'GM4'} ${web ? 'Web Locks' : '无锁'} 清空凭据及删除任意键`,
+        () => clearStoredSecrets(sync, web), '全存储零残留', '隐私');
+}
+
+// Round 7：A 的第二次主键写超时并释放锁，B 成功后旧值才真正落盘。
+async function lateCredentials(web, action, config) {
+    const { store, tab, suspend, landed } = storageRace(web, credentials, true);
+    const old = 'old-cred', replacement = 'new-cred';
+    store.set(layout, true);
+    const open = async () => {
+        const page = tab();
+        await page.gm.init(); // 使用默认 10 秒写超时。
+        if (config) page.Config.load();
+        return page;
+    };
+    const save = (page, value) => config ? page.Config.set('apiKey', value) : page.gm.setValue(credentials, value);
+    const apiKey = raw => config && raw !== undefined ? JSON.parse(raw).apiKey : raw;
+    const version = () => JSON.parse(store.get(credentialVersionPrefix + credentials));
+    const a = await open();
+    assert.ok(await save(a, old));
+    assert.ok(await a.gm.flush());
+    assert.equal(apiKey(store.get(credentials)), old);
+    const initial = version();
+    const pending = await suspend(a, () => save(a, old), key => key === credentials);
+    assert.equal(apiKey(pending.value), old);
+    const b = await open();
+    const expected = action === '替换' ? replacement : action === '清空' ? '' : undefined;
+    assert.ok(await (action === '删除' ? b.gm.deleteValue(credentials) : save(b, expected)));
+    assert.ok(await b.gm.flush());
+    const committed = store.get(credentials);
+    assert.equal(apiKey(committed), expected);
+    assert.equal(b.gm.getValue(credentials), committed);
+    const latest = version();
+    assert.ok(latest.seq > initial.seq);
+    if (action === '替换') assert.equal(latest.value, committed);
+    else assert.equal(latest.deleted, true);
+    const clean = () => assert.deepEqual([...store].filter(entry => JSON.stringify(entry).includes(old))
+        .map(([key]) => key), [], '主键及所有辅助键均不得残留旧凭据');
+    clean();
+    pending.release();
+    await Promise.resolve();
+    assert.deepEqual(landed, [credentials]);
+    assert.equal(store.get(credentials), pending.value, '确认迟写确实覆盖了 B 的主键');
+    await delay(0);
+    assert.deepEqual(await Promise.all([a.gm.flush(), b.gm.flush()]), [true, true]);
+    clean();
+    const actual = store.get(credentials);
+    if (action === '清空') assert.ok(actual === undefined || apiKey(actual) === '');
+    else assert.equal(actual, committed);
+    if (action === '删除') assert.equal(store.has(credentials), false);
+    assert.equal(version().seq, latest.seq);
+    assert.equal(Object.hasOwn(version(), 'value'), false, '补偿后不再保留明文副本');
+    assertCredentialRetired(store, old, replacement);
+    assert.equal(a.gm.getValue(credentials), actual, '超时页的缓存必须同步补偿');
+    const fresh = await open();
+    assert.equal(fresh.gm.hasReadError(credentials), false);
+    assert.equal(fresh.gm.getValue(credentials), actual);
+    assert.equal(await fresh.gm.getValueAsync(credentials), actual);
+    assert.ok(await fresh.gm.flush());
+    if (config) for (const page of [a, b, fresh]) assert.equal(page.Config.get('apiKey'), expected ?? '');
+    clean();
+}
+
+for (const web of [false, true]) for (const action of ['清空', '删除', '替换']) {
+    for (const config of [false, true]) {
+        await checkFiveTimes(`${web ? 'Web Locks' : '无锁'} ${config ? 'Config' : 'GM4'} 凭据主键超时后${action}，再放行旧写`,
+            () => lateCredentials(web, action, config), '新页读回正确，旧凭据零残留', '隐私');
+    }
+}
+
+function assertCredentialRetired(store, ...secrets) {
+    const head = JSON.parse(store.get(versionKey));
+    assert.deepEqual(head.pending ?? [], [], '已经结束的写入必须退登记');
+    assert.equal(Object.hasOwn(head, 'ids'), false);
+    assert.deepEqual(JSON.parse(store.get(confirmedVersion)), head, '两个版本记录必须收敛');
+    assert.equal(Object.hasOwn(head, 'value'), false, '无在途写时不能保留恢复值');
+    for (const secret of secrets) {
+        const copies = [...store].filter(([key, value]) => key !== credentials && JSON.stringify(value)?.includes(secret));
+        assert.deepEqual(copies.map(([key]) => key), [], '所有辅助键均不得留有凭据明文');
+    }
+}
+
+// 610ms 时租约已过期，10s 写超时和 2.5s 读超时均未触发。回读返回挂起前的旧快照。
+async function earlyLeaseTakeoverCredentials(action, config, phase) {
+    const { store, tab, suspend, landed, writes } = storageRace(false, credentials, false);
+    const old = 'old-cred-early', replacement = 'new-cred-early';
+    store.set(layout, true);
+    const open = async () => {
+        const page = tab();
+        await page.gm.init();
+        if (config) page.Config.load();
+        return page;
+    };
+    const save = (page, value) => config ? page.Config.set('apiKey', value) : page.gm.setValue(credentials, value);
+    const apiKey = raw => config && raw !== undefined ? JSON.parse(raw).apiKey : raw;
+    const version = () => JSON.parse(store.get(versionKey));
+    const a = await open();
+    assert.ok(await save(a, old));
+    assert.ok(await a.gm.flush());
+    assert.equal(version().seq, 1);
+    const gates = {
+        '预登记': (key, raw) => key === versionKey && JSON.parse(raw).pending?.includes(2),
+        '预登记确认': (key, raw) => key === confirmedVersion && JSON.parse(raw).pending?.includes(2),
+        '主键': key => key === credentials,
+        '版本提交': (key, raw) => key === versionKey && JSON.parse(raw).seq === 2,
+        '版本确认': (key, raw) => key === confirmedVersion && JSON.parse(raw).seq === 2,
+        '写后回读': { read: key => key === credentials && writes.length === 2 }
+    };
+    const pending = await suspend(a, () => save(a, old), gates[phase]);
+    if (pending.key === credentials) assert.equal(apiKey(pending.value), old);
+    assert.equal(writes.length, ['预登记', '预登记确认', '主键'].includes(phase) ? 1 : 2);
+    const b = await open();
+    const expected = action === '替换' ? replacement : action === '清空' ? '' : undefined;
+    assert.ok(await (action === '删除' ? b.gm.deleteValue(credentials) : save(b, expected)));
+    assert.ok(await b.gm.flush());
+    const committed = store.get(credentials);
+    assert.equal(apiKey(committed), expected);
+    const latest = version();
+    if (action !== '替换') assert.equal(latest.deleted, true);
+    else if (phase === '主键') assert.equal(latest.value, committed);
+    const clean = () => assert.deepEqual([...store].filter(entry => JSON.stringify(entry).includes(old))
+        .map(([key]) => key), [], '主键及所有辅助键均不得残留旧凭据');
+    clean();
+    const beforeRelease = writes.length;
+    pending.release();
+    const results = await Promise.all([pending.result, pending.flushed]);
+    await delay(0);
+    assert.deepEqual(await Promise.all([a.gm.flush(), b.gm.flush()]), [true, true]);
+    assert.deepEqual(landed, phase === '写后回读' ? [] : [pending.key]);
+    assert.deepEqual(writes.slice(beforeRelease).map(apiKey).filter(value => value === old),
+        phase === '主键' ? [old] : [], '只允许已发出的主键写落盘，绝不允许重放');
+    assert.deepEqual(results, [false, false], '失去租约的旧操作及其 flush 必须报告失败');
+    clean();
+    const actual = store.get(credentials);
+    if (action === '清空') assert.ok(actual === undefined || apiKey(actual) === '');
+    else assert.equal(actual, committed);
+    if (action === '删除') assert.equal(store.has(credentials), false);
+    assert.equal(version().seq, latest.seq, '放行旧操作不能回退或重提新版本');
+    if (action !== '替换') assert.equal(version().deleted, true);
+    assertCredentialRetired(store, old, replacement);
+    assert.equal(a.gm.getValue(credentials), actual, '失去租约的页面也必须读取接管后的状态');
+    const fresh = await open();
+    assert.equal(fresh.gm.getValue(credentials), actual);
+    assert.equal(await fresh.gm.getValueAsync(credentials), actual);
+    if (config) for (const page of [a, b, fresh]) assert.equal(page.Config.get('apiKey'), expected ?? '');
+    clean();
+}
+
+for (const phase of ['主键', '预登记', '预登记确认', '版本提交', '版本确认', '写后回读']) {
+    for (const action of ['清空', '删除', '替换']) for (const config of [false, true]) {
+        await checkFiveTimes(`无锁 610ms 在${phase}时接管 ${config ? 'Config' : 'GM4'} 凭据${action}`,
+            () => earlyLeaseTakeoverCredentials(action, config, phase), '不重放，辅助键零明文', 'R8-BLOCK-02');
+    }
+}
+
+// A 的主键写占用 2，B 的版本写 3 带有待恢复的明文，C 删除并确认 4。
+// 让 B 先落盘。在 B 收到回调之前或之后，A 的补偿都只能看到 C 的墓碑。
+async function lateCredentialVersion(frozen, timeout) {
+    const { store, tab, suspend, landed, writes } = storageRace(false, credentials, timeout);
+    const a = tab(), b = tab(), c = tab();
+    const old = 'synthetic-stalled-primary', removed = 'synthetic-deleted-version';
+    const version = () => JSON.parse(store.get(versionKey));
+    assert.ok(await a.gm.setValue(credentials, old));
+    assert.ok(await a.gm.flush());
+    const primary = await suspend(a, () => a.gm.setValue(credentials, old), key => key === credentials);
+    const finish = frozen ? Promise.withResolvers() : null;
+    const stale = await suspend(b, () => b.gm.setValue(credentials, removed),
+        (key, value) => key === versionKey && JSON.parse(value).seq === 3, finish);
+    assert.equal(JSON.parse(stale.value).value, removed);
+    assert.equal(store.get(credentials), removed);
+    assert.ok(await c.gm.deleteValue(credentials));
+    assert.ok(await c.gm.flush());
+    assert.equal(version().seq, 4);
+    assert.equal(version().deleted, true);
+    assert.equal(store.has(credentials), false);
+    const start = writes.length;
+    stale.release();
+    await Promise.resolve();
+    assert.deepEqual(landed, [versionKey]);
+    if (!frozen) {
+        await stale.flushed;
+        await delay(0);
+        await b.gm.flush();
+    }
+    primary.release();
+    await primary.flushed;
+    await delay(0);
+    const repaired = await a.gm.flush();
+    const during = version();
+    finish?.resolve();
+    await stale.flushed;
+    await delay(0);
+    assert.ok(repaired && await b.gm.flush());
+    assert.deepEqual(landed, [versionKey, credentials]);
+    assert.deepEqual(writes.slice(start), [old, undefined], '补偿不得写回已被删除的第 3 版，即使随后又删除');
+    for (const head of [during, version()]) {
+        assert.equal(head.seq, 4);
+        assert.equal(head.deleted, true);
+    }
+    assert.equal(store.has(credentials), false);
+    assertCredentialRetired(store, old, removed);
+    const fresh = tab();
+    await fresh.gm.init([credentials]);
+    assert.equal(fresh.gm.getValue(credentials), undefined);
+    assert.equal(await fresh.gm.getValueAsync(credentials), undefined);
+}
+
+for (const timeout of [false, true]) for (const frozen of [false, true]) {
+    await checkFiveTimes(`${timeout ? '超时' : '610ms 接管'}版本 3 迟于删除 4 落盘${frozen ? '，冻结版本回调' : ''}`,
+        () => lateCredentialVersion(frozen, timeout), '墓碑不回退，补偿不恢复已删除值', 'W8-A');
+}
+
+// 两笔版本写分别卡在不同的物理键，删除后一起落盘。两个回调均冻结，先让旧主键触发补偿。
+for (const clear of [false, true]) {
+    await checkFiveTimes(`两个版本键同时被迟写覆盖，${clear ? '清空' : '删除'}后先补偿主键`, async () => {
+        const { store, tab, suspend, writes, landed } = storageRace(false, credentials, false);
+        const [a, b, c, d] = [tab(), tab(), tab(), tab()];
+        const first = 'synthetic-primary', second = 'synthetic-version', third = 'synthetic-confirmation';
+        assert.ok(await a.gm.setValue(credentials, first));
+        const primary = await suspend(a, () => a.gm.setValue(credentials, first), key => key === credentials);
+        const finish = Promise.withResolvers();
+        const version = await suspend(b, () => b.gm.setValue(credentials, second),
+            (key, value) => key === versionKey && JSON.parse(value).seq === 3, finish);
+        const confirmation = await suspend(c, () => c.gm.setValue(credentials, third),
+            (key, value) => key === confirmedVersion && JSON.parse(value).seq === 4, finish);
+        assert.ok(await (clear ? d.gm.setValue(credentials, '') : d.gm.deleteValue(credentials)));
+        assert.ok(await d.gm.flush());
+        const committed = JSON.parse(store.get(versionKey));
+        assert.equal(committed.seq, 5);
+        assert.equal(committed.deleted, true);
+        const start = writes.length;
+        version.release();
+        confirmation.release();
+        primary.release();
+        await primary.flushed;
+        await delay(0);
+        const repaired = await a.gm.flush();
+        finish.resolve();
+        await Promise.all([version.flushed, confirmation.flushed]);
+        await delay(0);
+        assert.deepEqual(await Promise.all([b.gm.flush(), c.gm.flush()]), [true, true]);
+        assert.ok(repaired);
+        assert.deepEqual(landed, [versionKey, confirmedVersion, credentials]);
+        assert.deepEqual(writes.slice(start), [first, undefined]);
+        assert.equal(store.has(credentials), false);
+        const head = JSON.parse(store.get(versionKey));
+        assert.equal(head.seq, 5);
+        assert.equal(head.deleted, true);
+        assertCredentialRetired(store, first, second, third);
+    }, '所有旧凭据均不得恢复', 'W8-A');
+}
+
+for (const web of [false, true]) {
+    await checkFiveTimes(`${web ? 'Web Locks' : '无锁'} 凭据主键成功、回读抛错后再保存`, async () => {
+        const store = new Map();
+        const old = 'synthetic-readback-failed', replacement = 'synthetic-after-failure';
+        let fail = false, failures = 0;
+        const { gm } = sandbox({
+            navigator: web ? { locks: { request: (_, run) => run() } } : {},
+            GM: {
+                getValue(key) {
+                    if (key === credentials && fail) {
+                        fail = false;
+                        failures++;
+                        throw Error('credential post-write read failed');
+                    }
+                    return Promise.resolve(structuredClone(store.get(key)));
+                },
+                async setValue(key, value) {
+                    store.set(key, structuredClone(value));
+                    if (key === credentials && value === old) fail = true;
+                },
+                async deleteValue(key) { store.delete(key); }
+            }
+        });
+        assert.ok(await gm.setValue(credentials, 'initial'));
+        assert.ok(await gm.flush());
+        assert.equal(await gm.setValue(credentials, old), false);
+        assert.equal(await gm.flush(), false);
+        assert.equal(failures, 1);
+        assert.equal(store.get(credentials), old);
+        const afterError = JSON.parse(store.get(versionKey));
+        assert.ok(await gm.setValue(credentials, replacement));
+        assert.ok(await gm.flush());
+        assert.equal(store.get(credentials), replacement);
+        assertCredentialRetired(store, old, replacement);
+        assert.deepEqual(afterError.pending ?? [], [], '异常返回前必须退登记');
+    }, '清理在途记录，辅助键零明文', 'W8-A');
+}
+
+await checkFiveTimes('同步 GM 首次凭据主键写才返回 Promise，超时后另一页替换', async () => {
+    const store = new Map(), resume = Promise.withResolvers();
+    const old = 'synthetic-mixed-old', replacement = 'synthetic-mixed-new';
+    const sync = {
+        GM_getValue: key => structuredClone(store.get(key)),
+        GM_setValue(key, value) {
+            if (key === credentials && value === old) return resume.promise.then(() => store.set(key, value));
+            store.set(key, structuredClone(value));
+        },
+        GM_deleteValue(key) { store.delete(key); }
+    };
+    const { gm } = sandbox(sync), other = sandbox(sync).gm;
+    await gm.init([], 2500, 40);
+    assert.equal(gm.capabilities.storage, 'sync');
+    assert.equal(await gm.setValue(credentials, old), false);
+    assert.equal(await gm.flush(), false);
+    assert.equal(gm.capabilities.storage, 'async');
+    assert.equal(other.setValue(credentials, replacement), true, '同步 GM 仍须同步返回');
+    resume.resolve();
+    await delay(0);
+    assert.ok(await gm.flush());
+    assert.equal(store.get(credentials), replacement);
+    assert.equal(gm.getValue(credentials), replacement);
+    assertCredentialRetired(store, old, replacement);
+}, '迟写补偿后保留新值，辅助键零明文', 'W8-A');
+
+// 同步 GM 也可能只对个别调用返回 Promise。后续同步抛错时，仍须等待先前的删除结束。
+{
+    const key = 'mixed-history', [first, second, third] = commitKeys(key);
+    const delayed = Promise.withResolvers(), unhandled = [], visited = [];
+    const record = reason => unhandled.push(reason);
+    process.on('unhandledRejection', record);
+    try {
+        const { gm } = sandbox({
+            GM_getValue(name) {
+                visited.push(name);
+                if (name === second) throw Error('sync history read failure');
+                if (name === first) return 'snapshot';
+            },
+            GM_deleteValue(name) {
+                if (name === first) return delayed.promise;
+            }
+        });
+        const removal = gm.deleteValue(key);
+        let finished = false;
+        const flushed = gm.flush().then(ok => { finished = true; return ok; });
+        await delay(0);
+        const settledEarly = finished;
+        delayed.reject(Error('async history deletion failure'));
+        assert.deepEqual(await Promise.all([removal, flushed]), [false, false]);
+        await delay(0);
+        assert.deepEqual(unhandled, [], '同步异常不得使先启动的异步删除脱离 allSettled');
+        assert.equal(settledEarly, false);
+        assert.ok(visited.includes(second) && visited.includes(third));
+        console.log('[PASS] W8-A clearHistory 中途同步抛错仍等待异步删除，零 unhandledRejection');
+    } finally {
+        process.off('unhandledRejection', record);
+    }
+}
+
+await checkFiveTimes('Web Locks 删除后旧快照才落盘', async () => {
+    const { store, tab, suspend } = progressRace(true);
+    const a = tab(), b = tab();
+    const old = await suspend(a, 4, key => commitKeys(progress).includes(key));
+    assert.ok(await b.gm.deleteValue(progress));
+    const tombstone = snapshot(store, progress);
+    assert.equal(tombstone.deleted, true);
+    old.release();
+    await Promise.resolve();
+    assert.equal(store.get(old.key), old.value);
+    await delay(0);
+    assert.equal(await a.gm.flush(), true);
+    assert.equal(store.has(progress), false);
+    assert.equal(store.has(old.key), false);
+    assert.deepEqual(snapshot(store, progress), tombstone);
+}, '回收迟到副本并保留无值墓碑', '隐私');
+
+// 单槽旧版的 seq 可以任意取值。下一序号恰好指向旧槽时，必须避开仍在使用的槽 0。
+{
+    const key = 'ring', slots = commitKeys(key);
+    const legacy = JSON.stringify({ seq: 7, id: 'legacy', value: 7 });
+    const store = new Map([[key, 7], [slots[0], legacy]]);
+    const reads = [], writes = [];
+    let active = 0, peak = 0, unreadable = false;
+    const { gm } = sandbox({ GM: {
+        async getValue(name) {
+            if (slots.includes(name)) {
+                reads.push(name);
+                peak = Math.max(peak, ++active);
+                await Promise.resolve();
+                active--;
+                if (unreadable && name === slots[2]) throw Error('read failed');
+            }
+            return structuredClone(store.get(name));
+        },
+        async setValue(name, value) {
+            if (name.startsWith(commitPrefix)) writes.push(name);
+            store.set(name, structuredClone(value));
+        }
+    } });
+    await gm.init([key]);
+    assert.equal(gm.getValue(key), 7);
+    assert.deepEqual(reads, slots);
+    assert.equal(peak, 4, '四槽必须同一轮发起读取');
+    for (let seq = 9; seq <= 16; seq++) {
+        assert.equal(await gm.setValue(key, seq), true);
+        assert.equal(writes.at(-1), slots[seq % 4]);
+        assert.equal(snapshot(store, key).seq, seq);
+        assert.equal(snapshot(store, key).value, seq);
+        if (seq < 12) assert.equal(store.get(slots[0]), legacy);
+    }
+    assert.deepEqual(writes, [...slots.slice(1), slots[0], ...slots.slice(1), slots[0]]);
+    assert.equal(await gm.flush(), true);
+    unreadable = true;
+    assert.equal(await gm.updateValue(key, () => 17), false);
+    assert.equal(await gm.flush(), false);
+    assert.equal(store.get(key), 16, '缺少任一槽的读取结果时不能盲写');
+    unreadable = false;
+
+    // 最新槽和三笔未完成的快照都不能覆盖。旧快照实际落盘后，即使回调未返回也可回收。
+    const pending = [1, 2, 3].map(slot => ({ id: 'pending-' + slot, seq: 16, reserved: 16 + slot }));
+    store.set(pendingPrefix + key, JSON.stringify({ writes: pending }));
+    assert.equal(await gm.updateValue(key, () => 17), false);
+    assert.equal(await gm.flush(), false);
+    assert.equal(store.get(key), 16, '没有安全槽时不得先改主键');
+    for (const { id, reserved } of pending) {
+        store.set(slots[reserved % 4], JSON.stringify({ id, seq: reserved, value: 16 }));
+    }
+    assert.equal(await gm.updateValue(key, n => n + 1), true);
+    assert.equal(snapshot(store, key).seq, 20);
+    assert.equal(store.get(key), 17);
+    assert.equal(JSON.parse(store.get(pendingPrefix + key)).writes.length, 1);
+
+    store.set(slots[1], '{');
+    store.set(slots[2], JSON.stringify({ seq: 99 }));
+    assert.equal(await gm.updateValue(key, n => n + 1), true);
+    assert.equal(JSON.parse(store.get(slots[1])).seq, 21, '忽略损坏的槽，沿用最高有效序号');
+    assert.equal(store.get(key), 18);
+    assert.equal(await gm.flush(), true);
+    console.log('[PASS] GM4 旧单槽兼容、四槽并行读取与轮转、满槽保护和回收、读取失败及坏记录隔离');
 }
 
 // A 写完主键后仍无响应，不能指望原页的 Promise 回调来完成修复。
@@ -239,7 +1088,7 @@ for (const inline of [false, true]) {
         assert.equal(lease.owner, null);
         assert.equal(lease.exp, 0);
         assert.equal(lease.journal.commit.value, committed);
-        assert(!store.has(commitPrefix + progress));
+        assert(!commitKeys(progress).some(name => store.has(name)));
     }
     resume.resolve();
     await landed.promise;
@@ -271,7 +1120,7 @@ for (const inline of [false, true]) {
         GM: {
             getValue: async key => structuredClone(store.get(key)),
             async setValue(key, value) {
-                if (pause && key === commitPrefix + progress) {
+                if (pause && commitKeys(progress).includes(key)) {
                     await resume.promise;
                     store.set(key, value);
                     landed.resolve();
@@ -291,7 +1140,9 @@ for (const inline of [false, true]) {
     assert.deepEqual(JSON.parse(committed), { 11: { deletedAt: now } });
     resume.resolve();
     await landed.promise;
-    assert.notEqual(snapshot(store, progress).value, committed);
+    const late = JSON.parse(store.get(commitKeys(progress)[1]));
+    assert.equal(JSON.parse(late.value)[11].page, 3);
+    assert.equal(snapshot(store, progress).value, committed, '旧快照落盘后，新快照仍在独立槽内');
     const fresh = page(false);
     await fresh.gm.init([progress]);
     assert.equal(fresh.reader.get(11), null, '较旧的提交快照不能使墓碑复活');
@@ -302,7 +1153,7 @@ for (const inline of [false, true]) {
     assert.ok(await a.gm.flush());
     assert.equal(store.get(progress), committed);
     assert.equal(snapshot(store, progress).value, committed);
-    console.log('[PASS] Web Locks 旧提交快照超时迟到，新页保留较新的主键并修复快照');
+    console.log('[PASS] Web Locks 旧提交快照超时迟到，新页保留较新的主键和快照');
 }
 
 for (const remove of [true, false]) {
@@ -419,9 +1270,9 @@ for (const remove of [true, false]) {
     await gm.init();
     Config.load();
     assert.deepEqual(reads.slice(7).map(([key]) => key).sort(), [
-        ...reads.slice(0, 7).map(([key]) => commitPrefix + key),
+        ...[settings, layout, progress].flatMap(commitKeys),
         ...[settings, layout, progress].map(key => lockPrefix + key)
-    ].sort(), '每个预读键仅查一次快照，只有已有业务值且缺少独立快照时检查租约槽');
+    ].sort(), '凭据只读主键，其他预读键四槽各查一次，已有业务值且缺少独立快照时检查租约槽');
     assert.ok(await gm.flush());
     assert.deepEqual(writes.map(([key]) => key).filter(businessKey), [legacyKey, settings]);
     writes.length = 0;
@@ -502,7 +1353,7 @@ for (const sync of [false, true]) {
     const writes = [];
     const read = key => {
         if (key === layout) return false;
-        if (key === commitPrefix + layout || key === lockPrefix + layout) return undefined;
+        if (commitKeys(layout).includes(key) || key === lockPrefix + layout) return undefined;
         throw Error('storage unavailable');
     };
     const write = (...args) => writes.push(args);
@@ -561,7 +1412,8 @@ for (const sync of [true, false]) {
         return task;
     } };
     const set = (k, v) => {
-        assert(held.has('nh-pro:' + k.replace(/^nh_pro_(commit|pending)_/, '')));
+        const key = [progress, libraryKey].find(name => transactionKeys(name).includes(k));
+        assert(held.has('nh-pro:' + (key ?? k)));
         store.set(k, v);
     };
     const tab = () => sandbox({ navigator: { locks }, ...sync
@@ -628,7 +1480,7 @@ for (const remoteLast of [false, true]) {
     console.log('[PASS] GM4 远端通知与写入交错后按持久化快照收敛 / ' + (remoteLast ? '远端最后写' : '本页最后写'));
 }
 
-{
+await checkFiveTimes('无锁同步 GM 连续 100 次读改写均同步返回', async () => {
     let counter = 0, writes = 0, auxiliary = 0;
     const { gm } = sandbox({
         GM_getValue(key) { assert.equal(key, 'counter'); return counter; },
@@ -644,8 +1496,7 @@ for (const remoteLast of [false, true]) {
     assert.equal(writes, 100);
     assert.equal(auxiliary, 0);
     assert.ok(await gm.flush());
-    console.log('[PASS] 无锁同步 GM 连续 100 次读改写均同步返回，100 次业务写入，0 次辅助键写入');
-}
+}, '100 次业务写入，0 次辅助键写入');
 
 {
     const store = new Map(), writes = [], owners = new Set();
@@ -658,7 +1509,7 @@ for (const remoteLast of [false, true]) {
                     assert.ok(value.owner && value.exp > Date.now());
                     owners.add(value.owner);
                 }
-            } else if (key === commitPrefix + 'counter' || key === pendingPrefix + 'counter') {
+            } else if (transactionKeys('counter').includes(key)) {
                 assert.ok(store.get(name)?.owner);
             } else {
                 assert.equal(key, 'counter');

@@ -853,6 +853,68 @@ const bundle = files.map(file => file.endsWith('.css')
 new vm.Script(bundle);
 pass('内存组装脚本语法与模块作用域');
 
+function favoritesFixture() {
+    // 标题占卡片底部 34px。让已有进度的 #102 也带原生移除按钮，触发脚本自己的左下角预览布局。
+    return fixture()
+        .replace('</style>', '.gallery{padding-bottom:34px}.cover{position:relative}.remove-button{bottom:39px}</style>')
+        .replace(/<a class="cover" href="\/g\/102\/">.*?<\/a>/, '$&<button class="remove-button">×</button>')
+        .replace('<li><a href="/login/">Login</a></li><li><a href="/register/">Register</a></li>',
+            '<li><a href="/users/42/user/">User</a></li><li><a href="/logout/">Log out</a></li>')
+        .replace('enableMetaPersistentCache:false, langFilter', "enableMetaPersistentCache:false, previewMode:'click', langFilter");
+}
+
+// 同一帧测量同一张卡片。缺失、透明、隐藏或零尺寸的控件都不能作为“无碰撞”通过。
+async function checkCoverCorners(card, mobile) {
+    await card.locator('.nh-read-progress').waitFor();
+    await card.locator('.nh-page-number').waitFor();
+    await card.scrollIntoViewIfNeeded();
+    if (!mobile) await card.hover();
+    await card.locator('.nh-preview-launch-btn').evaluate(async btn => {
+        await Promise.all(btn.getAnimations().map(a => a.finished));
+    });
+    return card.evaluate(gallery => {
+        const check = (ok, reason) => { if (!ok) throw Error(innerWidth + 'px cover: ' + reason); };
+        const rect = selector => {
+            const nodes = gallery.querySelectorAll(selector);
+            check(nodes.length === 1, selector + ' count ' + nodes.length);
+            const node = nodes[0], r = node.getBoundingClientRect();
+            check(r.width > 0 && r.height > 0 && node.checkVisibility({checkOpacity:true, checkVisibilityCSS:true}),
+                selector + ' not visible');
+            if (node.matches('button')) {
+                check(node.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)),
+                    selector + ' center is covered');
+            }
+            return r;
+        };
+        const card = gallery.getBoundingClientRect(), cover = rect('a.cover > img');
+        const overlays = {
+            progress: rect('.nh-read-progress'), pages: rect('.nh-page-number'),
+            preview: rect('.nh-preview-launch-btn'), star: rect('.nh-preferred-badge'),
+            block: rect('.nh-block-gallery-btn'), remove: rect('.remove-button'), caption: rect('a.cover .caption')
+        };
+        const inside = (r, bounds) => r.left >= bounds.left && r.right <= bounds.right
+            && r.top >= bounds.top && r.bottom <= bounds.bottom;
+        check(inside(cover, card), 'image outside card');
+        check(overlays.caption.top >= cover.bottom, 'caption covers image');
+        check(overlays.preview.right <= overlays.remove.left, 'favorite preview not left of remove');
+        const entries = Object.entries(overlays);
+        let pairs = 0, minGap = Infinity;
+        for (const [i, [name, a]] of entries.entries()) {
+            check(inside(a, name === 'caption' ? card : cover), name + ' out of bounds ' + JSON.stringify(a));
+            for (const [other, b] of entries.slice(i + 1)) {
+                const dx = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+                const dy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+                const area = Math.max(0, dx) * Math.max(0, dy);
+                check(area === 0, name + ' overlaps ' + other + ' by ' + area + 'px²');
+                minGap = Math.min(minGap, Math.hypot(Math.max(0, -dx), Math.max(0, -dy)));
+                pairs++;
+            }
+        }
+        return { width: innerWidth, cover: [cover.width, cover.height], caption: overlays.caption.height,
+            block: [overlays.block.width, overlays.block.height], pairs, minGap };
+    });
+}
+
 // 可选真实排版检查，不写入生成物或截图。
 async function browserCheck() {
     const require = createRequire(import.meta.url);
@@ -869,11 +931,17 @@ async function browserCheck() {
         headless: true
     });
     try {
-        for (const width of [1440, 390]) {
+        for (const width of [1440, 1024, 390]) {
             const mobile = width === 390;
             const page = await browser.newPage({ viewport: { width, height: mobile ? 844 : 900 }, hasTouch: mobile, isMobile: mobile });
             const errors = [];
             page.on('pageerror', error => errors.push(error.message));
+            const galleryNavigations = [];
+            page.context().on('request', request => {
+                if (request.isNavigationRequest() && new URL(request.url()).pathname.startsWith('/g/')) {
+                    galleryNavigations.push(request.url());
+                }
+            });
             page.setDefaultTimeout(4000);
             await page.route('**/*', route => {
                 const url = new URL(route.request().url());
@@ -881,14 +949,11 @@ async function browserCheck() {
                 if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: fixture()
                     .replace('enableMetaPersistentCache:false, langFilter', "enableMetaPersistentCache:false, previewMode:'inline', langFilter")
                     .replace('aspect-ratio:5/7', 'height:460px') });
-                if (url.pathname === '/user/favorites') return route.fulfill({ contentType: 'text/html', body: fixture()
-                    .replace('<li><a href="/login/">Login</a></li><li><a href="/register/">Register</a></li>',
-                        '<li><a href="/users/42/user/">User</a></li><li><a href="/logout/">Log out</a></li>')
-                    .replace('enableMetaPersistentCache:false, langFilter', "enableMetaPersistentCache:false, previewMode:'click', langFilter") });
+                if (url.pathname === '/user/favorites') return route.fulfill({ contentType: 'text/html', body: favoritesFixture() });
                 return route.abort();
             });
             await page.goto('https://local.invalid/user/favorites');
-            const card = page.locator('.gallery').first();
+            const card = page.locator('.gallery:has(a.cover[href="/g/102/"])'); // 夹具已有进度 7/500。
             const block = card.locator('.nh-block-gallery-btn');
             await block.waitFor({ state: 'attached' });
             await page.waitForSelector('.nh-page-number');
@@ -902,7 +967,7 @@ async function browserCheck() {
             await page.click('.nh-filter-clear');
             assert.equal(await card.isVisible(), true);
             assert.equal(await custom.isVisible(), false);
-            await page.locator('#nh-filter-panel input[type=text]').fill('星野列车');
+            await page.locator('#nh-filter-panel input[type=text]').fill('海边的风');
             await page.locator('#nh-filter-panel input[type=text]').press('Enter');
             await card.locator('.nh-preferred-badge').waitFor();
             await page.locator('#nh-filter-panel input[type=checkbox]').nth(1).check();
@@ -916,12 +981,25 @@ async function browserCheck() {
                 return [overlapping, document.documentElement.scrollWidth > innerWidth, document.querySelectorAll('.nh-preview-launch-btn').length];
             });
             assert.deepEqual(metrics, [false, false, 10]);
+            const corners = await checkCoverCorners(card, mobile);
+            assert.equal(corners.width, width);
+            const url = page.url();
+            const history = await page.evaluate(() => lab.historyCalls);
             const original = await card.boundingBox();
-            await block.click();
+            if (mobile) await block.tap();
+            else await block.click();
+            await page.waitForFunction(key => JSON.parse(lab.gm[key] || '{}')[102]?.id === '102', blockKey);
+            assert.equal(page.url(), url);
+            assert.deepEqual(await page.evaluate(() => lab.historyCalls), history);
+            assert.deepEqual(galleryNavigations, []);
+            assert.equal(await page.locator('#nh-preview-modal').count(), 0);
+            assert.equal(await page.locator('.gallery.nh-gallery-blocked').count(), 1);
+            assert.ok(await card.evaluate(node => node.classList.contains('nh-gallery-blocked')));
             assert.equal(await card.isVisible(), false);
-            assert.deepEqual(await page.locator('.gallery').nth(1).boundingBox(), original);
+            assert.deepEqual(await page.locator('.gallery').nth(2).boundingBox(), original);
             await page.click('.nh-blacklist-undo');
             assert.deepEqual(await card.boundingBox(), original);
+            pass(width + 'px 同卡角标、标题、拉黑命中与零跳转 ' + JSON.stringify(corners));
             await block.click();
             await page.click('.nh-filter-reveal');
             assert.equal(await card.isVisible(), true);
@@ -939,7 +1017,7 @@ async function browserCheck() {
             const initialRequests = await listRequests();
             assert(!initialRequests.includes('/api/v2/galleries?page=2'));
             await page.click('.nh-filter-toggle');
-            await page.locator('#nh-filter-panel input[type=text]').fill('星野列车');
+            await page.locator('#nh-filter-panel input[type=text]').fill('海边的风');
             await page.locator('#nh-filter-panel input[type=text]').press('Enter');
             await card.locator('.nh-preferred-badge').waitFor();
             await page.locator('#nh-filter-panel input[type=checkbox]').nth(1).check();

@@ -23,6 +23,17 @@ const script = fileURLToPath(new URL('../nhentai-pro.user.js', import.meta.url))
 
 const fixtureBundle = () => exposePagination(fs.readFileSync(script, 'utf8'));
 
+function desktopNavbarFixture() {
+    // 原站模拟页默认在 960px 折叠。只在这组用例下移动原站断点，900px 也要走横排布局。
+    const promotions = `
+        <li class="desktop promo"><a href="/promo/">AI Sluts</a></li>
+        <li class="desktop promo"><a href="https://ads.tsyndicate.com/offer">More</a></li>
+        <li class="desktop promo"><a href="https://x.com/">X</a></li>`;
+    return fixture().replace('@media(max-width:960px)', '@media(max-width:899px)')
+        .replace('<ul class="menu left">', '$&' + promotions)
+        .replace('<main id="content">', '$&<ul class="menu left" id="content-links">' + promotions + '</ul>');
+}
+
 async function takeShot(page, report, name) {
     const {width,height} = page.viewportSize();
     const png = await page.screenshot({path:path.join(output,name),scale:'css'});
@@ -32,7 +43,9 @@ async function takeShot(page, report, name) {
 }
 
 async function checkNavbar(page, report, prefix) {
-    const mobile = prefix !== 'desktop-1440';
+    const {width} = page.viewportSize();
+    const mobile = width === 390;
+    const midWidth = !mobile && width <= 1200;
     const toggle = page.locator('nav .hamburger');
     const settings = page.locator('#nh-web-settings-btn a');
     const library = page.locator('#nh-library-nav-btn');
@@ -52,39 +65,50 @@ async function checkNavbar(page, report, prefix) {
     }
     await settings.waitFor();
     const loginTop = (await page.locator('.menu.right').boundingBox()).y;
-    if (mobile) await language.tap();
-    else await language.click();
-    await page.locator('.nh-lang-menu.show').waitFor();
-    const geometry = await page.evaluate(({mobile, loginTop, prefix}) => {
+    const measure = ({mobile, midWidth, width, loginTop, prefix, open}) => {
         const $ = selector => document.querySelector(selector);
         const all = selector => [...document.querySelectorAll(selector)];
         const box = element => element.getBoundingClientRect();
-        const check = (value, message) => { if (!value) throw Error('navbar: ' + message); };
+        const check = (value, message) => { if (!value) throw Error(prefix + ' navbar: ' + message); };
         const reachable = element => {
             const r = box(element);
-            return r.width > 0 && r.height > 0 && r.left >= 0 && r.right <= innerWidth + 1
+            return element.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})
+                && r.width > 0 && r.height > 0 && r.left >= 0 && r.right <= innerWidth + 1
                 && r.top >= 0 && r.bottom <= innerHeight + 1
                 && element.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
         };
         const left = $('.menu.left');
         const settings = $('#nh-web-settings-btn a');
         const library = $('#nh-library-nav-btn');
-        const native = all('.menu.left > li.desktop > a');
+        const native = all('nav .menu.left > li.desktop:not(.promo) > a');
         const account = all('.menu.right a');
         const button = $('.nh-lang-btn');
         const menu = $('.nh-lang-menu');
         const options = all('.nh-lang-item');
         const items = [settings, library, ...native, button, ...account];
+        check(innerWidth === width, 'viewport ' + innerWidth);
         check(all('#nh-library-nav-btn').length === 1 && library.getAttribute('aria-label') === '阅读记录', 'library entry');
         check(left.dataset.nhNavLayout === (mobile ? 'drawer' : 'inline'), 'layout after toggle');
         check(native.map(a=>a.textContent).join('/') === '随机/标签/作者/角色/原作/社团', 'six translated links');
         check(account.map(a=>a.textContent).join('/') === '登录/注册', 'account links');
-        check(options.length === 3 && [...items, ...options].every(reachable), 'on-screen hit targets');
+        check(options.length === 3 && items.every(reachable)
+            && (open ? options.every(reachable) : !menu.getClientRects().length), 'on-screen hit targets');
         check(document.documentElement.scrollWidth <= innerWidth && $('.collapse').scrollWidth <= $('.collapse').clientWidth + 1,
             'no horizontal overflow');
-        for (const a of [settings, library, ...native, ...account]) {
+        if (midWidth) {
+            const promos = all('nav .menu.left > li.promo > a');
+            const content = all('#content-links a');
+            check(promos.length === 3 && promos.every(a => getComputedStyle(a.parentElement).display === 'none'
+                && !a.getClientRects().length), 'promotions must take no space');
+            check(content.length === 3 && content.every(reachable), 'matching links outside nav remain visible');
+        }
+        const showLabel = mobile || width >= 1200;
+        const libraryLabel = library.querySelector('span');
+        check(box(library.querySelector('svg')).width > 0 && (showLabel ? box(libraryLabel).width > 0
+            : getComputedStyle(libraryLabel).display === 'none'), 'library icon and 1200px label breakpoint');
+        for (const a of [settings, ...(showLabel ? [library] : []), ...native, button, ...account]) {
             const text = document.createRange();
-            text.selectNodeContents(a.lastChild);
+            text.selectNodeContents(a === button ? $('#nh-lang-label') : a.lastChild);
             const r = text.getBoundingClientRect(), parent = box(a);
             check(text.getClientRects().length === 1 && r.left >= parent.left - 1 && r.right <= parent.right + 1
                 && r.top >= parent.top - 1 && r.bottom <= parent.bottom + 1, 'single line ' + a.textContent);
@@ -92,7 +116,8 @@ async function checkNavbar(page, report, prefix) {
         const icon = box(settings.querySelector('i'));
         check(settings.textContent.trim() === '设置' && icon.width > 0 && icon.left >= box(settings).left
             && icon.bottom <= box(settings).bottom + 1, 'gear and label');
-        const rows = items.map(box);
+        const rowItems = mobile ? items : [$('nav b'), $('nav input[name=q]'), ...items];
+        const rows = rowItems.map(box);
         if (mobile) {
             check(rows.every((r,i) => r.height >= 44 && (!i || r.top >= rows[i-1].bottom - 1)), 'stacked rows');
             check(Math.abs(box(button).width - (box(left).width - 20)) < 1
@@ -102,15 +127,29 @@ async function checkNavbar(page, report, prefix) {
                 && box(menu).bottom <= box(account[0]).top && box(account[0]).top - loginTop >= box(menu).height - 1
                 && options.every(item => box(item).height >= 44), 'inline expansion pushes account links down');
         } else {
-            check(rows.every((r,i) => Math.abs(r.top + r.height/2 - (rows[0].top + rows[0].height/2)) < 2
-                && (!i || r.left >= rows[i-1].right - 1)), 'one row without overlap');
-            check(getComputedStyle(menu).position === 'absolute' && box(menu).top >= box(button).bottom
+            const nav = box($('nav'));
+            check(nav.left >= 0 && nav.right <= innerWidth, 'navbar within viewport');
+            rows.forEach((r, i) => {
+                check(r.width > 0 && r.height > 0 && r.left >= nav.left && r.right <= nav.right
+                    && r.top >= nav.top && r.bottom <= nav.bottom && Math.abs(r.top + r.height/2 - (nav.top + nav.height/2)) < 2
+                    && (!i || r.left >= rows[i-1].right), 'single row, ' + (rowItems[i].id || rowItems[i].textContent || 'search')
+                    + ' at ' + r.left + '..' + r.right + ', previous right ' + rows[i-1]?.right);
+            });
+            if (open) check(getComputedStyle(menu).position === 'absolute' && box(menu).top >= box(button).bottom
                 && Math.abs(box(menu).right - box(button).right) < 1 && box(account[0]).top === loginTop, 'anchored popover');
         }
-        return {layout:left.dataset.nhNavLayout, width:box(left).width, accountShift:box(account[0]).top-loginTop};
-    }, {mobile, loginTop, prefix});
+        return {layout:left.dataset.nhNavLayout, width:box(left).width, accountShift:box(account[0]).top-loginTop,
+            scrollWidth:document.documentElement.scrollWidth, right:rows.at(-1).right, libraryLabelWidth:box(libraryLabel).width};
+    };
+    const args = {mobile, midWidth, width, loginTop, prefix};
+    const closed = midWidth && await page.evaluate(measure, {...args, open:false});
+    if (mobile) await language.tap();
+    else await language.click();
+    await page.locator('.nh-lang-menu.show').waitFor();
+    const geometry = await page.evaluate(measure, {...args, open:true});
+    if (midWidth) assert.deepEqual(geometry, closed, prefix + ' language menu moved the navbar');
     if (prefix === 'mobile-390') await takeShot(page, report, 'mobile-390-nav-drawer.png');
-    if (!mobile) await takeShot(page, report, 'desktop-1440-nav.png');
+    if (prefix === 'desktop-1440') await takeShot(page, report, 'desktop-1440-nav.png');
     if (mobile) {
         await language.tap();
         await toggle.tap();
@@ -220,6 +259,7 @@ async function regression() {
                 const url=new URL(route.request().url());
                 if (url.hostname !== 'offline.invalid') return route.abort();
                 if (url.pathname==='/bundle.js') return route.fulfill({body:fixtureBundle(),contentType:'application/javascript'});
+                if (url.search === '?desktop-nav') return route.fulfill({contentType:'text/html; charset=utf-8',body:desktopNavbarFixture()});
                 return route.fulfill({contentType:'text/html; charset=utf-8',body:fixture({gm4})});
             });
             if (gm4) {
@@ -228,6 +268,16 @@ async function regression() {
                 console.log(prefix, JSON.stringify(report[prefix]));
                 await page.close();
                 continue;
+            }
+            if (!mobile) {
+                for (const width of [900, 1100, 1200]) {
+                    await page.setViewportSize({...viewport, width});
+                    await page.goto('https://offline.invalid/?desktop-nav');
+                    const name = 'desktop-' + width;
+                    report[name] = {navbar:await checkNavbar(page, report, name)};
+                    console.log(name, JSON.stringify(report[name]));
+                }
+                await page.setViewportSize(viewport);
             }
             const cdp=await page.context().newCDPSession(page);
             await page.exposeFunction('driver',async (method,arg)=>{
