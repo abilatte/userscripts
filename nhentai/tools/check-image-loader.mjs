@@ -35,7 +35,7 @@ class History {
 }
 const context = vm.createContext({
     window: { matchMedia: () => ({ matches: mobile }), addEventListener() {}, removeEventListener() {} },
-    document: { createElement: element }, Image: FakeImage,
+    document: { createElement: element, getElementById: () => null }, Image: FakeImage,
     queueMicrotask, History, history: new History(), location: { href: 'local' }, crypto: { randomUUID },
     buildImageCandidateUrls: path => [path + '/0', path + '/1'],
     Config: { get: () => null },
@@ -283,28 +283,25 @@ assert.equal(reader.scrollContainer.scrollTop, 74);
 assert.equal(reader.scrollContainer.scrollLeft, 42);
 
 reader.route = 'local';
-reader.pushHistoryEntry(false);
-assert.ok(context.history.pushed);
-const id = reader.sessionId;
-reader.pushHistoryEntry(true);
-assert.ok(context.history.replaced);
-assert.notEqual(reader.sessionId, id);
-assert.equal(context.history.state.app, 17);
 reader.bindPopstate();
 let closed = false;
-reader.close = options => { closed = options.fromHistory; };
-reader.popstateHandler({ state: context.history.state });
+reader.close = options => { closed = options.fromNavigation; };
+reader.popstateHandler({ state: { site: 'changed' } });
 assert.equal(closed, false);
-reader.popstateHandler({ state: { nhReaderSessionId: id } });
+context.location.href = 'other';
+reader.popstateHandler({ state: context.history.state });
 assert.equal(closed, true);
-reader.releaseHistoryEntry(true);
-assert.ok(!context.history.wentBack);
-console.log('[PASS] 图片并发、调度、订阅、超时回退与重试、滚动条分段、500 页拖动、缩放锚点和历史会话');
+reader.unbindCloseHandlers();
+assert.equal(reader.popstateHandler, null);
+console.log('[PASS] 图片并发、调度、订阅、超时回退与重试、滚动条分段、500 页拖动、缩放锚点和真实导航');
 
 // 通过真实 openGallery → refresh → close 路径检查列表页会话。
 const effects = [];
 const integration = vm.createContext({
-    window: context.window, crypto: { randomUUID }, History, history: new History(),
+    window: { ...context.window, scrollX: 0, scrollY: 321, scrollTo({top}) { this.scrollY = top; } },
+    AbortController, requestAnimationFrame: queueMicrotask,
+    PreviewModal: { sessionId: 'preview', isSessionCurrent(id) { return id === this.sessionId; } },
+    crypto: { randomUUID }, History, history: new History(),
     location: { href: 'local/list' }, document: {
         body: { ...element(), contains: () => true }, documentElement: element(), getElementById: () => null
     },
@@ -320,6 +317,7 @@ const integration = vm.createContext({
     applyReadingProgressBadges: (_, id) => effects.push(['badge', id]),
     console, showToast: assert.fail, getUIText: key => key
 });
+const lock = vm.runInContext(fs.readFileSync('src/modules/dom-utils.js', 'utf8') + '\nOverlayScrollLock', integration);
 const api = vm.runInContext(fs.readFileSync('src/modules/reading-mode.js', 'utf8') + '\nReadingMode', integration);
 const scroller = { clientWidth: 800, clientHeight: 600, scrollTop: 125 };
 const page = { offsetTop: 100, offsetHeight: 100 };
@@ -334,9 +332,20 @@ for (const name of ['syncCurrentPage', 'bindKeydown', 'unbindKeydown', 'stopAuto
 }
 api.scrollToPage = n => { api.currentPage = n; api.rememberResizeAnchor(); };
 const returnFocus = { isConnected: true, focus: () => effects.push('focus') };
-await api.openGallery({ galleryId: 42, startPage: 7, source: 'preview', returnFocus, reuseHistory: true });
+const fromPreview = { galleryId: 42, source: 'preview', previewSessionId: 'preview' };
+const stale = api.openGallery(fromPreview);
+integration.PreviewModal.sessionId = 'replacement';
+await stale;
+assert.ok(!api.isOpen() && !lock.isLocked());
+integration.PreviewModal.sessionId = 'preview';
+lock.acquire('preview');
+integration.window.scrollY = 10;
+await api.openGallery({ ...fromPreview, startPage: 7, returnFocus });
+assert.equal(integration.window.scrollY, 321);
+lock.release('preview', { restore: false });
+assert.ok(lock.isLocked());
 api.refresh();
-assert.ok(api.isOpen() && integration.history.replaced);
+assert.ok(api.isOpen() && api.sessionId);
 assert.equal(api.currentPage, 7);
 assert.equal(effects.length, 0);
 page.offsetHeight = 200;
@@ -346,7 +355,8 @@ api.resizeObserver.callback([{ target: scroller }]);
 assert.equal(scroller.scrollTop, 250);
 api.close();
 assert.deepEqual(effects, [['42', 7], 'focus', ['badge', '42']]);
-assert.ok(integration.history.wentBack);
+assert.ok(!lock.isLocked() && !api.sessionId);
+assert.ok(!integration.history.pushed && !integration.history.replaced && !integration.history.wentBack);
 console.log('[PASS] 列表预览转阅读、指定页、重排比例、焦点和进度回写');
 
 const saved = { page: 23, total: 40, updatedAt: 12 };
@@ -371,8 +381,7 @@ api.buildOverlay = () => {
     }));
 };
 for (const startPage of [1, 7]) {
-    integration.history.state = { site: 'kept', nhPreviewSessionId: 'preview' };
-    await api.openGallery({ galleryId: 42, startPage, source: 'preview', reuseHistory: true });
+    await api.openGallery({ ...fromPreview, startPage });
     assert.equal(api.initialPage, startPage);
     const effectCount = effects.length;
     scroller.scrollTop += 1;
@@ -380,8 +389,7 @@ for (const startPage of [1, 7]) {
     api.syncCurrentPage();
     assert.equal(api.currentPage, startPage);
     assert.equal(api.hasChangedPage, false);
-    assert.equal(integration.history.state.site, 'kept');
-    assert.ok(!integration.history.state.nhPreviewSessionId && integration.history.state.nhReaderSessionId);
+    assert.deepEqual(integration.history.state, { app: 17 });
     api.persistProgress();
     api.close();
     assert.equal(effects.length, effectCount);
@@ -391,7 +399,7 @@ for (const previous of [23, 7, null]) {
     let record = previous ? { page: previous, total: 40 } : null;
     integration.ReadingModeStorage.get = () => record;
     integration.ReadingModeStorage.set = (_, value) => { record = value; };
-    await api.openGallery({galleryId:42, startPage:7, source:'preview'});
+    await api.openGallery({ ...fromPreview, startPage: 7 });
     assert.equal(api.hasChangedPage, false);
     if (previous === 23) {
         scroller.scrollTop += 200;
@@ -413,7 +421,7 @@ for (const previous of [23, 7, null]) {
 }
 integration.ReadingModeStorage.get = () => saved;
 integration.ReadingModeStorage.set = (_, record) => Object.assign(saved, record);
-await api.openGallery({ galleryId: 42, startPage: 1, source: 'preview' });
+await api.openGallery({ ...fromPreview, startPage: 1 });
 api.scrollToPage(2);
 assert.notEqual(api.currentPage, api.initialPage);
 api.close();
@@ -423,16 +431,154 @@ let fresh;
 integration.ReadingModeStorage.get = () => fresh;
 integration.ReadingModeStorage.set = (_, record) => { fresh=record; };
 const beforeFresh = effects.length;
-await api.openGallery({galleryId:43,startPage:1,source:'preview'});
+await api.openGallery({ ...fromPreview, galleryId: 43, startPage: 1 });
 api.close();
 assert.equal(fresh,undefined);
 assert.equal(effects.length,beforeFresh);
-await api.openGallery({galleryId:43,startPage:2,source:'preview'});
+await api.openGallery({ ...fromPreview, galleryId: 43, startPage: 2 });
 api.persistProgress();
 api.close();
 assert.equal(fresh.page,2);
 assert.deepEqual(effects.at(-1),['badge','43']);
 console.log('[PASS] 轻滚 1px 保留 23/40，原进度 23、7 或无记录时翻页 7→8→7 均保存 7 并更新角标');
+
+const fullscreen = Promise.withResolvers();
+await api.openGallery({ ...fromPreview, startPage: 2 });
+integration.document.fullscreenElement = api.overlay;
+integration.document.exitFullscreen = () => fullscreen.promise;
+api.close();
+assert.ok(lock.isLocked());
+integration.window.scrollY = 0;
+fullscreen.resolve();
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(integration.window.scrollY, 321);
+assert.ok(!lock.isLocked());
+integration.document.fullscreenElement = null;
+await api.openGallery({ ...fromPreview, startPage: 2, returnFocus });
+integration.window.scrollY = 42;
+integration.location.href = 'local/other';
+api.refresh();
+assert.ok(!api.isOpen() && !lock.isLocked());
+assert.equal(integration.window.scrollY, 42);
+assert.notEqual(effects.at(-1), 'focus');
+assert.ok(!integration.history.pushed && !integration.history.replaced && !integration.history.wentBack);
+console.log('[PASS] 过期灯箱会话、嵌套交接、异步全屏退出与导航不回滚');
+
+// 在同一个 VM 中挂载真实灯箱，保留阅读器、滚动锁和异步交接逻辑。
+{
+    const errors = [], warnings = [];
+    let fault, dialog, button;
+    const gallery = {
+        id: '42', querySelector: () => null,
+        append(node) { button = node; button.isConnected = true; }
+    };
+    const link = { href: '/g/42/', closest: () => gallery, querySelector: () => null };
+    const doc = integration.document;
+    doc.body.append = node => { node.parentNode = doc.body; };
+    doc.body.removeChild = node => { node.parentNode = null; };
+    const control = () => ({ setAttribute() {}, append() {}, removeAttribute() {}, style: { setProperty() {} } });
+    doc.createElement = tag => {
+        if (tag === 'button') return {
+            ...control(), closest: () => gallery, remove() { this.isConnected = false; },
+            focus() { if (fault === 'focus') throw Error('focus failed'); }
+        };
+        assert.equal(tag, 'dialog');
+        const controls = new Map();
+        dialog = {
+            ...control(),
+            querySelector(selector) {
+                if (!controls.has(selector)) controls.set(selector, control());
+                return controls.get(selector);
+            },
+            showModal() { this.open = true; },
+            close() {
+                if (fault === 'cleanup') throw Error('close failed');
+                this.open = false;
+            },
+            remove() {
+                if (fault === 'cleanup') throw Error('remove failed');
+                doc.body.removeChild(this);
+            },
+            addEventListener(type) {
+                if (fault === 'listener' && type === 'wheel') throw Error('listener failed');
+            }
+        };
+        if (fault === 'no dialog API') delete dialog.showModal;
+        if (fault === 'no dialog API' || fault === 'no close') delete dialog.close;
+        return dialog;
+    };
+    const meta = { pages: [{}] };
+    Object.assign(integration, {
+        matchMedia: () => ({ matches: false }), getGalleryNodeId: node => node?.id,
+        console: { error: (_, e) => errors.push(e.message), warn: (_, e) => warnings.push(e.message) },
+        buildTagList() { if (fault === 'metadata') throw Error('render failed'); return ''; },
+        clampPreviewPage: n => n, buildPreviewImageCandidateUrls: () => ['image'],
+        ImageLoader: { mobile: () => false, subscribe: () => ({ promise: Promise.resolve('image'), cancel() {} }) }
+    });
+    vm.runInContext(fs.readFileSync('src/modules/preview-session.js','utf8'), integration);
+    const previewSource = fs.readFileSync('src/modules/preview-modal.js','utf8');
+    const preview = vm.runInContext('(() => {\n'+previewSource+'\nreturn PreviewModal; })()', integration);
+    integration.PreviewModal = preview;
+    preview.mount(gallery, link, '42', new AbortController().signal);
+    const ensurePosition = lock.ensurePosition;
+    const launch = async () => {
+        integration.GalleryMeta.get = async () => meta;
+        let checks = 0;
+        lock.ensurePosition = () => {
+            if (fault === 'frame' && ++checks === 2) throw Error('frame failed');
+            ensurePosition();
+        };
+        button.onclick({ stopPropagation() {} });
+        await new Promise(resolve => setImmediate(resolve));
+        lock.ensurePosition = ensurePosition;
+    };
+    const assertReleased = () => {
+        assert.equal(preview.sessionId, undefined);
+        assert.equal(dialog.parentNode, null);
+        assert.ok(!doc.documentElement.classList.contains('nh-preview-open'));
+        assert.ok(!doc.documentElement.classList.contains('nh-scroll-locked'));
+        assert.equal(lock.isLocked(), false);
+    };
+    for (fault of ['no dialog API','listener','metadata','frame','no close','cleanup','focus']) {
+        await launch();
+        if (['no close','cleanup','focus'].includes(fault)) {
+            assert.ok(dialog.open && lock.isLocked());
+            if (fault === 'focus') assert.throws(() => preview.close(), /focus failed/);
+            else preview.close();
+        }
+        assertReleased();
+    }
+    assert.match(errors[0], /showModal/);
+    assert.deepEqual(errors.slice(1), ['listener failed','render failed','frame failed']);
+    assert.deepEqual(warnings, ['close failed','remove failed']);
+    console.log('[PASS] Dialog API 缺失、监听绑定或元数据渲染失败、关闭移除及焦点异常均释放灯箱锁');
+
+    fault = null;
+    for (const invalidation of ['reused card','removed button']) {
+        await launch();
+        const id = preview.sessionId;
+        assert.ok(preview.isSessionCurrent(id) && !preview.isSessionCurrent('stale'));
+        const pending = Promise.withResolvers();
+        let requested = false;
+        integration.GalleryMeta.get = () => { requested = true; return pending.promise; };
+        const handoff = dialog.querySelector('.nh-light-read').onclick();
+        await new Promise(resolve => setImmediate(resolve));
+        assert.ok(requested && api.pendingOpen && !api.isOpen());
+        if (invalidation === 'removed button') button.remove();
+        else gallery.id = '43';
+        assert.equal(preview.sessionId, id);
+        assert.equal(preview.isSessionCurrent(id), false);
+        pending.resolve(meta);
+        await handoff;
+        assert.ok(!api.isOpen() && !api.pendingOpen && !api.sessionId);
+        assert.ok(dialog.open && lock.isLocked());
+        preview.close();
+        assertReleased();
+        gallery.id = '42';
+    }
+    assert.equal(errors.length, 4);
+    console.log('[PASS] GalleryMeta 在途时卡片被复用或仅移除触发按钮，阅读器均中止交接');
+}
 
 {
     let signal;

@@ -7,7 +7,8 @@ const storage = new Map();
 assert.match(fs.readFileSync('nhentai Pro.md','utf8'), /快捷屏蔽.*收藏页.*取消收藏.*主动点击.*修改账号数据/);
 const requests = [];
 const context = vm.createContext({
-    window: { location, innerWidth: 1200, addEventListener() {} },
+    window: { location, innerWidth: 1200, scrollX: 0, scrollY: 0, scrollTo() {}, addEventListener() {} },
+    requestAnimationFrame: queueMicrotask,
     location, URL, URLSearchParams, Node: { TEXT_NODE: 3 }, document: { cookie: '' },
     AbortController, setTimeout, clearTimeout, ReadingMode: { isOpen: () => false },
     history: { state: { site: 'kept' }, replaceState: assert.fail },
@@ -259,7 +260,7 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         const disk = new Map([['user_settings', JSON.stringify({enableMetaPersistentCache:true})],
             ['nh_reading_mode_layout_preset_v2',true]]);
         const scope = vm.createContext({
-            window: context.window, location, setTimeout, clearTimeout,
+            window: context.window, location, setTimeout, clearTimeout, AbortController, requestAnimationFrame: queueMicrotask,
             document: {...context.document, addEventListener(type, fn) {
                 if (type === 'keydown') keydown = fn;
             }},
@@ -425,13 +426,14 @@ await list.loadNextPage();
 assert.equal(list.lastAttemptAt,0);
 console.log('[PASS] 首屏自动补载上限、哨兵点击、触摸和五页熔断、收藏分页与限流响应头');
 
-for (const mode of ['preview', 'reader', 'route']) {
+for (const mode of ['preview', 'reader', 'settings', 'route']) {
     const list = Object.create(scroll);
     let resolvePage;
     let appended = false;
     let open = false;
     const initial = location.href;
-    context.document.getElementById = () => open && mode === 'preview' ? {} : null;
+    const overlayId = { preview: 'nh-preview-modal', settings: 'nh-settings-overlay' }[mode];
+    context.document.getElementById = id => open && id === overlayId ? {} : null;
     context.ReadingMode.isOpen = () => open && mode === 'reader';
     Object.assign(list, {
         status: 'idle', lastAttemptAt: 0, loadedUrls: new Set(), getContentRoot: () => gridParent,
@@ -448,6 +450,7 @@ for (const mode of ['preview', 'reader', 'route']) {
     assert.ok(appended);
     assert.equal(location.href, before);
     assert.equal(context.history.state, state);
+    assert.equal(list.deferredRouteSyncFromUrl, mode === 'route' ? '' : location.pathname + location.search);
     if (mode !== 'route') {
         list.nextUrl = '/?page=3';
         list.lastAttemptAt = 0;
@@ -458,6 +461,100 @@ for (const mode of ['preview', 'reader', 'route']) {
     location.href = initial;
 }
 context.ReadingMode.isOpen = () => false;
+console.log('[PASS] 灯箱、阅读器和设置阻止在途分页改写路由，真实导航不记录延迟同步');
+{
+    // 执行真实 init/resetForList/cleanup，模拟站点替换列表和延迟挂载分页控件。
+    const route = n => '/search/?q=sky' + (n === 1 ? '' : '&page=' + n);
+    const url = n => 'https://local.invalid' + route(n);
+    const address = new URL(url(1));
+    let preview = false, appended = false, next = '';
+    const history = { state: { site: 'kept' }, replaceState(state, _, href) {
+        assert.equal(state, history.state);
+        address.href = href;
+    } };
+    const env = vm.createContext({
+        URL, history, location: address, clearTimeout,
+        document: { getElementById: id => preview && id === 'nh-preview-modal' ? {} : null },
+        ReadingMode: { isOpen: () => false },
+        NhentaiUserscriptBridge: { onPagination: () => () => {}, getData: () => null }
+    });
+    const { pages, syncObservedUrl, isRouteRefreshSuppressed } = vm.runInContext(
+        fs.readFileSync('src/modules/infinite-scroll.js', 'utf8') +
+        '\n({pages:InfiniteScroll, syncObservedUrl, isRouteRefreshSuppressed})', env);
+    Object.assign(pages, {
+        isListPage: () => true, getContentRoot: () => gridParent,
+        getTailPagination: () => null, getNextUrl: () => next, hasAppendedPageNodes: () => appended,
+        removeAppendedPageNodes() { appended = false; }, clearPageMarkers() {}, ensureInitialPageMarker() {},
+        ensureFallbackListener() {}, ensureSentinel() {}, scheduleNextUrlRecoveryChecks() {}, observe() {}
+    });
+    function append(n, blocked) {
+        appended = true;
+        preview = blocked;
+        pages.loadedUrls.add(url(n));
+        pages.lastLoadedPageUrl = url(n);
+        pages.syncRouteAfterAppend(url(n), address.href);
+    }
+    pages.resetForList(gridParent, pages.getListKey(), '');
+    const generation = pages.generation;
+    for (const [page, blocked, synced] of [[2,true,1],[3,false,3],[4,false,4],[5,false,5],[6,false,6],[7,true,6]]) {
+        append(page, blocked);
+        assert.equal(pages.lastSyncedRouteUrl, route(synced));
+        assert.equal(pages.deferredRouteSyncFromUrl, blocked ? route(synced) : '');
+        pages.init();
+        preview = false;
+        pages.init();
+        assert.equal(pages.generation, generation);
+        assert.equal(pages.loadedUrls.size, page-1);
+        assert.ok(appended);
+    }
+    address.href = url(7);
+    pages.init();
+    assert.equal(pages.deferredRouteSyncFromUrl, '');
+    assert.equal(pages.generation, generation);
+    address.href = url(6);
+    pages.init();
+    assert.equal(pages.generation, generation + 1);
+    assert.equal(pages.loadedUrls.size, 0);
+    assert.ok(!appended);
+    assert.equal(pages.originRouteUrl, route(6));
+    console.log('[PASS] 遮罩跳过首次及后续同步保留追加页，切到第 7 页再返回第 6 页重置');
+
+    // 两次导航在下一轮 init 前完成，先前 replaceState 的抑制窗口也不能吞掉返回。
+    append(7, false);
+    append(8, true);
+    preview = false;
+    assert.equal(pages.deferredRouteSyncFromUrl, route(7));
+    address.href = url(3);
+    syncObservedUrl(address.href);
+    address.href = url(7);
+    assert.equal(isRouteRefreshSuppressed(), false);
+    syncObservedUrl(address.href);
+    pages.init();
+    assert.equal(pages.generation, generation + 2);
+    assert.equal(pages.deferredRouteSyncFromUrl, '');
+    assert.ok(!appended);
+
+    for (const latePagination of [true, false]) {
+        const start = pages.generation;
+        append(8, false);
+        append(9, true);
+        preview = false;
+        appended = false;
+        address.href = url(latePagination ? 8 : 7);
+        next = latePagination ? '' : url(8);
+        pages.init();
+        assert.equal(pages.generation, start + 1);
+        assert.equal(pages.loadedUrls.size, 0);
+        assert.equal(pages.deferredRouteSyncFromUrl, '');
+        if (latePagination) {
+            next = url(9);
+            pages.init();
+        }
+        assert.equal(pages.nextUrl, next);
+        assert.ok(!pages.loadedUrls.has(next));
+    }
+    console.log('[PASS] 快速往返、SPA 替换列表及分页控件晚挂载均清理旧去重记录');
+}
 const { testKey, request } = vm.runInContext('({testKey:testConfiguredApiKey, request:requestNhentaiApiJson})',context);
 const originalFetch = context.fetch;
 context.fetch = async () => ({ ok: true, status: 200, json: async () => { throw SyntaxError('HTML'); } });

@@ -1244,6 +1244,99 @@
         return !!queryOne(document, 'a[href^="/logout"], nav a[href^="/user/settings"], .menu.right a[href^="/users/"]');
     }
 
+    // 各遮罩共享首次打开前的位置。交接时先加新锁，再释放旧锁。
+    const OverlayScrollLock = (() => {
+        const owners = new Map();
+        let snapshot = null;
+        let pendingCheck = null;
+
+        function visibleAnchorTop(anchor) {
+            if (!anchor?.isConnected) return;
+            if (typeof anchor.getClientRects === 'function' && !anchor.getClientRects().length) return;
+            const rect = anchor.getBoundingClientRect?.();
+            if (rect && (rect.width > 0 || rect.height > 0)) return rect.top;
+        }
+
+        function acquire(owner, { anchor } = {}) {
+            pendingCheck?.abort();
+            if (snapshot) {
+                owners.set(owner, (owners.get(owner) || 0) + 1);
+                return;
+            }
+            const root = document.documentElement;
+            const scroller = document.scrollingElement;
+            const gap = Math.max(0, window.innerWidth - root.clientWidth);
+            snapshot = {
+                x: window.scrollX, y: window.scrollY, scrollingElement: scroller,
+                scrollLeft: scroller?.scrollLeft, scrollTop: scroller?.scrollTop,
+                route: location.href, anchor, anchorTop: visibleAnchorTop(anchor)
+            };
+            owners.set(owner, 1);
+            if (gap > 0) {
+                snapshot.padding = root.style.paddingRight;
+                snapshot.priority = root.style.getPropertyPriority('padding-right');
+                const padding = parseFloat(getComputedStyle(root).paddingRight) || 0;
+                root.style.setProperty('padding-right', (padding + gap) + 'px', 'important');
+            }
+            root.classList.add('nh-scroll-locked');
+        }
+
+        function restorePosition(s, force = false) {
+            if (force || Math.abs(window.scrollX - s.x) > 1 || Math.abs(window.scrollY - s.y) > 1) {
+                window.scrollTo({ left: s.x, top: s.y, behavior: 'instant' });
+            }
+            // 通常 scrollingElement 已随 window 同步，仅在独立滚动时补齐。
+            const el = s.scrollingElement;
+            if (!el || el !== document.scrollingElement) return;
+            if (Math.abs(el.scrollLeft - s.scrollLeft) > 1) el.scrollLeft = s.scrollLeft;
+            if (Math.abs(el.scrollTop - s.scrollTop) > 1) el.scrollTop = s.scrollTop;
+        }
+
+        function ensurePosition() {
+            if (snapshot?.route === location.href) restorePosition(snapshot);
+        }
+
+        function release(owner, { restore = true } = {}) {
+            const count = owners.get(owner);
+            if (!count) return;
+            if (count > 1) {
+                owners.set(owner, count - 1);
+                return;
+            }
+            owners.delete(owner);
+            if (owners.size) return;
+            const s = snapshot;
+            snapshot = null;
+            const root = document.documentElement;
+            root.classList.remove('nh-scroll-locked');
+            if (s.padding !== undefined) root.style.setProperty('padding-right', s.padding, s.priority);
+            if (!restore || location.href !== s.route) return;
+
+            restorePosition(s, true);
+            const check = pendingCheck = new AbortController();
+            for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown', 'popstate', 'pagehide']) {
+                window.addEventListener(type, () => check.abort(), { capture: true, passive: true, signal: check.signal });
+            }
+            requestAnimationFrame(() => {
+                if (pendingCheck === check) pendingCheck = null;
+                if (check.signal.aborted) return;
+                check.abort();
+                if (snapshot || location.href !== s.route) return;
+                restorePosition(s);
+                if (!Number.isFinite(s.anchorTop)) return;
+                const currentTop = visibleAnchorTop(s.anchor);
+                if (!Number.isFinite(currentTop)) return;
+                const drift = currentTop - s.anchorTop;
+                if (Math.abs(drift) <= 1) return;
+                const max = (document.scrollingElement || root).scrollHeight - root.clientHeight;
+                const top = Math.max(0, Math.min(max, window.scrollY + drift));
+                window.scrollTo({ left: s.x, top, behavior: 'instant' });
+            });
+        }
+
+        return { acquire, release, ensurePosition, isLocked: () => owners.size > 0 };
+    })();
+
     // ===== 3.3 官方 userscript bridge 与原始事件兜底 =====
     const NhentaiUserscriptBridge = {
         updateUnsubscribe: null,
@@ -1826,7 +1919,8 @@ body.nh-shift-pressed #nh-helper-quick-tags .nh-helper-tag-btn:not([data-no-excl
 #nh-db-status button { pointer-events: auto; margin-left: 8px; padding: 4px 8px; background: transparent; color: inherit; border: 1px solid currentColor; border-radius: var(--nh-radius-sm); cursor: pointer; }
 
 /* ===== Settings modal (preference sheet) ===== */
-.nh-settings-open, .nh-settings-open body { overflow: hidden !important; overscroll-behavior: none; }
+/* 原站 html/body 为 height:100%；仅锁 html，避免锁 body 导致视口 scrollHeight 塌缩、scrollY 归零。 */
+html.nh-scroll-locked { overflow: hidden !important; overscroll-behavior: none; }
 #nh-settings-overlay {
     position: fixed; inset: 0; z-index: 10100; background: #050507aa;
     display: grid; place-items: center; color-scheme: dark;
@@ -2500,11 +2594,6 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     opacity: 0.75;
     pointer-events: none;
 }
-.nh-reading-open,
-.nh-reading-open body {
-    overflow: hidden !important;
-    overscroll-behavior: none;
-}
 #nh-reading-overlay {
     position: fixed;
     inset: 0;
@@ -3150,7 +3239,6 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     .nh-preview-launch-btn { opacity: .88; pointer-events: auto; }
 }
 @media (prefers-reduced-motion: reduce) { .nh-preview-launch-btn { transition: none; } }
-.nh-preview-open, .nh-preview-open body { overflow: hidden !important; overscroll-behavior: none; }
 #nh-preview-modal {
     position: fixed; inset: 0; margin: 0; padding: 0; border: 0;
     max-width: none; max-height: none; width: 100%; height: 100dvh;
@@ -5516,6 +5604,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 
         const trigger = document.activeElement;
         const confirmTimers = new Set();
+        OverlayScrollLock.acquire('settings');
         document.documentElement.classList.add('nh-settings-open');
         document.body.appendChild(overlay);
         overlay.querySelectorAll('.nh-switch input, .nh-setting-control input, .nh-setting-control select').forEach(input => {
@@ -5568,6 +5657,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             overlay.remove();
             document.documentElement.classList.remove('nh-settings-open');
             if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+            OverlayScrollLock.release('settings');
         };
         document.addEventListener('keydown', handleModalKeydown);
 
@@ -5602,6 +5692,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         });
         activateTab(activeTab);
         modal.focus({ preventScroll: true });
+        OverlayScrollLock.ensurePosition();
 
         // Quick Tags Toggle Logic
         const qtSwitch = document.getElementById('cfg-quicktags');
@@ -8387,6 +8478,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     }
 
     function syncObservedUrl(url = location.href) {
+        // 路由刷新会合并多次导航，离开时立即作废旧标记，避免快速往返漏判。
+        const route = normalizeRouteUrl(url);
+        if (route !== InfiniteScroll.deferredRouteSyncFromUrl) InfiniteScroll.deferredRouteSyncFromUrl = '';
+        if (route !== suppressedRouteUrl) suppressRouteRefreshUntil = 0;
         lastObservedUrl = url;
     }
 
@@ -8416,6 +8511,8 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         pendingRequestUrl: '',
         pendingRequestToken: '',
         lastLoadedPageUrl: '',
+        lastSyncedRouteUrl: '',
+        deferredRouteSyncFromUrl: '',
         userScrolledSinceInit: false,
         inputIntentSinceInit: false,
         visibilityCheckTimers: [],
@@ -8656,6 +8753,8 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 pendingRequestUrl: this.pendingRequestUrl || '',
                 pendingRequestToken: this.pendingRequestToken || '',
                 lastLoadedPageUrl: this.lastLoadedPageUrl || '',
+                lastSyncedRouteUrl: this.lastSyncedRouteUrl,
+                deferredRouteSyncFromUrl: this.deferredRouteSyncFromUrl,
                 status: this.status,
                 loading: this.loading,
                 userScrolledSinceInit: this.userScrolledSinceInit,
@@ -8963,6 +9062,8 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.pendingRequestUrl = '';
             this.pendingRequestToken = '';
             this.lastLoadedPageUrl = '';
+            this.lastSyncedRouteUrl = '';
+            this.deferredRouteSyncFromUrl = '';
             this.userScrolledSinceInit = false;
             this.inputIntentSinceInit = false;
             this.nextUrl = '';
@@ -9177,16 +9278,24 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         },
 
         hasReadingOverlay() {
-            return !!document.getElementById('nh-preview-modal') || ReadingMode.isOpen();
+            return !!document.getElementById('nh-preview-modal')
+                || !!document.getElementById('nh-settings-overlay') || ReadingMode.isOpen();
         },
 
         syncRouteAfterAppend(requestUrl, initialUrl) {
-            // 覆盖层与列表共用 URL，关闭时 history.back() 还可能尚未完成。
-            if (location.href !== initialUrl || this.hasReadingOverlay()) return;
-            if (history.state?.nhPreviewSessionId || history.state?.nhReaderSessionId) return;
+            if (location.href !== initialUrl) {
+                this.deferredRouteSyncFromUrl = '';
+                return;
+            }
+            if (this.hasReadingOverlay()) {
+                this.deferredRouteSyncFromUrl = normalizeRouteUrl(initialUrl);
+                return;
+            }
             suppressRouteRefresh(2200, requestUrl);
             // 保留站点原有 history state，避免后退时 URL 已变化但路由状态丢失。
             history.replaceState(history.state, '', requestUrl);
+            this.deferredRouteSyncFromUrl = '';
+            this.lastSyncedRouteUrl = normalizeRouteUrl(requestUrl);
             syncObservedUrl(requestUrl);
         },
 
@@ -9254,6 +9363,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.currentListKey = listKey;
             this.basePageNumber = this.getPageNumberFromUrl(location.href);
             this.originRouteUrl = this.getCurrentRouteUrl();
+            this.lastSyncedRouteUrl = this.originRouteUrl;
             this.removeAppendedPageNodes(contentRoot);
             this.clearPageMarkers(contentRoot);
             this.nextUrl = nextUrl || '';
@@ -9267,9 +9377,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             const nextUrl = this.getNextUrl(contentRoot) || this.deriveUserscriptNextUrl() || this.deriveImplicitNextUrl();
             const currentRouteUrl = this.getCurrentRouteUrl();
             const hasAppendedNodes = this.hasAppendedPageNodes(contentRoot);
-            const hasPaginationContext = Boolean(tailPagination || nextUrl);
+            // API 追加后可能已移除分页控件，末页也要保留已有分页上下文。
+            const hasPaginationContext = Boolean(tailPagination || nextUrl
+                || (hasAppendedNodes && this.lastLoadedPageUrl && this.currentListKey === listKey));
             const normalizedLastLoadedPageUrl = this.lastLoadedPageUrl ? normalizeRouteUrl(this.lastLoadedPageUrl) : '';
-            const normalizedOriginRouteUrl = this.originRouteUrl ? normalizeRouteUrl(this.originRouteUrl) : '';
             return {
                 contentRoot,
                 listKey,
@@ -9278,8 +9389,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 currentRouteUrl,
                 hasAppendedNodes,
                 hasPaginationContext,
-                normalizedLastLoadedPageUrl,
-                normalizedOriginRouteUrl
+                normalizedLastLoadedPageUrl
             };
         },
 
@@ -9442,6 +9552,16 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             }
 
             const context = this.buildInitContext(contentRoot);
+            const sameList = !force && this.currentListKey === context.listKey;
+            if (context.currentRouteUrl !== this.deferredRouteSyncFromUrl) this.deferredRouteSyncFromUrl = '';
+            // SPA 可能先替换列表，再挂载分页控件。切页时先清理旧请求和去重记录。
+            const changedPage = context.hasAppendedNodes
+                ? context.currentRouteUrl !== context.normalizedLastLoadedPageUrl && !this.deferredRouteSyncFromUrl
+                : context.currentRouteUrl !== this.originRouteUrl;
+            if (sameList && changedPage) {
+                this.sameContextReset(context);
+                return;
+            }
 
             if (!context.hasPaginationContext && !context.nextUrl) {
                 this.paginationRecoveryAttempts += 1;
@@ -9462,23 +9582,8 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 
             this.resetPaginationRecovery();
 
-            const shouldResetSameList = !force
-                && this.currentListKey === context.listKey
-                && context.hasAppendedNodes
-                && context.normalizedLastLoadedPageUrl
-                && context.currentRouteUrl !== context.normalizedLastLoadedPageUrl;
-
-            if (!force && this.currentListKey === context.listKey && !shouldResetSameList) {
-                this.sameContextSync(context);
-                return;
-            }
-
-            if (!force && this.currentListKey === context.listKey && shouldResetSameList) {
-                this.sameContextReset(context);
-                return;
-            }
-
-            this.newContextReset(context);
+            if (sameList) this.sameContextSync(context);
+            else this.newContextReset(context);
         }
     };
 
@@ -11449,7 +11554,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         autoScrollCarry: 0,
         pinchState: null,
         fullscreenChangeHandler: null,
-        // 打开阅读时压入一条同地址的历史记录，让返回键/返回手势先退出阅读而不是离开详情页。
+        closeWatcher: null,
         sessionId: null,
         source: '',
         initialPage: 1,
@@ -11831,6 +11936,19 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.view.fullscreenButtonNode?.setAttribute('aria-pressed', active ? 'true' : 'false');
         },
 
+        async exitFullscreenOnClose(restore) {
+            // 保留初始快照直到全屏重排完成，避免异步操作释放下一次阅读的锁。
+            const exiting = Symbol('fullscreen');
+            OverlayScrollLock.acquire(exiting);
+            try {
+                await document.exitFullscreen();
+            } catch (error) {
+                console.error('[nHentai Pro] Failed to exit fullscreen:', error);
+            } finally {
+                OverlayScrollLock.release(exiting, { restore });
+            }
+        },
+
         async toggleFullscreen() {
             if (!this.overlay || this.view.fullscreenButtonNode.hidden) return;
             try {
@@ -11879,40 +11997,51 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             }
         },
 
-        pushHistoryEntry(reuseHistory) {
+        requestClose() {
+            if (this.view.adjustmentsNode.hidden) {
+                this.close();
+                return;
+            }
+            this.setAdjustmentsVisible(false);
+            this.view.adjustButtonNode.focus({ preventScroll: true });
+            this.scheduleToolsAutoHide();
+        },
+
+        bindCloseWatcher() {
+            if (typeof CloseWatcher !== 'function') return;
             try {
-                const baseState = { ...history.state };
-                if (reuseHistory) delete baseState.nhPreviewSessionId;
-                // 走原型上的原生方法：不触发站点或本脚本对 history.pushState 的包装（地址没变，不是路由切换）。
-                const nhReaderSessionId = crypto.randomUUID();
-                const method = reuseHistory ? 'replaceState' : 'pushState';
-                History.prototype[method].call(history, { ...baseState, nhReadingMode: true, nhReaderSessionId }, '', location.href);
-                this.sessionId = nhReaderSessionId;
+                const watcher = this.closeWatcher = new CloseWatcher();
+                watcher.onclose = () => {
+                    if (this.closeWatcher !== watcher) return;
+                    this.closeWatcher = null;
+                    try {
+                        this.requestClose();
+                    } finally {
+                        // close 事件后 watcher 已失效，抽屉收起异常时也要继续接收系统请求。
+                        if (this.isOpen()) this.bindCloseWatcher();
+                    }
+                };
             } catch (error) {
-                this.sessionId = null;
-                console.error('[nHentai Pro] Failed to push reading mode history entry:', error);
+                console.warn('[nHentai Pro] CloseWatcher unavailable', error);
             }
         },
 
         bindPopstate() {
-            if (this.popstateHandler) return;
-            this.popstateHandler = (event) => {
-                if (!this.sessionId || !this.isOpen()) return;
-                if (event.state?.nhReaderSessionId === this.sessionId && location.href === this.route) return;
-                // popstate 描述到达的记录，不拦截其它会话或站点的导航事件。
-                this.close({ fromHistory: true });
+            this.popstateHandler = () => {
+                if (location.href !== this.route) this.close({ fromNavigation: true });
             };
-            // 捕获阶段注册，先于站点自己的 popstate 监听。
             window.addEventListener('popstate', this.popstateHandler, true);
         },
 
-        releaseHistoryEntry(fromHistory) {
-            const id = this.sessionId;
-            this.sessionId = null;
+        unbindCloseHandlers() {
             if (this.popstateHandler) window.removeEventListener('popstate', this.popstateHandler, true);
             this.popstateHandler = null;
-            if (!fromHistory && id && history.state?.nhReaderSessionId === id && location.href === this.route) {
-                history.back();
+            const watcher = this.closeWatcher;
+            this.closeWatcher = null;
+            try {
+                watcher?.destroy();
+            } catch (error) {
+                console.warn('[nHentai Pro] Failed to destroy CloseWatcher', error);
             }
         },
 
@@ -12250,6 +12379,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         },
 
         handleKeydown(event) {
+            if (document.getElementById('nh-settings-overlay')) return;
             if (!ReadingMode.isOpen() || !ReadingMode.scrollContainer) return;
 
             if (event.isComposing || event.keyCode === 229) return;
@@ -12259,13 +12389,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             };
             if (event.key === 'Escape') {
                 consume();
-                if (!this.view.adjustmentsNode.hidden) {
-                    this.setAdjustmentsVisible(false);
-                    this.view.adjustButtonNode.focus({ preventScroll: true });
-                    this.scheduleToolsAutoHide();
-                } else {
-                    ReadingMode.close();
-                }
+                this.requestClose();
                 return;
             }
 
@@ -12498,7 +12622,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             return this.openGallery({ galleryId: getCurrentGalleryIdFromLocation(), source: 'detail' });
         },
 
-        async openGallery({ galleryId, startPage, source = 'detail', returnFocus, reuseHistory = false }) {
+        async openGallery({ galleryId, startPage, source = 'detail', returnFocus, previewSessionId }) {
             galleryId = String(galleryId || '');
             if (!/^\d+$/.test(galleryId) || this.isOpen() || !this.isEnabled()) return;
             if (source !== 'preview' && galleryId !== getCurrentGalleryIdFromLocation()) return;
@@ -12506,11 +12630,11 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             Styles.ensureFeatureStyles('readingMode');
 
             // 对象身份区分 A → B → A 的不同请求，旧请求也不能清掉新按钮的加载态。
-            const previewId = reuseHistory && history.state?.nhPreviewSessionId;
             const request = { galleryId, source, route: location.href };
             this.pendingOpen = request;
             const isCurrent = () => this.pendingOpen === request && this.isEnabled()
-                && request.route === location.href && (!previewId || history.state?.nhPreviewSessionId === previewId);
+                && request.route === location.href
+                && (source !== 'preview' || PreviewModal.isSessionCurrent(previewSessionId));
             const entryButton = document.getElementById('nh-reading-mode-btn');
             entryButton?.classList.add('is-loading');
 
@@ -12531,7 +12655,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 this.totalPages = meta.pages.length;
                 this.currentPage = 1;
 
+                this.sessionId = crypto.randomUUID();
+                OverlayScrollLock.acquire('reader', { anchor: this.returnFocus?.closest?.('.gallery') || this.returnFocus });
                 this.buildOverlay(meta);
+                OverlayScrollLock.ensurePosition();
                 this.images.setupLazyObserver();
                 // 横竖屏或全屏切换后，适应高度以滚动区的实际高度为准。
                 this.viewport = { width: this.scrollContainer.clientWidth, height: this.scrollContainer.clientHeight };
@@ -12563,11 +12690,15 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 this.bindKeydown();
                 this.bindPopstate();
                 this.restoreProgress(startPage);
-                this.pushHistoryEntry(reuseHistory);
+                this.bindCloseWatcher();
                 return true;
             } catch (error) {
                 if (!isCurrent()) return;
                 if (this.view) this.close({ failed: true });
+                else if (this.sessionId) {
+                    this.sessionId = null;
+                    OverlayScrollLock.release('reader');
+                }
                 console.error('[nHentai Pro] Failed to open reading mode:', error);
                 showToast(getUIText('reading_mode_open_failed'), { type: 'error' });
             } finally {
@@ -12575,7 +12706,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             }
         },
 
-        close({ fromHistory = false, failed = false } = {}) {
+        close({ fromNavigation = false, failed = false } = {}) {
             this.cancelOpen();
             if (!this.view) return;
             if (!failed) {
@@ -12600,18 +12731,17 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 document.removeEventListener('fullscreenchange', this.fullscreenChangeHandler);
                 this.fullscreenChangeHandler = null;
             }
+            this.unbindCloseHandlers();
             if (document.fullscreenElement === this.overlay) {
-                document.exitFullscreen().catch(error => {
-                    console.error('[nHentai Pro] Failed to exit fullscreen:', error);
-                });
+                void this.exitFullscreenOnClose(!fromNavigation);
             }
             this.overlay?.remove();
-            if (this.returnFocus?.isConnected) this.returnFocus.focus?.({ preventScroll: true });
+            if (!fromNavigation && this.returnFocus?.isConnected) this.returnFocus.focus?.({ preventScroll: true });
             this.returnFocus = null;
             if (this.source === 'preview' && !failed && this.progressChanged) {
                 applyReadingProgressBadges(getGalleryNodes(document), this.currentGalleryId);
             }
-            this.releaseHistoryEntry(fromHistory);
+            this.sessionId = null;
 
             this.clearToolAutoHideTimer();
             this.view = null;
@@ -12630,12 +12760,13 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 
             document.documentElement.classList.remove('nh-reading-open');
             document.body.classList.remove('nh-reading-open');
+            OverlayScrollLock.release('reader', { restore: !fromNavigation });
             this.updateEntryButtonText();
         },
 
         refresh() {
             if (this.isOpen() && (this.route !== location.href || !this.isEnabled())) {
-                this.close({ fromHistory: this.route !== location.href });
+                this.close({ fromNavigation: this.route !== location.href });
             }
             this.ensureEntryButton();
             if (this.isOpen()) {
@@ -13138,7 +13269,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             if (remove) observer.observe(remove);
             signal.addEventListener('abort', () => {
                 observer.disconnect();
-                if (active?.btn === btn) close();
+                if (active?.btn === btn) close(location.href === active.route ? undefined : 'navigation');
             }, { once: true });
             btn.onclick = event => {
                 event.stopPropagation();
@@ -13146,18 +13277,44 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             };
         }
 
+        function isSessionCurrent(sessionId) {
+            const s = active;
+            return !!s && s.sessionId === sessionId && s.route === location.href
+                && s.btn.isConnected && getGalleryNodeId(s.btn.closest('.gallery')) === s.id;
+        }
+
+        function removeDialog(root) {
+            try {
+                root.close?.();
+            } catch (error) {
+                console.warn('[nHentai Pro] Failed to close preview dialog', error);
+            }
+            try {
+                root.remove?.();
+            } catch (error) {
+                console.warn('[nHentai Pro] Failed to remove preview dialog', error);
+            }
+            if (root.parentNode) root.parentNode.removeChild(root);
+        }
+
         function close(reason) {
             const s = active;
             if (!s) return;
-            if (s.openingReader && ReadingMode.pendingOpen?.source === 'preview') ReadingMode.cancelOpen();
             active = null;
-            s.controller.abort();
-            releasePreviewImages(s);
-            s.root.close();
-            s.root.remove();
-            document.documentElement.classList.remove('nh-preview-open');
-            if (reason !== 'reader' && s.btn.isConnected) s.btn.focus({ preventScroll: true });
-            if (!reason && history.state?.nhPreviewSessionId === s.sessionId && location.href === s.route) history.back();
+            const restore = reason !== 'reader' && reason !== 'navigation';
+            try {
+                try {
+                    s.controller.abort();
+                    if (s.openingReader && ReadingMode.pendingOpen?.source === 'preview') ReadingMode.cancelOpen();
+                    releasePreviewImages(s);
+                } finally {
+                    document.documentElement.classList.remove('nh-preview-open');
+                    removeDialog(s.root);
+                }
+                if (restore && s.btn.isConnected) s.btn.focus({ preventScroll: true });
+            } finally {
+                OverlayScrollLock.release('preview', { restore });
+            }
         }
 
         function open(id, btn, link) {
@@ -13190,14 +13347,27 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 </div>
                 ${button('read','reading_mode_enter')}
                 <aside id="nh-light-drawer" tabindex="0" hidden></aside>`;
-            const $ = selector => root.querySelector(selector);
-            const sessionId = crypto.randomUUID();
-            const controller = new AbortController();
-            const { signal } = controller;
             const s = active = {
-                root, btn, id, controller, sessionId, route: location.href, curr: 1, req: 0,
+                root, btn, id, controller: new AbortController(), sessionId: crypto.randomUUID(),
+                route: location.href, curr: 1, req: 0,
                 preloads: new Map(), preloaded: new Set()
             };
+            const failed = error => {
+                if (active === s) close();
+                console.error('[nHentai Pro] Failed to initialize preview', error);
+            };
+            try {
+                OverlayScrollLock.acquire('preview', { anchor: btn.closest('.gallery') || btn });
+                initialize(s, link, failed).catch(failed);
+            } catch (error) {
+                failed(error);
+            }
+        }
+
+        function initialize(s, link, failed) {
+            const { root, btn, id, sessionId } = s;
+            const { signal } = s.controller;
+            const $ = selector => root.querySelector(selector);
             const title = $('#nh-preview-title'), drawer = $('aside'), tags = $('.nh-light-tags');
             const read = $('.nh-light-read'), retry = $('.nh-light-retry'), wait = $('.nh-light-wait');
             const img = $('img'), seek = $('input'), tip = $('.nh-light-slider span');
@@ -13211,16 +13381,19 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             document.body.append(root);
             document.documentElement.classList.add('nh-preview-open');
             root.showModal();
-            try {
-                History.prototype.pushState.call(history, { ...history.state, nhPreviewSessionId: sessionId }, '', location.href);
-            } catch (error) {
-                console.warn('[nHentai Pro] Preview history unavailable', error);
-            }
+            OverlayScrollLock.ensurePosition();
+            requestAnimationFrame(() => {
+                if (active !== s) return;
+                try {
+                    OverlayScrollLock.ensurePosition();
+                } catch (error) {
+                    failed(error);
+                }
+            });
             window.addEventListener('popstate', () => {
-                if (history.state?.nhPreviewSessionId !== sessionId) close('history');
+                if (location.href !== s.route) close('navigation');
             }, { capture: true, signal });
-            const current = () => active?.sessionId === sessionId && active.id === id && s.route === location.href
-                && btn.isConnected && getGalleryNodeId(btn.closest('.gallery')) === id;
+            const current = () => isSessionCurrent(sessionId);
             const setStatus = status => {
                 img.hidden = status !== 'ok';
                 retry.hidden = status !== 'error';
@@ -13282,18 +13455,18 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             };
             read.onclick = async () => {
                 if (read.disabled || !current()) return;
-                const reuseHistory = history.state?.nhPreviewSessionId === sessionId;
                 const label = read.textContent;
                 s.openingReader = read.disabled = seek.disabled = true;
                 read.textContent = t('preview_loading');
                 try {
                     const ok = await ReadingMode.openGallery({
-                        galleryId: id, startPage: s.curr, source: 'preview', returnFocus: btn, reuseHistory
+                        galleryId: id, startPage: s.curr, source: 'preview', returnFocus: btn, previewSessionId: sessionId
                     });
                     if (ok && active === s) {
                         close('reader');
                         // 模态框关闭前，页面中的阅读器无法获得焦点。
                         ReadingMode.overlay?.focus({ preventScroll: true });
+                        OverlayScrollLock.ensurePosition();
                     }
                 } finally {
                     if (active === s) {
@@ -13351,9 +13524,9 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 start = null;
                 if (Math.abs(dx) > Math.max(45, Math.abs(dy) * 1.5)) turn(-Math.sign(dx));
             };
-            void load();
+            return load();
         }
-        return { mount, close };
+        return { mount, close, isSessionCurrent, get sessionId() { return active?.sessionId; } };
     })();
 
     function buildTagList(tags) {

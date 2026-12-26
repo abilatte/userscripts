@@ -72,7 +72,8 @@ body.nh-shift-pressed #nh-helper-quick-tags .nh-helper-tag-btn:not([data-no-excl
 #nh-db-status button { pointer-events: auto; margin-left: 8px; padding: 4px 8px; background: transparent; color: inherit; border: 1px solid currentColor; border-radius: var(--nh-radius-sm); cursor: pointer; }
 
 /* ===== Settings modal (preference sheet) ===== */
-.nh-settings-open, .nh-settings-open body { overflow: hidden !important; overscroll-behavior: none; }
+/* 原站 html/body 为 height:100%；仅锁 html，避免锁 body 导致视口 scrollHeight 塌缩、scrollY 归零。 */
+html.nh-scroll-locked { overflow: hidden !important; overscroll-behavior: none; }
 #nh-settings-overlay {
     position: fixed; inset: 0; z-index: 10100; background: #050507aa;
     display: grid; place-items: center; color-scheme: dark;

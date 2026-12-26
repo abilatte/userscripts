@@ -1,4 +1,11 @@
 // Same local document for Playwright and interactive inspection. No network assets.
+// 仅在离线模拟页暴露闭包引用，直接调用产物的 init，不替换分页实现。
+export function exposePagination(source) {
+    const marker = 'const InfiniteScroll = {';
+    if (source.split(marker).length !== 2) throw Error('Expected one InfiniteScroll declaration');
+    return source.replace(marker, 'const InfiniteScroll = window.lab.infinite = {');
+}
+
 export function fixture({ gm4 = false } = {}) {
     const names = ['星野列车', '海边的风', '群山之间', '月落之前', '夏日来信', '北岸灯塔', '远行日记', '橘色海湾', '归途', '乘风'];
     return `<!doctype html><html lang="zh"><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -9,7 +16,7 @@ export function fixture({ gm4 = false } = {}) {
     input:not([type="file"]):not([type="checkbox"]):hover,textarea:hover,select:hover{background:#35485c}
     button,[type="button"],[type="reset"],[type="submit"]{appearance:button}
     a{background-color:transparent;color:#111}
-    *{box-sizing:border-box}body{margin:0;background:#10161e;color:#edf1f5;font:14px/1.45 "Microsoft YaHei",sans-serif}
+    *{box-sizing:border-box}html,body{height:100%}body{margin:0;background:#10161e;color:#edf1f5;font:14px/1.45 "Microsoft YaHei",sans-serif}
     nav{position:relative;display:flex;align-items:center;height:50px;background:#2a3744;padding:0 max(12px,calc((100vw - 1180px)/2));gap:14px}
     nav b{font:italic 900 24px Arial;letter-spacing:-1px}nav b span{color:#ff3767}
     nav .hamburger{display:none;width:40px;height:38px;border:0;border-radius:4px;background:#494949;color:white;font-size:22px}
@@ -68,6 +75,22 @@ function install(gm4) {
         tag_db:JSON.stringify(dict) };
     const stats = window.lab = { gm, requests:[], images:[], errors:[], retry:false, attempts:[] };
     history.replaceState({ site:'kept' }, '', location.href);
+    stats.popstateCount = 0;
+    stats.historyCalls = [];
+    // 模拟先于用户脚本注册的站点路由器。即使事后纠偏，错误的 popstate 也会留下证据。
+    addEventListener('popstate', () => {
+        stats.popstateCount++;
+        window.scrollTo(0, 0);
+        document.documentElement.dataset.siteReset = '1';
+    }, true);
+    const proto = Object.getPrototypeOf(history);
+    for (const method of ['pushState','replaceState','back']) {
+        const native = proto[method];
+        proto[method] = function(...args) {
+            stats.historyCalls.push(method);
+            return native.apply(this, args);
+        };
+    }
     addEventListener('error', e => stats.errors.push(e.message));
     addEventListener('unhandledrejection', e => stats.errors.push(String(e.reason)));
     const entries = [...document.querySelectorAll('.caption')].map((el,i) => ({
@@ -126,6 +149,15 @@ function install(gm4) {
             if (match) {
                 const id = Number(match[1]);
                 return Response.json({ ...entries[0], ...entries.find(x=>x.id===id), id, media_id:String(id), images:{pages} });
+            }
+            if (stats.deepList && route === '/api/v2/galleries') {
+                const page = Number(url.searchParams.get('page'));
+                if (page === 7) await new Promise(resolve => { stats.releaseList = resolve; });
+                const result = entries.map((entry,i) => {
+                    const id = page * 100 + i + 1;
+                    return { ...entry, id, media_id:String(id) };
+                });
+                return Response.json({ result, num_pages:7 });
             }
             if (route === '/api/v2/favorites' && url.searchParams.get('page') === '2') {
                 stats.attempts.push(performance.now());
@@ -302,7 +334,7 @@ export async function exercise() {
     const readPage = () => Number($('.nh-reading-tool-page-input')?.value);
     const close = async () => {
         key('Escape',$(reader) || $(modal));
-        await wait(()=>!history.state?.nhPreviewSessionId && !history.state?.nhReaderSessionId,'history');
+        await wait(()=>!$(modal) && !$(reader) && !$('.nh-scroll-locked'),'overlay closed');
     };
     const open = async (trusted=false) => {
         if (trusted && driver) await driver('launch');
@@ -316,6 +348,9 @@ export async function exercise() {
     const first = $('.gallery');
     const original = $('.cover img').src;
     const cfg = '#nh-web-settings-btn a';
+    const historySnapshot = () => JSON.stringify([location.href, history.length, history.state,
+        lab.historyCalls.length, lab.popstateCount, document.documentElement.dataset.siteReset]);
+    const settingsHistory = historySnapshot();
     if (mobile) click('nav .hamburger');
     $(cfg).focus();
     click(cfg);
@@ -330,6 +365,7 @@ export async function exercise() {
         if(cancel==='button') click('#nh-settings-cancel');
         else key('Escape');
         check(JSON.parse(lab.gm.user_settings).settingsLanguage===originalLanguage,'language not persisted '+cancel);
+        check(!$('.nh-scroll-locked') && historySnapshot()===settingsHistory,'settings unlock without history '+cancel);
         click(cfg);
         check($('#nh-settings-title').textContent.endsWith('设置'),'language restored '+cancel);
     }
@@ -600,12 +636,13 @@ export async function exercise() {
         $('.cover img').dispatchEvent(new MouseEvent(type,{bubbles:true,cancelable:true,...opts}));
         check(native && !$(modal),'native '+type+' '+JSON.stringify(opts));
     }
+    const initialHistory = historySnapshot();
     await open(true);
     check(all('#nh-preview-modal button, #nh-preview-modal a').every(el=>{
         const css=getComputedStyle(el);
         return css.appearance==='none' && css.color!=='rgb(17, 17, 17)' && css.backgroundColor!=='rgba(0, 0, 0, 0)';
     }) && getComputedStyle($('.nh-light-detail')).color==='rgb(250, 250, 250)','lightbox controls ignore global button/link styles');
-    check(history.state.site==='kept' && history.state.nhPreviewSessionId,'history preserved');
+    check(history.state.site==='kept' && historySnapshot()===initialHistory,'preview preserves site history');
     key('Tab',$('.nh-light-close'),true);
     check($(modal).contains(document.activeElement),'focus stays in modal');
     $('.nh-light-close').focus();
@@ -638,7 +675,7 @@ export async function exercise() {
     check($(modal)?.open && $('.nh-light-read').disabled && JSON.stringify(history.state)===previewState,
         'handoff waits with preview visible');
     await wait(()=>$(reader) && !$(modal),'handoff');
-    check(readPage()===target && !history.state.nhPreviewSessionId && history.state.nhReaderSessionId
+    check(readPage()===target && historySnapshot()===initialHistory
         && location.href===listUrl,'reader page and history');
     await close();
     check($('.nh-read-progress')?.textContent===target+'/500' && document.activeElement===$(launch),'badge and focus');
@@ -654,11 +691,11 @@ export async function exercise() {
     check(lab.gm.nh_reading_mode_progress_v1===previousProgress && $('.nh-read-progress')?.textContent===target+'/500',
         'one-pixel scroll keeps prior progress and badge');
     await open();
-    history.back();
-    await wait(()=>!$(modal),'back');
+    click('.nh-light-close');
+    check(!$(modal),'close button');
     await open(); await close();
     await open(); click('.nh-light-stage');
-    await wait(()=>!history.state.nhPreviewSessionId,'backdrop');
+    check(!$(modal) && historySnapshot()===initialHistory,'backdrop and no history writes');
     const mode = async value => {
         click(cfg);
         click('[name=nh-preview-mode][value='+value+']');
@@ -987,6 +1024,104 @@ export async function exercise() {
     }
     check(new Set(result.cycles.map(s=>s.nodes-s.badges)).size===1,'10 clean closes');
     const content=$('#content');
+    const nextFrame = () => new Promise(resolve => requestAnimationFrame(resolve));
+    const appendedNodes = () => all('[data-nh-infinite-appended="1"], [data-nh-infinite-appended="1"] .gallery');
+    const capturePosition = anchor => {
+        const y = scrollY, top = anchor.getBoundingClientRect().top;
+        const refs = appendedNodes(), historyBefore = historySnapshot();
+        check(y > innerHeight && top >= 0 && top < innerHeight, 'deep visible anchor at ' + y);
+        return (label, locked) => {
+            const dy = scrollY - y, dt = anchor.getBoundingClientRect().top - top;
+            const root = document.documentElement;
+            if (Math.abs(dy) > 1 || Math.abs(dt) > 2) throw Error(label + ' drift ' + JSON.stringify({dy,dt}));
+            check(anchor.isConnected && refs.every(node => content.contains(node))
+                && historySnapshot() === historyBefore && lab.popstateCount === 0 && !root.dataset.siteReset
+                && root.classList.contains('nh-scroll-locked') === locked
+                && (!locked || (getComputedStyle(root).overflowY === 'hidden' && getComputedStyle(document.body).overflowY !== 'hidden')), label);
+        };
+    };
+    const verifyExit = async (label, verify, dismiss) => {
+        dismiss();
+        check(!$(modal) && !$(reader), label + ' dismissed');
+        verify(label + ' immediate', false);
+        await nextFrame();
+        verify(label + ' next frame', false);
+        await sleep(300);
+        verify(label + ' 300ms', false);
+    };
+    {
+        lab.deepList = true;
+        window.scrollTo(0,0);
+        history.pushState({site:'kept'}, '', '/');
+        const infinite = lab.infinite;
+        const writes = lab.historyCalls.length;
+        await wait(()=>infinite.currentListKey === infinite.getListKey() && infinite.nextUrl,'deep list init');
+        const grids = () => all('.index-container[data-nh-infinite-appended="1"]');
+        for (let n=2; n<=6; n++) {
+            if (grids().length < n-1 && !infinite.loading) click('#nh-infinite-sentinel');
+            await wait(()=>grids().length === n-1 && !infinite.loading,'append page '+n);
+            check(new URL(location.href).searchParams.get('page') === String(n)
+                && grids().at(-1).querySelectorAll('.gallery').length === 10,'real page '+n);
+        }
+        check(lab.historyCalls.slice(writes).join(',') === Array(5).fill('replaceState').join(','),
+            'native history spy sees all five pagination writes');
+        const card = grids()[2].querySelector('.gallery');
+        await wait(()=>card.querySelector(launch),'deep preview trigger');
+        card.scrollIntoView({block:'center', behavior:'instant'});
+        await sleep(350);
+        card.scrollIntoView({block:'center', behavior:'instant'});
+        await nextFrame();
+        const openDeep = async label => {
+            const verify = capturePosition(card);
+            card.querySelector(launch).click();
+            check($(modal)?.open, label + ' dialog opened');
+            verify(label + ' open', true);
+            await nextFrame();
+            await wait(loaded, 'deep preview loaded');
+            verify(label + ' loaded', true);
+            return verify;
+        };
+        for (const [label,dismiss] of [
+            ['cross',()=>click('.nh-light-close')], ['escape',()=>key('Escape',$(modal))],
+            ['backdrop',()=>click('.nh-light-stage')]
+        ]) {
+            const verify = await openDeep(label);
+            if (driver && !mobile) {
+                await driver('previewWheel');
+                await wait(()=>page()===2, label + ' native wheel turns page');
+            } else {
+                const wheel = new WheelEvent('wheel',{deltaY:120,bubbles:true,cancelable:true});
+                $('.nh-light-stage').dispatchEvent(wheel);
+                check(wheel.defaultPrevented && page()===2, label + ' wheel turns page');
+            }
+            await nextFrame();
+            verify(label + ' wheel', true);
+            await verifyExit(label, verify, dismiss);
+        }
+        const handoff = await openDeep('handoff');
+        click('.nh-light-read');
+        await wait(()=>$(reader) && !$(modal),'deep handoff');
+        handoff('deep reader', true);
+        await verifyExit('deep reader', handoff, ()=>click('.nh-reading-close'));
+
+        click('#nh-infinite-sentinel');
+        await wait(()=>lab.releaseList && infinite.loading,'page seven pending');
+        const race = await openDeep('in-flight');
+        const generation = infinite.generation;
+        lab.releaseList();
+        await wait(()=>grids().length===6 && !infinite.loading,'page seven appended behind dialog');
+        race('append preserves route', true);
+        const refs = appendedNodes();
+        infinite.init();
+        check(infinite.getStats().lastResetReason==='same_context_sync'
+            && infinite.generation===generation && refs.every(node=>content.contains(node))
+            && grids().length===6 && infinite.loadedUrls.size===6,'init keeps all six appended pages');
+        await verifyExit('in-flight', race, ()=>click('.nh-light-close'));
+        infinite.init();
+        check(infinite.generation===generation && refs.every(node=>content.contains(node)),
+            'init after close keeps appended DOM');
+        lab.deepList = false;
+    }
     for(const modern of [false,true]){
         history.pushState({},'',modern?'/g/102/':'/g/101/');
         const actions = '<button class="secondary" style="background:transparent">Read</button>' +
@@ -1017,6 +1152,16 @@ export async function exercise() {
         observer.observe($('#bigcontainer'),{childList:true,subtree:true,characterData:true});
         await sleep(450); observer.disconnect();
         check(changes===0 && all('#nh-reading-mode-btn').length===1,'stable 150 '+(modern?'modern':'legacy'));
+        if (modern) {
+            $('#info').style.paddingBlock = '180vh';
+            entry.scrollIntoView({block:'center', behavior:'instant'});
+            await nextFrame();
+            const verify = capturePosition(entry);
+            entry.click();
+            await wait(()=>$(reader),'deep detail reader');
+            verify('deep detail open', true);
+            await verifyExit('deep detail', verify, ()=>click('.nh-reading-close'));
+        }
     }
     window.nhentai_data_v1={user:{id:42}};
     history.pushState({},'', '/user/settings');

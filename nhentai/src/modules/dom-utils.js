@@ -64,3 +64,96 @@
         // 导航栏尚未渲染时，缺少登录链接不能证明用户已登录。
         return !!queryOne(document, 'a[href^="/logout"], nav a[href^="/user/settings"], .menu.right a[href^="/users/"]');
     }
+
+    // 各遮罩共享首次打开前的位置。交接时先加新锁，再释放旧锁。
+    const OverlayScrollLock = (() => {
+        const owners = new Map();
+        let snapshot = null;
+        let pendingCheck = null;
+
+        function visibleAnchorTop(anchor) {
+            if (!anchor?.isConnected) return;
+            if (typeof anchor.getClientRects === 'function' && !anchor.getClientRects().length) return;
+            const rect = anchor.getBoundingClientRect?.();
+            if (rect && (rect.width > 0 || rect.height > 0)) return rect.top;
+        }
+
+        function acquire(owner, { anchor } = {}) {
+            pendingCheck?.abort();
+            if (snapshot) {
+                owners.set(owner, (owners.get(owner) || 0) + 1);
+                return;
+            }
+            const root = document.documentElement;
+            const scroller = document.scrollingElement;
+            const gap = Math.max(0, window.innerWidth - root.clientWidth);
+            snapshot = {
+                x: window.scrollX, y: window.scrollY, scrollingElement: scroller,
+                scrollLeft: scroller?.scrollLeft, scrollTop: scroller?.scrollTop,
+                route: location.href, anchor, anchorTop: visibleAnchorTop(anchor)
+            };
+            owners.set(owner, 1);
+            if (gap > 0) {
+                snapshot.padding = root.style.paddingRight;
+                snapshot.priority = root.style.getPropertyPriority('padding-right');
+                const padding = parseFloat(getComputedStyle(root).paddingRight) || 0;
+                root.style.setProperty('padding-right', (padding + gap) + 'px', 'important');
+            }
+            root.classList.add('nh-scroll-locked');
+        }
+
+        function restorePosition(s, force = false) {
+            if (force || Math.abs(window.scrollX - s.x) > 1 || Math.abs(window.scrollY - s.y) > 1) {
+                window.scrollTo({ left: s.x, top: s.y, behavior: 'instant' });
+            }
+            // 通常 scrollingElement 已随 window 同步，仅在独立滚动时补齐。
+            const el = s.scrollingElement;
+            if (!el || el !== document.scrollingElement) return;
+            if (Math.abs(el.scrollLeft - s.scrollLeft) > 1) el.scrollLeft = s.scrollLeft;
+            if (Math.abs(el.scrollTop - s.scrollTop) > 1) el.scrollTop = s.scrollTop;
+        }
+
+        function ensurePosition() {
+            if (snapshot?.route === location.href) restorePosition(snapshot);
+        }
+
+        function release(owner, { restore = true } = {}) {
+            const count = owners.get(owner);
+            if (!count) return;
+            if (count > 1) {
+                owners.set(owner, count - 1);
+                return;
+            }
+            owners.delete(owner);
+            if (owners.size) return;
+            const s = snapshot;
+            snapshot = null;
+            const root = document.documentElement;
+            root.classList.remove('nh-scroll-locked');
+            if (s.padding !== undefined) root.style.setProperty('padding-right', s.padding, s.priority);
+            if (!restore || location.href !== s.route) return;
+
+            restorePosition(s, true);
+            const check = pendingCheck = new AbortController();
+            for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown', 'popstate', 'pagehide']) {
+                window.addEventListener(type, () => check.abort(), { capture: true, passive: true, signal: check.signal });
+            }
+            requestAnimationFrame(() => {
+                if (pendingCheck === check) pendingCheck = null;
+                if (check.signal.aborted) return;
+                check.abort();
+                if (snapshot || location.href !== s.route) return;
+                restorePosition(s);
+                if (!Number.isFinite(s.anchorTop)) return;
+                const currentTop = visibleAnchorTop(s.anchor);
+                if (!Number.isFinite(currentTop)) return;
+                const drift = currentTop - s.anchorTop;
+                if (Math.abs(drift) <= 1) return;
+                const max = (document.scrollingElement || root).scrollHeight - root.clientHeight;
+                const top = Math.max(0, Math.min(max, window.scrollY + drift));
+                window.scrollTo({ left: s.x, top, behavior: 'instant' });
+            });
+        }
+
+        return { acquire, release, ensurePosition, isLocked: () => owners.size > 0 };
+    })();

@@ -40,7 +40,7 @@
             if (remove) observer.observe(remove);
             signal.addEventListener('abort', () => {
                 observer.disconnect();
-                if (active?.btn === btn) close();
+                if (active?.btn === btn) close(location.href === active.route ? undefined : 'navigation');
             }, { once: true });
             btn.onclick = event => {
                 event.stopPropagation();
@@ -48,18 +48,44 @@
             };
         }
 
+        function isSessionCurrent(sessionId) {
+            const s = active;
+            return !!s && s.sessionId === sessionId && s.route === location.href
+                && s.btn.isConnected && getGalleryNodeId(s.btn.closest('.gallery')) === s.id;
+        }
+
+        function removeDialog(root) {
+            try {
+                root.close?.();
+            } catch (error) {
+                console.warn('[nHentai Pro] Failed to close preview dialog', error);
+            }
+            try {
+                root.remove?.();
+            } catch (error) {
+                console.warn('[nHentai Pro] Failed to remove preview dialog', error);
+            }
+            if (root.parentNode) root.parentNode.removeChild(root);
+        }
+
         function close(reason) {
             const s = active;
             if (!s) return;
-            if (s.openingReader && ReadingMode.pendingOpen?.source === 'preview') ReadingMode.cancelOpen();
             active = null;
-            s.controller.abort();
-            releasePreviewImages(s);
-            s.root.close();
-            s.root.remove();
-            document.documentElement.classList.remove('nh-preview-open');
-            if (reason !== 'reader' && s.btn.isConnected) s.btn.focus({ preventScroll: true });
-            if (!reason && history.state?.nhPreviewSessionId === s.sessionId && location.href === s.route) history.back();
+            const restore = reason !== 'reader' && reason !== 'navigation';
+            try {
+                try {
+                    s.controller.abort();
+                    if (s.openingReader && ReadingMode.pendingOpen?.source === 'preview') ReadingMode.cancelOpen();
+                    releasePreviewImages(s);
+                } finally {
+                    document.documentElement.classList.remove('nh-preview-open');
+                    removeDialog(s.root);
+                }
+                if (restore && s.btn.isConnected) s.btn.focus({ preventScroll: true });
+            } finally {
+                OverlayScrollLock.release('preview', { restore });
+            }
         }
 
         function open(id, btn, link) {
@@ -92,14 +118,27 @@
                 </div>
                 ${button('read','reading_mode_enter')}
                 <aside id="nh-light-drawer" tabindex="0" hidden></aside>`;
-            const $ = selector => root.querySelector(selector);
-            const sessionId = crypto.randomUUID();
-            const controller = new AbortController();
-            const { signal } = controller;
             const s = active = {
-                root, btn, id, controller, sessionId, route: location.href, curr: 1, req: 0,
+                root, btn, id, controller: new AbortController(), sessionId: crypto.randomUUID(),
+                route: location.href, curr: 1, req: 0,
                 preloads: new Map(), preloaded: new Set()
             };
+            const failed = error => {
+                if (active === s) close();
+                console.error('[nHentai Pro] Failed to initialize preview', error);
+            };
+            try {
+                OverlayScrollLock.acquire('preview', { anchor: btn.closest('.gallery') || btn });
+                initialize(s, link, failed).catch(failed);
+            } catch (error) {
+                failed(error);
+            }
+        }
+
+        function initialize(s, link, failed) {
+            const { root, btn, id, sessionId } = s;
+            const { signal } = s.controller;
+            const $ = selector => root.querySelector(selector);
             const title = $('#nh-preview-title'), drawer = $('aside'), tags = $('.nh-light-tags');
             const read = $('.nh-light-read'), retry = $('.nh-light-retry'), wait = $('.nh-light-wait');
             const img = $('img'), seek = $('input'), tip = $('.nh-light-slider span');
@@ -113,16 +152,19 @@
             document.body.append(root);
             document.documentElement.classList.add('nh-preview-open');
             root.showModal();
-            try {
-                History.prototype.pushState.call(history, { ...history.state, nhPreviewSessionId: sessionId }, '', location.href);
-            } catch (error) {
-                console.warn('[nHentai Pro] Preview history unavailable', error);
-            }
+            OverlayScrollLock.ensurePosition();
+            requestAnimationFrame(() => {
+                if (active !== s) return;
+                try {
+                    OverlayScrollLock.ensurePosition();
+                } catch (error) {
+                    failed(error);
+                }
+            });
             window.addEventListener('popstate', () => {
-                if (history.state?.nhPreviewSessionId !== sessionId) close('history');
+                if (location.href !== s.route) close('navigation');
             }, { capture: true, signal });
-            const current = () => active?.sessionId === sessionId && active.id === id && s.route === location.href
-                && btn.isConnected && getGalleryNodeId(btn.closest('.gallery')) === id;
+            const current = () => isSessionCurrent(sessionId);
             const setStatus = status => {
                 img.hidden = status !== 'ok';
                 retry.hidden = status !== 'error';
@@ -184,18 +226,18 @@
             };
             read.onclick = async () => {
                 if (read.disabled || !current()) return;
-                const reuseHistory = history.state?.nhPreviewSessionId === sessionId;
                 const label = read.textContent;
                 s.openingReader = read.disabled = seek.disabled = true;
                 read.textContent = t('preview_loading');
                 try {
                     const ok = await ReadingMode.openGallery({
-                        galleryId: id, startPage: s.curr, source: 'preview', returnFocus: btn, reuseHistory
+                        galleryId: id, startPage: s.curr, source: 'preview', returnFocus: btn, previewSessionId: sessionId
                     });
                     if (ok && active === s) {
                         close('reader');
                         // 模态框关闭前，页面中的阅读器无法获得焦点。
                         ReadingMode.overlay?.focus({ preventScroll: true });
+                        OverlayScrollLock.ensurePosition();
                     }
                 } finally {
                     if (active === s) {
@@ -253,7 +295,7 @@
                 start = null;
                 if (Math.abs(dx) > Math.max(45, Math.abs(dy) * 1.5)) turn(-Math.sign(dx));
             };
-            void load();
+            return load();
         }
-        return { mount, close };
+        return { mount, close, isSessionCurrent, get sessionId() { return active?.sessionId; } };
     })();

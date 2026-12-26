@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import path from 'node:path';
-import { fixture } from './check-browser-fixture.mjs';
+import { fixture, exposePagination } from './check-browser-fixture.mjs';
 
 const require = createRequire(import.meta.url);
 const { Window } = await import(pathToFileURL(require.resolve(process.argv[2] ? path.resolve(process.argv[2]) : 'happy-dom')));
@@ -88,11 +88,12 @@ try {
         queueMicrotask(()=>this.dispatchEvent(new win.Event(value.endsWith('AA==')?'error':'load')));
     }});
     win.eval(html.split('<script>')[1].split('</script>')[0]);
-    win.eval(fs.readFileSync(new URL('../nhentai-pro.user.js',import.meta.url),'utf8'));
+    win.eval(exposePagination(fs.readFileSync(new URL('../nhentai-pro.user.js',import.meta.url),'utf8')));
     await pause(450);
     const settings=$('#nh-web-settings-btn a');
     settings.focus();
     settings.click();
+    assert.ok(doc.documentElement.classList.contains('nh-scroll-locked'));
     const fit = () => $('#cfg-reading-mode-fit');
     const fitButton = () => $('#cfg-reading-mode-fit + .nh-select-trigger');
     assert.equal(count('.nh-select-trigger'),7);
@@ -200,6 +201,8 @@ try {
     await pause(350);
     assert.equal(win.lab.images.length,before);
     const original=$('.cover img').src;
+    const historySnapshot = () => JSON.stringify([win.history.length,win.history.state,win.lab.historyCalls,win.lab.popstateCount]);
+    const beforePreview = historySnapshot();
     $(button).click();
     await pause(300);
     assert.equal(count(modal),1);
@@ -229,6 +232,14 @@ try {
     await pause(350);
     assert.equal(count(modal),0);
     assert.equal(count('.nh-reading-page'),500);
+    const activeReader = $('#nh-reading-overlay');
+    $('#nh-web-settings-btn a').click();
+    assert.ok($('#nh-settings-overlay'));
+    key($('#nh-settings-modal'),'Escape');
+    assert.ok(!$('#nh-settings-overlay'));
+    assert.ok(activeReader && activeReader === $('#nh-reading-overlay'));
+    assert.ok(doc.documentElement.classList.contains('nh-scroll-locked'));
+    console.log('PASS Esc closes only settings above the reader');
     assert.equal(count('.nh-reading-scrollbar-item'),mobile?0:100);
     assert.equal($('.nh-reading-tool-page-input').value,'179');
     assert.equal(count('.nh-reading-close'),1);
@@ -266,8 +277,8 @@ try {
         $('.nh-reading-seek').dispatchEvent(new win.Event('change',{bubbles:true}));
     }
     assert.equal(win.history.state.site,'kept');
-    assert.ok(win.history.state.nhReaderSessionId);
-    assert.equal(win.history.state.nhPreviewSessionId,undefined);
+    assert.equal(historySnapshot(),beforePreview);
+    assert.ok(doc.documentElement.classList.contains('nh-scroll-locked'));
     console.log('reader elements',count('#nh-reading-overlay *')+1);
     $('.nh-reading-adjust').click();
     assert.ok($('.nh-reading-dock').classList.contains('is-adjusting'));
@@ -297,6 +308,8 @@ try {
     setTool('step',55);
     setTool('preload',0);
     choose('concurrency',1);
+    // 步长与预载采用 400ms 延迟写入，并发设置只立即保存自己的字段。
+    await pause(450);
     const readerSettings=JSON.parse(win.lab.gm.user_settings);
     assert.equal(readerSettings.readingModeImageConcurrency,1);
     assert.equal(readerSettings.readingModeScrollStepPercent,55);
@@ -338,7 +351,9 @@ try {
     $('.nh-reading-close').click();
     await pause(100);
     assert.equal(count('.nh-reading-page'),0);
-    console.log('PASS click, seek, history handoff, 500 reader figures, fallback, retry, close');
+    assert.equal(historySnapshot(),beforePreview);
+    assert.ok(!doc.documentElement.classList.contains('nh-scroll-locked'));
+    console.log('PASS click, seek, history unchanged, 500 reader figures, fallback, retry, close');
     const cycles=[];
     const snapshot = () => ({
         elements:count('*'),badge:count('.nh-read-progress'),heapKiB:Math.round(process.memoryUsage().heapUsed/1024)
@@ -390,11 +405,14 @@ try {
     key($(modal),'Escape');
     await pause(80);
     assert.equal(count(modal),0);
-    assert.equal(win.history.state?.nhPreviewSessionId,undefined);
+    assert.equal(historySnapshot(),beforePreview);
     doc.querySelectorAll(button)[1].click();
     await pause(600);
     assert.match($('#nh-preview-title').textContent,/海边的风/);
-    win.history.back();
+    win.dispatchEvent(new win.Event('popstate'));
+    assert.equal(count(modal),1);
+    win.history.pushState({site:'kept'},'', '/search/?q=navigation');
+    win.dispatchEvent(new win.Event('popstate'));
     await pause(100);
     assert.equal(count(modal),0);
     assert.equal(win.history.state.site,'kept');
@@ -405,6 +423,49 @@ try {
         assert.equal(count('#nh-lang-filter'),1);
     }
     console.log('PASS hot switching, cover restoration, hover, off, 22 SPA routes');
+    {
+        const infinite = win.lab.infinite;
+        win.lab.deepList = true;
+        win.history.pushState({site:'kept'}, '', '/');
+        await pause(100);
+        const grids = () => Array.from(doc.querySelectorAll('.index-container[data-nh-infinite-appended="1"]'));
+        for (let page=2;page<=6;page++) {
+            await infinite.handleSentinelClick();
+            assert.equal(grids().length,page-1);
+            assert.equal(win.location.search,'?page='+page);
+        }
+        const before = historySnapshot();
+        const loading = infinite.handleSentinelClick();
+        await pause(20);
+        assert.ok(infinite.loading && win.lab.releaseList);
+        grids()[2].querySelector(button).click();
+        assert.ok($(modal).open);
+        win.lab.releaseList();
+        await loading;
+        const nodes = grids();
+        assert.equal(nodes.length,6);
+        const generation = infinite.generation;
+        for (const close of [false,true]) {
+            if (close) $('.nh-light-close').click();
+            infinite.init();
+            assert.equal(infinite.getStats().lastResetReason,'same_context_sync');
+            assert.equal(infinite.generation,generation);
+            assert.ok(nodes.every(node=>node.isConnected));
+            assert.equal(historySnapshot(),before);
+            assert.equal(win.location.search,'?page=6');
+        }
+        win.lab.deepList = false;
+        console.log('PASS six appended grids retained across in-flight preview and repeated init');
+        assert.equal(infinite.deferredRouteSyncFromUrl,'/?page=6');
+        win.history.pushState({}, '', '/?page=7');
+        assert.equal(infinite.deferredRouteSyncFromUrl,'');
+        win.history.pushState({}, '', '/?page=6');
+        await pause(100);
+        assert.ok(infinite.generation > generation);
+        assert.equal(infinite.loadedUrls.size,0);
+        assert.ok(nodes.every(node=>!node.isConnected));
+        console.log('PASS rapid page 6 -> 7 -> 6 invalidates skipped sync and resets the list');
+    }
     for(const modern of [false,true]){
         win.history.pushState({},'',modern?'/g/102/':'/g/101/');
         $('#content').innerHTML='<div id="bigcontainer"><div class="buttons '+(modern?'svelte-iec8wt':'btn-group')+'"></div><div id="tags">'+

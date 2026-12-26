@@ -23,6 +23,10 @@
     }
 
     function syncObservedUrl(url = location.href) {
+        // 路由刷新会合并多次导航，离开时立即作废旧标记，避免快速往返漏判。
+        const route = normalizeRouteUrl(url);
+        if (route !== InfiniteScroll.deferredRouteSyncFromUrl) InfiniteScroll.deferredRouteSyncFromUrl = '';
+        if (route !== suppressedRouteUrl) suppressRouteRefreshUntil = 0;
         lastObservedUrl = url;
     }
 
@@ -52,6 +56,8 @@
         pendingRequestUrl: '',
         pendingRequestToken: '',
         lastLoadedPageUrl: '',
+        lastSyncedRouteUrl: '',
+        deferredRouteSyncFromUrl: '',
         userScrolledSinceInit: false,
         inputIntentSinceInit: false,
         visibilityCheckTimers: [],
@@ -292,6 +298,8 @@
                 pendingRequestUrl: this.pendingRequestUrl || '',
                 pendingRequestToken: this.pendingRequestToken || '',
                 lastLoadedPageUrl: this.lastLoadedPageUrl || '',
+                lastSyncedRouteUrl: this.lastSyncedRouteUrl,
+                deferredRouteSyncFromUrl: this.deferredRouteSyncFromUrl,
                 status: this.status,
                 loading: this.loading,
                 userScrolledSinceInit: this.userScrolledSinceInit,
@@ -599,6 +607,8 @@
             this.pendingRequestUrl = '';
             this.pendingRequestToken = '';
             this.lastLoadedPageUrl = '';
+            this.lastSyncedRouteUrl = '';
+            this.deferredRouteSyncFromUrl = '';
             this.userScrolledSinceInit = false;
             this.inputIntentSinceInit = false;
             this.nextUrl = '';
@@ -813,16 +823,24 @@
         },
 
         hasReadingOverlay() {
-            return !!document.getElementById('nh-preview-modal') || ReadingMode.isOpen();
+            return !!document.getElementById('nh-preview-modal')
+                || !!document.getElementById('nh-settings-overlay') || ReadingMode.isOpen();
         },
 
         syncRouteAfterAppend(requestUrl, initialUrl) {
-            // 覆盖层与列表共用 URL，关闭时 history.back() 还可能尚未完成。
-            if (location.href !== initialUrl || this.hasReadingOverlay()) return;
-            if (history.state?.nhPreviewSessionId || history.state?.nhReaderSessionId) return;
+            if (location.href !== initialUrl) {
+                this.deferredRouteSyncFromUrl = '';
+                return;
+            }
+            if (this.hasReadingOverlay()) {
+                this.deferredRouteSyncFromUrl = normalizeRouteUrl(initialUrl);
+                return;
+            }
             suppressRouteRefresh(2200, requestUrl);
             // 保留站点原有 history state，避免后退时 URL 已变化但路由状态丢失。
             history.replaceState(history.state, '', requestUrl);
+            this.deferredRouteSyncFromUrl = '';
+            this.lastSyncedRouteUrl = normalizeRouteUrl(requestUrl);
             syncObservedUrl(requestUrl);
         },
 
@@ -890,6 +908,7 @@
             this.currentListKey = listKey;
             this.basePageNumber = this.getPageNumberFromUrl(location.href);
             this.originRouteUrl = this.getCurrentRouteUrl();
+            this.lastSyncedRouteUrl = this.originRouteUrl;
             this.removeAppendedPageNodes(contentRoot);
             this.clearPageMarkers(contentRoot);
             this.nextUrl = nextUrl || '';
@@ -903,9 +922,10 @@
             const nextUrl = this.getNextUrl(contentRoot) || this.deriveUserscriptNextUrl() || this.deriveImplicitNextUrl();
             const currentRouteUrl = this.getCurrentRouteUrl();
             const hasAppendedNodes = this.hasAppendedPageNodes(contentRoot);
-            const hasPaginationContext = Boolean(tailPagination || nextUrl);
+            // API 追加后可能已移除分页控件，末页也要保留已有分页上下文。
+            const hasPaginationContext = Boolean(tailPagination || nextUrl
+                || (hasAppendedNodes && this.lastLoadedPageUrl && this.currentListKey === listKey));
             const normalizedLastLoadedPageUrl = this.lastLoadedPageUrl ? normalizeRouteUrl(this.lastLoadedPageUrl) : '';
-            const normalizedOriginRouteUrl = this.originRouteUrl ? normalizeRouteUrl(this.originRouteUrl) : '';
             return {
                 contentRoot,
                 listKey,
@@ -914,8 +934,7 @@
                 currentRouteUrl,
                 hasAppendedNodes,
                 hasPaginationContext,
-                normalizedLastLoadedPageUrl,
-                normalizedOriginRouteUrl
+                normalizedLastLoadedPageUrl
             };
         },
 
@@ -1078,6 +1097,16 @@
             }
 
             const context = this.buildInitContext(contentRoot);
+            const sameList = !force && this.currentListKey === context.listKey;
+            if (context.currentRouteUrl !== this.deferredRouteSyncFromUrl) this.deferredRouteSyncFromUrl = '';
+            // SPA 可能先替换列表，再挂载分页控件。切页时先清理旧请求和去重记录。
+            const changedPage = context.hasAppendedNodes
+                ? context.currentRouteUrl !== context.normalizedLastLoadedPageUrl && !this.deferredRouteSyncFromUrl
+                : context.currentRouteUrl !== this.originRouteUrl;
+            if (sameList && changedPage) {
+                this.sameContextReset(context);
+                return;
+            }
 
             if (!context.hasPaginationContext && !context.nextUrl) {
                 this.paginationRecoveryAttempts += 1;
@@ -1098,23 +1127,8 @@
 
             this.resetPaginationRecovery();
 
-            const shouldResetSameList = !force
-                && this.currentListKey === context.listKey
-                && context.hasAppendedNodes
-                && context.normalizedLastLoadedPageUrl
-                && context.currentRouteUrl !== context.normalizedLastLoadedPageUrl;
-
-            if (!force && this.currentListKey === context.listKey && !shouldResetSameList) {
-                this.sameContextSync(context);
-                return;
-            }
-
-            if (!force && this.currentListKey === context.listKey && shouldResetSameList) {
-                this.sameContextReset(context);
-                return;
-            }
-
-            this.newContextReset(context);
+            if (sameList) this.sameContextSync(context);
+            else this.newContextReset(context);
         }
     };
 

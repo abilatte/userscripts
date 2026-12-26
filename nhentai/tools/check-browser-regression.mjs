@@ -6,7 +6,7 @@ import os from 'node:os';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 
-import { fixture, exercise } from './check-browser-fixture.mjs';
+import { fixture, exercise, exposePagination } from './check-browser-fixture.mjs';
 import { createServer } from 'node:http';
 
 const require = createRequire(import.meta.url);
@@ -20,6 +20,8 @@ const pw = packages.find(name => {
 });
 
 const script = fileURLToPath(new URL('../nhentai-pro.user.js', import.meta.url));
+
+const fixtureBundle = () => exposePagination(fs.readFileSync(script, 'utf8'));
 
 async function takeShot(page, report, name) {
     const {width,height} = page.viewportSize();
@@ -213,7 +215,7 @@ async function regression() {
             await page.route('**/*',route=>{
                 const url=new URL(route.request().url());
                 if (url.hostname !== 'offline.invalid') return route.abort();
-                if (url.pathname==='/bundle.js') return route.fulfill({path:script,contentType:'application/javascript'});
+                if (url.pathname==='/bundle.js') return route.fulfill({body:fixtureBundle(),contentType:'application/javascript'});
                 return route.fulfill({contentType:'text/html; charset=utf-8',body:fixture({gm4})});
             });
             if (gm4) {
@@ -239,6 +241,9 @@ async function regression() {
                     const button=cover.locator('.nh-preview-launch-btn');
                     if (mobile) await button.tap();
                     else await button.click();
+                } else if(method==='previewWheel'){
+                    await page.mouse.move(viewport.width / 2, viewport.height / 2);
+                    await page.mouse.wheel(0,120);
                 } else if(method==='hover'){
                     await page.locator('.gallery').nth(3).hover();
                 } else if(method==='hoverControl'){
@@ -329,7 +334,7 @@ function inspect() {
         res.setHeader('Cache-Control','no-store');
         if(req.url==='/bundle.js') {
             res.setHeader('Content-Type','application/javascript; charset=utf-8');
-            return res.end(fs.readFileSync(script));
+            return res.end(fixtureBundle());
         }
         res.setHeader('Content-Type','text/html; charset=utf-8');
         if(req.url==='/') return res.end(`<!doctype html><meta charset="utf-8"><title>Offline QA</title>

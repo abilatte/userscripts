@@ -149,7 +149,6 @@
     .nh-preview-launch-btn { opacity: .88; pointer-events: auto; }
 }
 @media (prefers-reduced-motion: reduce) { .nh-preview-launch-btn { transition: none; } }
-.nh-preview-open, .nh-preview-open body { overflow: hidden !important; overscroll-behavior: none; }
 #nh-preview-modal {
     position: fixed; inset: 0; margin: 0; padding: 0; border: 0;
     max-width: none; max-height: none; width: 100%; height: 100dvh;

@@ -34,11 +34,6 @@
     opacity: 0.75;
     pointer-events: none;
 }
-.nh-reading-open,
-.nh-reading-open body {
-    overflow: hidden !important;
-    overscroll-behavior: none;
-}
 #nh-reading-overlay {
     position: fixed;
     inset: 0;

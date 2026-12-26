@@ -10,7 +10,7 @@
         autoScrollCarry: 0,
         pinchState: null,
         fullscreenChangeHandler: null,
-        // 打开阅读时压入一条同地址的历史记录，让返回键/返回手势先退出阅读而不是离开详情页。
+        closeWatcher: null,
         sessionId: null,
         source: '',
         initialPage: 1,
@@ -392,6 +392,19 @@
             this.view.fullscreenButtonNode?.setAttribute('aria-pressed', active ? 'true' : 'false');
         },
 
+        async exitFullscreenOnClose(restore) {
+            // 保留初始快照直到全屏重排完成，避免异步操作释放下一次阅读的锁。
+            const exiting = Symbol('fullscreen');
+            OverlayScrollLock.acquire(exiting);
+            try {
+                await document.exitFullscreen();
+            } catch (error) {
+                console.error('[nHentai Pro] Failed to exit fullscreen:', error);
+            } finally {
+                OverlayScrollLock.release(exiting, { restore });
+            }
+        },
+
         async toggleFullscreen() {
             if (!this.overlay || this.view.fullscreenButtonNode.hidden) return;
             try {
@@ -440,40 +453,51 @@
             }
         },
 
-        pushHistoryEntry(reuseHistory) {
+        requestClose() {
+            if (this.view.adjustmentsNode.hidden) {
+                this.close();
+                return;
+            }
+            this.setAdjustmentsVisible(false);
+            this.view.adjustButtonNode.focus({ preventScroll: true });
+            this.scheduleToolsAutoHide();
+        },
+
+        bindCloseWatcher() {
+            if (typeof CloseWatcher !== 'function') return;
             try {
-                const baseState = { ...history.state };
-                if (reuseHistory) delete baseState.nhPreviewSessionId;
-                // 走原型上的原生方法：不触发站点或本脚本对 history.pushState 的包装（地址没变，不是路由切换）。
-                const nhReaderSessionId = crypto.randomUUID();
-                const method = reuseHistory ? 'replaceState' : 'pushState';
-                History.prototype[method].call(history, { ...baseState, nhReadingMode: true, nhReaderSessionId }, '', location.href);
-                this.sessionId = nhReaderSessionId;
+                const watcher = this.closeWatcher = new CloseWatcher();
+                watcher.onclose = () => {
+                    if (this.closeWatcher !== watcher) return;
+                    this.closeWatcher = null;
+                    try {
+                        this.requestClose();
+                    } finally {
+                        // close 事件后 watcher 已失效，抽屉收起异常时也要继续接收系统请求。
+                        if (this.isOpen()) this.bindCloseWatcher();
+                    }
+                };
             } catch (error) {
-                this.sessionId = null;
-                console.error('[nHentai Pro] Failed to push reading mode history entry:', error);
+                console.warn('[nHentai Pro] CloseWatcher unavailable', error);
             }
         },
 
         bindPopstate() {
-            if (this.popstateHandler) return;
-            this.popstateHandler = (event) => {
-                if (!this.sessionId || !this.isOpen()) return;
-                if (event.state?.nhReaderSessionId === this.sessionId && location.href === this.route) return;
-                // popstate 描述到达的记录，不拦截其它会话或站点的导航事件。
-                this.close({ fromHistory: true });
+            this.popstateHandler = () => {
+                if (location.href !== this.route) this.close({ fromNavigation: true });
             };
-            // 捕获阶段注册，先于站点自己的 popstate 监听。
             window.addEventListener('popstate', this.popstateHandler, true);
         },
 
-        releaseHistoryEntry(fromHistory) {
-            const id = this.sessionId;
-            this.sessionId = null;
+        unbindCloseHandlers() {
             if (this.popstateHandler) window.removeEventListener('popstate', this.popstateHandler, true);
             this.popstateHandler = null;
-            if (!fromHistory && id && history.state?.nhReaderSessionId === id && location.href === this.route) {
-                history.back();
+            const watcher = this.closeWatcher;
+            this.closeWatcher = null;
+            try {
+                watcher?.destroy();
+            } catch (error) {
+                console.warn('[nHentai Pro] Failed to destroy CloseWatcher', error);
             }
         },
 
@@ -811,6 +835,7 @@
         },
 
         handleKeydown(event) {
+            if (document.getElementById('nh-settings-overlay')) return;
             if (!ReadingMode.isOpen() || !ReadingMode.scrollContainer) return;
 
             if (event.isComposing || event.keyCode === 229) return;
@@ -820,13 +845,7 @@
             };
             if (event.key === 'Escape') {
                 consume();
-                if (!this.view.adjustmentsNode.hidden) {
-                    this.setAdjustmentsVisible(false);
-                    this.view.adjustButtonNode.focus({ preventScroll: true });
-                    this.scheduleToolsAutoHide();
-                } else {
-                    ReadingMode.close();
-                }
+                this.requestClose();
                 return;
             }
 
@@ -1059,7 +1078,7 @@
             return this.openGallery({ galleryId: getCurrentGalleryIdFromLocation(), source: 'detail' });
         },
 
-        async openGallery({ galleryId, startPage, source = 'detail', returnFocus, reuseHistory = false }) {
+        async openGallery({ galleryId, startPage, source = 'detail', returnFocus, previewSessionId }) {
             galleryId = String(galleryId || '');
             if (!/^\d+$/.test(galleryId) || this.isOpen() || !this.isEnabled()) return;
             if (source !== 'preview' && galleryId !== getCurrentGalleryIdFromLocation()) return;
@@ -1067,11 +1086,11 @@
             Styles.ensureFeatureStyles('readingMode');
 
             // 对象身份区分 A → B → A 的不同请求，旧请求也不能清掉新按钮的加载态。
-            const previewId = reuseHistory && history.state?.nhPreviewSessionId;
             const request = { galleryId, source, route: location.href };
             this.pendingOpen = request;
             const isCurrent = () => this.pendingOpen === request && this.isEnabled()
-                && request.route === location.href && (!previewId || history.state?.nhPreviewSessionId === previewId);
+                && request.route === location.href
+                && (source !== 'preview' || PreviewModal.isSessionCurrent(previewSessionId));
             const entryButton = document.getElementById('nh-reading-mode-btn');
             entryButton?.classList.add('is-loading');
 
@@ -1092,7 +1111,10 @@
                 this.totalPages = meta.pages.length;
                 this.currentPage = 1;
 
+                this.sessionId = crypto.randomUUID();
+                OverlayScrollLock.acquire('reader', { anchor: this.returnFocus?.closest?.('.gallery') || this.returnFocus });
                 this.buildOverlay(meta);
+                OverlayScrollLock.ensurePosition();
                 this.images.setupLazyObserver();
                 // 横竖屏或全屏切换后，适应高度以滚动区的实际高度为准。
                 this.viewport = { width: this.scrollContainer.clientWidth, height: this.scrollContainer.clientHeight };
@@ -1124,11 +1146,15 @@
                 this.bindKeydown();
                 this.bindPopstate();
                 this.restoreProgress(startPage);
-                this.pushHistoryEntry(reuseHistory);
+                this.bindCloseWatcher();
                 return true;
             } catch (error) {
                 if (!isCurrent()) return;
                 if (this.view) this.close({ failed: true });
+                else if (this.sessionId) {
+                    this.sessionId = null;
+                    OverlayScrollLock.release('reader');
+                }
                 console.error('[nHentai Pro] Failed to open reading mode:', error);
                 showToast(getUIText('reading_mode_open_failed'), { type: 'error' });
             } finally {
@@ -1136,7 +1162,7 @@
             }
         },
 
-        close({ fromHistory = false, failed = false } = {}) {
+        close({ fromNavigation = false, failed = false } = {}) {
             this.cancelOpen();
             if (!this.view) return;
             if (!failed) {
@@ -1161,18 +1187,17 @@
                 document.removeEventListener('fullscreenchange', this.fullscreenChangeHandler);
                 this.fullscreenChangeHandler = null;
             }
+            this.unbindCloseHandlers();
             if (document.fullscreenElement === this.overlay) {
-                document.exitFullscreen().catch(error => {
-                    console.error('[nHentai Pro] Failed to exit fullscreen:', error);
-                });
+                void this.exitFullscreenOnClose(!fromNavigation);
             }
             this.overlay?.remove();
-            if (this.returnFocus?.isConnected) this.returnFocus.focus?.({ preventScroll: true });
+            if (!fromNavigation && this.returnFocus?.isConnected) this.returnFocus.focus?.({ preventScroll: true });
             this.returnFocus = null;
             if (this.source === 'preview' && !failed && this.progressChanged) {
                 applyReadingProgressBadges(getGalleryNodes(document), this.currentGalleryId);
             }
-            this.releaseHistoryEntry(fromHistory);
+            this.sessionId = null;
 
             this.clearToolAutoHideTimer();
             this.view = null;
@@ -1191,12 +1216,13 @@
 
             document.documentElement.classList.remove('nh-reading-open');
             document.body.classList.remove('nh-reading-open');
+            OverlayScrollLock.release('reader', { restore: !fromNavigation });
             this.updateEntryButtonText();
         },
 
         refresh() {
             if (this.isOpen() && (this.route !== location.href || !this.isEnabled())) {
-                this.close({ fromHistory: this.route !== location.href });
+                this.close({ fromNavigation: this.route !== location.href });
             }
             this.ensureEntryButton();
             if (this.isOpen()) {

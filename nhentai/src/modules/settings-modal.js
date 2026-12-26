@@ -625,6 +625,7 @@
 
         const trigger = document.activeElement;
         const confirmTimers = new Set();
+        OverlayScrollLock.acquire('settings');
         document.documentElement.classList.add('nh-settings-open');
         document.body.appendChild(overlay);
         overlay.querySelectorAll('.nh-switch input, .nh-setting-control input, .nh-setting-control select').forEach(input => {
@@ -677,6 +678,7 @@
             overlay.remove();
             document.documentElement.classList.remove('nh-settings-open');
             if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+            OverlayScrollLock.release('settings');
         };
         document.addEventListener('keydown', handleModalKeydown);
 
@@ -711,6 +713,7 @@
         });
         activateTab(activeTab);
         modal.focus({ preventScroll: true });
+        OverlayScrollLock.ensurePosition();
 
         // Quick Tags Toggle Logic
         const qtSwitch = document.getElementById('cfg-quicktags');
