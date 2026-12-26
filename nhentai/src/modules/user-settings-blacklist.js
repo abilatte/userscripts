@@ -1,6 +1,7 @@
     const UserSettingsBlacklistFilter = {
         activeType: 'all',
         pendingLoad: null,
+        readySection: null,
         pathTypeCache: new Map(),
         nameTypeCache: new Map(),
         idTypeCache: new Map(),
@@ -84,23 +85,31 @@
         },
 
         async loadBlacklistMeta() {
-            if (!isUserLoggedIn()) return;
+            const session = currentPageSession();
+            if (!session.loggedIn || session.conflict || session.accountMismatch) return null;
             if (this.pendingLoad) return this.pendingLoad;
-            this.pendingLoad = requestNhentaiApiJson(API_ENDPOINTS.blacklist, { method: 'GET' })
-                .then(data => {
-                    const entries = Array.isArray(data)
-                        ? data
-                        : (Array.isArray(data?.result)
-                            ? data.result
-                            : (Array.isArray(data?.tags) ? data.tags : []));
+            const request = verifyPageSessionOwner(session)
+                .then(async ownerId => {
+                    // assertAccountOwner 同时检查页面代次和本次验主结果。
+                    const check = () => assertAccountOwner(session, ownerId);
+                    const data = await requestNhentaiApiJson(API_ENDPOINTS.blacklist, {
+                        method: 'GET', cache: 'no-store', beforeFetch: check
+                    });
+                    check();
+                    const entries = [data, data?.result, data?.tags].find(Array.isArray);
+                    if (!entries) return null;
                     entries.forEach(tag => this.cacheEntry(tag));
                     return true;
                 })
-                .catch(() => null)
+                .catch(error => {
+                    if (error.status === 401) expirePageSession(session);
+                    return null;
+                })
                 .finally(() => {
-                    this.pendingLoad = null;
+                    if (this.pendingLoad === request) this.pendingLoad = null;
                 });
-            return this.pendingLoad;
+            this.pendingLoad = request;
+            return request;
         },
 
         getRows(section) {
@@ -219,11 +228,17 @@
             const section = this.getSection(context);
             if (!section) return;
             if (!Config.get('enableUserSettingsBlacklistFilter')) return this.apply(section);
+            const session = currentPageSession();
             this.ensureFilterBar(section);
+            if (section !== this.readySection) delete section.dataset.nhBlacklistReady;
             if (!section.dataset.nhBlacklistReady) {
                 const loaded = await this.loadBlacklistMeta();
-                if (!section.isConnected || !window.location.pathname.startsWith('/user/settings')) return;
-                if (loaded) section.dataset.nhBlacklistReady = '1';
+                if (session !== currentPageSession() || !section.isConnected
+                    || !window.location.pathname.startsWith('/user/settings')) return;
+                if (loaded && !session.conflict && !session.accountMismatch) {
+                    this.readySection = section;
+                    section.dataset.nhBlacklistReady = '1';
+                }
             }
             this.apply(section);
             runContentTranslation(section);
@@ -232,8 +247,19 @@
         teardown(context = document) {
             const section = this.getSection(context);
             if (!section) return;
+            if (section === this.readySection) this.readySection = null;
             delete section.dataset.nhBlacklistReady;
             this.getRows(section).forEach(chip => chip.classList.remove('nh-helper-hidden'));
             queryAll(section, '.nh-blacklist-filter-bar, .nh-blacklist-filter-empty').forEach(node => node.remove());
         }
     };
+
+    sessionListeners.add(() => {
+        const filter = UserSettingsBlacklistFilter;
+        filter.pendingLoad = null;
+        filter.idTypeCache.clear();
+        filter.pathTypeCache.clear();
+        filter.nameTypeCache.clear();
+        if (filter.readySection) delete filter.readySection.dataset.nhBlacklistReady;
+        filter.readySection = null;
+    });

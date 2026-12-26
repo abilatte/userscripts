@@ -153,7 +153,8 @@ function createRuntime(overrides = {}) {
 }
 
 {
-    const { remember, list, resolver, normalize, sync } = createRuntime();
+    const { remember, list, resolver, normalize, sync, scope } = createRuntime();
+    const nhBlacklistGen = String(scope.currentPageSession().generation);
     const gallery = { dataset: {}, querySelector: () => ({ getAttribute: () => '/g/77/' }) };
     const missing = normalize({ id: 77, num_pages: 4 });
     assert.equal(missing.tag_ids, undefined);
@@ -164,11 +165,11 @@ function createRuntime(overrides = {}) {
     remember([missing, { id: 77, tag_ids: undefined, blacklisted: undefined }]);
     assert.deepEqual([...list.get('77').tagIds], [12, 13]);
     sync(gallery);
-    assert.deepEqual(gallery.dataset, { nhTagIds: '12 13', nhBlacklisted: 'true' });
+    assert.deepEqual(gallery.dataset, { nhTagIds: '12 13', nhBlacklisted: 'true', nhBlacklistGen });
     remember([{ id: 77, tag_ids: [], tags: [{ id: 99 }] }]);
     assert.deepEqual([...list.get('77').tag_ids], []);
     sync(gallery);
-    assert.deepEqual(gallery.dataset, { nhBlacklisted: 'true' });
+    assert.deepEqual(gallery.dataset, { nhBlacklisted: 'true', nhBlacklistGen });
     resolver.storeInlineEntries([{ id: 77, blacklisted: false }]);
     sync(gallery);
     assert.deepEqual(gallery.dataset, {});
@@ -223,6 +224,48 @@ function observeCards(prefetch, cards) {
     assert.equal(notifications, 0);
     assert.deepEqual(card.badges, []);
     pass('私人收藏 Resolver、角标与预热共用身份守卫，Key 错配仅查一次身份，零列表、详情、缓存及卡片通知');
+}
+
+for (const failure of ['conflict', 'accountMismatch', 'privateFavoritesBlocked']) {
+    const cards = [pageCard('77'), pageCard('78')];
+    const { scope, location, list, site, sync, meta, requests } = createRuntime({
+        Config: viewportConfig,
+        document: { documentElement: { classList: { toggle() {} } },
+            querySelectorAll: selector => selector === '.gallery' ? cards : [] }
+    });
+    location.pathname = failure === 'conflict' ? '/user/favorites' : '/user/favorites/';
+    scope.document.cookie = 'access_token=fixture';
+    const data = scope.window.nhentai_data_v1 = { user: { id: 7 }, page: 'favorites' };
+    if (failure === 'conflict') scope.window._n_app = { user: { id: 8 } };
+    else {
+        scope.fetch = async url => {
+            requests.push(url);
+            if (failure === 'privateFavoritesBlocked') throw new Error('offline');
+            return Response.json({ id: 8 });
+        };
+        await assert.rejects(scope.verifyPrivateFavoritesAccess(scope.currentPageSession()));
+    }
+    assert.ok(scope.currentPageSession()[failure]);
+    let notifications = 0;
+    scope.observeGalleryListEntries(() => { notifications++; });
+    data.galleries = [{ ...detail(77), tag_ids: [5], blacklisted: true }];
+    data.gallery = { related: [{ ...detail(78), tag_ids: [9], blacklisted: true }] };
+    meta.refresh();
+    site.apply();
+    for (const card of cards) {
+        assert.equal(scope.getGalleryNodeListMeta(card), null);
+        assert.equal(sync(card), null);
+        assert.deepEqual(card.dataset, {});
+        assert.ok(!card.classList.contains('nh-site-blacklisted'));
+    }
+    assert.equal(notifications, 0);
+    assert.equal(list.size, 0);
+    assert.deepEqual(requests, failure === 'conflict' ? [] : [origin + '/api/v2/user']);
+    location.pathname = '/users/7/favorites/';
+    site.apply();
+    assert.equal(list.size, 2);
+    assert.ok(cards.every(card => card.dataset.nhBlacklisted === 'true'));
+    pass('私人收藏 ' + failure + ' 后迟到的列表和 related 均不写缓存、DOM 或触发通知，公开页仍可用');
 }
 
 for (const failure of ['conflict', '503', 'offline']) {
@@ -396,6 +439,54 @@ for (const kind of ['home', 'search', 'namespace', 'favorites', 'popular']) {
     assert.equal(resolver.activeEntry, null);
     assert.equal(resolver.popularFetchedAt, 0);
     pass(kind + ' 切号隔离在途、缓存和通知，旧 false 无法解除 nh-site-blacklisted，登出清理账号状态');
+}
+
+for (const transition of ['switch', 'logout']) {
+    const cards = ['77', '78', '79', '80', '81'].map(pageCard);
+    const [blocked, byTag, unblocked, direct, fresh] = cards;
+    const { scope, site, remember, sync } = createRuntime({
+        Config: viewportConfig,
+        document: { documentElement: { classList: { toggle() {} } },
+            querySelectorAll: selector => selector === '.gallery' ? cards.filter(card => card.isConnected) : [] }
+    });
+    scope.document.cookie = 'access_token=old';
+    scope.window.nhentai_data_v1 = { user: { id: 7 } };
+    site.scheduleSync = () => {};
+    const previous = scope.bindSiteBlacklist();
+    site.replaceTagSet(new Set([5]));
+    remember([{ id: 77, blacklisted: true }, { id: 78, tag_ids: [5] },
+        { id: 79, tag_ids: [9], blacklisted: true }, { id: 80, blacklisted: true }, { id: 81, blacklisted: true }]);
+    site.apply();
+    site.applyToGallery(unblocked, true);
+    assert.equal(blocked.dataset.nhBlacklisted, 'true');
+    assert.equal(byTag.dataset.nhBlacklisted, undefined);
+    assert.ok(byTag.classList.contains('nh-site-blacklisted'));
+    assert.equal(unblocked.dataset.nhUnblacklisted, '1');
+    cards.forEach(card => { card.isConnected = false; });
+    scope.document.cookie = transition === 'switch' ? 'access_token=new' : '';
+    scope.window.nhentai_data_v1 = transition === 'switch' ? { user: { id: 8 } } : {};
+    const current = scope.currentPageSession();
+    assert.ok(current.generation > previous.generation);
+    assert.equal(blocked.dataset.nhBlacklisted, 'true', '脱离文档的卡片不会被切号监听器扫描到');
+    for (const card of cards) assert.equal(card.dataset.nhBlacklistGen, String(previous.generation));
+    delete direct.dataset.nhBlacklistGen; // 模拟没有代次标记的遗留卡片。
+    direct.querySelector = () => null;
+    assert.equal(sync(direct), null);
+    assert.deepEqual(direct.dataset, {});
+    assert.ok(!direct.classList.contains('nh-site-blacklisted'));
+    if (transition === 'switch') remember([{ id: 81, blacklisted: true }]);
+    cards.forEach(card => { card.isConnected = true; });
+    site.apply();
+    for (const card of [blocked, byTag, unblocked, direct]) {
+        assert.equal(card.dataset.nhBlacklisted, undefined);
+        assert.equal(card.dataset.nhUnblacklisted, undefined);
+        assert.equal(card.dataset.nhBlacklistGen, undefined);
+        assert.ok(!card.classList.contains('nh-site-blacklisted'));
+    }
+    assert.equal(fresh.classList.contains('nh-site-blacklisted'), transition === 'switch');
+    assert.equal(fresh.dataset.nhBlacklistGen, transition === 'switch' ? String(current.generation) : undefined);
+    assert.equal(byTag.dataset.nhTagIds, '5');
+    pass(transition + ' 期间离线的卡片重新挂载先清旧代次，含解除标记、纯样式、无 ID 和新账号重新屏蔽');
 }
 
 for (const kind of ['list', 'detail']) {

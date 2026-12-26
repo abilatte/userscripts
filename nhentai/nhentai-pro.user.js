@@ -58,8 +58,6 @@
             ['nh_api_credentials_cleared_v1', 'nh_api_credentials_v1']
         ]);
         const revisions = new Map();
-        // 缓存包含预演和排队中的值，只有管理器确认过的提交才能修复迟写。
-        const latestCommitted = new Map();
         const deleted = Symbol();
         const lostLease = Symbol();
         const watchers = new Map();
@@ -96,7 +94,7 @@
                 const reload = () => {
                     if (revisions.get(key) !== version) return;
                     try {
-                        const value = readStorage(key);
+                        const value = readVisible(key, readStorage(key));
                         return typeof value?.then === 'function' ? value.then(accept, failed) : accept(value);
                     } catch {
                         failed();
@@ -127,7 +125,7 @@
             if (capabilities.storage === 'memory'
                 || (capabilities.storage === 'sync' && !keys.some(key => readErrors.has(key)))) return;
             const versions = keys.map(key => revisions.get(key));
-            const results = await Promise.allSettled(keys.map(async key => readStorage(key)));
+            const results = await Promise.allSettled(keys.map(async key => readVisible(key, readStorage(key))));
             // 关联记录全部到达后再通知，读取失败不能被当成从未清除。
             for (const [i, key] of keys.entries()) {
                 if (versions[i] !== revisions.get(key)) continue;
@@ -174,13 +172,12 @@
         async function getValueAsync(key, defaultValue) {
             const retry = readErrors.has(key) || refreshErrors.has(key);
             if (capabilities.storage === 'memory' || previews.has(key)
-                || (!retry && capabilities.storage === 'async' && gmValues.has(key))) {
+                || (!retry && keyQueues.has(key) && gmValues.has(key))) {
                 return cachedValue(key, defaultValue);
             }
             const version = revisions.get(key);
             try {
-                const result = legacyGet ? legacyGet(key, defaultValue) : gm.getValue(key, defaultValue);
-                const value = await boundedRead(result);
+                const value = await readVisible(key, readStorage(key));
                 if (version !== revisions.get(key)) return cachedValue(key, defaultValue);
                 if (retry) notify(key, value);
                 return value === undefined ? defaultValue : value;
@@ -216,19 +213,15 @@
             }
         }
 
-        // 接管时旧页面可能还有不可取消的写入。待它回来后交接，失联的页面在后续取锁时淘汰。
-        function pendingOwners(last, owner, now) {
-            const pending = new Map(Object.entries(last?.pending ?? {}));
-            if (last?.owner) pending.set(last.owner, last.exp);
-            const cutoff = now - Math.max(60000, 2 * writeTimeout);
-            for (const [id, time] of pending) {
-                if (id !== owner && (!Number.isFinite(time) || time < cutoff)) pending.delete(id);
-            }
-            return pending;
-        }
+        // 租约只决定谁可以写，不能充当提交记录。两个申请者可能同时读到空租约，
+        // 甚至在对方提交后才写入自己的申请。独立的提交键不随申请或释放而变化。
+        const leaseKey = key => 'nh_pro_lock_' + key;
+        const commitKey = key => 'nh_pro_commit_' + key;
+        const pendingKey = key => 'nh_pro_pending_' + key;
+        const token = () => globalThis.crypto?.randomUUID?.() ?? Date.now() + '-' + Math.random();
 
-        // GM4 没有原子比较交换。先写短租约再确认归属，写入前后还要复核，不能替代业务值校验。
-        async function acquireLease(name, owner) {
+        async function acquireLease(name) {
+            const owner = token();
             const leaseMs = Math.min(500, Math.max(10, Math.floor(writeTimeout / 2)));
             const deadline = Date.now() + writeTimeout;
             do {
@@ -236,56 +229,37 @@
                 const now = Date.now();
                 if (!last?.owner || !Number.isFinite(last.exp) || last.exp <= now) {
                     const claim = { owner, exp: now + leaseMs };
-                    const pending = pendingOwners(last, owner, now);
-                    if (pending.size) {
-                        claim.pending = Object.fromEntries(pending);
-                        if (last.committed) claim.committed = last.committed;
-                    }
+                    if (last?.journal) claim.journal = last.journal;
                     await checkedWrite(writeStorage(name, claim));
                     const actual = await readStorage(name);
-                    if (actual?.owner === owner && actual.exp > Date.now()) return { pending, committed: claim.committed };
+                    if (actual?.owner === owner && actual.exp > Date.now()) return claim;
                 }
                 await new Promise(resolve => setTimeout(resolve, 8 + Math.floor(Math.random() * 16)));
             } while (Date.now() < deadline);
             throw new Error('GM lease timeout');
         }
 
-        async function withLease(key, operation, late) {
-            const name = 'nh_pro_lock_' + key;
-            const owner = late?.owner ?? globalThis.crypto?.randomUUID?.() ?? Date.now() + '-' + Math.random();
-            let stale = late;
+        async function withLease(key, operation) {
+            const name = leaseKey(key);
+            let stale;
             for (let retry = 0; retry <= 5; retry++) {
-                const { pending, committed } = await acquireLease(name, owner);
-                const returning = pending.delete(owner);
-                const owns = async () => (await readStorage(name))?.owner === owner;
+                const claim = await acquireLease(name);
+                const owns = async () => (await readStorage(name))?.owner === claim.owner;
                 const lease = {
-                    owner,
+                    claim,
                     async check() {
                         if (!await owns()) throw lostLease;
                     }
                 };
                 try {
-                    // A 的写入跨过租期，B 已提交并释放。若磁盘恰被 A 覆盖，先还原 B，
-                    // 再按业务规则重放 A。墓碑等导致重放无操作时，也能留下 B 的值。
-                    if (returning && stale && committed && !sameValue(stale.value, committed.value)
-                        && sameValue(await readStorage(key), stale.value)) {
-                        await lease.check();
-                        await write(key, committed.value, lease);
-                        await lease.check();
-                    }
-                    return await operation(false, lease, !!stale);
+                    return await operation(lease, stale);
                 } catch (error) {
                     if (error !== lostLease) throw error;
                     stale = lease.written ?? stale;
                 } finally {
                     if (await owns()) {
-                        if (lease.timedOut) pending.set(owner, Date.now());
-                        let release = gm?.deleteValue || legacyDelete ? deleted : null;
-                        if (pending.size) {
-                            release = { exp: 0, pending: Object.fromEntries(pending) };
-                            const latest = lease.committed ?? lease.written ?? committed;
-                            if (latest) release.committed = latest;
-                        }
+                        // 0 只表示短租约已释放。若管理器拒绝另建键，则在原槽保留完整提交。
+                        const release = claim.journal ? { owner: null, exp: 0, journal: claim.journal } : 0;
                         await checkedWrite(writeStorage(name, release));
                     }
                 }
@@ -293,7 +267,7 @@
             throw new Error('GM lease lost');
         }
 
-        function persist(key, operation, transaction = false, refreshBefore = []) {
+        function persist(key, operation, canRetryRead = false, refreshBefore = []) {
             if (batch.flushing) batch = { ok: true };
             const group = batch;
             const failed = () => {
@@ -302,9 +276,9 @@
                 return false;
             };
             // 读改写会先重新读取，允许它从暂时性读取错误中恢复。盲写仍须阻止。
-            if (capabilities.storage === 'memory' || (!transaction && readErrors.has(key))) return failed();
+            if (capabilities.storage === 'memory' || (!canRetryRead && readErrors.has(key))) return failed();
             const locks = globalThis.navigator?.locks;
-            const locked = typeof locks?.request === 'function' && (transaction || capabilities.storage === 'async');
+            const locked = typeof locks?.request === 'function';
             const previous = [key, prerequisites.get(key), ...refreshBefore]
                 .map(k => keyQueues.get(k)).filter(Boolean);
             let result;
@@ -317,7 +291,7 @@
                 }
             } else {
                 result = Promise.all(previous).then(() => {
-                    if (!transaction && readErrors.has(key)) throw new Error('GM read failed');
+                    if (!canRetryRead && readErrors.has(key)) throw new Error('GM read failed');
                     // 本页队列保证操作次序，Web Locks 让同源标签页的读改写互斥。
                     return locked ? withLock(locks, key, operation) : operation(false);
                 });
@@ -354,37 +328,210 @@
                 && JSON.stringify(a) === JSON.stringify(b));
         }
 
-        // 后继提交也可能还在途中。排到同键队尾复核，避免修复动作覆盖第三笔写入。
-        function repairLateWrite(key, value, previous, owner) {
-            const repair = async (_, lease) => {
-                const revision = revisions.get(key);
-                const latest = latestCommitted.get(key);
-                let actual = await readStorage(key);
-                if (latest && latest !== previous && sameValue(actual, value === deleted ? undefined : value)
-                    && !sameValue(value, latest.value)) {
-                    await lease?.check();
-                    await write(key, latest.value, lease);
-                    await lease?.check();
-                    actual = await readStorage(key);
-                }
-                if (revision === revisions.get(key) && !sameValue(actual, gmValues.get(key))) notify(key, actual);
-            };
-            void persist(key, locked => !locked && owner
-                ? withLease(key, repair, { owner, value }) : repair(locked), true);
+        // 主键也可能被旧版脚本或同步 GM 修改，不能一见差异就回滚。只标记仍在途的
+        // 异步写入，不把未确认的业务数据（可能含凭据）写进提交快照。
+        function signature(value) {
+            const text = JSON.stringify(value) ?? '';
+            let hash = 2166136261;
+            for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+            return text.length + '-' + hash;
         }
 
-        function write(key, value, lease) {
-            const previous = latestCommitted.get(key);
-            let timedOut = false;
-            return checkedWrite(writeStorage(key, value), () => {
-                if (timedOut) return repairLateWrite(key, value, previous, lease?.owner);
-                const committed = { value };
-                latestCommitted.set(key, committed);
-                if (lease) lease.written = committed;
-            }, () => {
-                timedOut = true;
-                if (lease) lease.timedOut = true;
+        // 在途标记和提交快照必须分开写。迟到的登记、撤销或释放都不能改写快照。
+        async function readMeta(key, slot, lease) {
+            if (lease?.claim.journal) return lease.claim.journal[slot];
+            const raw = await readStorage(slot === 'commit' ? commitKey(key) : pendingKey(key));
+            if (raw != null) return typeof raw === 'string' ? JSON.parse(raw) : raw;
+        }
+
+        async function saveMeta(key, slot, value, lease) {
+            await lease?.check();
+            if (!lease?.claim.journal) {
+                const name = slot === 'commit' ? commitKey(key) : pendingKey(key);
+                let timedOut = false;
+                try {
+                    await checkedWrite(writeStorage(name, JSON.stringify(value)), () => {
+                        if (timedOut && slot === 'commit') repairLateWrite(key);
+                    }, () => { timedOut = true; });
+                    return;
+                } catch (error) {
+                    // 首次登记就被拒绝时，仍可用已获租约的存储槽。必须先确认可以持久化，
+                    // 不得绕过已有的独立快照，也不能在业务写失败后改报成功。
+                    if (timedOut || !lease || slot !== 'pending' || await readStorage(name) != null
+                        || await readStorage(commitKey(key)) != null) throw error;
+                    console.warn('[nHentai Pro] GM 无法创建独立元键，改用租约槽保存快照', key);
+                    await lease.check();
+                    lease.claim.journal = {};
+                }
+            }
+            lease.claim.journal[slot] = value;
+            await checkedWrite(writeStorage(leaseKey(key), lease.claim));
+            const actual = await readStorage(leaseKey(key));
+            if (actual?.owner !== lease.claim.owner) throw lostLease;
+            if (!sameValue(actual.journal, lease.claim.journal)) throw new Error('GM snapshot rejected');
+        }
+
+        async function readState(key, raw, lease, stale) {
+            const stored = await readMeta(key, 'commit', lease);
+            // 首次读取旧数据时，兼容只能把快照保存在租约槽的管理器。
+            const journal = !stored && !lease && raw !== undefined && !globalThis.navigator?.locks?.request
+                ? (await readStorage(leaseKey(key)))?.journal : null;
+            const head = stored ?? journal?.commit ?? { seq: 0 };
+            if (!Number.isSafeInteger(head.seq) || head.seq < 0
+                || (head.seq && !Object.hasOwn(head, 'value') && !head.deleted)) throw new Error('GM invalid snapshot');
+            let current = raw, newer;
+            if (head.seq && !sameValue(raw, head.value)) {
+                const { writes = [] } = journal?.pending ?? await readMeta(key, 'pending', lease) ?? {};
+                const stamp = signature(raw);
+                const candidate = writes.map(item => item.signature).lastIndexOf(stamp);
+                const published = writes.findIndex(item => item.id === head.id);
+                // 先登记后写入。主键比快照更晚登记，说明迟到的是快照本身。
+                // 正常提交后，下一次登记会移除已确认的标记，不会落入此分支。
+                if (published >= 0 && candidate > published) newer = writes[candidate];
+                else if ((stale && (stale.timeout || head.seq !== stale.seq) && sameValue(raw, stale.value))
+                    || (candidate >= 0 && candidate !== published && writes[candidate].seq < head.seq)) {
+                    current = head.value;
+                }
+            }
+            return { raw, current, head, newer };
+        }
+
+        function readVisible(key, raw) {
+            if (capabilities.storage !== 'async') return raw;
+            return Promise.resolve(raw).then(async value => {
+                const { current, newer } = await readState(key, value);
+                // 原页可能已经关闭。先返回已确认值，再排队复核；监听回调不能等待写锁。
+                if ((newer || !sameValue(current, value)) && !keyQueues.has(key)) repairLateWrite(key);
+                return current;
             });
+        }
+
+        // 超时只结束前台等待。迟写真正落盘后重新排队取锁，与普通事务共用校验和恢复。
+        // 不重做已经向调用者报告失败的编辑，也不使用本页旧缓存覆盖其他页的新提交。
+        function repairLateWrite(key, stale) {
+            void persist(key, locked => {
+                const revision = revisions.get(key);
+                return transaction(key, locked, () => undefined, value => {
+                    if (revision === revisions.get(key) && !sameValue(value, gmValues.get(key))) notify(key, value);
+                }, [], stale);
+            }, true);
+        }
+
+        async function retire(key, lease, attempt) {
+            if (!attempt || capabilities.storage !== 'async') return;
+            const pending = await readMeta(key, 'pending', lease);
+            if (!pending?.writes.some(item => item.id === attempt.id)) return;
+            const writes = pending.writes.filter(item => item.id !== attempt.id);
+            await saveMeta(key, 'pending', { writes }, lease);
+        }
+
+        // 已确认的标记由下一笔写入回收。失联页面只占有限的短标记，最新提交本身不裁剪。
+        async function write(key, value, head, lease, previous) {
+            // 原值在发布快照期间被写回时，补写的仍是同一笔提交。
+            const restore = previous && previous.id === head.id && sameValue(value, head.value);
+            const attempt = { id: restore ? head.id : token(), seq: head.seq, value };
+            if (capabilities.storage === 'async') {
+                const pending = await readMeta(key, 'pending', lease);
+                const active = (pending?.writes ?? []).filter(item => item.id !== head.id);
+                active.push({ id: attempt.id, seq: head.seq, signature: signature(value) });
+                await saveMeta(key, 'pending', { writes: active.slice(-16) }, lease);
+                await lease?.check();
+            }
+            try {
+                await checkedWrite(writeStorage(key, value === undefined ? deleted : value), () => {
+                    if (attempt.timeout) repairLateWrite(key, attempt);
+                }, () => { attempt.timeout = true; });
+            } catch (error) {
+                if (!attempt.timeout) await retire(key, lease, attempt);
+                throw error;
+            }
+            if (lease) lease.written = attempt;
+            // 修复写也可能挂起，真正落盘前不能撤掉被覆盖值的标记。
+            if (previous && previous.id !== attempt.id) await retire(key, lease, previous);
+            return attempt;
+        }
+
+        // Web Lock 与短租约共用同一提交协议。恢复只重放本次编辑，通用层不猜测 JSON 的合并规则。
+        async function mergeAndCommit(key, locked, updater, saved, refreshBefore, lease, stale) {
+            const read = async () => {
+                try {
+                    const state = await readState(key, await readStorage(key), lease, stale);
+                    readSucceeded(key);
+                    return state;
+                } catch (error) {
+                    readFailed(key);
+                    throw error;
+                }
+            };
+            let state = await read();
+            for (let retry = 0; retry <= 5; retry++) {
+                const replay = !!stale;
+                if (refreshBefore.length) await refreshValues(refreshBefore);
+                let next = updater(state.current, replay);
+                if (!locked) {
+                    const second = await read();
+                    if (!sameValue(state.current, second.current)) next = updater(second.current, replay);
+                    state = second;
+                }
+                await lease?.check();
+                const { raw, current, head, newer } = state;
+                const skip = next === undefined || (replay && sameValue(current, next));
+                const alreadyMerged = skip && sameValue(current, raw);
+                const confirmDrift = stale && !stale.timeout && stale.seq === head.seq && !sameValue(raw, head.value);
+                if (alreadyMerged && !newer && !confirmDrift) {
+                    await retire(key, lease, stale);
+                    return saved(current);
+                }
+                // 墓碑拒绝旧进度时 updater 返回 undefined，仍要修正已经被迟写覆盖的主键。
+                const value = skip ? current : next === deleted ? undefined : next;
+                // 写后发生漂移，远端可能已合入本次操作。只确认完整值，不重复业务写入。
+                if (!alreadyMerged) stale = await write(key, value, head, lease, stale);
+                await lease?.check();
+                let actual = await readStorage(key);
+                if (!locked && sameValue(actual, value)) {
+                    // 不同任务中的两笔写入可能都在首次核对时命中。
+                    await new Promise(resolve => setTimeout(resolve, 0));
+                    actual = await readStorage(key);
+                }
+                const latest = await readMeta(key, 'commit', lease);
+                await lease?.check();
+                if (sameValue(actual, value) && latest?.id === head.id) {
+                    const seq = Math.max(head.seq, newer ? newer.seq + 1 : 0) + 1;
+                    const id = alreadyMerged && newer ? newer.id : stale.id;
+                    const committed = { seq, id, at: Date.now() };
+                    if (value === undefined) committed.deleted = true;
+                    else committed.value = value;
+                    await saveMeta(key, 'commit', committed, lease);
+                    await lease?.check();
+                    // 管理器保存快照期间，未使用同一把锁的写入仍可能将主键退回原值。
+                    const after = await read();
+                    if (after.head.id === committed.id && sameValue(after.raw, value)) return saved(value);
+                    if (after.head.id === committed.id && sameValue(after.raw, raw)) {
+                        stale = await write(key, value, committed, lease, stale);
+                        await lease?.check();
+                        const repaired = await read();
+                        if (repaired.head.id === committed.id && sameValue(repaired.raw, value)) return saved(value);
+                    }
+                }
+                state = await read();
+            }
+            await retire(key, lease, stale);
+            notify(key, state.current);
+            throw new Error('GM write conflict');
+        }
+
+        function transaction(key, locked, updater, saved, refreshBefore = [], late) {
+            const run = (lease, stale = late) => mergeAndCommit(key, locked, updater, saved, refreshBefore, lease, stale);
+            return locked ? run() : withLease(key, run);
+        }
+
+        function setValue(key, value) {
+            revisions.set(key, Symbol());
+            if (value === deleted) gmValues.delete(key);
+            else gmValues.set(key, value);
+            return persist(key, locked => locked || capabilities.storage === 'async'
+                ? transaction(key, locked, () => value, () => {})
+                : checkedWrite(writeStorage(key, value)));
         }
 
         // updater 返回 undefined 表示跳过写入。进度允许先在缓存预演，持久化时仍以最新值为准。
@@ -429,25 +576,10 @@
                 }
             }
 
-            function update(locked, lease, replaying = false) {
+            function update(locked) {
                 const revision = revisions.get(key);
-                function verify(next) {
-                    return then(read(), actual => {
-                        // GM4 可能在不同任务内依次完成两笔已发出的写入。首次核对命中时，
-                        // 再让出一轮事件循环，避免双方都只看到自己刚写的值。
-                        if (capabilities.storage === 'async' && sameValue(actual, next)) {
-                            return new Promise(resolve => setTimeout(resolve, 0)).then(read);
-                        }
-                        return actual;
-                    });
-                }
                 function saved(value) {
                     discardPreview();
-                    if (lease && value !== undefined) {
-                        // 重放时远端可能已合入本次操作，后续修复应以校验后的完整值为准。
-                        lease.committed = { value };
-                        if (lease.written) latestCommitted.set(key, lease.committed);
-                    }
                     const changed = revision !== revisions.get(key);
                     remember(key, value);
                     if (capabilities.storage === 'async') {
@@ -456,17 +588,24 @@
                     }
                     watchers.get(key)?.();
                 }
-                function commit(current, next, retries) {
-                    return then(lease?.check(), () => save(current, next, retries));
+                function queued() {
+                    return transaction(key, locked, (current, replay) => {
+                        // 写入失败撤回预演时，需要回到实际读到的值，包括其他页刚提交的删除。
+                        if (revision === revisions.get(key)) gmValues.set(key, current);
+                        return updater(current, replay);
+                    }, saved, refreshBefore);
                 }
-                function save(current, next, retries) {
-                    if (revision === revisions.get(key)) gmValues.set(key, current);
-                    if (next === undefined || ((replaying || retries) && sameValue(current, next))) return saved(current);
-                    return then(write(key, next, lease), () => {
-                        if (locked) return saved(next);
-                        // 两页可能都已读完旧快照才开始写。核对落盘值，让出微任务后重放。
-                        return then(verify(next), actual => then(lease?.check(), () => {
-                            if (sameValue(actual, next)) return saved(actual);
+                if (locked || capabilities.storage === 'async') return queued();
+                // 无 Web Locks 的同步 GM 不建任何辅助键，必须在当前调用栈内完成正常读改写。
+                function attempt(current, retries = 0) {
+                    const replay = retries > 0;
+                    const next = updater(current, replay);
+                    return then(read(), latest => {
+                        const value = sameValue(current, latest) ? next : updater(latest, replay);
+                        if (revision === revisions.get(key)) gmValues.set(key, latest);
+                        if (value === undefined || (replay && sameValue(latest, value))) return saved(latest);
+                        return then(checkedWrite(writeStorage(key, value)), () => then(read(), actual => {
+                            if (sameValue(actual, value)) return saved(actual);
                             if (retries >= 5) {
                                 notify(key, actual);
                                 throw new Error('GM write conflict');
@@ -475,24 +614,11 @@
                         }));
                     });
                 }
-                function attempt(current, retries = 0) {
-                    const replay = replaying || retries > 0;
-                    const apply = () => {
-                        const next = updater(current, replay);
-                        if (locked || (replay && next === undefined)) return commit(current, next, retries);
-                        // 让出期间也可能发生写入，每轮都以第二次读取为准。
-                        return then(read(), latest =>
-                            commit(latest, sameValue(current, latest) ? next : updater(latest, replay), retries));
-                    };
-                    // 取得主记录后再复核关联键，避免等待读取摘要时漏掉新进度。重放也须重新复核。
-                    return refreshBefore.length && capabilities.storage === 'async'
-                        ? refreshValues(refreshBefore).then(apply) : apply();
-                }
-                return then(read(), attempt);
+                const first = read();
+                return then(first, capabilities.storage === 'async' ? queued : attempt);
             }
 
-            const result = persist(key, locked => !locked && capabilities.storage === 'async'
-                ? withLease(key, update) : update(locked), true, refreshBefore);
+            const result = persist(key, update, true, refreshBefore);
             if (preview) then(result, ok => {
                 if (ok || previews.get(key) !== preview) return;
                 discardPreview();
@@ -539,7 +665,7 @@
                         capabilities.storage = 'async';
                         if (!gmValues.has(key)) readFailed(key);
                         const revision = revisions.get(key);
-                        boundedRead(value).then(result => {
+                        readVisible(key, boundedRead(value)).then(result => {
                             if (revision === revisions.get(key)) notify(key, result);
                         }, () => {
                             if (revision === revisions.get(key) && !readErrors.has(key)) readFailed(key);
@@ -551,16 +677,8 @@
                 return cachedValue(key, defaultValue);
             },
             updateValue,
-            setValue(key, value) {
-                revisions.set(key, Symbol());
-                gmValues.set(key, value);
-                return persist(key, () => write(key, value));
-            },
-            deleteValue(key) {
-                revisions.set(key, Symbol());
-                gmValues.delete(key);
-                return persist(key, () => write(key, deleted));
-            },
+            setValue,
+            deleteValue: key => setValue(key, deleted),
             async flush() {
                 const group = batch;
                 // 同一批的保存方和调用方都能看到失败。后续写入单独计入下一批。
@@ -922,6 +1040,12 @@
         refreshCredentials() {
             return GMCompat.refreshValues(CREDENTIAL_KEYS);
         },
+        notifyCredentialsChange(previousKey) {
+            if (this.settings.apiKey === previousKey) return;
+            this.onCredentialsChange?.();
+            // 事件只表示凭据已变化，绝不向页面传递 Key。
+            if (typeof Event === 'function') window.dispatchEvent?.(new Event('nhentai:credentials-change'));
+        },
         snapshot() {
             const values = { ...this.settings };
             CREDENTIAL_FIELDS.forEach(key => delete values[key]);
@@ -1132,7 +1256,9 @@
         },
         saveCredentials(patch, previous) {
             const replacing = 'apiKey' in patch;
-            if (replacing && previous.apiKey !== this.settings.apiKey) {
+            // setMany 已经替换 settings，本页同步写入的监听回调也只能看到新值。
+            const previousKey = previous.apiKey;
+            if (replacing && previousKey !== this.settings.apiKey) {
                 if (!('apiKeyTestStatus' in patch)) this.settings.apiKeyTestStatus = '';
                 if (!('apiKeyTestedAt' in patch)) this.settings.apiKeyTestedAt = 0;
             }
@@ -1157,15 +1283,19 @@
                     next.source = 'explicit';
                 }
                 return JSON.stringify(next);
-            }, { refreshBefore: [API_CLEARED_KEY] });
+            }, { refreshBefore: [API_CLEARED_KEY], optimistic: true });
+            const pending = typeof result?.then === 'function';
             const reconcile = ok => {
                 cleared = clearing && ok;
                 if (ok || this.credentialRevision !== revision || GMCompat.capabilities.storage === 'memory') return;
+                const pendingKey = this.settings.apiKey;
                 Object.assign(this.settings, credentialsOf(previous));
                 this.syncCredentials();
+                if (pending) this.notifyCredentialsChange(pendingKey);
             };
-            if (typeof result?.then === 'function') result.then(reconcile);
+            if (pending) result.then(reconcile);
             else reconcile(result);
+            if (replacing) this.notifyCredentialsChange(previousKey);
             if (clearing) {
                 // 同页串行队列在空凭据写入成功后才更新独立墓碑，迁移永远不会写这个键。
                 GMCompat.updateValue(API_CLEARED_KEY, current => {
@@ -1181,7 +1311,7 @@
     GMCompat.watchValues(CREDENTIAL_KEYS, () => {
         const previousKey = Config.settings.apiKey;
         Config.syncCredentials();
-        if (Config.settings.apiKey !== previousKey) Config.onCredentialsChange?.();
+        Config.notifyCredentialsChange(previousKey);
     });
     window.addEventListener('pagehide', () => Config.flush());
 
@@ -2100,7 +2230,17 @@
         return match && Number.isSafeInteger(Number(match[1])) ? match[1] : '';
     }
 
-    function getGalleryNodeListMeta(gallery) {
+    function isPrivateFavoritesPath(pathname = location.pathname) {
+        return /^\/user\/favorites\/?$/.test(pathname);
+    }
+
+    function isPrivateFavoritesAccessBlocked(session) {
+        return !session.loggedIn || session.conflict || session.accountMismatch || session.expired || session.privateFavoritesBlocked;
+    }
+
+    function getGalleryNodeListMeta(gallery, session = currentPageSession()) {
+        // 卡片刷新也会独立回读 Bridge，必须在缓存命中和补种列表之前检查私人页面。
+        if (isPrivateFavoritesPath() && isPrivateFavoritesAccessBlocked(session)) return null;
         const id = getGalleryNodeId(gallery);
         if (!id) return null;
         const cached = galleryListMetaCache.get(id);
@@ -2115,9 +2255,27 @@
         return galleryListMetaCache.get(id) || null;
     }
 
-    function syncGalleryNodeMetaState(gallery) {
-        const meta = getGalleryNodeListMeta(gallery);
-        if (!gallery || !meta) return null;
+    function clearGalleryBlacklistState(gallery) {
+        delete gallery.dataset.nhBlacklisted;
+        delete gallery.dataset.nhUnblacklisted;
+        delete gallery.dataset.nhBlacklistGen;
+        if (gallery.classList?.contains(GALLERY_STATE_CLASSES.blacklisted)) {
+            gallery.classList.toggle(GALLERY_STATE_CLASSES.blacklisted, false);
+        }
+    }
+
+    function syncGalleryNodeMetaState(gallery, session = currentPageSession()) {
+        if (!gallery) return null;
+        const generation = String(session.generation);
+        // 切号时可能不在文档中。即使没有作品 ID 或缓存，仍须先清掉上一代的屏蔽和解除标记。
+        const { dataset } = gallery;
+        if (dataset.nhBlacklistGen !== generation && (dataset.nhBlacklistGen !== undefined
+            || dataset.nhBlacklisted !== undefined || dataset.nhUnblacklisted !== undefined
+            || gallery.classList?.contains(GALLERY_STATE_CLASSES.blacklisted))) {
+            clearGalleryBlacklistState(gallery);
+        }
+        const meta = getGalleryNodeListMeta(gallery, session);
+        if (!meta) return null;
 
         if (Array.isArray(meta.tag_ids) && meta.tag_ids.length) {
             gallery.dataset.nhTagIds = meta.tag_ids.join(' ');
@@ -2125,9 +2283,13 @@
             delete gallery.dataset.nhTagIds;
         }
         if (meta.blacklisted === true) {
-            gallery.dataset.nhBlacklisted = 'true';
-        } else if (meta.blacklisted === false && gallery.dataset.nhBlacklisted === 'true') {
-            delete gallery.dataset.nhBlacklisted;
+            if (dataset.nhBlacklistGen !== generation) dataset.nhBlacklistGen = generation;
+            if (dataset.nhBlacklisted !== 'true') dataset.nhBlacklisted = 'true';
+        } else if (meta.blacklisted === false && dataset.nhBlacklisted === 'true') {
+            delete dataset.nhBlacklisted;
+            if (!dataset.nhUnblacklisted && !gallery.classList?.contains(GALLERY_STATE_CLASSES.blacklisted)) {
+                delete dataset.nhBlacklistGen;
+            }
         }
         return meta;
     }
@@ -2628,7 +2790,7 @@ input:checked + .nh-slider:before { transform: translateX(18px); }
 }
 
 /* 原站决定导航排列与折叠状态，只调整注入的两个控件。 */
-ul.menu.left > li.dropdown:has(> a .fa-bars, > button .fa-bars):has(> .dropdown-menu) { display: none !important; }
+:is(nav, #site-menu) ul.menu.left > li.dropdown:has(> a .fa-bars, > button .fa-bars):has(> .dropdown-menu):not(:is(main, #content, article) *) { display: none !important; }
 #nh-web-settings-btn, #nh-lang-filter { box-sizing: border-box; max-width: 100%; vertical-align: middle; }
 #nh-web-settings-btn > a {
     box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center;
@@ -7805,17 +7967,39 @@ dialog[open] .nh-library-toast {
     };
     sessionListeners.add(() => DetailQuickBlacklistState.pendingTagIds.clear());
 
+    const accountNavSelector = 'nav, #site-menu';
+    function accountNavigationChanged(record) {
+        return record.target.closest?.(accountNavSelector)
+            || [...record.addedNodes, ...record.removedNodes].some(node =>
+                node.matches?.(accountNavSelector) || node.querySelector?.(accountNavSelector));
+    }
+
     function currentPageSession() {
         const users = [window.nhentai_userscript_v1?.get?.()?.user, window.nhentai_data_v1?.user,
             (window._n_app ?? window.n)?.user];
         const ids = users.map(user => String(user?.id || '')).filter(id => /^[1-9]\d*$/.test(id));
-        const profile = document.querySelector?.('nav a[href^="/users/"], .menu.right a[href^="/users/"], '
-            + 'nav a[href^="https://nhentai.net/users/"], .menu.right a[href^="https://nhentai.net/users/"]')?.pathname || '';
-        const navId = profile.match(/^\/users\/([1-9]\d*)(?:\/|$)/)?.[1] || '';
-        if (navId) ids.push(navId);
-        const uniqueIds = [...new Set(ids)];
+        // 桌面导航和移动抽屉可能同时存在，不能让目录链接或第一个账号掩盖其余身份。
+        let profile = false;
+        for (const root of queryAll(document, accountNavSelector)) {
+            if (root.closest?.('main, #content, article')) continue;
+            for (const link of queryAll(root, 'a[href]')) {
+                if (link.closest?.('main, #content, article')) continue;
+                const rawHref = link.getAttribute('href');
+                let parsed;
+                try {
+                    parsed = new URL(rawHref, window.location.origin);
+                } catch {
+                    continue;
+                }
+                if (parsed.origin !== window.location.origin) continue;
+                const navId = parsed.pathname.match(/^\/users\/([1-9]\d*)(?:\/|$)/)?.[1];
+                if (navId) ids.push(navId);
+                if (/^\/(?:users\/[^/]+|logout(?:\/|$))/.test(parsed.pathname)) profile = true;
+            }
+        }
+        const uniqueIds = [...new Set(ids)].sort();
         const guest = hasGuestNavigation();
-        const loggedIn = !guest && (!!profile || isUserLoggedIn());
+        const loggedIn = !guest && (profile || isUserLoggedIn());
         const signature = JSON.stringify([uniqueIds, profile, guest, loggedIn]);
         let token = '', auth = '';
         try {
@@ -7839,6 +8023,8 @@ dialog[open] .nh-library-toast {
             && (previous.auth === auth || (previous.auth.startsWith('User ') && auth.startsWith('User ')));
         pageSession = {
             signature, token, auth, loggedIn, guest, siteId, conflict,
+            // 启动预读期间 Cookie 可能已被换掉。只有登录迹象时，不能用请求身份反推页面账号。
+            accountMismatch: loggedIn && !siteId && (profile || !!auth),
             expired: !!sameAccount && previous.invalidated === 'expired',
             accountEpoch: sameAccount ? previous.accountEpoch : (previous?.accountEpoch || 0) + 1,
             // 仅用作下次核实的约束，绝不能作为已验证凭据。
@@ -7863,8 +8049,7 @@ dialog[open] .nh-library-toast {
         if (!userId || session.conflict || session.accountMismatch
             || (session.siteId && session.siteId !== userId)
             || (ownerId && ownerId !== userId)
-            || (session.verifiedUserId && session.verifiedUserId !== userId)
-            || (session.loggedIn && !session.siteId && session.auth.startsWith('Key '))) {
+            || (session.verifiedUserId && session.verifiedUserId !== userId)) {
             throw accountMismatchError();
         }
     }
@@ -7905,6 +8090,16 @@ dialog[open] .nh-library-toast {
 
     const blacklistUndos = new Map();
 
+    function getApiCooldownMs() {
+        return typeof GalleryMeta !== 'undefined' && GalleryMeta.getRateLimitRemainingMs?.() || 0;
+    }
+
+    function assertApiAvailable() {
+        if (getApiCooldownMs() > 0) {
+            throw Object.assign(new Error('API cooldown'), { status: 429, cooldown: true, rateLimitNoted: true });
+        }
+    }
+
     // 只对可读、未变化的凭据共享身份。HttpOnly 会话可以在其他标签页无声切换，
     // 必须为本次操作单独取身份，不能复用并发读请求或之前写入时的结果。
     async function verifyRequestOwner(session, {
@@ -7921,10 +8116,12 @@ dialog[open] .nh-library-toast {
             return session.verifiedUserId;
         }
         const identify = async () => {
+            assertApiAvailable();
             const user = await requestNhentaiApiJson('/api/v2/user', {
                 method: 'GET', cache: 'no-store', signal,
                 beforeFetch: () => {
                     assertPageSession(session);
+                    assertApiAvailable();
                     beforeFetch?.();
                 }
             });
@@ -8013,7 +8210,8 @@ dialog[open] .nh-library-toast {
             const sameAccount = owner.accountEpoch === previous.accountEpoch;
             if (previous.loggedIn) previousList = site.getApp()?.options?.blacklisted_tags;
             site.hasSyncedOnce = false;
-            site.tagSet.clear();
+            // 同账号失效时保留按钮最后显示的意图，重新验主并同步后才允许写入。
+            if (!sameAccount) site.tagSet.clear();
             site.invalidatedBlacklistIds = new WeakMap();
             site.syncPromise = null;
             // 401 结束本轮自动重试，仍允许原按钮或下一次显式同步重新验主。
@@ -8040,26 +8238,31 @@ dialog[open] .nh-library-toast {
         };
         const syncTags = async (owner, allowPage) => {
             try {
+                assertApiAvailable();
                 const id = await verifyPageSessionOwner(owner);
                 assertAccountOwner(owner, id);
                 if (allowPage && site.syncFromPage()) return true;
                 const data = await requestNhentaiApiJson(API_ENDPOINTS.blacklistIds, {
-                    method: 'GET', beforeFetch: () => assertAccountOwner(owner, id)
+                    method: 'GET', cache: 'no-store', beforeFetch: () => {
+                        assertAccountOwner(owner, id);
+                        assertApiAvailable();
+                    }
                 });
                 assertAccountOwner(owner, id);
                 const ids = [data, data?.ids, data?.result].find(Array.isArray);
-                if (!ids) return false;
+                if (!ids) throw new Error('Invalid blacklist response');
                 const tags = new Set(ids.map(Number).filter(id => Number.isSafeInteger(id) && id > 0));
                 const changed = site.replaceTagSet(tags);
                 syncBlacklistAppOptions(tags);
                 return changed;
             } catch (error) {
                 if (error.status === 401) expirePageSession(owner);
-                return false;
+                throw error;
             }
         };
-        site.syncFromApi = () => syncTags(currentPageSession(), false);
-        site.sync = function() {
+        site.syncFromApi = () => syncTags(currentPageSession(), false).catch(() => false);
+        // 后台同步允许失败。写操作等待同一个请求，但必须拿到失败原因并停止提交。
+        site.ensureSynced = function() {
             const owner = currentPageSession();
             if (this.syncPromise) return this.syncPromise;
             if (!owner.loggedIn || owner.conflict || this.hasSyncedOnce) return Promise.resolve();
@@ -8076,15 +8279,14 @@ dialog[open] .nh-library-toast {
             this.syncPromise = promise;
             return promise;
         };
+        site.sync = () => site.ensureSynced().catch(() => false);
         window.addEventListener?.('focus', currentPageSession);
         window.addEventListener?.('nhentai:update', currentPageSession);
         window.nhentai_userscript_v1?.onUpdate?.(() => { currentPageSession(); });
         window.cookieStore?.addEventListener?.('change', currentPageSession);
         if (document.body && typeof MutationObserver === 'function') {
             new MutationObserver(records => {
-                if (records.some(r => r.target.closest?.('nav, .menu.right')
-                    || [...r.addedNodes, ...r.removedNodes].some(node =>
-                        node.matches?.('nav, .menu.right') || node.querySelector?.('nav, .menu.right')))) currentPageSession();
+                if (records.some(accountNavigationChanged)) currentPageSession();
             }).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['href'] });
         }
         return session;
@@ -8131,8 +8333,16 @@ dialog[open] .nh-library-toast {
             throw new Error('Invalid tag id');
         }
 
+        if (!SiteBlacklist.hasSyncedOnce) {
+            await SiteBlacklist.ensureSynced();
+            assertPageSession(session);
+        }
+        // HttpOnly 会话在同步完成后、发起写入前仍须独立验主。
         const id = await verifyPageSessionOwner(session, { ownerId });
-        const payload = await requestNhentaiApiJson(API_ENDPOINTS.blacklist, {
+        if (!SiteBlacklist.hasSyncedOnce) throw new Error('Blacklist unavailable');
+        // 请求可能已在服务端生效，不重复提交，也不为别处的修改提供撤销。
+        if (SiteBlacklist.tagSet.has(normalizedId) === shouldBlacklist) return false;
+        await requestNhentaiApiJson(API_ENDPOINTS.blacklist, {
             method: 'POST',
             beforeFetch: () => assertAccountOwner(session, id, ownerId),
             body: JSON.stringify({
@@ -8148,7 +8358,7 @@ dialog[open] .nh-library-toast {
         );
         SiteBlacklist.apply(document);
         refreshRenderedQuickBlacklistButtons(document);
-        return payload;
+        return true;
     }
 
     function showQuickBlacklistUndo(tagId, name, blocked, session = bindSiteBlacklist()) {
@@ -8202,9 +8412,9 @@ dialog[open] .nh-library-toast {
         refreshRenderedQuickBlacklistButtons(document);
 
         try {
-            await updateQuickBlacklist(tagId, shouldBlacklist, session, ownerId);
+            const changed = await updateQuickBlacklist(tagId, shouldBlacklist, session, ownerId);
             assertPageSession(session);
-            if (name) showQuickBlacklistUndo(tagId, name, shouldBlacklist, session);
+            if (changed && name) showQuickBlacklistUndo(tagId, name, shouldBlacklist, session);
         } catch (error) {
             if (error.status === 401) expirePageSession(session);
             const message = error.accountChanged || error.accountMismatch
@@ -8273,6 +8483,7 @@ dialog[open] .nh-library-toast {
     const UserSettingsBlacklistFilter = {
         activeType: 'all',
         pendingLoad: null,
+        readySection: null,
         pathTypeCache: new Map(),
         nameTypeCache: new Map(),
         idTypeCache: new Map(),
@@ -8356,23 +8567,31 @@ dialog[open] .nh-library-toast {
         },
 
         async loadBlacklistMeta() {
-            if (!isUserLoggedIn()) return;
+            const session = currentPageSession();
+            if (!session.loggedIn || session.conflict || session.accountMismatch) return null;
             if (this.pendingLoad) return this.pendingLoad;
-            this.pendingLoad = requestNhentaiApiJson(API_ENDPOINTS.blacklist, { method: 'GET' })
-                .then(data => {
-                    const entries = Array.isArray(data)
-                        ? data
-                        : (Array.isArray(data?.result)
-                            ? data.result
-                            : (Array.isArray(data?.tags) ? data.tags : []));
+            const request = verifyPageSessionOwner(session)
+                .then(async ownerId => {
+                    // assertAccountOwner 同时检查页面代次和本次验主结果。
+                    const check = () => assertAccountOwner(session, ownerId);
+                    const data = await requestNhentaiApiJson(API_ENDPOINTS.blacklist, {
+                        method: 'GET', cache: 'no-store', beforeFetch: check
+                    });
+                    check();
+                    const entries = [data, data?.result, data?.tags].find(Array.isArray);
+                    if (!entries) return null;
                     entries.forEach(tag => this.cacheEntry(tag));
                     return true;
                 })
-                .catch(() => null)
+                .catch(error => {
+                    if (error.status === 401) expirePageSession(session);
+                    return null;
+                })
                 .finally(() => {
-                    this.pendingLoad = null;
+                    if (this.pendingLoad === request) this.pendingLoad = null;
                 });
-            return this.pendingLoad;
+            this.pendingLoad = request;
+            return request;
         },
 
         getRows(section) {
@@ -8491,11 +8710,17 @@ dialog[open] .nh-library-toast {
             const section = this.getSection(context);
             if (!section) return;
             if (!Config.get('enableUserSettingsBlacklistFilter')) return this.apply(section);
+            const session = currentPageSession();
             this.ensureFilterBar(section);
+            if (section !== this.readySection) delete section.dataset.nhBlacklistReady;
             if (!section.dataset.nhBlacklistReady) {
                 const loaded = await this.loadBlacklistMeta();
-                if (!section.isConnected || !window.location.pathname.startsWith('/user/settings')) return;
-                if (loaded) section.dataset.nhBlacklistReady = '1';
+                if (session !== currentPageSession() || !section.isConnected
+                    || !window.location.pathname.startsWith('/user/settings')) return;
+                if (loaded && !session.conflict && !session.accountMismatch) {
+                    this.readySection = section;
+                    section.dataset.nhBlacklistReady = '1';
+                }
             }
             this.apply(section);
             runContentTranslation(section);
@@ -8504,11 +8729,22 @@ dialog[open] .nh-library-toast {
         teardown(context = document) {
             const section = this.getSection(context);
             if (!section) return;
+            if (section === this.readySection) this.readySection = null;
             delete section.dataset.nhBlacklistReady;
             this.getRows(section).forEach(chip => chip.classList.remove('nh-helper-hidden'));
             queryAll(section, '.nh-blacklist-filter-bar, .nh-blacklist-filter-empty').forEach(node => node.remove());
         }
     };
+
+    sessionListeners.add(() => {
+        const filter = UserSettingsBlacklistFilter;
+        filter.pendingLoad = null;
+        filter.idTypeCache.clear();
+        filter.pathTypeCache.clear();
+        filter.nameTypeCache.clear();
+        if (filter.readySection) delete filter.readySection.dataset.nhBlacklistReady;
+        filter.readySection = null;
+    });
 
     let searchUiGlobalListenersBound = false;
     let searchUiActiveForm = null;
@@ -10440,9 +10676,9 @@ dialog[open] .nh-library-toast {
             return (tags ?? this.parseGalleryTags(gallery)).some(tagId => this.tagSet.has(tagId));
         },
 
-        applyToGallery(gallery, invalidateBlacklist = false) {
+        applyToGallery(gallery, invalidateBlacklist = false, session = currentPageSession()) {
             if (!gallery) return;
-            const meta = syncGalleryNodeMetaState(gallery);
+            const meta = syncGalleryNodeMetaState(gallery, session);
             let tags;
             // 列表缓存刷新时也可能写回旧标记。同一卡片以最新标签集合为准，节点复用后重新采信元数据。
             if (invalidateBlacklist || this.invalidatedBlacklistIds.has(gallery)) {
@@ -10461,6 +10697,12 @@ dialog[open] .nh-library-toast {
                 delete gallery.dataset.nhUnblacklisted;
             }
             setGalleryClass(gallery, GALLERY_STATE_CLASSES.blacklisted, blocked);
+            if (blocked || gallery.dataset.nhBlacklisted !== undefined || gallery.dataset.nhUnblacklisted !== undefined) {
+                const generation = String(session.generation);
+                if (gallery.dataset.nhBlacklistGen !== generation) gallery.dataset.nhBlacklistGen = generation;
+            } else if (gallery.dataset.nhBlacklistGen !== undefined) {
+                delete gallery.dataset.nhBlacklistGen;
+            }
             return meta;
         },
 
@@ -10488,10 +10730,16 @@ dialog[open] .nh-library-toast {
         scheduleSync(delay = 300) {
             if (this.syncTimer) return;
             this.syncTimer = setTimeout(async () => {
+                const session = currentPageSession();
                 this.syncTimer = null;
+                const remaining = getApiCooldownMs();
+                if (remaining > 0 && !this.hasSyncedOnce && !session.guest) {
+                    this.scheduleSync(remaining);
+                    return;
+                }
                 this.syncAttempts += 1;
                 this.hookAppOptions();
-                if (!this.hasSyncedOnce && isUserLoggedIn()) {
+                if (!this.hasSyncedOnce && session.loggedIn && !session.conflict && !session.accountMismatch) {
                     await this.sync();
                     if (this.hasSyncedOnce) void refreshDetailQuickBlacklistButtons(document);
                 }
@@ -10561,8 +10809,10 @@ dialog[open] .nh-library-toast {
         const blocks = typeof GalleryBlocklist !== 'undefined' && GalleryBlocklist;
         const filters = typeof GalleryFilters !== 'undefined' && GalleryFilters;
         const progress = filters && filters.progress();
+        // 一次同步遍历共用会话，避免逐卡重扫整份导航。
+        const session = galleries.length ? currentPageSession() : null;
         galleries.forEach(gallery => {
-            const meta = SiteBlacklist.applyToGallery(gallery, invalidateBlacklist);
+            const meta = SiteBlacklist.applyToGallery(gallery, invalidateBlacklist, session);
             const id = getGalleryNodeId(gallery);
             const blocked = blocks && blocks.apply(gallery, id, meta);
             const filtered = filters && filters.apply(gallery, id, meta, progress);
@@ -12400,13 +12650,8 @@ dialog[open] .nh-library-toast {
             return Boolean(entry && (Date.now() - entry.fetchedAt) < this.cacheTtlMs);
         },
 
-        isPrivateFavorites(pathname = location.pathname) {
-            return /^\/user\/favorites\/?$/.test(pathname);
-        },
-
-        isPrivateAccessBlocked(session) {
-            return !session.loggedIn || session.conflict || session.accountMismatch || session.expired || session.privateFavoritesBlocked;
-        },
+        isPrivateFavorites: isPrivateFavoritesPath,
+        isPrivateAccessBlocked: isPrivateFavoritesAccessBlocked,
 
         // 私人列表未能验主与普通的“列表缺少这本”不同。前者不能派生被动详情请求。
         blocksPassiveDetail(session, privateFavorites = this.isPrivateFavorites()) {
@@ -12834,9 +13079,7 @@ dialog[open] .nh-library-toast {
         }
         // 列表缓存可能已淘汰，或新账号尚未返回屏蔽字段，不能等待下一轮元数据覆盖。
         for (const gallery of queryAll(document, GALLERY_SELECTORS.gallery)) {
-            delete gallery.dataset.nhBlacklisted;
-            delete gallery.dataset.nhUnblacklisted;
-            gallery.classList.toggle(GALLERY_STATE_CLASSES.blacklisted, false);
+            clearGalleryBlacklistState(gallery);
         }
     });
 
@@ -15109,9 +15352,13 @@ dialog[open] .nh-library-toast {
             if (account && account.session !== session) replaceAccount(session);
         });
 
+        function isCoolingDown() {
+            return Date.now() < retryAt || getApiCooldownMs() > 0;
+        }
+
         function checkRequest(owner) {
             assertPageSession(owner.session);
-            if (Date.now() < retryAt) throw Object.assign(new Error('Favorite cooldown'), { status: 429, cooldown: true });
+            if (isCoolingDown()) throw Object.assign(new Error('Favorite cooldown'), { status: 429, cooldown: true });
         }
 
         function touch(owner, id) {
@@ -15140,9 +15387,7 @@ dialog[open] .nh-library-toast {
                             button.dispose();
                         }
                     }
-                    if (records.some(record => record.target.closest?.('nav, .menu.right')
-                        || [...record.addedNodes, ...record.removedNodes].some(node =>
-                            node.matches?.('nav, .menu.right') || node.querySelector?.('nav, .menu.right')))) currentAccount();
+                    if (records.some(accountNavigationChanged)) currentAccount();
                 });
                 observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['href'] });
                 window.addEventListener('focus', currentAccount);
@@ -15168,7 +15413,7 @@ dialog[open] .nh-library-toast {
                 if (remove) report({ status: 401 });
                 return Promise.resolve('unknown');
             }
-            if (Date.now() < retryAt) {
+            if (isCoolingDown()) {
                 report({ status: 429 });
                 return Promise.resolve('unknown');
             }
@@ -15290,7 +15535,7 @@ dialog[open] .nh-library-toast {
                 const alreadyOpen = [...mounted.values()].includes(id);
                 mounted.set(button, id);
                 signal?.addEventListener('abort', button.dispose, { once: true });
-                if (!alreadyOpen && account.eligible && !account.session.expired) void run(id, false);
+                if (!alreadyOpen && account.eligible && !account.session.expired && !isCoolingDown()) void run(id, false);
             }
             return button;
         }

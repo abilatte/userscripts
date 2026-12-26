@@ -575,7 +575,8 @@ context.DB = { data: { tag: {}, artist: { 'a b': '作者甲' } }, findKeyBySlug:
 assert.equal(context.isUserLoggedIn(), false);
 context.window.nhentai_data_v1 = {user:{id:42}};
 assert.equal(context.isUserLoggedIn(), true);
-await filter.loadBlacklistMeta();
+assert.equal(await filter.loadBlacklistMeta(), true);
+assert.deepEqual(requests, [location.origin + '/api/v2/user', location.origin + '/api/v2/blacklist']);
 function makeRow(nested) {
     const text = { nodeType: 3, data: 'A B' };
     const label = { dataset: {}, childNodes: [text], get textContent() { return text.data; } };
@@ -618,6 +619,91 @@ filter.apply(section);
 assert.equal(count.textContent, '2');
 assert.ok(rows.every(({ row }) => row.hidden));
 
+{
+    const originalFetch = context.fetch, originalGetSection = filter.getSection;
+    const originalUrl = location.href;
+    // 正式站点域名才会在 fetch 前刷新 GM 凭据。下方 fetch 仍只返回离线夹具。
+    location.href = 'https://nhentai.net/user/settings';
+    const section = { dataset: {}, isConnected: true, querySelectorAll: () => [], querySelector: () => null };
+    filter.getSection = () => section;
+    const login = id => {
+        context.window.nhentai_data_v1 = { user: { id } };
+        context.document.cookie = 'access_token=fixture-' + id;
+        context.currentPageSession();
+    };
+    const calls = [];
+    let owner, response;
+    context.fetch = async (url, init) => {
+        const path = new URL(url).pathname;
+        calls.push([path, init.method]);
+        return path === '/api/v2/user' ? Response.json({ id: owner }) : response;
+    };
+    const empty = () => {
+        assert.equal(section.dataset.nhBlacklistReady, undefined);
+        assert.deepEqual([filter.idTypeCache.size, filter.pathTypeCache.size, filter.nameTypeCache.size], [0, 0, 0]);
+    };
+    login(7);
+    empty();
+    context.window._n_app = { user: { id: 8 } };
+    await filter.init();
+    assert.deepEqual(calls, []);
+    empty();
+    delete context.window._n_app;
+    owner = 8;
+    await filter.init();
+    assert.deepEqual(calls, [['/api/v2/user', 'GET']]);
+    empty();
+    console.log('[PASS] 设置黑名单页面身份冲突零请求，实际账号错配只查 user，三类缓存和就绪标记均为空');
+
+    login(9);
+    owner = 9;
+    const refresh = Config.refreshCredentials;
+    let refreshes = 0;
+    Config.refreshCredentials = async () => { if (++refreshes === 2) login(10); };
+    await filter.init();
+    Config.refreshCredentials = refresh;
+    assert.equal(refreshes, 2);
+    assert.deepEqual(calls.splice(0), Array(2).fill(['/api/v2/user', 'GET']));
+    empty();
+
+    owner = 10;
+    const slow = Promise.withResolvers(), fresh = Promise.withResolvers();
+    response = slow.promise;
+    const old = filter.init();
+    await new Promise(resolve => setImmediate(resolve));
+    login(11);
+    owner = 11;
+    response = fresh.promise;
+    const current = filter.init();
+    await new Promise(resolve => setImmediate(resolve));
+    const pending = filter.pendingLoad;
+    assert.ok(pending);
+    const pair = [['/api/v2/user', 'GET'], ['/api/v2/blacklist', 'GET']];
+    assert.deepEqual(calls, [...pair, ...pair]);
+    slow.resolve(Response.json([{ id: 10, type: 'tag', name: 'old', url: '/tag/old/' }]));
+    await old;
+    assert.equal(filter.pendingLoad, pending, '旧请求不能释放新账号的在途请求');
+    empty();
+    const duplicate = filter.init();
+    fresh.resolve(Response.json([{ id: 11, type: 'artist', name: 'new', url: '/artist/new/' }]));
+    await Promise.all([current, duplicate]);
+    assert.deepEqual(calls, [...pair, ...pair]);
+    assert.deepEqual(Object.fromEntries(filter.idTypeCache), { 11: 'artist' });
+    assert.equal(section.dataset.nhBlacklistReady, '1');
+    delete context.window.nhentai_data_v1.user;
+    context.document.cookie = '';
+    context.currentPageSession();
+    empty();
+    await filter.init();
+    assert.equal(calls.length, 4);
+    empty();
+    context.fetch = originalFetch;
+    filter.getSection = originalGetSection;
+    location.href = originalUrl;
+    context.window.nhentai_data_v1 = { user: { id: 42 } };
+    console.log('[PASS] 设置黑名单发送前和响应后均隔离切号，旧结果不覆盖新单飞，登出清空三类缓存及就绪标记');
+}
+
 const gridParent = {};
 context.document.getElementById = id => id !== 'content' ? null : ({
     querySelector: sel => sel === ':scope > div.container > .gallery-grid' ? { parentElement: gridParent } : null
@@ -632,6 +718,7 @@ scroll.handleLoadError = error => { failure = error; };
 await scroll.loadNextPage();
 assert.equal(failure?.status, 429);
 assert.deepEqual(requests, [
+    'https://local.invalid/api/v2/user',
     'https://local.invalid/api/v2/blacklist',
     'https://local.invalid/api/v2/user',
     'https://local.invalid/api/v2/favorites?q=a%20b&sort=date&page=2'
@@ -877,7 +964,8 @@ console.log('[PASS] 覆盖层和路由切换隔离分页、API Key JSON 校验�
         document: {documentElement:{classList:{toggle(key,on){ if(on)html.add(key); else html.delete(key); }}},
             querySelectorAll:()=>[gallery,retained,unknown]},
         GALLERY_SELECTORS:{gallery:'.gallery'}, GALLERY_STATE_CLASSES:{blacklisted:'nh-site-blacklisted',hidden:'hidden'},
-        Config:{get:()=>enabled}, syncGalleryNodeMetaState(){}, getGalleryNodeId:()=>gallery.id
+        Config:{get:()=>enabled}, currentPageSession:()=>({generation:1}),
+        syncGalleryNodeMetaState(){}, getGalleryNodeId:()=>gallery.id
     });
     vm.runInContext(fs.readFileSync('src/modules/gallery-runtime-bridge.js','utf8'),page);
     const site = vm.runInContext('SiteBlacklist',page);
@@ -949,6 +1037,7 @@ console.log('[PASS] 覆盖层和路由切换隔离分页、API Key JSON 校验�
     const messages = [];
     const toast = context.showToast;
     context.showToast = msg => messages.push(msg);
+    context.SiteBlacklist = { accountGeneration: 1, hasSyncedOnce: true, tagSet: new Set() };
     const event = { preventDefault(){}, stopPropagation(){}, currentTarget:{dataset:{tagId:1}} };
     for (const status of [401,403,429,0]) {
         context.fetch = async () => {
@@ -957,7 +1046,9 @@ console.log('[PASS] 覆盖层和路由切换隔离分页、API Key JSON 校验�
         };
         await context.handleQuickBlacklistToggle(event);
         assert.match(messages.at(-1),status === 429 ? /频繁/ : status ? /权限/ : /网络/);
+        if (status === 429) vm.runInContext('fallbackRateLimitedUntil = 0', context);
     }
+    delete context.SiteBlacklist;
     const calls = [];
     context.document.createElement = () => ({setAttribute(){},dataset:{},style:{},classList:{add(){}},
         children:[],appendChild(el){this.children.push(el);},remove(){this.removed=true;}});
@@ -1163,6 +1254,20 @@ const bootstrap = fs.readFileSync('src/modules/bootstrap.js', 'utf8');
     const menu = container('.dropdown-menu', nav);
     const drawer = container('#site-menu', document);
     const content = container('#content', document), contentMenu = container('.menu', content);
+    const css = fs.readFileSync('src/styles/base.css', 'utf8');
+    const dropdown = css.split(/\r?\n/).filter(line => line.includes('.fa-bars'));
+    assert.equal(dropdown.length, 1);
+    const guard = /^:is\(([^)]+)\) ul\.menu\.left > li\.dropdown:has\(> a \.fa-bars, > button \.fa-bars\):has\(> \.dropdown-menu\):not\(:is\(([^)]+)\) \*\) \{ display: none !important; \}$/.exec(dropdown[0]);
+    assert.ok(guard, dropdown[0]);
+    const hidesDropdown = parent => !!parent.closest(guard[1]) && !parent.closest(guard[2]);
+    assert.ok(hidesDropdown(nav) && hidesDropdown(drawer));
+    for (const root of [content, container('main', document), container('article', document)]) {
+        assert.ok(!hidesDropdown(container('ul.menu.left', root)));
+        assert.ok(!hidesDropdown(container('nav', root)));
+        assert.ok(!hidesDropdown(container('#site-menu', root)));
+    }
+    assert.ok(!hidesDropdown(container('ul.menu.left', document)));
+    console.log('[PASS] 下拉隐藏选择器仅匹配站点导航和抽屉，正文菜单及内嵌导航排除');
     function makeLink(textContent, href, parent = menu) {
         const classes = new Set();
         const li = {

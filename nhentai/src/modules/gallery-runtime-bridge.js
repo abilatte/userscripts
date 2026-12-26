@@ -273,9 +273,9 @@
             return (tags ?? this.parseGalleryTags(gallery)).some(tagId => this.tagSet.has(tagId));
         },
 
-        applyToGallery(gallery, invalidateBlacklist = false) {
+        applyToGallery(gallery, invalidateBlacklist = false, session = currentPageSession()) {
             if (!gallery) return;
-            const meta = syncGalleryNodeMetaState(gallery);
+            const meta = syncGalleryNodeMetaState(gallery, session);
             let tags;
             // 列表缓存刷新时也可能写回旧标记。同一卡片以最新标签集合为准，节点复用后重新采信元数据。
             if (invalidateBlacklist || this.invalidatedBlacklistIds.has(gallery)) {
@@ -294,6 +294,12 @@
                 delete gallery.dataset.nhUnblacklisted;
             }
             setGalleryClass(gallery, GALLERY_STATE_CLASSES.blacklisted, blocked);
+            if (blocked || gallery.dataset.nhBlacklisted !== undefined || gallery.dataset.nhUnblacklisted !== undefined) {
+                const generation = String(session.generation);
+                if (gallery.dataset.nhBlacklistGen !== generation) gallery.dataset.nhBlacklistGen = generation;
+            } else if (gallery.dataset.nhBlacklistGen !== undefined) {
+                delete gallery.dataset.nhBlacklistGen;
+            }
             return meta;
         },
 
@@ -321,10 +327,16 @@
         scheduleSync(delay = 300) {
             if (this.syncTimer) return;
             this.syncTimer = setTimeout(async () => {
+                const session = currentPageSession();
                 this.syncTimer = null;
+                const remaining = getApiCooldownMs();
+                if (remaining > 0 && !this.hasSyncedOnce && !session.guest) {
+                    this.scheduleSync(remaining);
+                    return;
+                }
                 this.syncAttempts += 1;
                 this.hookAppOptions();
-                if (!this.hasSyncedOnce && isUserLoggedIn()) {
+                if (!this.hasSyncedOnce && session.loggedIn && !session.conflict && !session.accountMismatch) {
                     await this.sync();
                     if (this.hasSyncedOnce) void refreshDetailQuickBlacklistButtons(document);
                 }
@@ -394,8 +406,10 @@
         const blocks = typeof GalleryBlocklist !== 'undefined' && GalleryBlocklist;
         const filters = typeof GalleryFilters !== 'undefined' && GalleryFilters;
         const progress = filters && filters.progress();
+        // 一次同步遍历共用会话，避免逐卡重扫整份导航。
+        const session = galleries.length ? currentPageSession() : null;
         galleries.forEach(gallery => {
-            const meta = SiteBlacklist.applyToGallery(gallery, invalidateBlacklist);
+            const meta = SiteBlacklist.applyToGallery(gallery, invalidateBlacklist, session);
             const id = getGalleryNodeId(gallery);
             const blocked = blocks && blocks.apply(gallery, id, meta);
             const filtered = filters && filters.apply(gallery, id, meta, progress);

@@ -122,7 +122,17 @@
         return match && Number.isSafeInteger(Number(match[1])) ? match[1] : '';
     }
 
-    function getGalleryNodeListMeta(gallery) {
+    function isPrivateFavoritesPath(pathname = location.pathname) {
+        return /^\/user\/favorites\/?$/.test(pathname);
+    }
+
+    function isPrivateFavoritesAccessBlocked(session) {
+        return !session.loggedIn || session.conflict || session.accountMismatch || session.expired || session.privateFavoritesBlocked;
+    }
+
+    function getGalleryNodeListMeta(gallery, session = currentPageSession()) {
+        // 卡片刷新也会独立回读 Bridge，必须在缓存命中和补种列表之前检查私人页面。
+        if (isPrivateFavoritesPath() && isPrivateFavoritesAccessBlocked(session)) return null;
         const id = getGalleryNodeId(gallery);
         if (!id) return null;
         const cached = galleryListMetaCache.get(id);
@@ -137,9 +147,27 @@
         return galleryListMetaCache.get(id) || null;
     }
 
-    function syncGalleryNodeMetaState(gallery) {
-        const meta = getGalleryNodeListMeta(gallery);
-        if (!gallery || !meta) return null;
+    function clearGalleryBlacklistState(gallery) {
+        delete gallery.dataset.nhBlacklisted;
+        delete gallery.dataset.nhUnblacklisted;
+        delete gallery.dataset.nhBlacklistGen;
+        if (gallery.classList?.contains(GALLERY_STATE_CLASSES.blacklisted)) {
+            gallery.classList.toggle(GALLERY_STATE_CLASSES.blacklisted, false);
+        }
+    }
+
+    function syncGalleryNodeMetaState(gallery, session = currentPageSession()) {
+        if (!gallery) return null;
+        const generation = String(session.generation);
+        // 切号时可能不在文档中。即使没有作品 ID 或缓存，仍须先清掉上一代的屏蔽和解除标记。
+        const { dataset } = gallery;
+        if (dataset.nhBlacklistGen !== generation && (dataset.nhBlacklistGen !== undefined
+            || dataset.nhBlacklisted !== undefined || dataset.nhUnblacklisted !== undefined
+            || gallery.classList?.contains(GALLERY_STATE_CLASSES.blacklisted))) {
+            clearGalleryBlacklistState(gallery);
+        }
+        const meta = getGalleryNodeListMeta(gallery, session);
+        if (!meta) return null;
 
         if (Array.isArray(meta.tag_ids) && meta.tag_ids.length) {
             gallery.dataset.nhTagIds = meta.tag_ids.join(' ');
@@ -147,9 +175,13 @@
             delete gallery.dataset.nhTagIds;
         }
         if (meta.blacklisted === true) {
-            gallery.dataset.nhBlacklisted = 'true';
-        } else if (meta.blacklisted === false && gallery.dataset.nhBlacklisted === 'true') {
-            delete gallery.dataset.nhBlacklisted;
+            if (dataset.nhBlacklistGen !== generation) dataset.nhBlacklistGen = generation;
+            if (dataset.nhBlacklisted !== 'true') dataset.nhBlacklisted = 'true';
+        } else if (meta.blacklisted === false && dataset.nhBlacklisted === 'true') {
+            delete dataset.nhBlacklisted;
+            if (!dataset.nhUnblacklisted && !gallery.classList?.contains(GALLERY_STATE_CLASSES.blacklisted)) {
+                delete dataset.nhBlacklistGen;
+            }
         }
         return meta;
     }

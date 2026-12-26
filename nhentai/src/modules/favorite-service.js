@@ -99,9 +99,13 @@
             if (account && account.session !== session) replaceAccount(session);
         });
 
+        function isCoolingDown() {
+            return Date.now() < retryAt || getApiCooldownMs() > 0;
+        }
+
         function checkRequest(owner) {
             assertPageSession(owner.session);
-            if (Date.now() < retryAt) throw Object.assign(new Error('Favorite cooldown'), { status: 429, cooldown: true });
+            if (isCoolingDown()) throw Object.assign(new Error('Favorite cooldown'), { status: 429, cooldown: true });
         }
 
         function touch(owner, id) {
@@ -130,9 +134,7 @@
                             button.dispose();
                         }
                     }
-                    if (records.some(record => record.target.closest?.('nav, .menu.right')
-                        || [...record.addedNodes, ...record.removedNodes].some(node =>
-                            node.matches?.('nav, .menu.right') || node.querySelector?.('nav, .menu.right')))) currentAccount();
+                    if (records.some(accountNavigationChanged)) currentAccount();
                 });
                 observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['href'] });
                 window.addEventListener('focus', currentAccount);
@@ -158,7 +160,7 @@
                 if (remove) report({ status: 401 });
                 return Promise.resolve('unknown');
             }
-            if (Date.now() < retryAt) {
+            if (isCoolingDown()) {
                 report({ status: 429 });
                 return Promise.resolve('unknown');
             }
@@ -280,7 +282,7 @@
                 const alreadyOpen = [...mounted.values()].includes(id);
                 mounted.set(button, id);
                 signal?.addEventListener('abort', button.dispose, { once: true });
-                if (!alreadyOpen && account.eligible && !account.session.expired) void run(id, false);
+                if (!alreadyOpen && account.eligible && !account.session.expired && !isCoolingDown()) void run(id, false);
             }
             return button;
         }

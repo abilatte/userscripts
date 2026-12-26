@@ -253,6 +253,12 @@
         refreshCredentials() {
             return GMCompat.refreshValues(CREDENTIAL_KEYS);
         },
+        notifyCredentialsChange(previousKey) {
+            if (this.settings.apiKey === previousKey) return;
+            this.onCredentialsChange?.();
+            // 事件只表示凭据已变化，绝不向页面传递 Key。
+            if (typeof Event === 'function') window.dispatchEvent?.(new Event('nhentai:credentials-change'));
+        },
         snapshot() {
             const values = { ...this.settings };
             CREDENTIAL_FIELDS.forEach(key => delete values[key]);
@@ -463,7 +469,9 @@
         },
         saveCredentials(patch, previous) {
             const replacing = 'apiKey' in patch;
-            if (replacing && previous.apiKey !== this.settings.apiKey) {
+            // setMany 已经替换 settings，本页同步写入的监听回调也只能看到新值。
+            const previousKey = previous.apiKey;
+            if (replacing && previousKey !== this.settings.apiKey) {
                 if (!('apiKeyTestStatus' in patch)) this.settings.apiKeyTestStatus = '';
                 if (!('apiKeyTestedAt' in patch)) this.settings.apiKeyTestedAt = 0;
             }
@@ -488,15 +496,19 @@
                     next.source = 'explicit';
                 }
                 return JSON.stringify(next);
-            }, { refreshBefore: [API_CLEARED_KEY] });
+            }, { refreshBefore: [API_CLEARED_KEY], optimistic: true });
+            const pending = typeof result?.then === 'function';
             const reconcile = ok => {
                 cleared = clearing && ok;
                 if (ok || this.credentialRevision !== revision || GMCompat.capabilities.storage === 'memory') return;
+                const pendingKey = this.settings.apiKey;
                 Object.assign(this.settings, credentialsOf(previous));
                 this.syncCredentials();
+                if (pending) this.notifyCredentialsChange(pendingKey);
             };
-            if (typeof result?.then === 'function') result.then(reconcile);
+            if (pending) result.then(reconcile);
             else reconcile(result);
+            if (replacing) this.notifyCredentialsChange(previousKey);
             if (clearing) {
                 // 同页串行队列在空凭据写入成功后才更新独立墓碑，迁移永远不会写这个键。
                 GMCompat.updateValue(API_CLEARED_KEY, current => {
@@ -512,7 +524,7 @@
     GMCompat.watchValues(CREDENTIAL_KEYS, () => {
         const previousKey = Config.settings.apiKey;
         Config.syncCredentials();
-        if (Config.settings.apiKey !== previousKey) Config.onCredentialsChange?.();
+        Config.notifyCredentialsChange(previousKey);
     });
     window.addEventListener('pagehide', () => Config.flush());
 

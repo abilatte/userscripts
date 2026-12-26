@@ -120,7 +120,7 @@ function install(gm4) {
             window._n_app = {options:{blacklisted_tags:[]}};
             stats.nav = document.querySelector('nav');
             stats.nav.remove();
-            stats.nav.querySelector('.menu.right').innerHTML = '<li><a href="/logout/">Log out</a></li>';
+            stats.nav.querySelector('.menu.right').innerHTML = '<li><a href="/users/42/user/">User</a></li><li><a href="/logout/">Log out</a></li>';
             document.querySelector('#tags').innerHTML = '<div class="tag-container">Tags: ' +
                 '<a class="tagchip" href="/tag/sky/"><span class="name">sky</span></a></div>';
             document.querySelector('#content').insertAdjacentHTML('beforeend',

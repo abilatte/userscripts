@@ -25,8 +25,6 @@
             ['nh_api_credentials_cleared_v1', 'nh_api_credentials_v1']
         ]);
         const revisions = new Map();
-        // 缓存包含预演和排队中的值，只有管理器确认过的提交才能修复迟写。
-        const latestCommitted = new Map();
         const deleted = Symbol();
         const lostLease = Symbol();
         const watchers = new Map();
@@ -63,7 +61,7 @@
                 const reload = () => {
                     if (revisions.get(key) !== version) return;
                     try {
-                        const value = readStorage(key);
+                        const value = readVisible(key, readStorage(key));
                         return typeof value?.then === 'function' ? value.then(accept, failed) : accept(value);
                     } catch {
                         failed();
@@ -94,7 +92,7 @@
             if (capabilities.storage === 'memory'
                 || (capabilities.storage === 'sync' && !keys.some(key => readErrors.has(key)))) return;
             const versions = keys.map(key => revisions.get(key));
-            const results = await Promise.allSettled(keys.map(async key => readStorage(key)));
+            const results = await Promise.allSettled(keys.map(async key => readVisible(key, readStorage(key))));
             // 关联记录全部到达后再通知，读取失败不能被当成从未清除。
             for (const [i, key] of keys.entries()) {
                 if (versions[i] !== revisions.get(key)) continue;
@@ -141,13 +139,12 @@
         async function getValueAsync(key, defaultValue) {
             const retry = readErrors.has(key) || refreshErrors.has(key);
             if (capabilities.storage === 'memory' || previews.has(key)
-                || (!retry && capabilities.storage === 'async' && gmValues.has(key))) {
+                || (!retry && keyQueues.has(key) && gmValues.has(key))) {
                 return cachedValue(key, defaultValue);
             }
             const version = revisions.get(key);
             try {
-                const result = legacyGet ? legacyGet(key, defaultValue) : gm.getValue(key, defaultValue);
-                const value = await boundedRead(result);
+                const value = await readVisible(key, readStorage(key));
                 if (version !== revisions.get(key)) return cachedValue(key, defaultValue);
                 if (retry) notify(key, value);
                 return value === undefined ? defaultValue : value;
@@ -183,19 +180,15 @@
             }
         }
 
-        // 接管时旧页面可能还有不可取消的写入。待它回来后交接，失联的页面在后续取锁时淘汰。
-        function pendingOwners(last, owner, now) {
-            const pending = new Map(Object.entries(last?.pending ?? {}));
-            if (last?.owner) pending.set(last.owner, last.exp);
-            const cutoff = now - Math.max(60000, 2 * writeTimeout);
-            for (const [id, time] of pending) {
-                if (id !== owner && (!Number.isFinite(time) || time < cutoff)) pending.delete(id);
-            }
-            return pending;
-        }
+        // 租约只决定谁可以写，不能充当提交记录。两个申请者可能同时读到空租约，
+        // 甚至在对方提交后才写入自己的申请。独立的提交键不随申请或释放而变化。
+        const leaseKey = key => 'nh_pro_lock_' + key;
+        const commitKey = key => 'nh_pro_commit_' + key;
+        const pendingKey = key => 'nh_pro_pending_' + key;
+        const token = () => globalThis.crypto?.randomUUID?.() ?? Date.now() + '-' + Math.random();
 
-        // GM4 没有原子比较交换。先写短租约再确认归属，写入前后还要复核，不能替代业务值校验。
-        async function acquireLease(name, owner) {
+        async function acquireLease(name) {
+            const owner = token();
             const leaseMs = Math.min(500, Math.max(10, Math.floor(writeTimeout / 2)));
             const deadline = Date.now() + writeTimeout;
             do {
@@ -203,56 +196,37 @@
                 const now = Date.now();
                 if (!last?.owner || !Number.isFinite(last.exp) || last.exp <= now) {
                     const claim = { owner, exp: now + leaseMs };
-                    const pending = pendingOwners(last, owner, now);
-                    if (pending.size) {
-                        claim.pending = Object.fromEntries(pending);
-                        if (last.committed) claim.committed = last.committed;
-                    }
+                    if (last?.journal) claim.journal = last.journal;
                     await checkedWrite(writeStorage(name, claim));
                     const actual = await readStorage(name);
-                    if (actual?.owner === owner && actual.exp > Date.now()) return { pending, committed: claim.committed };
+                    if (actual?.owner === owner && actual.exp > Date.now()) return claim;
                 }
                 await new Promise(resolve => setTimeout(resolve, 8 + Math.floor(Math.random() * 16)));
             } while (Date.now() < deadline);
             throw new Error('GM lease timeout');
         }
 
-        async function withLease(key, operation, late) {
-            const name = 'nh_pro_lock_' + key;
-            const owner = late?.owner ?? globalThis.crypto?.randomUUID?.() ?? Date.now() + '-' + Math.random();
-            let stale = late;
+        async function withLease(key, operation) {
+            const name = leaseKey(key);
+            let stale;
             for (let retry = 0; retry <= 5; retry++) {
-                const { pending, committed } = await acquireLease(name, owner);
-                const returning = pending.delete(owner);
-                const owns = async () => (await readStorage(name))?.owner === owner;
+                const claim = await acquireLease(name);
+                const owns = async () => (await readStorage(name))?.owner === claim.owner;
                 const lease = {
-                    owner,
+                    claim,
                     async check() {
                         if (!await owns()) throw lostLease;
                     }
                 };
                 try {
-                    // A 的写入跨过租期，B 已提交并释放。若磁盘恰被 A 覆盖，先还原 B，
-                    // 再按业务规则重放 A。墓碑等导致重放无操作时，也能留下 B 的值。
-                    if (returning && stale && committed && !sameValue(stale.value, committed.value)
-                        && sameValue(await readStorage(key), stale.value)) {
-                        await lease.check();
-                        await write(key, committed.value, lease);
-                        await lease.check();
-                    }
-                    return await operation(false, lease, !!stale);
+                    return await operation(lease, stale);
                 } catch (error) {
                     if (error !== lostLease) throw error;
                     stale = lease.written ?? stale;
                 } finally {
                     if (await owns()) {
-                        if (lease.timedOut) pending.set(owner, Date.now());
-                        let release = gm?.deleteValue || legacyDelete ? deleted : null;
-                        if (pending.size) {
-                            release = { exp: 0, pending: Object.fromEntries(pending) };
-                            const latest = lease.committed ?? lease.written ?? committed;
-                            if (latest) release.committed = latest;
-                        }
+                        // 0 只表示短租约已释放。若管理器拒绝另建键，则在原槽保留完整提交。
+                        const release = claim.journal ? { owner: null, exp: 0, journal: claim.journal } : 0;
                         await checkedWrite(writeStorage(name, release));
                     }
                 }
@@ -260,7 +234,7 @@
             throw new Error('GM lease lost');
         }
 
-        function persist(key, operation, transaction = false, refreshBefore = []) {
+        function persist(key, operation, canRetryRead = false, refreshBefore = []) {
             if (batch.flushing) batch = { ok: true };
             const group = batch;
             const failed = () => {
@@ -269,9 +243,9 @@
                 return false;
             };
             // 读改写会先重新读取，允许它从暂时性读取错误中恢复。盲写仍须阻止。
-            if (capabilities.storage === 'memory' || (!transaction && readErrors.has(key))) return failed();
+            if (capabilities.storage === 'memory' || (!canRetryRead && readErrors.has(key))) return failed();
             const locks = globalThis.navigator?.locks;
-            const locked = typeof locks?.request === 'function' && (transaction || capabilities.storage === 'async');
+            const locked = typeof locks?.request === 'function';
             const previous = [key, prerequisites.get(key), ...refreshBefore]
                 .map(k => keyQueues.get(k)).filter(Boolean);
             let result;
@@ -284,7 +258,7 @@
                 }
             } else {
                 result = Promise.all(previous).then(() => {
-                    if (!transaction && readErrors.has(key)) throw new Error('GM read failed');
+                    if (!canRetryRead && readErrors.has(key)) throw new Error('GM read failed');
                     // 本页队列保证操作次序，Web Locks 让同源标签页的读改写互斥。
                     return locked ? withLock(locks, key, operation) : operation(false);
                 });
@@ -321,37 +295,210 @@
                 && JSON.stringify(a) === JSON.stringify(b));
         }
 
-        // 后继提交也可能还在途中。排到同键队尾复核，避免修复动作覆盖第三笔写入。
-        function repairLateWrite(key, value, previous, owner) {
-            const repair = async (_, lease) => {
-                const revision = revisions.get(key);
-                const latest = latestCommitted.get(key);
-                let actual = await readStorage(key);
-                if (latest && latest !== previous && sameValue(actual, value === deleted ? undefined : value)
-                    && !sameValue(value, latest.value)) {
-                    await lease?.check();
-                    await write(key, latest.value, lease);
-                    await lease?.check();
-                    actual = await readStorage(key);
-                }
-                if (revision === revisions.get(key) && !sameValue(actual, gmValues.get(key))) notify(key, actual);
-            };
-            void persist(key, locked => !locked && owner
-                ? withLease(key, repair, { owner, value }) : repair(locked), true);
+        // 主键也可能被旧版脚本或同步 GM 修改，不能一见差异就回滚。只标记仍在途的
+        // 异步写入，不把未确认的业务数据（可能含凭据）写进提交快照。
+        function signature(value) {
+            const text = JSON.stringify(value) ?? '';
+            let hash = 2166136261;
+            for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+            return text.length + '-' + hash;
         }
 
-        function write(key, value, lease) {
-            const previous = latestCommitted.get(key);
-            let timedOut = false;
-            return checkedWrite(writeStorage(key, value), () => {
-                if (timedOut) return repairLateWrite(key, value, previous, lease?.owner);
-                const committed = { value };
-                latestCommitted.set(key, committed);
-                if (lease) lease.written = committed;
-            }, () => {
-                timedOut = true;
-                if (lease) lease.timedOut = true;
+        // 在途标记和提交快照必须分开写。迟到的登记、撤销或释放都不能改写快照。
+        async function readMeta(key, slot, lease) {
+            if (lease?.claim.journal) return lease.claim.journal[slot];
+            const raw = await readStorage(slot === 'commit' ? commitKey(key) : pendingKey(key));
+            if (raw != null) return typeof raw === 'string' ? JSON.parse(raw) : raw;
+        }
+
+        async function saveMeta(key, slot, value, lease) {
+            await lease?.check();
+            if (!lease?.claim.journal) {
+                const name = slot === 'commit' ? commitKey(key) : pendingKey(key);
+                let timedOut = false;
+                try {
+                    await checkedWrite(writeStorage(name, JSON.stringify(value)), () => {
+                        if (timedOut && slot === 'commit') repairLateWrite(key);
+                    }, () => { timedOut = true; });
+                    return;
+                } catch (error) {
+                    // 首次登记就被拒绝时，仍可用已获租约的存储槽。必须先确认可以持久化，
+                    // 不得绕过已有的独立快照，也不能在业务写失败后改报成功。
+                    if (timedOut || !lease || slot !== 'pending' || await readStorage(name) != null
+                        || await readStorage(commitKey(key)) != null) throw error;
+                    console.warn('[nHentai Pro] GM 无法创建独立元键，改用租约槽保存快照', key);
+                    await lease.check();
+                    lease.claim.journal = {};
+                }
+            }
+            lease.claim.journal[slot] = value;
+            await checkedWrite(writeStorage(leaseKey(key), lease.claim));
+            const actual = await readStorage(leaseKey(key));
+            if (actual?.owner !== lease.claim.owner) throw lostLease;
+            if (!sameValue(actual.journal, lease.claim.journal)) throw new Error('GM snapshot rejected');
+        }
+
+        async function readState(key, raw, lease, stale) {
+            const stored = await readMeta(key, 'commit', lease);
+            // 首次读取旧数据时，兼容只能把快照保存在租约槽的管理器。
+            const journal = !stored && !lease && raw !== undefined && !globalThis.navigator?.locks?.request
+                ? (await readStorage(leaseKey(key)))?.journal : null;
+            const head = stored ?? journal?.commit ?? { seq: 0 };
+            if (!Number.isSafeInteger(head.seq) || head.seq < 0
+                || (head.seq && !Object.hasOwn(head, 'value') && !head.deleted)) throw new Error('GM invalid snapshot');
+            let current = raw, newer;
+            if (head.seq && !sameValue(raw, head.value)) {
+                const { writes = [] } = journal?.pending ?? await readMeta(key, 'pending', lease) ?? {};
+                const stamp = signature(raw);
+                const candidate = writes.map(item => item.signature).lastIndexOf(stamp);
+                const published = writes.findIndex(item => item.id === head.id);
+                // 先登记后写入。主键比快照更晚登记，说明迟到的是快照本身。
+                // 正常提交后，下一次登记会移除已确认的标记，不会落入此分支。
+                if (published >= 0 && candidate > published) newer = writes[candidate];
+                else if ((stale && (stale.timeout || head.seq !== stale.seq) && sameValue(raw, stale.value))
+                    || (candidate >= 0 && candidate !== published && writes[candidate].seq < head.seq)) {
+                    current = head.value;
+                }
+            }
+            return { raw, current, head, newer };
+        }
+
+        function readVisible(key, raw) {
+            if (capabilities.storage !== 'async') return raw;
+            return Promise.resolve(raw).then(async value => {
+                const { current, newer } = await readState(key, value);
+                // 原页可能已经关闭。先返回已确认值，再排队复核；监听回调不能等待写锁。
+                if ((newer || !sameValue(current, value)) && !keyQueues.has(key)) repairLateWrite(key);
+                return current;
             });
+        }
+
+        // 超时只结束前台等待。迟写真正落盘后重新排队取锁，与普通事务共用校验和恢复。
+        // 不重做已经向调用者报告失败的编辑，也不使用本页旧缓存覆盖其他页的新提交。
+        function repairLateWrite(key, stale) {
+            void persist(key, locked => {
+                const revision = revisions.get(key);
+                return transaction(key, locked, () => undefined, value => {
+                    if (revision === revisions.get(key) && !sameValue(value, gmValues.get(key))) notify(key, value);
+                }, [], stale);
+            }, true);
+        }
+
+        async function retire(key, lease, attempt) {
+            if (!attempt || capabilities.storage !== 'async') return;
+            const pending = await readMeta(key, 'pending', lease);
+            if (!pending?.writes.some(item => item.id === attempt.id)) return;
+            const writes = pending.writes.filter(item => item.id !== attempt.id);
+            await saveMeta(key, 'pending', { writes }, lease);
+        }
+
+        // 已确认的标记由下一笔写入回收。失联页面只占有限的短标记，最新提交本身不裁剪。
+        async function write(key, value, head, lease, previous) {
+            // 原值在发布快照期间被写回时，补写的仍是同一笔提交。
+            const restore = previous && previous.id === head.id && sameValue(value, head.value);
+            const attempt = { id: restore ? head.id : token(), seq: head.seq, value };
+            if (capabilities.storage === 'async') {
+                const pending = await readMeta(key, 'pending', lease);
+                const active = (pending?.writes ?? []).filter(item => item.id !== head.id);
+                active.push({ id: attempt.id, seq: head.seq, signature: signature(value) });
+                await saveMeta(key, 'pending', { writes: active.slice(-16) }, lease);
+                await lease?.check();
+            }
+            try {
+                await checkedWrite(writeStorage(key, value === undefined ? deleted : value), () => {
+                    if (attempt.timeout) repairLateWrite(key, attempt);
+                }, () => { attempt.timeout = true; });
+            } catch (error) {
+                if (!attempt.timeout) await retire(key, lease, attempt);
+                throw error;
+            }
+            if (lease) lease.written = attempt;
+            // 修复写也可能挂起，真正落盘前不能撤掉被覆盖值的标记。
+            if (previous && previous.id !== attempt.id) await retire(key, lease, previous);
+            return attempt;
+        }
+
+        // Web Lock 与短租约共用同一提交协议。恢复只重放本次编辑，通用层不猜测 JSON 的合并规则。
+        async function mergeAndCommit(key, locked, updater, saved, refreshBefore, lease, stale) {
+            const read = async () => {
+                try {
+                    const state = await readState(key, await readStorage(key), lease, stale);
+                    readSucceeded(key);
+                    return state;
+                } catch (error) {
+                    readFailed(key);
+                    throw error;
+                }
+            };
+            let state = await read();
+            for (let retry = 0; retry <= 5; retry++) {
+                const replay = !!stale;
+                if (refreshBefore.length) await refreshValues(refreshBefore);
+                let next = updater(state.current, replay);
+                if (!locked) {
+                    const second = await read();
+                    if (!sameValue(state.current, second.current)) next = updater(second.current, replay);
+                    state = second;
+                }
+                await lease?.check();
+                const { raw, current, head, newer } = state;
+                const skip = next === undefined || (replay && sameValue(current, next));
+                const alreadyMerged = skip && sameValue(current, raw);
+                const confirmDrift = stale && !stale.timeout && stale.seq === head.seq && !sameValue(raw, head.value);
+                if (alreadyMerged && !newer && !confirmDrift) {
+                    await retire(key, lease, stale);
+                    return saved(current);
+                }
+                // 墓碑拒绝旧进度时 updater 返回 undefined，仍要修正已经被迟写覆盖的主键。
+                const value = skip ? current : next === deleted ? undefined : next;
+                // 写后发生漂移，远端可能已合入本次操作。只确认完整值，不重复业务写入。
+                if (!alreadyMerged) stale = await write(key, value, head, lease, stale);
+                await lease?.check();
+                let actual = await readStorage(key);
+                if (!locked && sameValue(actual, value)) {
+                    // 不同任务中的两笔写入可能都在首次核对时命中。
+                    await new Promise(resolve => setTimeout(resolve, 0));
+                    actual = await readStorage(key);
+                }
+                const latest = await readMeta(key, 'commit', lease);
+                await lease?.check();
+                if (sameValue(actual, value) && latest?.id === head.id) {
+                    const seq = Math.max(head.seq, newer ? newer.seq + 1 : 0) + 1;
+                    const id = alreadyMerged && newer ? newer.id : stale.id;
+                    const committed = { seq, id, at: Date.now() };
+                    if (value === undefined) committed.deleted = true;
+                    else committed.value = value;
+                    await saveMeta(key, 'commit', committed, lease);
+                    await lease?.check();
+                    // 管理器保存快照期间，未使用同一把锁的写入仍可能将主键退回原值。
+                    const after = await read();
+                    if (after.head.id === committed.id && sameValue(after.raw, value)) return saved(value);
+                    if (after.head.id === committed.id && sameValue(after.raw, raw)) {
+                        stale = await write(key, value, committed, lease, stale);
+                        await lease?.check();
+                        const repaired = await read();
+                        if (repaired.head.id === committed.id && sameValue(repaired.raw, value)) return saved(value);
+                    }
+                }
+                state = await read();
+            }
+            await retire(key, lease, stale);
+            notify(key, state.current);
+            throw new Error('GM write conflict');
+        }
+
+        function transaction(key, locked, updater, saved, refreshBefore = [], late) {
+            const run = (lease, stale = late) => mergeAndCommit(key, locked, updater, saved, refreshBefore, lease, stale);
+            return locked ? run() : withLease(key, run);
+        }
+
+        function setValue(key, value) {
+            revisions.set(key, Symbol());
+            if (value === deleted) gmValues.delete(key);
+            else gmValues.set(key, value);
+            return persist(key, locked => locked || capabilities.storage === 'async'
+                ? transaction(key, locked, () => value, () => {})
+                : checkedWrite(writeStorage(key, value)));
         }
 
         // updater 返回 undefined 表示跳过写入。进度允许先在缓存预演，持久化时仍以最新值为准。
@@ -396,25 +543,10 @@
                 }
             }
 
-            function update(locked, lease, replaying = false) {
+            function update(locked) {
                 const revision = revisions.get(key);
-                function verify(next) {
-                    return then(read(), actual => {
-                        // GM4 可能在不同任务内依次完成两笔已发出的写入。首次核对命中时，
-                        // 再让出一轮事件循环，避免双方都只看到自己刚写的值。
-                        if (capabilities.storage === 'async' && sameValue(actual, next)) {
-                            return new Promise(resolve => setTimeout(resolve, 0)).then(read);
-                        }
-                        return actual;
-                    });
-                }
                 function saved(value) {
                     discardPreview();
-                    if (lease && value !== undefined) {
-                        // 重放时远端可能已合入本次操作，后续修复应以校验后的完整值为准。
-                        lease.committed = { value };
-                        if (lease.written) latestCommitted.set(key, lease.committed);
-                    }
                     const changed = revision !== revisions.get(key);
                     remember(key, value);
                     if (capabilities.storage === 'async') {
@@ -423,17 +555,24 @@
                     }
                     watchers.get(key)?.();
                 }
-                function commit(current, next, retries) {
-                    return then(lease?.check(), () => save(current, next, retries));
+                function queued() {
+                    return transaction(key, locked, (current, replay) => {
+                        // 写入失败撤回预演时，需要回到实际读到的值，包括其他页刚提交的删除。
+                        if (revision === revisions.get(key)) gmValues.set(key, current);
+                        return updater(current, replay);
+                    }, saved, refreshBefore);
                 }
-                function save(current, next, retries) {
-                    if (revision === revisions.get(key)) gmValues.set(key, current);
-                    if (next === undefined || ((replaying || retries) && sameValue(current, next))) return saved(current);
-                    return then(write(key, next, lease), () => {
-                        if (locked) return saved(next);
-                        // 两页可能都已读完旧快照才开始写。核对落盘值，让出微任务后重放。
-                        return then(verify(next), actual => then(lease?.check(), () => {
-                            if (sameValue(actual, next)) return saved(actual);
+                if (locked || capabilities.storage === 'async') return queued();
+                // 无 Web Locks 的同步 GM 不建任何辅助键，必须在当前调用栈内完成正常读改写。
+                function attempt(current, retries = 0) {
+                    const replay = retries > 0;
+                    const next = updater(current, replay);
+                    return then(read(), latest => {
+                        const value = sameValue(current, latest) ? next : updater(latest, replay);
+                        if (revision === revisions.get(key)) gmValues.set(key, latest);
+                        if (value === undefined || (replay && sameValue(latest, value))) return saved(latest);
+                        return then(checkedWrite(writeStorage(key, value)), () => then(read(), actual => {
+                            if (sameValue(actual, value)) return saved(actual);
                             if (retries >= 5) {
                                 notify(key, actual);
                                 throw new Error('GM write conflict');
@@ -442,24 +581,11 @@
                         }));
                     });
                 }
-                function attempt(current, retries = 0) {
-                    const replay = replaying || retries > 0;
-                    const apply = () => {
-                        const next = updater(current, replay);
-                        if (locked || (replay && next === undefined)) return commit(current, next, retries);
-                        // 让出期间也可能发生写入，每轮都以第二次读取为准。
-                        return then(read(), latest =>
-                            commit(latest, sameValue(current, latest) ? next : updater(latest, replay), retries));
-                    };
-                    // 取得主记录后再复核关联键，避免等待读取摘要时漏掉新进度。重放也须重新复核。
-                    return refreshBefore.length && capabilities.storage === 'async'
-                        ? refreshValues(refreshBefore).then(apply) : apply();
-                }
-                return then(read(), attempt);
+                const first = read();
+                return then(first, capabilities.storage === 'async' ? queued : attempt);
             }
 
-            const result = persist(key, locked => !locked && capabilities.storage === 'async'
-                ? withLease(key, update) : update(locked), true, refreshBefore);
+            const result = persist(key, update, true, refreshBefore);
             if (preview) then(result, ok => {
                 if (ok || previews.get(key) !== preview) return;
                 discardPreview();
@@ -506,7 +632,7 @@
                         capabilities.storage = 'async';
                         if (!gmValues.has(key)) readFailed(key);
                         const revision = revisions.get(key);
-                        boundedRead(value).then(result => {
+                        readVisible(key, boundedRead(value)).then(result => {
                             if (revision === revisions.get(key)) notify(key, result);
                         }, () => {
                             if (revision === revisions.get(key) && !readErrors.has(key)) readFailed(key);
@@ -518,16 +644,8 @@
                 return cachedValue(key, defaultValue);
             },
             updateValue,
-            setValue(key, value) {
-                revisions.set(key, Symbol());
-                gmValues.set(key, value);
-                return persist(key, () => write(key, value));
-            },
-            deleteValue(key) {
-                revisions.set(key, Symbol());
-                gmValues.delete(key);
-                return persist(key, () => write(key, deleted));
-            },
+            setValue,
+            deleteValue: key => setValue(key, deleted),
             async flush() {
                 const group = batch;
                 // 同一批的保存方和调用方都能看到失败。后续写入单独计入下一批。

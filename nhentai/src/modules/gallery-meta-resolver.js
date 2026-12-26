@@ -17,13 +17,8 @@
             return Boolean(entry && (Date.now() - entry.fetchedAt) < this.cacheTtlMs);
         },
 
-        isPrivateFavorites(pathname = location.pathname) {
-            return /^\/user\/favorites\/?$/.test(pathname);
-        },
-
-        isPrivateAccessBlocked(session) {
-            return !session.loggedIn || session.conflict || session.accountMismatch || session.expired || session.privateFavoritesBlocked;
-        },
+        isPrivateFavorites: isPrivateFavoritesPath,
+        isPrivateAccessBlocked: isPrivateFavoritesAccessBlocked,
 
         // 私人列表未能验主与普通的“列表缺少这本”不同。前者不能派生被动详情请求。
         blocksPassiveDetail(session, privateFavorites = this.isPrivateFavorites()) {
@@ -451,8 +446,6 @@
         }
         // 列表缓存可能已淘汰，或新账号尚未返回屏蔽字段，不能等待下一轮元数据覆盖。
         for (const gallery of queryAll(document, GALLERY_SELECTORS.gallery)) {
-            delete gallery.dataset.nhBlacklisted;
-            delete gallery.dataset.nhUnblacklisted;
-            gallery.classList.toggle(GALLERY_STATE_CLASSES.blacklisted, false);
+            clearGalleryBlacklistState(gallery);
         }
     });

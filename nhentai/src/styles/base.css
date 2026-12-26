@@ -470,7 +470,7 @@ input:checked + .nh-slider:before { transform: translateX(18px); }
 }
 
 /* 原站决定导航排列与折叠状态，只调整注入的两个控件。 */
-ul.menu.left > li.dropdown:has(> a .fa-bars, > button .fa-bars):has(> .dropdown-menu) { display: none !important; }
+:is(nav, #site-menu) ul.menu.left > li.dropdown:has(> a .fa-bars, > button .fa-bars):has(> .dropdown-menu):not(:is(main, #content, article) *) { display: none !important; }
 #nh-web-settings-btn, #nh-lang-filter { box-sizing: border-box; max-width: 100%; vertical-align: middle; }
 #nh-web-settings-btn > a {
     box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center;
