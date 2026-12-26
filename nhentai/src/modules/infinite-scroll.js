@@ -433,8 +433,15 @@
             return true;
         },
 
-        assertCanFetch(session) {
+        isAutoLoadPaused(manual) {
+            return !manual && typeof GalleryRuntimeBridge !== 'undefined' && GalleryRuntimeBridge.isPassiveNetworkPaused?.();
+        },
+
+        assertCanFetch(session, manual) {
             assertPageSession(session);
+            if (this.isAutoLoadPaused(manual)) {
+                throw Object.assign(new Error('Automatic pagination paused'), { paused: true });
+            }
             if (GalleryMeta.getRateLimitRemainingMs?.() > 0) {
                 throw Object.assign(new Error('Pagination cooldown'), { cooldown: true });
             }
@@ -715,7 +722,7 @@
             return { entries, pagination };
         },
 
-        async resolveApiTagId(namespace, slug, requestToken, session) {
+        async resolveApiTagId(namespace, slug, requestToken, beforeFetch) {
             const key = `${namespace}:${slug}`;
             if (this.tagIdBySlugCache.has(key)) return this.tagIdBySlugCache.get(key);
             const currentTag = NhentaiUserscriptBridge.getCurrentTag();
@@ -730,7 +737,7 @@
                 return tagId;
             }
             const payload = await requestNhentaiApiJson(`/api/v2/tags/${encodeURIComponent(namespace)}/${encodeURIComponent(slug)}`, {
-                method: 'GET', beforeFetch: () => this.assertCanFetch(session)
+                method: 'GET', beforeFetch
             });
             if (!this.isRequestTokenActive(requestToken)) return 0;
             const tagId = Number(payload?.id || payload?.result?.id || payload?.data?.id || 0);
@@ -743,8 +750,8 @@
 
         createRemoveFavoriteButton(gallery, id) {
             const session = currentPageSession();
-            const generation = session.generation;
-            const ownerId = session.verifiedUserId || session.siteId;
+            const { accountEpoch } = session;
+            const ownerId = session.ownerId || session.siteId;
             const button = document.createElement('button');
             button.type = 'button';
             button.className = 'remove-button nh-unfavorite';
@@ -756,18 +763,19 @@
                 event.stopPropagation();
                 if (button.disabled) return;
                 button.disabled = true;
+                const owner = currentPageSession();
                 try {
                     let state;
                     if (typeof FavoriteService !== 'undefined') {
-                        state = await FavoriteService.remove(id, generation, ownerId);
+                        state = await FavoriteService.remove(id, accountEpoch, ownerId);
                     } else {
-                        const owner = currentPageSession();
-                        if (owner.generation !== generation) throw Object.assign(new Error('Account changed'), { accountChanged: true });
+                        if (owner.accountEpoch !== accountEpoch) throw Object.assign(new Error('Account changed'), { accountChanged: true });
                         const userId = await verifyPageSessionOwner(owner, { ownerId });
                         state = await requestFavoriteState(id, 'DELETE', owner, () => assertAccountOwner(owner, userId, ownerId));
                     }
-                    if (state === 'unfavorited' && currentPageSession().generation === generation) gallery.remove();
+                    if (state === 'unfavorited' && currentPageSession() === owner) gallery.remove();
                 } catch (error) {
+                    if (error.status === 401) expirePageSession(owner);
                     const message = error.accountChanged || error.accountMismatch
                         ? accountErrorText(error) : getApiFailureText('unfavorite', error.status);
                     showToast(message, { type: 'error' });
@@ -836,14 +844,14 @@
             return container;
         },
 
-        async fetchNextPageViaApi(requestUrl, requestToken, session = currentPageSession()) {
+        async fetchNextPageViaApi(requestUrl, requestToken, session = currentPageSession(), manual = false) {
             const parsed = new URL(requestUrl, location.origin);
             const pathname = parsed.pathname;
             const page = this.getPageNumberFromUrl(requestUrl);
             const sort = parsed.searchParams.get('sort') || 'date';
             let endpoint = '';
             const beforeFetch = () => {
-                this.assertCanFetch(session);
+                this.assertCanFetch(session, manual);
                 if (requestToken && !this.isRequestTokenActive(requestToken)) throw new Error('Stale pagination request');
             };
             beforeFetch();
@@ -860,7 +868,7 @@
             } else {
                 const nsMatch = pathname.match(/^\/(tag|artist|group|parody|character|language|category)\/([^/]+)\/?$/);
                 if (!nsMatch) return null;
-                const tagId = await this.resolveApiTagId(nsMatch[1], decodeURIComponent(nsMatch[2]), requestToken, session);
+                const tagId = await this.resolveApiTagId(nsMatch[1], decodeURIComponent(nsMatch[2]), requestToken, beforeFetch);
                 if (!tagId || !this.isRequestTokenActive(requestToken)) return null;
                 endpoint = `/api/v2/galleries/tagged?tag_id=${tagId}&sort=${encodeURIComponent(sort)}&page=${page}`;
             }
@@ -954,6 +962,7 @@
             suppressRouteRefresh(2200, requestUrl);
             // 保留站点原有 history state，避免后退时 URL 已变化但路由状态丢失。
             history.replaceState(history.state, '', requestUrl);
+            if (typeof GalleryBlocklist !== 'undefined') GalleryBlocklist.syncRoute?.();
             this.deferredRouteSyncFromUrl = '';
             this.lastSyncedRouteUrl = normalizeRouteUrl(requestUrl);
             syncObservedUrl(requestUrl);
@@ -977,7 +986,7 @@
             this.failureStatus = error?.status || 0;
             this.accountError = error.accountMismatch || error.accountChanged ? accountErrorText(error) : '';
             if (this.accountError) showToast(this.accountError, { type: 'error' });
-            if (this.failureStatus === 429) GalleryMeta.noteRateLimit(error.headers, 429);
+            if (this.failureStatus === 429 && !error.rateLimitNoted) GalleryMeta.noteRateLimit(error.headers, 429);
             const now = Date.now();
             const backoff = this.failureStatus === 429 ? GalleryMeta.getRateLimitRemainingMs() : 0;
             const auth = !!this.accountError || [401, 403].includes(this.failureStatus);
@@ -1096,6 +1105,7 @@
         async loadNextPage({ manual = false } = {}) {
             if (this.isLoadingState() || !this.hasNextPage() || this.hasReadingOverlay()) return;
             if (this.pauseForRateLimit()) return;
+            if (this.isAutoLoadPaused(manual)) return;
             const initialUrl = location.href;
             if (!manual && (this.manualRetryRequired || this.pausedForEmptyPages)) return;
 
@@ -1131,9 +1141,9 @@
                 // 优先走 /api/v2/* 列表 JSON：规避 Cloudflare 对 fetch(HTML) 的 403 拦截，且自带页数与标签元数据。
                 let apiResult = null;
                 try {
-                    apiResult = await this.fetchNextPageViaApi(requestUrl, requestToken, session);
+                    apiResult = await this.fetchNextPageViaApi(requestUrl, requestToken, session, manual);
                 } catch (apiError) {
-                    if (privateFavorites || apiError.accountMismatch || apiError.accountChanged || apiError.cooldown
+                    if (privateFavorites || apiError.paused || apiError.accountMismatch || apiError.accountChanged || apiError.cooldown
                         || [401, 403, 429].includes(apiError?.status)) throw apiError;
                     apiResult = null;
                 }
@@ -1145,7 +1155,7 @@
                 if (!apiResult) {
                     // 私人 API 的授权可能来自 Key，HTML 则始终使用浏览器 Cookie，不能切换凭据回退。
                     if (privateFavorites) throw new Error('No valid private favorites in pagination response');
-                    this.assertCanFetch(session);
+                    this.assertCanFetch(session, manual);
                     const res = await fetch(target.href, { mode: 'same-origin', credentials: 'same-origin' });
                     if (!res.ok) {
                         const error = new Error(res.statusText || `HTTP ${res.status}`);
@@ -1191,7 +1201,12 @@
                 this.finishLoadWithObserver();
             } catch (error) {
                 if (!this.isRequestTokenActive(requestToken)) {
-                    if (error.status === 429) GalleryMeta.noteRateLimit(error.headers, 429);
+                    if (error.status === 429 && !error.rateLimitNoted) GalleryMeta.noteRateLimit(error.headers, 429);
+                    return;
+                }
+                if (error.paused) {
+                    this.lastAttemptAt = 0;
+                    this.syncStatusByNextUrl();
                     return;
                 }
                 this.handleLoadError(error);

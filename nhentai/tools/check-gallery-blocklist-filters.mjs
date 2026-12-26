@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -159,6 +160,7 @@ async function tab(gm4, gm, lang = 'zh', locks) {
             disconnect() {}
         },
         window, document, location: window.location, AbortController, URL, queueMicrotask, requestAnimationFrame: fn => fn(),
+        history: { replaceState(_, __, href) { window.location.href = new URL(href, window.location).href; } },
         console: { ...console, warn: (...args) => stats.warnings.push(args) },
         setTimeout(fn, delay) {
             stats.timers.push(delay);
@@ -455,11 +457,47 @@ for (const gm4 of [false, true]) {
     pass((gm4 ? 'GM4' : 'GM') + ' · 组合筛选、标签翻译、未知数据补齐、拉黑优先、空页熔断、节点复用与零额外请求');
 }
 
-for (const separateTasks of [false, true]) {
+{
     const gm = {};
     const [a, b] = await Promise.all([tab(true, gm), tab(true, gm)]);
+    const lockKey = 'nh_pro_lock_' + blockKey;
+    const started = Promise.withResolvers(), resume = Promise.withResolvers();
+    const writes = [];
+    a.stats.waitForWrite = (key, raw) => {
+        if (key === blockKey && !writes.length) {
+            started.resolve(Object.keys(JSON.parse(raw)));
+            return resume.promise;
+        }
+    };
+    a.stats.afterWrite = b.stats.afterWrite = (key, raw) => {
+        if (key === blockKey) writes.push(Object.keys(JSON.parse(raw)));
+    };
+    const first = a.GalleryBlocklist.block(11);
+    assert.deepEqual(await started.promise, ['11']);
+    assert(gm[lockKey].owner && gm[lockKey].exp > Date.now());
+    gm[lockKey] = { ...gm[lockKey], exp: Date.now() - 1 }; // A 被后台冻结至租约过期。
+    assert(await b.GalleryBlocklist.block(22));
+    assert.deepEqual(writes, [['22']]);
+    resume.resolve();
+    assert(await first);
+    assert.deepEqual(writes[1], ['11']);
+    assert.deepEqual(Object.keys(JSON.parse(gm[blockKey])), ['11', '22']);
+    for (const env of [a, b]) {
+        assert.deepEqual(Object.keys(await env.GalleryBlocklist.exportData()), ['11', '22']);
+        assert.deepEqual(env.visible(), [false, false, true, true]);
+    }
+    assert(!gm[lockKey]);
+    pass('无 Web Locks 双 GM4 黑名单，A 挂起至 B 写完 [22]，A 迟写 [11] 后两页均隐藏 [11, 22]');
+}
+
+for (const separateTasks of [false, true]) {
+    // 单独模拟租约键在两页间不可见，强制穿透互斥，继续覆盖写后重放。
+    let raw;
+    const storage = () => ({ get [blockKey]() { return raw; }, set [blockKey](value) { raw = value; } });
+    const [a, b] = await Promise.all([tab(true, storage()), tab(true, storage())]);
     const gate = Promise.withResolvers(), writes = [];
     a.stats.waitForWrite = b.stats.waitForWrite = (key, raw) => {
+        if (key === 'nh_pro_lock_' + blockKey) return;
         assert.equal(key, blockKey);
         writes.push(Object.keys(JSON.parse(raw)));
         if (writes.length === 2) gate.resolve();
@@ -467,7 +505,7 @@ for (const separateTasks of [false, true]) {
     };
     assert.deepEqual(await Promise.all([a.GalleryBlocklist.block(11), b.GalleryBlocklist.block(22)]), [true, true]);
     assert.deepEqual(writes, [['11'], ['22'], ['11', '22']]);
-    assert.deepEqual(Object.keys(JSON.parse(gm[blockKey])), ['11', '22']);
+    assert.deepEqual(Object.keys(JSON.parse(raw)), ['11', '22']);
     assert(a.GalleryBlocklist.has(11) && a.GalleryBlocklist.has(22));
     assert.deepEqual(Object.keys(await b.GalleryBlocklist.exportData()), ['11','22']);
     pass('无锁双页黑名单都完成两次读取后才放行写入，重放收敛为 [11, 22] / '
@@ -568,6 +606,96 @@ for (const gm4 of [false, true]) {
     assert(!compat.hasReadError(blockKey));
     assert.deepEqual(Object.keys(await blocks.exportData()), ['22']);
     pass('GM4 首次读取失败时没有可回滚的快照，不保留未提交项，恢复后可继续写入');
+}
+
+{
+    const { Config, window, $, stats, InfiniteScroll: scroll, GalleryFilters: filters,
+        GalleryRuntimeBridge: bridge } = await tab(true, {});
+    Config.settings.enableInfiniteScroll = false;
+    scroll.init();
+    assert(!scroll.wheelHandler && !scroll.touchHandler);
+    const events = ['wheel', 'touchmove', 'pointerdown', 'keydown'];
+    const pagehide = getEventListeners(window, 'pagehide').length; // Config 也在离页时保存。
+    const check = count => {
+        for (const type of events) assert.equal(getEventListeners(window, type).length, count, type);
+        assert.equal(getEventListeners(window, 'pagehide').length, pagehide + count);
+        assert.equal(bridge.isPassiveNetworkPaused(), Boolean(count));
+    };
+    // EventTarget.dispatchEvent 不能创建受信事件，直接投递模拟的原生输入到实际注册的回调。
+    function input(type, fields) {
+        for (const listener of getEventListeners(window, type)) listener({ type, isTrusted: true, ...fields });
+    }
+    check(0);
+    for (const [type, fields] of [
+        ['wheel', { deltaY: 80 }], ['touchmove', { touches: [{ clientY: 20 }] }],
+        ['pointerdown', { button: 1 }], ...['PageDown', ' ', 'ArrowDown'].map(key => ['keydown', { key }])
+    ]) {
+        const before = stats.refreshes;
+        filters.change({ minPages: 40 });
+        filters.suppressAutoRefill();
+        check(1);
+        window.dispatchEvent(Object.assign(new Event('wheel'), { deltaY: 80 }));
+        window.dispatchEvent(new Event('scroll'));
+        input('keydown', { key: 'PageDown', target: $('#nh-filter-panel select') });
+        input('keydown', { key: 'ArrowDown', defaultPrevented: true });
+        input('keydown', { key: 'a' });
+        input('pointerdown', { button: 0, target: $('.nh-filter-toggle') });
+        input('wheel', { deltaY: 10, ctrlKey: true });
+        input('touchmove', { touches: [{}, {}] });
+        check(1);
+        assert.equal(stats.refreshes, before);
+        input(type, fields);
+        check(0);
+        await tick();
+        assert.equal(stats.refreshes, before + 1, type + ' 应唤醒一次角标及预取扫描');
+        assert(!scroll.inputIntentSinceInit);
+    }
+    const before = stats.refreshes;
+    filters.suppressAutoRefill();
+    filters.cleanup();
+    check(0);
+    filters.suppressAutoRefill();
+    window.dispatchEvent(new Event('pagehide'));
+    check(0);
+    filters.suppressAutoRefill();
+    window.location.pathname = '/g/88/';
+    filters.mount();
+    check(0);
+    await tick();
+    assert.equal(stats.refreshes, before);
+    assert.equal(stats.requests, 0);
+    pass('关闭无限滚动后滚轮、触摸、指针和翻页键独立恢复角标与预取，暂停结束或销毁后无残留监听');
+}
+
+{
+    const { GalleryBlocklist: blocks, InfiniteScroll: scroll, window, cards, $, stats } = await tab(true, {});
+    assert(await blocks.block(11));
+    const check = revealed => {
+        assert.equal(blocks.revealBlocked, revealed);
+        assert.equal(!!cards[0].offsetParent, revealed);
+        assert.equal(cards[0].classList.contains('nh-block-revealed'), revealed);
+        assert.equal($('.nh-filter-reveal')['aria-pressed'], String(revealed));
+    };
+    blocks.setReveal(true);
+    check(true);
+    scroll.syncRouteAfterAppend('/?page=2', window.location.href);
+    assert.equal(window.location.search, '?page=2');
+    blocks.syncRoute(); // W5-A 在替换 URL 后调用，期间不执行列表渲染。
+    check(false);
+    assert.match($('.nh-filter-count').textContent, /显示 3 本/);
+    blocks.setReveal(true);
+    window.location.hash = 'anchor';
+    blocks.syncRoute();
+    check(true);
+    window.location.search = '?page=3';
+    blocks.apply(cards[1], '22');
+    check(false);
+    blocks.setReveal(true);
+    window.location.pathname = '/search/';
+    window.dispatchEvent(new Event('popstate'));
+    check(false);
+    assert.equal(stats.refreshes + stats.requests, 0);
+    pass('无限滚动推进 /?page=2 后同步复位临时显示、旧卡片和按钮，增量 apply 与后退同样复位');
 }
 
 for (const gm4 of [false, true]) {
@@ -753,8 +881,10 @@ async function browserCheck() {
                 if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: fixture()
                     .replace('enableMetaPersistentCache:false, langFilter', "enableMetaPersistentCache:false, previewMode:'inline', langFilter")
                     .replace('aspect-ratio:5/7', 'height:460px') });
-                if (url.pathname === '/user/favorites') return route.fulfill({ contentType: 'text/html', body: fixture().replace(
-                    'enableMetaPersistentCache:false, langFilter', "enableMetaPersistentCache:false, previewMode:'click', langFilter") });
+                if (url.pathname === '/user/favorites') return route.fulfill({ contentType: 'text/html', body: fixture()
+                    .replace('<li><a href="/login/">Login</a></li><li><a href="/register/">Register</a></li>',
+                        '<li><a href="/users/42/user/">User</a></li><li><a href="/logout/">Log out</a></li>')
+                    .replace('enableMetaPersistentCache:false, langFilter', "enableMetaPersistentCache:false, previewMode:'click', langFilter") });
                 return route.abort();
             });
             await page.goto('https://local.invalid/user/favorites');

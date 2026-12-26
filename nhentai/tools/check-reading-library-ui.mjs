@@ -343,6 +343,40 @@ for (const asyncGM of [false, true]) {
     console.log('[PASS] 1/1 与未读分组、跨页标记复核、原生关闭及迟到事件隔离 / ' + (asyncGM ? 'GM4' : '同步 GM'));
 }
 
+for (const asyncGM of [false, true]) {
+    const { ReadingLibraryUI: ui, ReadingModeStorage: progress, ReadingMode: mode,
+        GMCompat: gm, document, store, warnings } = sandbox(asyncGM);
+    await gm.init();
+    const old = Date.now() - 1000;
+    progress.set(201, { page: 1, total: 1, updatedAt: old });
+    assert.ok(await gm.flush());
+    Object.assign(mode, { sessionId: 'old', source: 'detail', currentGalleryId: '201', openedAt: old,
+        hasChangedPage: false, currentPage: 1, totalPages: 1 });
+    // 同一批删除的时间相同，按数字 ID 顺序保留前 200 条，最后一本只剩删除下界。
+    await progress.erase(Array.from({ length: 201 }, (_, i) => i + 1));
+    const snapshot = JSON.parse(store.get(progressKey));
+    const floor = snapshot._meta.floor;
+    assert(floor > old);
+    assert.equal(Object.values(snapshot).filter(item => item.deletedAt).length, 200);
+    assert(!snapshot[201]);
+    mode.persistProgress();
+    assert.ok(await gm.flush());
+    assert.deepEqual(JSON.parse(store.get(progressKey)), snapshot, '旧会话未翻页退出不能复活已淘汰的进度');
+
+    Object.assign(mode, { sessionId: 'new', currentGalleryId: '888', openedAt: floor + 1 });
+    mode.persistProgress();
+    assert.ok(await gm.flush());
+    const record = { page: 1, total: 1, updatedAt: floor + 1 };
+    assert.deepEqual(JSON.parse(store.get(progressKey)), { ...snapshot, 888: record });
+    assert.equal(progress.getReadingState(progress.get(888)), 'finished');
+    await ui.open('finished');
+    assert.deepEqual(document.querySelectorAll('.nh-library-card').map(node => node.dataset.galleryId), ['888']);
+    ui.close();
+    assert.deepEqual(warnings, []);
+    console.log('[PASS] 201 条删除后旧会话退出不复活，新作品 888 未翻页保存 1/1 并显示在已读分组 / '
+        + (asyncGM ? 'GM4' : '同步 GM'));
+}
+
 for (const asyncGM of [false, true]) for (const marked of [false, true]) {
     const version = { page: 7, total: 500, updatedAt: 100 };
     const ids = [11, 12, 13, 14, 15, 16, 17];

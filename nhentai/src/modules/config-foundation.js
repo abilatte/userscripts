@@ -509,7 +509,11 @@
     };
     Config.settings = Config.normalize({});
     Config.committedSettings = Config.snapshot();
-    GMCompat.watchValues(CREDENTIAL_KEYS, () => Config.syncCredentials());
+    GMCompat.watchValues(CREDENTIAL_KEYS, () => {
+        const previousKey = Config.settings.apiKey;
+        Config.syncCredentials();
+        if (Config.settings.apiKey !== previousKey) Config.onCredentialsChange?.();
+    });
     window.addEventListener('pagehide', () => Config.flush());
 
     const Dict = {

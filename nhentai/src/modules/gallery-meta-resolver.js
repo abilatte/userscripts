@@ -17,6 +17,19 @@
             return Boolean(entry && (Date.now() - entry.fetchedAt) < this.cacheTtlMs);
         },
 
+        isPrivateFavorites(pathname = location.pathname) {
+            return /^\/user\/favorites\/?$/.test(pathname);
+        },
+
+        isPrivateAccessBlocked(session) {
+            return !session.loggedIn || session.conflict || session.accountMismatch || session.expired || session.privateFavoritesBlocked;
+        },
+
+        // 私人列表未能验主与普通的“列表缺少这本”不同。前者不能派生被动详情请求。
+        blocksPassiveDetail(session, privateFavorites = this.isPrivateFavorites()) {
+            return session.accountMismatch || (privateFavorites && (this.isPrivateAccessBlocked(session) || !session.verifiedUserId));
+        },
+
         getContext() {
             const pathname = location.pathname;
             const searchParams = new URLSearchParams(location.search);
@@ -56,7 +69,7 @@
             }
 
             if (
-                /^\/user\/favorites\/?$/.test(pathname)
+                this.isPrivateFavorites(pathname)
                 || /^\/favorites\/?$/.test(pathname)
                 || /^\/users\/[^/]+\/favorites\/?$/.test(pathname)
             ) {
@@ -201,7 +214,7 @@
                 const sort = encodeURIComponent(context.sort || 'date');
                 return fetchList(`/api/v2/search?query=${query}&sort=${sort}&page=${context.page}`);
             }
-            if (context.type === 'favorites' && /^\/user\/favorites\/?$/.test(context.pathname)) {
+            if (context.type === 'favorites' && this.isPrivateFavorites(context.pathname)) {
                 const query = encodeURIComponent(context.query);
                 const sort = encodeURIComponent(context.sort);
                 return fetchList(`/api/v2/favorites?q=${query}&sort=${sort}&page=${context.page}`);
@@ -280,16 +293,21 @@
             if (!context) return null;
             if (this.hasRecentFailure(context.signature)) return null;
 
-            const cachedEntry = this.getActiveEntry(context.signature);
-            if (this.isFresh(cachedEntry) && this.hasAllTargets(cachedEntry, targetIds)) return cachedEntry;
-
-            const seededEntry = this.seedFromUserscriptContext(context);
-            if (seededEntry && this.hasAllTargets(seededEntry, targetIds)) {
-                return seededEntry;
+            const privateFavorites = this.isPrivateFavorites();
+            if (privateFavorites && (session.conflict || session.accountMismatch || !session.loggedIn)) {
+                session.privateFavoritesBlocked = true;
+                return null;
             }
-            // 当前页列表已就绪时缺失的 id 不属于这一页（如无限滚动后地址栏已切到下一页），重复请求同一页也拿不到。
-            if (seededEntry) return seededEntry;
-            if (this.isFresh(cachedEntry)) return cachedEntry;
+            // 未验主或上次校验失败时，缺项必须走私人列表入口，不能用旧种子跳过核实。
+            const needsVerification = privateFavorites && this.blocksPassiveDetail(session, true);
+            const cachedEntry = needsVerification ? null : this.getActiveEntry(context.signature);
+            if (!needsVerification) {
+                if (this.isFresh(cachedEntry) && this.hasAllTargets(cachedEntry, targetIds)) return cachedEntry;
+                // 当前页列表已就绪时缺失的 id 不属于这一页，重复请求同一页也拿不到。
+                const seededEntry = this.seedFromUserscriptContext(context);
+                if (seededEntry) return seededEntry;
+                if (this.isFresh(cachedEntry)) return cachedEntry;
+            }
             if (RequestQueue.isRateLimited() || (passive && isViewportNetworkPaused())) return cachedEntry;
             if (this.inFlightPromise && this.inFlightSignature === context.signature
                 && this.inFlightGeneration === this.generation) return this.inFlightPromise;
@@ -300,9 +318,11 @@
             const requestPromise = this.fetchPageEntries(context, session, passive)
                 .then(entries => {
                     if (currentPageSession().generation !== sessionGeneration) return null;
+                    if (privateFavorites && this.isPrivateAccessBlocked(session)) return null;
                     return this.storeEntries(context.signature, entries, generation);
                 })
                 .catch(error => {
+                    if (privateFavorites && !error.paused && !error.accountChanged) session.privateFavoritesBlocked = true;
                     if (error?.status === 429) {
                         RequestQueue.handleRateLimitedResponse(error);
                         return null;
@@ -333,6 +353,9 @@
             if (!targetId) return null;
             const fullCached = cache.get(targetId);
             if (fullCached) return fullCached;
+            if (this.isPrivateFavorites() && this.isPrivateAccessBlocked(currentPageSession())) {
+                return this.getStoredMeta(this.getActiveEntry(), targetId, allowPartial);
+            }
             const userscriptMeta = this.getUserscriptMeta(targetId, { allowPartial });
             if (userscriptMeta) {
                 if (isCompleteMeta(userscriptMeta, targetId)) cache.set(targetId, userscriptMeta);
@@ -354,7 +377,7 @@
             if (!context) return null;
 
             const cachedEntry = this.getActiveEntry(context.signature);
-            if (this.isFresh(cachedEntry) && cachedEntry.byId.has(targetId)) {
+            if (this.isFresh(cachedEntry) && cachedEntry.byId.has(targetId) && !this.blocksPassiveDetail(session)) {
                 return this.getStoredMeta(cachedEntry, targetId, allowPartial);
             }
 
@@ -372,12 +395,13 @@
         },
 
         prewarm(galleryIds = []) {
-            currentPageSession();
+            const session = currentPageSession();
             const missingIds = galleryIds
                 .map(id => String(id || ''))
                 .filter(id => id && !this.resolveLocal(id, { allowPartial: true }));
             if (!missingIds.length) return;
             if (RequestQueue.isRateLimited() || isViewportNetworkPaused()) {
+                if (this.blocksPassiveDetail(session)) return;
                 return Promise.all(missingIds.map(id => RequestQueue.readStored(id)));
             }
             return this.ensureContextEntries(missingIds, { passive: true });
@@ -424,5 +448,11 @@
         PageMetaResolver.failedSignature = '';
         for (const store of [galleryListMetaCache, partialCache, cache]) {
             for (const meta of store.cache.values()) delete meta.blacklisted;
+        }
+        // 列表缓存可能已淘汰，或新账号尚未返回屏蔽字段，不能等待下一轮元数据覆盖。
+        for (const gallery of queryAll(document, GALLERY_SELECTORS.gallery)) {
+            delete gallery.dataset.nhBlacklisted;
+            delete gallery.dataset.nhUnblacklisted;
+            gallery.classList.toggle(GALLERY_STATE_CLASSES.blacklisted, false);
         }
     });

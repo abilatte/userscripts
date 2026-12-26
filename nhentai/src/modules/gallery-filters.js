@@ -10,18 +10,60 @@
         let bar, observer, laterIds, lastLibrary, libraryRevision = 0;
         let quickBlock = false;
         let refillPaused = false;
+        const resumeEvents = ['wheel', 'touchmove', 'pointerdown', 'keydown'];
+
+        function cleanup() {
+            if (!refillPaused) return;
+            refillPaused = false;
+            for (const type of resumeEvents) window.removeEventListener(type, onBrowse);
+            window.removeEventListener('pagehide', cleanup);
+        }
+
+        function resumeRefill() {
+            if (!refillPaused) return;
+            cleanup();
+            // 也可能从视口扫描的暂停检查进入，等本轮回调结束再唤醒延迟的角标和预取。
+            queueMicrotask(() => {
+                if (refillPaused || !bar?.root.isConnected) return;
+                if (typeof GalleryMeta !== 'undefined' && typeof GalleryMeta.refresh === 'function') GalleryMeta.refresh(document);
+                else if (typeof pageObserver !== 'undefined' && Config.get('showPageNumbers')) {
+                    for (const card of getGalleryNodes()) {
+                        const cover = card.querySelector('.cover');
+                        if (cover && !cover.dataset.pageProcessed && !cover.querySelector('.nh-page-number')) {
+                            pageObserver.observe(card);
+                        }
+                    }
+                }
+            });
+        }
+
+        function onBrowse(event) {
+            if (!event.isTrusted || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey
+                || (typeof OverlayScrollLock !== 'undefined' && OverlayScrollLock.isLocked())) return;
+            if (event.type === 'keydown' || event.type === 'pointerdown') {
+                if (event.target?.closest?.('input, select, textarea, button, [contenteditable], dialog, #nh-gallery-filters')) return;
+                if (event.type === 'keydown' && (event.isComposing
+                    || !['ArrowDown', 'PageDown', 'End', ' ', 'Space'].includes(event.key))) return;
+                if (event.type === 'pointerdown' && event.button > 1) return;
+            }
+            if (event.type === 'wheel' && !event.deltaY) return;
+            if (event.type === 'touchmove' && event.touches?.length !== 1) return;
+            resumeRefill();
+        }
 
         function suppressAutoRefill(gallery) {
             // 新追加的一页仍走无限滚动原有的空页策略。只拦截已加载列表的本地重排。
-            if (!bar?.root.isConnected || (gallery && !counted.has(gallery)) || typeof InfiniteScroll === 'undefined') return;
+            if (!bar?.root.isConnected || (gallery && !counted.has(gallery))) return;
+            if (typeof InfiniteScroll !== 'undefined') InfiniteScroll.inputIntentSinceInit = false;
+            if (refillPaused) return;
             refillPaused = true;
-            InfiniteScroll.inputIntentSinceInit = false;
+            for (const type of resumeEvents) window.addEventListener(type, onBrowse, { passive: true });
+            window.addEventListener('pagehide', cleanup);
         }
 
         function isSuppressingAutoRefill() {
-            // 高度收缩本身也能触发 scroll，不能用 scrollY 或此前的滚动记录解除。
-            // 无限滚动仅在向下滚轮、触屏滑动、中键或手动点击哨兵时重新设置该标记。
-            if (refillPaused && InfiniteScroll.inputIntentSinceInit) refillPaused = false;
+            // 高度收缩也能触发 scroll。保留无限滚动的主动操作入口（如点击哨兵）。
+            if (refillPaused && typeof InfiniteScroll !== 'undefined' && InfiniteScroll.inputIntentSinceInit) resumeRefill();
             return refillPaused;
         }
 
@@ -122,14 +164,6 @@
 
         function observe() {
             guardGalleryAutoRefill(isSuppressingAutoRefill);
-            window.addEventListener('keydown', event => {
-                if (!refillPaused || !event.isTrusted || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-                if (event.target?.closest?.('input, select, textarea, button, [contenteditable], dialog')) return;
-                if (['ArrowDown', 'PageDown', 'End', ' '].includes(event.key)) refillPaused = false;
-            });
-            window.addEventListener('pointerdown', event => {
-                if (event.isTrusted && event.clientX >= document.documentElement.clientWidth) refillPaused = false;
-            });
             const pending = new Map();
             observeGalleryListEntries(entries => {
                 const scheduled = pending.size > 0;
@@ -154,6 +188,7 @@
             // ReadingModeStorage 已有自己的监听器，复用其角标变化，不覆盖该 GM 监听器。
             const dataNodes = '.nh-page-number, .nh-read-progress, .tag-pill, .tag, .tagchip, .caption, [data-tag-name]';
             observer = new MutationObserver(mutations => {
+                if (!bar?.root.isConnected) cleanup();
                 const changed = new Set();
                 const removed = new Set();
                 for (const mutation of mutations) {
@@ -372,7 +407,7 @@
             const detail = /^\/g\/\d+/.test(location.pathname);
             const first = !detail && document.querySelector(GALLERY_SELECTORS.listContainer);
             if (!first) {
-                refillPaused = false;
+                cleanup();
                 bar?.root.remove();
                 cardsById.clear();
                 GalleryBlocklist.closeManager();
@@ -390,7 +425,8 @@
             bar.sync();
         }
 
-        return { mount, apply, progress, updateCounts, setPreferredTags, change,
+        return { mount, apply, progress, updateCounts, setPreferredTags, change, cleanup,
+            syncBar: () => bar?.sync(),
             suppressAutoRefill, isSuppressingAutoRefill, isPassiveNetworkPaused: isSuppressingAutoRefill,
             getState: () => ({ ...state }) };
     })();

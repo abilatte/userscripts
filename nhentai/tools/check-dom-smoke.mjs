@@ -567,7 +567,9 @@ try {
         assert.equal(changes,0);
     }
     console.log('PASS both detail variants, 150 translations stable');
+    // 与 fixture() 的 /api/v2/user 响应保持一致，切页前同时替换访客导航。
     win.nhentai_data_v1={user:{id:42}};
+    $('nav .menu.right').innerHTML='<li><a href="/users/42/user/">User</a></li><li><a href="/logout/">Log out</a></li>';
     win.history.pushState({},'', '/user/settings');
     $('#content').innerHTML='<section class="acc-page"><div class="acc-body"><input class="bl-search"><div class="tag-list">'+
         ['sky','north'].map((name,i)=>'<span class="bl-row"><span class="tagchip" data-tag-id="'+(i?4:1)+'">'+name+'</span><button class="bl-action">×</button></span>').join('')+'</div></div></section>';
@@ -581,11 +583,15 @@ try {
     $('#content').innerHTML='<div id="favcontainer"><div class="gallery lang-cn"><a class="cover" href="/g/101/"><img></a></div></div><section class="pagination"><a class="next" href="/user/favorites?page=2">Next</a></section>';
     await pause(450);
     win.dispatchEvent(new win.WheelEvent('wheel',{deltaY:120}));
-    await pause(1900);
+    // 无 Retry-After 时共享冷却为 5 秒，等到重试完成并插入封面再检查。
+    const cover777='a.cover[href$="/g/777/"]';
+    const deadline=performance.now()+8000;
+    while (!$(cover777) && performance.now()<deadline) await pause(50);
     assert.equal(win.lab.attempts.length,2);
     const backoff=Math.round(win.lab.attempts[1]-win.lab.attempts[0]);
-    assert.ok(backoff>=1190);
-    assert.equal(count('a.cover[href="/g/777/"]'),1);
+    assert.ok(backoff>=4990, 'favorites 429 backoff ms: '+backoff);
+    assert.equal(count(cover777),1);
+    assert.equal($(cover777).getAttribute('href'),new URL('/g/777/',win.location.origin).href);
     assert.equal(win.lab.errors.length,0);
     console.log('PASS favorites 429 backoff ms',backoff);
 } catch(error) {

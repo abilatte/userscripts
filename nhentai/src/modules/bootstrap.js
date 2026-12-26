@@ -157,6 +157,7 @@
 
     function initCoreUI() {
         Styles.inject();
+        bindSiteBlacklist();
         SiteBlacklist.init();
         // 同步存储立即可用，GM4 回读完成后只更新受影响的卡片。
         if (typeof GalleryBlocklist !== 'undefined') void GalleryBlocklist.init?.();
@@ -357,16 +358,27 @@
         return isUserscriptPageName(data, ['galleryDetail', 'gallery']);
     }
 
-    const scheduleUserscriptListRefresh = debounce((data = NhentaiUserscriptBridge.getData()) => {
+    function debounceUserscriptRefresh(refresh) {
+        const delayed = debounce((data, receivedGen) => {
+            if (currentPageSession().generation === receivedGen) refresh(data);
+        }, 80);
+        return (data = NhentaiUserscriptBridge.getData()) => {
+            const receivedGen = currentPageSession().generation;
+            captureGalleryBlacklistGeneration(data, receivedGen);
+            delayed(data, receivedGen);
+        };
+    }
+
+    const scheduleUserscriptListRefresh = debounceUserscriptRefresh(data => {
         if (!isUserscriptListPage(data)) return;
         runUITranslation(document);
         refreshGalleryEnhancements(document, {
             translate: true,
             metaData: data
         });
-    }, 80);
+    });
 
-    const scheduleUserscriptDetailRefresh = debounce((data = NhentaiUserscriptBridge.getData()) => {
+    const scheduleUserscriptDetailRefresh = debounceUserscriptRefresh(data => {
         if (!isUserscriptDetailPage(data)) return;
         resetTagTranslationState(document);
         runUITranslation(document);
@@ -376,7 +388,7 @@
         });
         void refreshDetailQuickBlacklistButtons(document);
         ReadingMode.refresh();
-    }, 80);
+    });
 
     const PageScopedMounts = {
         galleryDetailUnsubscribe: null,
@@ -420,12 +432,12 @@
 
             this.galleryDataUnsubscribe = NhentaiUserscriptBridge.onGallery((gallery, data) => {
                 if (!gallery || !isUserscriptDetailPage(data)) return;
-                scheduleUserscriptDetailRefresh(data);
+                scheduleUserscriptDetailRefresh({ ...data, gallery });
             }) || null;
 
             this.galleriesUnsubscribe = NhentaiUserscriptBridge.onGalleries((galleries, data) => {
                 if (!isUserscriptListPage(data) || !Array.isArray(galleries) || galleries.length === 0) return;
-                scheduleUserscriptListRefresh(data);
+                scheduleUserscriptListRefresh({ ...data, galleries });
             }) || null;
         }
     };

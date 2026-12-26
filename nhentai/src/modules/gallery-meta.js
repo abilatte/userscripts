@@ -11,7 +11,10 @@
         },
 
         refresh(context = document, data = NhentaiUserscriptBridge.getData()) {
-            if (typeof currentPageSession === 'function') currentPageSession();
+            if (typeof currentPageSession === 'function') {
+                const session = currentPageSession();
+                if (PageMetaResolver.isPrivateFavorites() && PageMetaResolver.isPrivateAccessBlocked(session)) data = null;
+            }
             const pageContext = PageMetaResolver.getContext();
             const seeded = PageMetaResolver.seedFromUserscriptContext(pageContext, data);
             if (!seeded && Array.isArray(data?.galleries) && data.galleries.length) {
@@ -41,7 +44,7 @@
                 return;
             }
             const now = Date.now();
-            const delay = GalleryMetaQueuePolicy.getRateLimitBackoffMs(headers, now, 2147483647 - 20);
+            const delay = GalleryMetaQueuePolicy.getRateLimitBackoffMs(headers, now, 2147483647 - 20) || 5000;
             fallbackRateLimitedUntil = Math.max(fallbackRateLimitedUntil, now + delay);
         },
 

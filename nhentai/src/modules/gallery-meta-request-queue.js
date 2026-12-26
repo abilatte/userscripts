@@ -76,10 +76,13 @@
             const pending = this.storeReads.get(id);
             if (pending?.storeGeneration === storeGeneration) return pending.promise;
             const generation = PageMetaResolver.generation;
+            const privateSession = PageMetaResolver.isPrivateFavorites() ? currentPageSession() : null;
             const promise = GalleryMetaStore.get(id).then(stored => {
                 const current = cache.get(id);
                 if (current) return current;
                 if (!stored || storeGeneration !== GalleryMetaStore.generation) return null;
+                if (privateSession && (privateSession !== currentPageSession()
+                    || PageMetaResolver.isPrivateAccessBlocked(privateSession))) return null;
                 // 旧版 IDB 记录可能含有其他账号的屏蔽状态。
                 const { blacklisted, ...meta } = stored;
                 cache.set(id, meta);
@@ -96,6 +99,10 @@
         // 视口预取直接调用 enqueue。公开 get 显式传入 normal 或 interactive。
         enqueue(id, { priority = 'prefetch' } = {}) {
             const session = currentPageSession();
+            const privateFavorites = PageMetaResolver.isPrivateFavorites();
+            if (priority === 'prefetch' && PageMetaResolver.blocksPassiveDetail(session, privateFavorites)) {
+                return Promise.resolve(null);
+            }
             const pending = this.lookups.get(id) || this.queuedMap.get(id);
             const active = this.inFlight.get(id);
             const cached = cache.get(id);
@@ -118,7 +125,8 @@
                 return decision.promise;
             }
 
-            const task = { id, priority, passive: priority === 'prefetch', session, storeGeneration: GalleryMetaStore.generation };
+            const task = { id, priority, passive: priority === 'prefetch', session, privateFavorites,
+                storeGeneration: GalleryMetaStore.generation };
             this.lookups.set(id, task);
             task.promise = this.resolveOrQueue(task);
             return task.promise;
@@ -158,7 +166,8 @@
 
         shouldSkip(task) {
             return task.session !== currentPageSession()
-                || (task.passive && (isViewportNetworkPaused() || task.session.accountMismatch));
+                || (task.passive && (isViewportNetworkPaused()
+                    || PageMetaResolver.blocksPassiveDetail(task.session, task.privateFavorites)));
         },
 
         prioritize(id) {
@@ -179,6 +188,7 @@
         },
 
         handleRateLimitedResponse(res, now = GalleryMetaTransport.now(), maxHeaderBackoffMs = this.maxHeaderBackoffMs) {
+            if (res?.rateLimitNoted) return;
             RuntimeMetrics.fetch429++;
             RuntimeMetrics.recordFailure(now);
             this.last429At = now;
@@ -229,11 +239,12 @@
                     }
                     if (res.status === 429) {
                         this.handleRateLimitedResponse(res, GalleryMetaTransport.now());
+                        controller.abort();
                         return null;
                     }
                     if (!res.ok) throw new Error(res.statusText || `HTTP ${res.status}`);
                     data = await res.json();
-                    if (task.session !== currentPageSession()) return null;
+                    if (this.shouldSkip(task)) return null;
                     break;
                 }
 

@@ -117,7 +117,8 @@ function createRuntime(overrides = {}) {
             unobserve(el) { this.observed.delete(el); }
             disconnect() { this.observed.clear(); }
         },
-        GALLERY_SELECTORS: { coverLink: 'a.cover' }, debounce: fn => fn,
+        GALLERY_SELECTORS: { coverLink: 'a.cover', gallery: '.gallery' },
+        GALLERY_STATE_CLASSES: { hidden: 'nh-helper-hidden', blacklisted: 'nh-site-blacklisted' },
         getSettingsLanguage: () => 'zh', getUIText: key => key === 'infinite_limited' ? '429 {seconds}' : key,
         getComputedStyle: () => ({ position: 'relative' }),
         console: { warn() {}, error: console.error },
@@ -141,7 +142,8 @@ function createRuntime(overrides = {}) {
         meta: GalleryMeta, store: GalleryMetaStore, queue: RequestQueue, resolver: PageMetaResolver,
         prefetch: PrefetchManager, transport: GalleryMetaTransport, normalize: normalizeGalleryMeta,
         remember: rememberGalleryListEntries, loadPageCount, list: galleryListMetaCache, sync: syncGalleryNodeMetaState,
-        scroll: InfiniteScroll, site: SiteBlacklist, pageObserver, initPrefetch: PrefetchManager.init.bind(PrefetchManager)
+        scroll: InfiniteScroll, site: SiteBlacklist, pageObserver, pageObservedGalleries,
+        initPrefetch: PrefetchManager.init.bind(PrefetchManager), isVisibleGallery: PrefetchManager.isVisibleGallery
     })`, scope);
     api.prefetch.init = api.prefetch.scheduleScan = () => {};
     api.prefetch.getGalleryId = node => node.id;
@@ -221,6 +223,94 @@ function observeCards(prefetch, cards) {
     assert.equal(notifications, 0);
     assert.deepEqual(card.badges, []);
     pass('私人收藏 Resolver、角标与预热共用身份守卫，Key 错配仅查一次身份，零列表、详情、缓存及卡片通知');
+}
+
+for (const failure of ['conflict', '503', 'offline']) {
+    const { scope, location, requests, prefetch, loadPageCount, list, meta, resolver, store, queue, normalize } =
+        createRuntime({ Config: viewportConfig });
+    location.pathname = '/user/favorites';
+    scope.document.cookie = 'access_token=fixture-7';
+    scope.window.nhentai_data_v1 = { user: { id: 7 } };
+    if (failure === 'conflict') scope.window._n_app = { user: { id: 8 } };
+    const writes = [], reads = [], enqueued = [];
+    store.get = async id => { reads.push(id); return id === '77' ? normalize(detail(id)) : null; };
+    store.put = async id => { writes.push(id); };
+    const enqueue = queue.enqueue.bind(queue);
+    queue.enqueue = (...args) => { enqueued.push(args[0]); return enqueue(...args); };
+    scope.fetch = async url => {
+        requests.push(url);
+        if (failure === 'offline') throw new Error('offline');
+        return new Response(null, { status: 503 });
+    };
+    const cards = ['77', '78'].map(pageCard);
+    observeCards(prefetch, cards);
+    await Promise.all([prefetch.dispatchPrefetch(), ...cards.map(loadPageCount), resolver.prewarm(['77', '78'])]);
+    // 前一轮失败后的冷却期间，第二批卡片同样不能把空结果当作列表缺项。
+    await Promise.all([prefetch.dispatchPrefetch(), loadPageCount(pageCard('79'))]);
+    await tick();
+    assert.ok(scope.currentPageSession().privateFavoritesBlocked);
+    meta.refresh(scope.document, { page: 'favorites', galleries: [detail(77)], gallery: detail(78) });
+    assert.deepEqual(requests, failure === 'conflict' ? [] : [origin + '/api/v2/user']);
+    assert.deepEqual([enqueued, reads, writes], [[], [], []]);
+    assert.equal(meta.snapshot().queue.cacheSize + list.size, 0);
+    assert.equal(meta.snapshot().prefetch.prefetchScheduled, 0);
+    assert.equal(resolver.activeEntry, null);
+    assert.ok(cards.every(card => !card.badges.length && !card.querySelector().dataset.pageProcessed));
+    pass('私人收藏 ' + failure + ' 期间角标和预热均零详情入队、零 IDB 读写、零缓存');
+}
+
+{
+    const { scope, location, resolver, loadPageCount, meta, requests, store } = createRuntime({
+        Config: viewportConfig, document: { createElement: () => ({}) }
+    });
+    location.pathname = '/user/favorites/';
+    scope.window.nhentai_data_v1 = { user: { id: 7 }, page: 'favorites', galleries: [{ id: 77 }] };
+    scope.document.cookie = 'access_token=fixture-7';
+    meta.refresh();
+    scope.fetch = async url => {
+        requests.push(url);
+        if (requests.length === 1) return new Response(null, { status: 503 });
+        return Response.json(url.endsWith('/user') ? { id: 7 } : { result: [detail(77)] });
+    };
+    store.get = assert.fail;
+    const card = pageCard('77');
+    await loadPageCount(card);
+    assert.deepEqual(requests, [origin + '/api/v2/user']);
+    assert.equal(meta.snapshot().queue.cacheSize, 0);
+    resolver.failedAt -= resolver.failureCooldownMs;
+    await loadPageCount(card);
+    assert.deepEqual(requests, [origin + '/api/v2/user', origin + '/api/v2/user', origin + '/api/v2/favorites?q=&sort=date&page=1']);
+    assert.equal(card.badges[0].textContent, '1P');
+    pass('私人收藏有残缺 Bridge 种子也须验主，503 后冷却到期可重新核实并从列表恢复角标');
+}
+
+{
+    const { scope, location, requests, loadPageCount, store, meta } = createRuntime({ Config: viewportConfig });
+    location.pathname = '/user/favorites/';
+    scope.window.nhentai_data_v1 = { user: { id: 7 } };
+    const late = Promise.withResolvers();
+    let verified = false, writes = 0;
+    store.get = async () => null;
+    store.put = async () => { writes++; };
+    scope.fetch = async url => {
+        requests.push(url);
+        if (url.endsWith('/user')) {
+            if (verified) throw new Error('offline');
+            verified = true;
+            return Response.json({ id: 7 });
+        }
+        if (url.includes('/favorites?')) return Response.json({ result: [] });
+        return late.promise;
+    };
+    const card = pageCard('78');
+    const pending = loadPageCount(card);
+    await tick();
+    assert.equal(requests.at(-1), origin + '/api/v2/galleries/78');
+    await assert.rejects(scope.verifyPrivateFavoritesAccess(scope.currentPageSession()), /offline/);
+    late.resolve(Response.json(detail(78)));
+    await pending;
+    assert.equal(meta.snapshot().queue.cacheSize + writes + card.badges.length, 0);
+    pass('私人列表验主成功允许缺项补查，在途期间再次验主失败则丢弃详情响应');
 }
 
 {
@@ -308,6 +398,77 @@ for (const kind of ['home', 'search', 'namespace', 'favorites', 'popular']) {
     pass(kind + ' 切号隔离在途、缓存和通知，旧 false 无法解除 nh-site-blacklisted，登出清理账号状态');
 }
 
+for (const kind of ['list', 'detail']) {
+    const card = pageCard('77');
+    const timers = new Map();
+    const { scope, location, meta, list, site, remember } = createRuntime({
+        Config: viewportConfig,
+        document: { querySelectorAll: selector => selector === '.gallery' ? [card] : [] },
+        setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
+        clearTimeout(fn) { timers.delete(fn); },
+        ReadingMode: { mountGalleryDetail() {}, refresh() {} },
+        resetTagTranslationState() {}, runUITranslation() {}
+    });
+    const oldEntry = { id: 77, tag_ids: [2], blacklisted: false };
+    const data = (id, entry) => ({ user: { id }, ...(kind === 'list'
+        ? { page: 'homepage', galleries: [entry] }
+        : { page: 'galleryDetail', gallery: { id: 1, related: [entry] } }) });
+    location.pathname = kind === 'list' ? '/' : '/g/1/';
+    scope.window.nhentai_data_v1 = data(7, oldEntry);
+    scope.document.cookie = 'access_token=fixture-7';
+    const oldGen = scope.currentPageSession().generation;
+    remember([{ id: 77, tag_ids: [2], blacklisted: true }]);
+    site.applyToGallery(card);
+    card.dataset.nhUnblacklisted = '1';
+    assert.ok(card.classList.contains('nh-site-blacklisted'));
+    const bootstrap = read('src/modules/bootstrap.js');
+    vm.runInContext(bootstrap.slice(bootstrap.indexOf('    function isUserscriptPageName'),
+        bootstrap.indexOf('    const Bootstrap =')), scope);
+    let refreshes = 0;
+    scope.refreshDetailQuickBlacklistButtons = () => {};
+    scope.refreshGalleryEnhancements = (context, { metaData }) => {
+        refreshes++;
+        meta.refresh(context, metaData);
+        site.applyToGallery(card);
+    };
+    await vm.runInContext('PageScopedMounts.init()', scope);
+    const runDebounce = () => {
+        const pending = [...timers].filter(([, ms]) => ms === 80);
+        assert.equal(pending.length, 1);
+        timers.delete(pending[0][0]);
+        pending[0][0]();
+    };
+    scope.document.cookie = 'access_token=fixture-8';
+    scope.window.nhentai_data_v1 = data(8, { id: 77, blacklisted: true });
+    scope.currentPageSession();
+    assert.deepEqual(card.dataset, { nhTagIds: '2' });
+    assert.ok(!card.classList.contains('nh-site-blacklisted'));
+    meta.refresh();
+    site.applyToGallery(card);
+    runDebounce();
+    assert.equal(refreshes, 0);
+    assert.equal(scope.normalizeGalleryMeta({ id: 77, blacklisted: false }, oldGen).blacklisted, undefined);
+    remember([oldEntry]);
+    site.applyToGallery(card);
+    assert.equal(list.get('77').blacklisted, true);
+    assert.equal(card.dataset.nhBlacklisted, 'true');
+    assert.ok(card.classList.contains('nh-site-blacklisted'));
+    scope.window.nhentai_data_v1 = data(8, { id: 77, blacklisted: false });
+    scope.window.dispatchEvent(new Event('nhentai:update'));
+    runDebounce();
+    assert.equal(refreshes, 1);
+    assert.equal(list.get('77').blacklisted, false);
+    assert.ok(!card.classList.contains('nh-site-blacklisted'));
+    remember([{ id: 77, blacklisted: true }]);
+    site.applyToGallery(card);
+    scope.document.cookie = '';
+    delete scope.window.nhentai_data_v1.user;
+    scope.currentPageSession();
+    assert.deepEqual(card.dataset, { nhTagIds: '2' });
+    assert.ok(!card.classList.contains('nh-site-blacklisted'));
+    pass(kind + ' Bridge 80ms 前切号，旧回调与复用对象均不能覆盖新屏蔽，切号和登出清理 DOM');
+}
+
 {
     const { store, scope, meta, normalize } = createRuntime();
     store.get = async id => id === '77' ? normalize({ ...detail(77), blacklisted: false }) : null;
@@ -368,6 +529,77 @@ function scrollRuntime() {
     });
     store.get = async () => null;
     return { ...runtime, clock, timers, sentinel };
+}
+
+for (const source of ['home', 'tag', 'identity', 'favorites', 'html']) {
+    const { scope, scroll, requests } = scrollRuntime();
+    const gate = Promise.withResolvers();
+    let paused = false, refreshes = 0;
+    scope.GalleryFilters = { isPassiveNetworkPaused: () => paused };
+    scope.Config.refreshCredentials = () => ++refreshes === (source === 'favorites' ? 2 : 1) ? gate.promise : Promise.resolve();
+    if (source === 'tag') scroll.nextUrl = origin + '/tag/sky/?page=2';
+    if (source === 'html') scroll.nextUrl = origin + '/list/?page=2';
+    if (['identity', 'favorites'].includes(source)) {
+        scroll.nextUrl = origin + '/user/favorites/?page=2';
+        scope.document.cookie = 'access_token=fixture-7';
+        scope.window.nhentai_data_v1 = { user: { id: 7 } };
+    }
+    scope.fetch = async url => {
+        requests.push(url);
+        return url.endsWith('/user') ? Response.json({ id: 7 }) : new Response(null, { status: 403 });
+    };
+    const pending = scroll.loadNextPage();
+    if (source !== 'html') {
+        await tick();
+        assert.equal(refreshes, source === 'favorites' ? 2 : 1);
+    }
+    paused = true;
+    gate.resolve();
+    await pending;
+    await scroll.loadNextPage();
+    assert.deepEqual(requests, source === 'favorites' ? [origin + '/api/v2/user'] : []);
+    assert.equal(scroll.status, 'idle');
+    assert.equal(scroll.pendingRequestToken, '');
+    assert.equal(scroll.consecutiveErrors + scroll.loadedUrls.size, 0);
+    const next = scroll.nextUrl;
+    await scroll.loadNextPage({ manual: true });
+    assert.equal(scroll.failureStatus, 403, '手动加载仍可发送请求');
+    assert.equal(requests.includes(next), source === 'html');
+    pass(source + ' 自动分页等待期间触发筛选，发送前停止且不回退 HTML，手动加载可用');
+}
+
+for (const source of ['pagination', 'list', 'popular', 'detail']) {
+    const { scope, scroll, requests, resolver, queue, meta, timers, clock } = scrollRuntime();
+    const headers = new Headers({ 'Retry-After': '30' });
+    let error, reads = 0;
+    const handleError = scroll.handleLoadError.bind(scroll);
+    scroll.handleLoadError = e => { error = e; handleError(e); };
+    scope.fetch = async url => {
+        requests.push(url);
+        return { status: 429, ok: false, headers, json() { reads++; return new Promise(() => {}); } };
+    };
+    const pending = {
+        pagination: () => scroll.loadNextPage(), list: () => resolver.ensureContextEntries(),
+        popular: () => resolver.ensurePopularEntries(), detail: () => queue.enqueue('77')
+    }[source]();
+    await tick();
+    assert.equal(meta.snapshot().queue.fetch429, 1, '收到响应头即计数');
+    assert.equal(meta.getRateLimitRemainingMs(), 30000);
+    clock.now += 15000;
+    for (const [fn, ms] of timers) if (ms === 15000) fn();
+    await pending;
+    assert.equal(reads, 0, '429 不等待可能永不完成的 JSON');
+    assert.equal(meta.getRateLimitRemainingMs(), 15000);
+    assert.equal(meta.snapshot().queue.fetch429, 1);
+    if (source === 'pagination') {
+        assert.equal(scroll.failureStatus, 429);
+        assert.equal(error.status, 429);
+        assert.equal(error.headers, headers);
+    }
+    await scroll.loadNextPage({ manual: true });
+    assert.equal(requests.length, 1);
+    assert.ok(requests[0].startsWith(origin + '/api/v2/'));
+    pass(source + ' 429 响应体永不完成时按响应头立即共享冷却，超时点后仍只计一次且零回退');
 }
 
 for (const source of ['home', 'popular', 'detail']) {
@@ -572,8 +804,31 @@ for (const source of ['popular', 'home']) {
     pass('增量预取释放脱离 DOM 的节点并压紧索引，存活节点不重复注册');
 }
 
+{
+    const cards = [pageCard('1'), pageCard('2')];
+    const { meta, scope, prefetch, pageObserver, pageObservedGalleries, initPrefetch, isVisibleGallery } = createRuntime({
+        Config: viewportConfig, document: { querySelectorAll: selector => selector === '.gallery' ? cards : [] }
+    });
+    prefetch.isVisibleGallery = isVisibleGallery;
+    initPrefetch();
+    cards[0].classList.toggle('nh-helper-hidden', true);
+    meta.refresh(scope.document, {});
+    prefetch.syncObservedGalleries();
+    assert.ok(pageObserver.observed.has(cards[0]) && pageObservedGalleries.has(cards[0]));
+    assert.ok(!prefetch.observer.observed.has(cards[0]) && !prefetch.observedIndexes.has(cards[0]));
+    assert.equal(prefetch.pendingAppends.size + prefetch.deferredPageCounts.size, 0);
+    cards[0].isConnected = false;
+    meta.pruneDetached();
+    assert.deepEqual([...pageObserver.observed], [cards[1]]);
+    assert.deepEqual([...pageObservedGalleries], [cards[1]]);
+    assert.deepEqual([...prefetch.observer.observed], [cards[1]]);
+    prefetch.teardown();
+    assert.equal(pageObserver.observed.size + pageObservedGalleries.size, 0);
+    pass('隐藏卡片仅注册 pageObserver，纯删除时 pruneDetached 完全卸载并保留存活卡片');
+}
+
 for (const trigger of ['pruneDetached', 'prefetchObserver', 'pageObserver']) {
-    const { prefetch, meta, pageObserver, initPrefetch } = createRuntime();
+    const { prefetch, meta, pageObserver, pageObservedGalleries, initPrefetch } = createRuntime();
     initPrefetch();
     const cards = Array.from({ length: 100 }, (_, i) => pageCard(String(i + 1)));
     observeCards(prefetch, cards);
@@ -592,6 +847,7 @@ for (const trigger of ['pruneDetached', 'prefetchObserver', 'pageObserver']) {
     assert.equal(prefetch.activeGalleries.size, 0);
     assert.equal(prefetch.pendingAppends.size, 0);
     assert.equal(prefetch.deferredPageCounts.size, 0);
+    assert.equal(pageObservedGalleries.size, 0);
     assert.equal(pageObserver.observed.size + prefetch.observer.observed.size, 0);
     prefetch.teardown();
     pass(trigger + ' 在纯删除 100 节点后立即清空视口索引、观察器与待处理集合');

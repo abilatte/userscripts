@@ -58,6 +58,10 @@
             ['nh_api_credentials_cleared_v1', 'nh_api_credentials_v1']
         ]);
         const revisions = new Map();
+        // 缓存包含预演和排队中的值，只有管理器确认过的提交才能修复迟写。
+        const latestCommitted = new Map();
+        const deleted = Symbol();
+        const lostLease = Symbol();
         const watchers = new Map();
         const refreshErrors = new Set();
 
@@ -133,12 +137,15 @@
             watchers.get(keys[0])?.();
         }
 
-        function bounded(result, timeout, message) {
+        function bounded(result, timeout, message, onTimeout) {
             let timer;
             return Promise.race([
                 Promise.resolve(result),
                 new Promise((_, reject) => {
-                    timer = setTimeout(() => reject(new Error(message)), timeout);
+                    timer = setTimeout(() => {
+                        onTimeout?.();
+                        reject(new Error(message));
+                    }, timeout);
                 })
             ]).finally(() => clearTimeout(timer));
         }
@@ -209,6 +216,83 @@
             }
         }
 
+        // 接管时旧页面可能还有不可取消的写入。待它回来后交接，失联的页面在后续取锁时淘汰。
+        function pendingOwners(last, owner, now) {
+            const pending = new Map(Object.entries(last?.pending ?? {}));
+            if (last?.owner) pending.set(last.owner, last.exp);
+            const cutoff = now - Math.max(60000, 2 * writeTimeout);
+            for (const [id, time] of pending) {
+                if (id !== owner && (!Number.isFinite(time) || time < cutoff)) pending.delete(id);
+            }
+            return pending;
+        }
+
+        // GM4 没有原子比较交换。先写短租约再确认归属，写入前后还要复核，不能替代业务值校验。
+        async function acquireLease(name, owner) {
+            const leaseMs = Math.min(500, Math.max(10, Math.floor(writeTimeout / 2)));
+            const deadline = Date.now() + writeTimeout;
+            do {
+                const last = await readStorage(name);
+                const now = Date.now();
+                if (!last?.owner || !Number.isFinite(last.exp) || last.exp <= now) {
+                    const claim = { owner, exp: now + leaseMs };
+                    const pending = pendingOwners(last, owner, now);
+                    if (pending.size) {
+                        claim.pending = Object.fromEntries(pending);
+                        if (last.committed) claim.committed = last.committed;
+                    }
+                    await checkedWrite(writeStorage(name, claim));
+                    const actual = await readStorage(name);
+                    if (actual?.owner === owner && actual.exp > Date.now()) return { pending, committed: claim.committed };
+                }
+                await new Promise(resolve => setTimeout(resolve, 8 + Math.floor(Math.random() * 16)));
+            } while (Date.now() < deadline);
+            throw new Error('GM lease timeout');
+        }
+
+        async function withLease(key, operation, late) {
+            const name = 'nh_pro_lock_' + key;
+            const owner = late?.owner ?? globalThis.crypto?.randomUUID?.() ?? Date.now() + '-' + Math.random();
+            let stale = late;
+            for (let retry = 0; retry <= 5; retry++) {
+                const { pending, committed } = await acquireLease(name, owner);
+                const returning = pending.delete(owner);
+                const owns = async () => (await readStorage(name))?.owner === owner;
+                const lease = {
+                    owner,
+                    async check() {
+                        if (!await owns()) throw lostLease;
+                    }
+                };
+                try {
+                    // A 的写入跨过租期，B 已提交并释放。若磁盘恰被 A 覆盖，先还原 B，
+                    // 再按业务规则重放 A。墓碑等导致重放无操作时，也能留下 B 的值。
+                    if (returning && stale && committed && !sameValue(stale.value, committed.value)
+                        && sameValue(await readStorage(key), stale.value)) {
+                        await lease.check();
+                        await write(key, committed.value, lease);
+                        await lease.check();
+                    }
+                    return await operation(false, lease, !!stale);
+                } catch (error) {
+                    if (error !== lostLease) throw error;
+                    stale = lease.written ?? stale;
+                } finally {
+                    if (await owns()) {
+                        if (lease.timedOut) pending.set(owner, Date.now());
+                        let release = gm?.deleteValue || legacyDelete ? deleted : null;
+                        if (pending.size) {
+                            release = { exp: 0, pending: Object.fromEntries(pending) };
+                            const latest = lease.committed ?? lease.written ?? committed;
+                            if (latest) release.committed = latest;
+                        }
+                        await checkedWrite(writeStorage(name, release));
+                    }
+                }
+            }
+            throw new Error('GM lease lost');
+        }
+
         function persist(key, operation, transaction = false, refreshBefore = []) {
             if (batch.flushing) batch = { ok: true };
             const group = batch;
@@ -246,19 +330,61 @@
             return task;
         }
 
-        function checkedWrite(result) {
+        function checkedWrite(result, committed, onTimeout) {
             const check = status => {
                 if (status === false) throw new Error('GM write rejected');
+                committed?.();
             };
             if (typeof result?.then !== 'function') return check(result);
             capabilities.storage = 'async';
-            return bounded(result, writeTimeout, 'GM write timeout').then(check);
+            // 超时只放行队列，无法取消已经交给管理器的写入。始终监听底层 Promise。
+            return bounded(Promise.resolve(result).then(check), writeTimeout, 'GM write timeout', onTimeout);
         }
 
-        function write(key, value) {
-            return checkedWrite(capabilities.storage === 'async' && gm?.setValue
+        function writeStorage(key, value) {
+            if (value === deleted) return legacyDelete ? legacyDelete(key) : gm.deleteValue(key);
+            return capabilities.storage === 'async' && gm?.setValue
                 ? gm.setValue(key, value)
-                : legacySet ? legacySet(key, value) : gm.setValue(key, value));
+                : legacySet ? legacySet(key, value) : gm.setValue(key, value);
+        }
+
+        // 业务键通常已序列化。直接保存 JSON 数组或对象的管理器可能每次返回新副本。
+        function sameValue(a, b) {
+            return Object.is(a, b) || (a !== null && b !== null && typeof a === 'object' && typeof b === 'object'
+                && JSON.stringify(a) === JSON.stringify(b));
+        }
+
+        // 后继提交也可能还在途中。排到同键队尾复核，避免修复动作覆盖第三笔写入。
+        function repairLateWrite(key, value, previous, owner) {
+            const repair = async (_, lease) => {
+                const revision = revisions.get(key);
+                const latest = latestCommitted.get(key);
+                let actual = await readStorage(key);
+                if (latest && latest !== previous && sameValue(actual, value === deleted ? undefined : value)
+                    && !sameValue(value, latest.value)) {
+                    await lease?.check();
+                    await write(key, latest.value, lease);
+                    await lease?.check();
+                    actual = await readStorage(key);
+                }
+                if (revision === revisions.get(key) && !sameValue(actual, gmValues.get(key))) notify(key, actual);
+            };
+            void persist(key, locked => !locked && owner
+                ? withLease(key, repair, { owner, value }) : repair(locked), true);
+        }
+
+        function write(key, value, lease) {
+            const previous = latestCommitted.get(key);
+            let timedOut = false;
+            return checkedWrite(writeStorage(key, value), () => {
+                if (timedOut) return repairLateWrite(key, value, previous, lease?.owner);
+                const committed = { value };
+                latestCommitted.set(key, committed);
+                if (lease) lease.written = committed;
+            }, () => {
+                timedOut = true;
+                if (lease) lease.timedOut = true;
+            });
         }
 
         // updater 返回 undefined 表示跳过写入。进度允许先在缓存预演，持久化时仍以最新值为准。
@@ -303,13 +429,13 @@
                 }
             }
 
-            function update(locked) {
+            function update(locked, lease, replaying = false) {
                 const revision = revisions.get(key);
                 function verify(next) {
                     return then(read(), actual => {
                         // GM4 可能在不同任务内依次完成两笔已发出的写入。首次核对命中时，
                         // 再让出一轮事件循环，避免双方都只看到自己刚写的值。
-                        if (capabilities.storage === 'async' && Object.is(actual, next)) {
+                        if (capabilities.storage === 'async' && sameValue(actual, next)) {
                             return new Promise(resolve => setTimeout(resolve, 0)).then(read);
                         }
                         return actual;
@@ -317,6 +443,11 @@
                 }
                 function saved(value) {
                     discardPreview();
+                    if (lease && value !== undefined) {
+                        // 重放时远端可能已合入本次操作，后续修复应以校验后的完整值为准。
+                        lease.committed = { value };
+                        if (lease.written) latestCommitted.set(key, lease.committed);
+                    }
                     const changed = revision !== revisions.get(key);
                     remember(key, value);
                     if (capabilities.storage === 'async') {
@@ -326,29 +457,32 @@
                     watchers.get(key)?.();
                 }
                 function commit(current, next, retries) {
+                    return then(lease?.check(), () => save(current, next, retries));
+                }
+                function save(current, next, retries) {
                     if (revision === revisions.get(key)) gmValues.set(key, current);
-                    if (next === undefined || (retries && Object.is(current, next))) return saved(current);
-                    return then(write(key, next), () => {
+                    if (next === undefined || ((replaying || retries) && sameValue(current, next))) return saved(current);
+                    return then(write(key, next, lease), () => {
                         if (locked) return saved(next);
                         // 两页可能都已读完旧快照才开始写。核对落盘值，让出微任务后重放。
-                        return then(verify(next), actual => {
-                            if (Object.is(actual, next)) return saved(actual);
+                        return then(verify(next), actual => then(lease?.check(), () => {
+                            if (sameValue(actual, next)) return saved(actual);
                             if (retries >= 5) {
                                 notify(key, actual);
                                 throw new Error('GM write conflict');
                             }
                             return Promise.resolve().then(() => attempt(actual, retries + 1));
-                        });
+                        }));
                     });
                 }
                 function attempt(current, retries = 0) {
-                    const replay = retries > 0;
+                    const replay = replaying || retries > 0;
                     const apply = () => {
                         const next = updater(current, replay);
                         if (locked || (replay && next === undefined)) return commit(current, next, retries);
                         // 让出期间也可能发生写入，每轮都以第二次读取为准。
                         return then(read(), latest =>
-                            commit(latest, Object.is(current, latest) ? next : updater(latest, replay), retries));
+                            commit(latest, sameValue(current, latest) ? next : updater(latest, replay), retries));
                     };
                     // 取得主记录后再复核关联键，避免等待读取摘要时漏掉新进度。重放也须重新复核。
                     return refreshBefore.length && capabilities.storage === 'async'
@@ -357,7 +491,8 @@
                 return then(read(), attempt);
             }
 
-            const result = persist(key, update, true, refreshBefore);
+            const result = persist(key, locked => !locked && capabilities.storage === 'async'
+                ? withLease(key, update) : update(locked), true, refreshBefore);
             if (preview) then(result, ok => {
                 if (ok || previews.get(key) !== preview) return;
                 discardPreview();
@@ -424,7 +559,7 @@
             deleteValue(key) {
                 revisions.set(key, Symbol());
                 gmValues.delete(key);
-                return persist(key, () => checkedWrite(legacyDelete ? legacyDelete(key) : gm.deleteValue(key)));
+                return persist(key, () => write(key, deleted));
             },
             async flush() {
                 const group = batch;
@@ -1043,7 +1178,11 @@
     };
     Config.settings = Config.normalize({});
     Config.committedSettings = Config.snapshot();
-    GMCompat.watchValues(CREDENTIAL_KEYS, () => Config.syncCredentials());
+    GMCompat.watchValues(CREDENTIAL_KEYS, () => {
+        const previousKey = Config.settings.apiKey;
+        Config.syncCredentials();
+        if (Config.settings.apiKey !== previousKey) Config.onCredentialsChange?.();
+    });
     window.addEventListener('pagehide', () => Config.flush());
 
     const Dict = {
@@ -1842,11 +1981,20 @@
     // bridge 在切号后可能再次交出同一批旧对象。只复用公共字段，不重新认领屏蔽标记。
     const galleryBlacklistGenerations = new WeakMap();
 
-    function galleryBlacklistFlag(entry) {
-        if (typeof entry.blacklisted !== 'boolean') return undefined;
+    function galleryBlacklistFlag(entry, sessionGeneration) {
+        if (typeof entry?.blacklisted !== 'boolean') return undefined;
         const generation = (pageSession || currentPageSession()).generation;
-        if (!galleryBlacklistGenerations.has(entry)) galleryBlacklistGenerations.set(entry, generation);
-        return galleryBlacklistGenerations.get(entry) === generation ? entry.blacklisted : undefined;
+        const received = sessionGeneration ?? generation;
+        if (!galleryBlacklistGenerations.has(entry)) galleryBlacklistGenerations.set(entry, received);
+        return received === generation && galleryBlacklistGenerations.get(entry) === generation ? entry.blacklisted : undefined;
+    }
+
+    // 除了防抖回调，其他刷新入口也会重新读取 bridge 中的同一批对象。
+    function captureGalleryBlacklistGeneration(data, sessionGeneration) {
+        galleryBlacklistFlag(data?.gallery, sessionGeneration);
+        for (const entries of [data?.galleries, data?.gallery?.related]) {
+            if (Array.isArray(entries)) entries.forEach(entry => galleryBlacklistFlag(entry, sessionGeneration));
+        }
     }
 
     function normalizeGalleryTagIds(data) {
@@ -1861,7 +2009,7 @@
         return source.length && !ids.length ? undefined : ids;
     }
 
-    function normalizeGalleryMeta(data) {
+    function normalizeGalleryMeta(data, sessionGeneration) {
         const mediaId = data.media_id || null;
         const rawPages = Array.isArray(data.pages)
             ? data.pages
@@ -1904,7 +2052,7 @@
             total: Number(data.num_pages ?? data.total_pages ?? pages.length),
             tag_ids: tagIds,
             tagIds,
-            blacklisted: galleryBlacklistFlag(data),
+            blacklisted: galleryBlacklistFlag(data, sessionGeneration),
             tags: Array.isArray(data.tags) ? data.tags : [],
             thumbnail,
             thumbnailWidth: Number(data.thumbnail_width || data.thumbnail?.width || data.cover?.width) || 0,
@@ -6048,7 +6196,7 @@ dialog[open] .nh-library-toast {
 
     let langFilterOutsideClickBound = false;
 
-    const NAVBAR_MENU_SELECTOR = 'nav, header, .menu, .dropdown-menu, #site-menu';
+    const NAVBAR_MENU_SELECTOR = 'nav, #site-menu';
     const HIDDEN_PROMO_SELECTOR = 'li[data-nh-promo-hidden="1"]';
 
     function isNavbarPromotion(link) {
@@ -6067,6 +6215,8 @@ dialog[open] .nh-library-toast {
         if (scope.matches?.(HIDDEN_PROMO_SELECTOR)) previous.add(scope);
         // 按最近的菜单行处理。一个条目可能有多个链接，不能由最后一个链接决定是否恢复。
         for (const link of scope.querySelectorAll(':is(' + NAVBAR_MENU_SELECTOR + ') :is(a, button)')) {
+            // 正文也可能包含局部导航。跳过新匹配，仍让下方恢复被移入正文的旧菜单行。
+            if (link.closest('main, #content, article')) continue;
             const item = link.closest('li');
             if (!item?.closest(NAVBAR_MENU_SELECTOR) || !isNavbarPromotion(link)) continue;
             previous.delete(item);
@@ -6555,10 +6705,40 @@ dialog[open] .nh-library-toast {
         ) || []) dialog.close?.();
     }
 
+    function endSettingsSession(session) {
+        try {
+            document.documentElement.classList.remove('nh-settings-open');
+            Config.rollbackDraft(session.draftValues);
+            if (session.trigger?.isConnected) session.trigger.focus({ preventScroll: true });
+        } finally {
+            OverlayScrollLock.release('settings');
+        }
+    }
+
+    function showSettingsModal({ session, ...options } = {}) {
+        if (!session && document.getElementById('nh-settings-overlay')) return;
+        try {
+            if (session) {
+                session.closeModal({ rebuilding: true });
+            } else {
+                // 滚动锁和返回焦点属于整个设置会话，切换语言只替换面板。
+                session = { draftValues: new Map(), pendingCacheClear: false, pendingKeys: new Set() };
+                OverlayScrollLock.acquire('settings');
+                closeTransientDialogs();
+                session.trigger = document.activeElement;
+                document.documentElement.classList.add('nh-settings-open');
+            }
+            mountSettingsModal(session, options);
+        } catch (error) {
+            // 模板创建失败时还没有面板，挂载后失败则同时清理面板和监听器。
+            if (session.closeModal) session.closeModal();
+            else endSettingsSession(session);
+            throw error;
+        }
+    }
+
     // draft：切换界面语言时带上尚未保存的表单值；activeTab：重建后停留的标签页。
-    function showSettingsModal({ draft = null, activeTab = 'browse', apiKeyDraft = '',
-        session = { draftValues: new Map(), pendingCacheClear: false, pendingKeys: new Set() } } = {}) {
-        if (document.getElementById('nh-settings-overlay')) return;
+    function mountSettingsModal(session, { draft = null, activeTab = 'browse', apiKeyDraft = '' }) {
         const overlay = document.createElement('div');
         overlay.id = 'nh-settings-overlay';
         const pick = (key) => (draft && key in draft ? draft[key] : Config.get(key));
@@ -6971,26 +7151,16 @@ dialog[open] .nh-library-toast {
             </div>
         </div>`;
 
-        // 先接管滚动锁，再让旧窗口归还焦点，保留首次打开时的滚动位置。
-        OverlayScrollLock.acquire('settings');
-        let trigger, host;
-        try {
-            closeTransientDialogs();
-            trigger = document.activeElement;
-            document.documentElement.classList.add('nh-settings-open');
-            // 全屏阅读器也在顶层，其同级元素无法覆盖它。
-            const fullscreen = document.fullscreenElement;
-            host = fullscreen?.id === 'nh-reading-overlay' ? fullscreen : document.body;
-            host.appendChild(overlay);
-        } catch (error) {
-            document.documentElement.classList.remove('nh-settings-open');
-            OverlayScrollLock.release('settings');
-            throw error;
-        }
+        // 全屏阅读器也在顶层，其同级元素无法覆盖它。
+        const fullscreen = document.fullscreenElement;
+        const host = fullscreen?.id === 'nh-reading-overlay' ? fullscreen : document.body;
         const confirmTimers = new Set();
         const leaveFullscreen = () => {
             if (document.fullscreenElement !== host) document.body.appendChild(overlay);
         };
+        let selects, isSaving = false;
+        session.closeModal = closeModal;
+        host.appendChild(overlay);
         if (host !== document.body) document.addEventListener('fullscreenchange', leaveFullscreen, { once: true });
         overlay.querySelectorAll('.nh-switch input, .nh-setting-control input, .nh-setting-control select').forEach(input => {
             const label = input.closest('.nh-setting-item')?.querySelector('.nh-setting-label');
@@ -6998,7 +7168,7 @@ dialog[open] .nh-library-toast {
         });
 
         const modal = overlay.querySelector('#nh-settings-modal');
-        const selects = setupSettingsSelects(overlay, modal);
+        selects = setupSettingsSelects(overlay, modal);
         function bindDependentControls(id, selector) {
             const master = document.getElementById(id);
             const sync = () => {
@@ -7016,17 +7186,16 @@ dialog[open] .nh-library-toast {
         bindDependentControls('cfg-reading-mode', '[id^="cfg-reading-mode-"]');
         bindDependentControls('cfg-suggestions', '#cfg-suggestion-mode');
         bindDependentControls('cfg-trans', '#cfg-trans-mode');
-        const syncDeviceDefaults = () => {
+        function syncDeviceDefaults() {
             const preload = document.getElementById('cfg-reading-mode-preload');
             const concurrency = document.getElementById('cfg-reading-mode-concurrency');
             preload.placeholder = autoLabel('preload');
             concurrency.options[0].textContent = autoLabel('concurrency');
             // 通过现有实例的 value setter 同步自定义按钮，不触发设置变更。
             if (concurrency.value === '0') concurrency.value = '0';
-        };
+        }
         window.addEventListener('resize', syncDeviceDefaults);
-        let isSaving = false;
-        const handleModalKeydown = (event) => {
+        function handleModalKeydown(event) {
             if (event.key === 'Escape' && !event.isComposing) {
                 event.preventDefault();
                 event.stopImmediatePropagation?.();
@@ -7045,20 +7214,21 @@ dialog[open] .nh-library-toast {
             }
             if (event.key !== 'Escape' || event.isComposing) return;
             closeModal();
-        };
-        const closeModal = ({ rebuilding = false } = {}) => {
-            if (isSaving) return;
-            if (!rebuilding) Config.rollbackDraft(session.draftValues);
-            selects.destroy();
-            window.removeEventListener?.('resize', syncDeviceDefaults);
-            document.removeEventListener('fullscreenchange', leaveFullscreen);
-            document.removeEventListener('keydown', handleModalKeydown);
-            confirmTimers.forEach(clearTimeout);
-            overlay.remove();
-            document.documentElement.classList.remove('nh-settings-open');
-            if (trigger?.isConnected) trigger.focus({ preventScroll: true });
-            OverlayScrollLock.release('settings');
-        };
+        }
+        function closeModal({ rebuilding = false } = {}) {
+            if (isSaving || session.closeModal !== closeModal) return;
+            session.closeModal = null;
+            try {
+                selects?.destroy();
+                window.removeEventListener?.('resize', syncDeviceDefaults);
+                document.removeEventListener('fullscreenchange', leaveFullscreen);
+                document.removeEventListener('keydown', handleModalKeydown);
+                confirmTimers.forEach(clearTimeout);
+                overlay.remove();
+            } finally {
+                if (!rebuilding) endSettingsSession(session);
+            }
+        }
         document.addEventListener('keydown', handleModalKeydown);
 
         // Tab Switching Logic
@@ -7326,7 +7496,7 @@ dialog[open] .nh-library-toast {
         // 切换界面语言时带上未保存的表单值和当前标签页，重建后不丢改动。
         const langSwitch = document.getElementById('nh-lang-switch');
         langSwitch.onclick = () => {
-            if (isSaving) return;
+            if (isSaving || session.closeModal !== closeModal) return;
             rememberScroll();
             const nextOptions = {
                 session,
@@ -7334,7 +7504,6 @@ dialog[open] .nh-library-toast {
                 activeTab: overlay.querySelector('.nh-tab-btn.active')?.dataset.tab || 'browse',
                 apiKeyDraft: apiKeyInput.value
             };
-            closeModal({ rebuilding: true });
             showSettingsModal(nextOptions);
         };
 
@@ -7566,6 +7735,13 @@ dialog[open] .nh-library-toast {
                     ...init, credentials: 'same-origin', mode: 'same-origin', headers,
                     signal: controller.signal
                 });
+                // 429 的响应头已足够决定退避。停止读取响应体，避免超时覆盖状态或二次计数。
+                if (response.status === 429) {
+                    const rateLimitNoted = typeof GalleryMeta !== 'undefined' && !!GalleryMeta.noteRateLimit;
+                    if (rateLimitNoted) GalleryMeta.noteRateLimit(response.headers, 429);
+                    abort();
+                    throw Object.assign(new Error('HTTP 429'), { status: 429, headers: response.headers, rateLimitNoted });
+                }
                 let payload = null, parsed = false;
                 try {
                     if (response.status !== 204) {
@@ -7624,11 +7800,10 @@ dialog[open] .nh-library-toast {
     // 账号私有数据共用同一代次。凭据仅在闭包内比较，不放入 DOM、日志或公共元数据。
     let pageSession = null;
     const sessionListeners = new Set();
-    sessionListeners.add(() => {
-        if (!DetailQuickBlacklistState.pendingTagIds.size) return;
-        DetailQuickBlacklistState.pendingTagIds.clear();
-        refreshRenderedQuickBlacklistButtons(document);
-    });
+    Config.onCredentialsChange = () => {
+        if (pageSession) currentPageSession();
+    };
+    sessionListeners.add(() => DetailQuickBlacklistState.pendingTagIds.clear());
 
     function currentPageSession() {
         const users = [window.nhentai_userscript_v1?.get?.()?.user, window.nhentai_data_v1?.user,
@@ -7654,12 +7829,20 @@ dialog[open] .nh-library-toast {
             return pageSession;
         }
         const previous = pageSession;
+        const siteId = uniqueIds[0] || '';
+        const conflict = uniqueIds.length > 1;
+        // 请求代次隔离迟到的响应。401 或同一页面的令牌轮换必须重新验主，
+        // 但原卡片仍可在确认是同一账号后重试。换 Key、登出或身份变更则永久作废。
+        const sameIdentity = previous?.signature === signature || (previous?.loggedIn && loggedIn
+            && !previous.conflict && !conflict && siteId && siteId === (previous.ownerId || previous.siteId));
+        const sameAccount = sameIdentity && previous.invalidated !== 'changed'
+            && (previous.auth === auth || (previous.auth.startsWith('User ') && auth.startsWith('User ')));
         pageSession = {
-            signature, token, auth, loggedIn, guest, siteId: uniqueIds[0] || '',
-            conflict: uniqueIds.length > 1,
-            // 只有初次加载且凭据可读时才可采用页面身份。之后即使导航再次变化，也不能恢复这条捷径。
-            initialUser: !previous && auth.startsWith('User ') && !!token && !guest && uniqueIds.length === 1,
-            expired: !!previous?.invalidated,
+            signature, token, auth, loggedIn, guest, siteId, conflict,
+            expired: !!sameAccount && previous.invalidated === 'expired',
+            accountEpoch: sameAccount ? previous.accountEpoch : (previous?.accountEpoch || 0) + 1,
+            // 仅用作下次核实的约束，绝不能作为已验证凭据。
+            ownerId: sameAccount ? previous.ownerId : '',
             verifiedUserId: '',
             generation: (previous?.generation || 0) + 1
         };
@@ -7688,7 +7871,9 @@ dialog[open] .nh-library-toast {
 
     function expirePageSession(session) {
         if (session !== currentPageSession()) return;
-        session.invalidated = true;
+        session.invalidated = 'expired';
+        session.expired = true;
+        session.verifiedUserId = '';
         currentPageSession();
     }
 
@@ -7723,19 +7908,18 @@ dialog[open] .nh-library-toast {
     // 只对可读、未变化的凭据共享身份。HttpOnly 会话可以在其他标签页无声切换，
     // 必须为本次操作单独取身份，不能复用并发读请求或之前写入时的结果。
     async function verifyRequestOwner(session, {
-        ownerId = session.verifiedUserId || session.siteId, requireIdentity = false, signal, beforeFetch
+        ownerId = session.ownerId || session.siteId, signal, beforeFetch
     } = {}) {
         assertPageSession(session);
         signal?.throwIfAborted();
-        if (session.conflict || session.accountMismatch) throw accountMismatchError();
-        const cached = session.auth && (session.verifiedUserId
-            || (!requireIdentity && session.initialUser && session.siteId));
-        if (cached) {
-            assertAccountOwner(session, cached, ownerId);
-            return cached;
+        if (session.conflict || session.accountMismatch) {
+            session.privateFavoritesBlocked = true;
+            throw accountMismatchError();
         }
-        // 一旦开始核实真实身份，并发操作也必须等待结果，失败后不能退回页面 ID。
-        session.initialUser = false;
+        if (session.auth && session.verifiedUserId) {
+            assertAccountOwner(session, session.verifiedUserId, ownerId);
+            return session.verifiedUserId;
+        }
         const identify = async () => {
             const user = await requestNhentaiApiJson('/api/v2/user', {
                 method: 'GET', cache: 'no-store', signal,
@@ -7752,34 +7936,44 @@ dialog[open] .nh-library-toast {
             }
             return id;
         };
+        const flight = session.auth ? (session.identifying ??= identify()) : identify();
         try {
-            if (session.auth) session.identifying ??= identify().finally(() => { session.identifying = null; });
-            const id = await (session.identifying || identify());
+            const id = await flight;
             assertPageSession(session);
             signal?.throwIfAborted();
-            if (session.verifiedUserId && session.verifiedUserId !== id) {
-                expirePageSession(session);
+            if (session.ownerId && session.ownerId !== id) {
+                session.invalidated = 'changed';
+                currentPageSession();
+                if (session.siteId && session.siteId !== id) throw accountMismatchError();
                 throw Object.assign(new Error('Account changed'), { accountChanged: true });
             }
             assertAccountOwner(session, id, ownerId);
+            session.ownerId = id;
             session.verifiedUserId = id;
             session.expired = false;
+            session.privateFavoritesBlocked = false;
             return id;
         } catch (error) {
-            if (error.status === 401 || (error.accountMismatch && !session.auth)) expirePageSession(session);
-            else if (error.accountMismatch) session.accountMismatch = true;
+            session.privateFavoritesBlocked = true;
+            if (error.status === 401) expirePageSession(session);
+            else if (error.accountMismatch && session.auth) session.accountMismatch = true;
             throw error;
+        } finally {
+            if (session.identifying === flight) session.identifying = null;
         }
     }
 
     async function verifyPageSessionOwner(session, options) {
         assertPageSession(session);
-        if (!session.loggedIn) throw Object.assign(new Error('Not signed in'), { accountChanged: true });
+        if (!session.loggedIn) {
+            session.privateFavoritesBlocked = true;
+            throw Object.assign(new Error('Not signed in'), { accountChanged: true });
+        }
         return verifyRequestOwner(session, options);
     }
 
     function verifyPrivateFavoritesAccess(session, options) {
-        return verifyPageSessionOwner(session, { ...options, requireIdentity: true });
+        return verifyPageSessionOwner(session, options);
     }
 
     // 分页和列表补查共用发送入口，凭据刷新之后及响应返回时都检查同一归属。
@@ -7793,6 +7987,7 @@ dialog[open] .nh-library-toast {
         try {
             const data = await requestNhentaiApiJson(endpoint, { method: 'GET', signal, beforeFetch: check });
             assertAccountOwner(session, ownerId);
+            if (session.auth) session.privateFavoritesBlocked = false;
             return data;
         } catch (error) {
             if (error.status === 401) expirePageSession(session);
@@ -7809,58 +8004,72 @@ dialog[open] .nh-library-toast {
         let previousList = null;
         const setOwner = owner => {
             site.accountGeneration = owner.generation;
+            site.accountEpoch = owner.accountEpoch;
             site.accountSignature = owner.generation + ':' + owner.signature;
         };
         setOwner(session);
         sessionListeners.add((owner, previous) => {
             setOwner(owner);
+            const sameAccount = owner.accountEpoch === previous.accountEpoch;
             if (previous.loggedIn) previousList = site.getApp()?.options?.blacklisted_tags;
             site.hasSyncedOnce = false;
             site.tagSet.clear();
             site.invalidatedBlacklistIds = new WeakMap();
             site.syncPromise = null;
-            site.syncAttempts = 0;
-            DetailQuickBlacklistState.pendingTagIds.clear();
-            clearDetailQuickBlacklistButtons();
+            // 401 结束本轮自动重试，仍允许原按钮或下一次显式同步重新验主。
+            if (owner.expired) {
+                clearTimeout(site.syncTimer);
+                site.syncTimer = null;
+            }
+            site.syncAttempts = owner.expired ? site.maxSyncAttempts : 0;
+            if (sameAccount) refreshRenderedQuickBlacklistButtons();
+            else clearDetailQuickBlacklistButtons();
             if (blacklistUndos.size) {
                 for (const toast of blacklistUndos.values()) toast.remove();
                 blacklistUndos.clear();
-                showToast(accountErrorText({ accountChanged: true }), { type: 'error' });
+                if (!sameAccount) showToast(accountErrorText({ accountChanged: true }), { type: 'error' });
             }
             site.apply(document);
             if (owner.loggedIn && !owner.conflict && !owner.expired) site.scheduleSync(120);
         });
         site.syncFromPage = function() {
             const owner = currentPageSession();
-            if (!owner.loggedIn || owner.conflict || this.getApp()?.options?.blacklisted_tags === previousList) return false;
+            if (!owner.verifiedUserId || !owner.loggedIn || owner.conflict || owner.accountMismatch
+                || this.getApp()?.options?.blacklisted_tags === previousList) return false;
             return fromPage();
         };
-        site.syncFromApi = async function() {
-            const owner = currentPageSession();
+        const syncTags = async (owner, allowPage) => {
             try {
                 const id = await verifyPageSessionOwner(owner);
+                assertAccountOwner(owner, id);
+                if (allowPage && site.syncFromPage()) return true;
                 const data = await requestNhentaiApiJson(API_ENDPOINTS.blacklistIds, {
                     method: 'GET', beforeFetch: () => assertAccountOwner(owner, id)
                 });
-                assertPageSession(owner);
+                assertAccountOwner(owner, id);
                 const ids = [data, data?.ids, data?.result].find(Array.isArray);
                 if (!ids) return false;
                 const tags = new Set(ids.map(Number).filter(id => Number.isSafeInteger(id) && id > 0));
-                const changed = this.replaceTagSet(tags);
+                const changed = site.replaceTagSet(tags);
                 syncBlacklistAppOptions(tags);
                 return changed;
-            } catch {
+            } catch (error) {
+                if (error.status === 401) expirePageSession(owner);
                 return false;
             }
         };
+        site.syncFromApi = () => syncTags(currentPageSession(), false);
         site.sync = function() {
             const owner = currentPageSession();
             if (this.syncPromise) return this.syncPromise;
             if (!owner.loggedIn || owner.conflict || this.hasSyncedOnce) return Promise.resolve();
             this.hookAppOptions();
             const promise = (async () => {
-                if (!this.syncFromPage()) await this.syncFromApi();
-                if (owner === currentPageSession()) this.apply(document);
+                await syncTags(owner, true);
+                if (owner === currentPageSession()) {
+                    this.apply(document);
+                    refreshRenderedQuickBlacklistButtons();
+                }
             })().finally(() => {
                 if (this.syncPromise === promise) this.syncPromise = null;
             });
@@ -7977,7 +8186,7 @@ dialog[open] .nh-library-toast {
 
         const button = event.currentTarget;
         const session = bindSiteBlacklist();
-        if (button.dataset.accountGeneration && button.dataset.accountGeneration !== String(session.generation)) {
+        if (button.dataset.accountEpoch && button.dataset.accountEpoch !== String(session.accountEpoch)) {
             showToast(accountErrorText({ accountChanged: true }), { type: 'error' });
             return;
         }
@@ -8020,7 +8229,7 @@ dialog[open] .nh-library-toast {
             link.insertAdjacentElement('afterend', button);
         }
         button.dataset.tagId = String(tag.id);
-        button.dataset.accountGeneration = String(SiteBlacklist.accountGeneration);
+        button.dataset.accountEpoch = String(SiteBlacklist.accountEpoch);
         button.dataset.tagType = tag.type || '';
         button.dataset.tagName = tag.name || link.textContent?.trim() || String(tag.id);
         renderQuickBlacklistButton(button, tag.id);
@@ -8032,10 +8241,13 @@ dialog[open] .nh-library-toast {
         const galleryId = getCurrentGalleryIdFromLocation();
         if (!galleryId || !Config.get('enableDetailQuickBlacklist') || !session.loggedIn || session.conflict
             || !queryAll(context, '#tags .tag-container').length) return clearDetailQuickBlacklistButtons(context);
+        // 首次同步也可能返回 401。标签仍属于当前作品，保留同账号重新点击的入口。
+        const stillCurrent = () => session.accountEpoch === currentPageSession().accountEpoch
+            && galleryId === getCurrentGalleryIdFromLocation();
         await SiteBlacklist.sync();
-        if (session !== currentPageSession() || galleryId !== getCurrentGalleryIdFromLocation()) return;
+        if (!stillCurrent()) return;
         const meta = await getDetailBlacklistMeta(galleryId);
-        if (session !== currentPageSession() || galleryId !== getCurrentGalleryIdFromLocation()) return;
+        if (!stillCurrent()) return;
         if (!meta?.tags?.length || !Config.get('enableDetailQuickBlacklist') || !session.loggedIn) {
             return clearDetailQuickBlacklistButtons(context);
         }
@@ -10965,8 +11177,15 @@ dialog[open] .nh-library-toast {
             return true;
         },
 
-        assertCanFetch(session) {
+        isAutoLoadPaused(manual) {
+            return !manual && typeof GalleryRuntimeBridge !== 'undefined' && GalleryRuntimeBridge.isPassiveNetworkPaused?.();
+        },
+
+        assertCanFetch(session, manual) {
             assertPageSession(session);
+            if (this.isAutoLoadPaused(manual)) {
+                throw Object.assign(new Error('Automatic pagination paused'), { paused: true });
+            }
             if (GalleryMeta.getRateLimitRemainingMs?.() > 0) {
                 throw Object.assign(new Error('Pagination cooldown'), { cooldown: true });
             }
@@ -11247,7 +11466,7 @@ dialog[open] .nh-library-toast {
             return { entries, pagination };
         },
 
-        async resolveApiTagId(namespace, slug, requestToken, session) {
+        async resolveApiTagId(namespace, slug, requestToken, beforeFetch) {
             const key = `${namespace}:${slug}`;
             if (this.tagIdBySlugCache.has(key)) return this.tagIdBySlugCache.get(key);
             const currentTag = NhentaiUserscriptBridge.getCurrentTag();
@@ -11262,7 +11481,7 @@ dialog[open] .nh-library-toast {
                 return tagId;
             }
             const payload = await requestNhentaiApiJson(`/api/v2/tags/${encodeURIComponent(namespace)}/${encodeURIComponent(slug)}`, {
-                method: 'GET', beforeFetch: () => this.assertCanFetch(session)
+                method: 'GET', beforeFetch
             });
             if (!this.isRequestTokenActive(requestToken)) return 0;
             const tagId = Number(payload?.id || payload?.result?.id || payload?.data?.id || 0);
@@ -11275,8 +11494,8 @@ dialog[open] .nh-library-toast {
 
         createRemoveFavoriteButton(gallery, id) {
             const session = currentPageSession();
-            const generation = session.generation;
-            const ownerId = session.verifiedUserId || session.siteId;
+            const { accountEpoch } = session;
+            const ownerId = session.ownerId || session.siteId;
             const button = document.createElement('button');
             button.type = 'button';
             button.className = 'remove-button nh-unfavorite';
@@ -11288,18 +11507,19 @@ dialog[open] .nh-library-toast {
                 event.stopPropagation();
                 if (button.disabled) return;
                 button.disabled = true;
+                const owner = currentPageSession();
                 try {
                     let state;
                     if (typeof FavoriteService !== 'undefined') {
-                        state = await FavoriteService.remove(id, generation, ownerId);
+                        state = await FavoriteService.remove(id, accountEpoch, ownerId);
                     } else {
-                        const owner = currentPageSession();
-                        if (owner.generation !== generation) throw Object.assign(new Error('Account changed'), { accountChanged: true });
+                        if (owner.accountEpoch !== accountEpoch) throw Object.assign(new Error('Account changed'), { accountChanged: true });
                         const userId = await verifyPageSessionOwner(owner, { ownerId });
                         state = await requestFavoriteState(id, 'DELETE', owner, () => assertAccountOwner(owner, userId, ownerId));
                     }
-                    if (state === 'unfavorited' && currentPageSession().generation === generation) gallery.remove();
+                    if (state === 'unfavorited' && currentPageSession() === owner) gallery.remove();
                 } catch (error) {
+                    if (error.status === 401) expirePageSession(owner);
                     const message = error.accountChanged || error.accountMismatch
                         ? accountErrorText(error) : getApiFailureText('unfavorite', error.status);
                     showToast(message, { type: 'error' });
@@ -11368,14 +11588,14 @@ dialog[open] .nh-library-toast {
             return container;
         },
 
-        async fetchNextPageViaApi(requestUrl, requestToken, session = currentPageSession()) {
+        async fetchNextPageViaApi(requestUrl, requestToken, session = currentPageSession(), manual = false) {
             const parsed = new URL(requestUrl, location.origin);
             const pathname = parsed.pathname;
             const page = this.getPageNumberFromUrl(requestUrl);
             const sort = parsed.searchParams.get('sort') || 'date';
             let endpoint = '';
             const beforeFetch = () => {
-                this.assertCanFetch(session);
+                this.assertCanFetch(session, manual);
                 if (requestToken && !this.isRequestTokenActive(requestToken)) throw new Error('Stale pagination request');
             };
             beforeFetch();
@@ -11392,7 +11612,7 @@ dialog[open] .nh-library-toast {
             } else {
                 const nsMatch = pathname.match(/^\/(tag|artist|group|parody|character|language|category)\/([^/]+)\/?$/);
                 if (!nsMatch) return null;
-                const tagId = await this.resolveApiTagId(nsMatch[1], decodeURIComponent(nsMatch[2]), requestToken, session);
+                const tagId = await this.resolveApiTagId(nsMatch[1], decodeURIComponent(nsMatch[2]), requestToken, beforeFetch);
                 if (!tagId || !this.isRequestTokenActive(requestToken)) return null;
                 endpoint = `/api/v2/galleries/tagged?tag_id=${tagId}&sort=${encodeURIComponent(sort)}&page=${page}`;
             }
@@ -11486,6 +11706,7 @@ dialog[open] .nh-library-toast {
             suppressRouteRefresh(2200, requestUrl);
             // 保留站点原有 history state，避免后退时 URL 已变化但路由状态丢失。
             history.replaceState(history.state, '', requestUrl);
+            if (typeof GalleryBlocklist !== 'undefined') GalleryBlocklist.syncRoute?.();
             this.deferredRouteSyncFromUrl = '';
             this.lastSyncedRouteUrl = normalizeRouteUrl(requestUrl);
             syncObservedUrl(requestUrl);
@@ -11509,7 +11730,7 @@ dialog[open] .nh-library-toast {
             this.failureStatus = error?.status || 0;
             this.accountError = error.accountMismatch || error.accountChanged ? accountErrorText(error) : '';
             if (this.accountError) showToast(this.accountError, { type: 'error' });
-            if (this.failureStatus === 429) GalleryMeta.noteRateLimit(error.headers, 429);
+            if (this.failureStatus === 429 && !error.rateLimitNoted) GalleryMeta.noteRateLimit(error.headers, 429);
             const now = Date.now();
             const backoff = this.failureStatus === 429 ? GalleryMeta.getRateLimitRemainingMs() : 0;
             const auth = !!this.accountError || [401, 403].includes(this.failureStatus);
@@ -11628,6 +11849,7 @@ dialog[open] .nh-library-toast {
         async loadNextPage({ manual = false } = {}) {
             if (this.isLoadingState() || !this.hasNextPage() || this.hasReadingOverlay()) return;
             if (this.pauseForRateLimit()) return;
+            if (this.isAutoLoadPaused(manual)) return;
             const initialUrl = location.href;
             if (!manual && (this.manualRetryRequired || this.pausedForEmptyPages)) return;
 
@@ -11663,9 +11885,9 @@ dialog[open] .nh-library-toast {
                 // 优先走 /api/v2/* 列表 JSON：规避 Cloudflare 对 fetch(HTML) 的 403 拦截，且自带页数与标签元数据。
                 let apiResult = null;
                 try {
-                    apiResult = await this.fetchNextPageViaApi(requestUrl, requestToken, session);
+                    apiResult = await this.fetchNextPageViaApi(requestUrl, requestToken, session, manual);
                 } catch (apiError) {
-                    if (privateFavorites || apiError.accountMismatch || apiError.accountChanged || apiError.cooldown
+                    if (privateFavorites || apiError.paused || apiError.accountMismatch || apiError.accountChanged || apiError.cooldown
                         || [401, 403, 429].includes(apiError?.status)) throw apiError;
                     apiResult = null;
                 }
@@ -11677,7 +11899,7 @@ dialog[open] .nh-library-toast {
                 if (!apiResult) {
                     // 私人 API 的授权可能来自 Key，HTML 则始终使用浏览器 Cookie，不能切换凭据回退。
                     if (privateFavorites) throw new Error('No valid private favorites in pagination response');
-                    this.assertCanFetch(session);
+                    this.assertCanFetch(session, manual);
                     const res = await fetch(target.href, { mode: 'same-origin', credentials: 'same-origin' });
                     if (!res.ok) {
                         const error = new Error(res.statusText || `HTTP ${res.status}`);
@@ -11723,7 +11945,12 @@ dialog[open] .nh-library-toast {
                 this.finishLoadWithObserver();
             } catch (error) {
                 if (!this.isRequestTokenActive(requestToken)) {
-                    if (error.status === 429) GalleryMeta.noteRateLimit(error.headers, 429);
+                    if (error.status === 429 && !error.rateLimitNoted) GalleryMeta.noteRateLimit(error.headers, 429);
+                    return;
+                }
+                if (error.paused) {
+                    this.lastAttemptAt = 0;
+                    this.syncStatusByNextUrl();
                     return;
                 }
                 this.handleLoadError(error);
@@ -12173,6 +12400,19 @@ dialog[open] .nh-library-toast {
             return Boolean(entry && (Date.now() - entry.fetchedAt) < this.cacheTtlMs);
         },
 
+        isPrivateFavorites(pathname = location.pathname) {
+            return /^\/user\/favorites\/?$/.test(pathname);
+        },
+
+        isPrivateAccessBlocked(session) {
+            return !session.loggedIn || session.conflict || session.accountMismatch || session.expired || session.privateFavoritesBlocked;
+        },
+
+        // 私人列表未能验主与普通的“列表缺少这本”不同。前者不能派生被动详情请求。
+        blocksPassiveDetail(session, privateFavorites = this.isPrivateFavorites()) {
+            return session.accountMismatch || (privateFavorites && (this.isPrivateAccessBlocked(session) || !session.verifiedUserId));
+        },
+
         getContext() {
             const pathname = location.pathname;
             const searchParams = new URLSearchParams(location.search);
@@ -12212,7 +12452,7 @@ dialog[open] .nh-library-toast {
             }
 
             if (
-                /^\/user\/favorites\/?$/.test(pathname)
+                this.isPrivateFavorites(pathname)
                 || /^\/favorites\/?$/.test(pathname)
                 || /^\/users\/[^/]+\/favorites\/?$/.test(pathname)
             ) {
@@ -12357,7 +12597,7 @@ dialog[open] .nh-library-toast {
                 const sort = encodeURIComponent(context.sort || 'date');
                 return fetchList(`/api/v2/search?query=${query}&sort=${sort}&page=${context.page}`);
             }
-            if (context.type === 'favorites' && /^\/user\/favorites\/?$/.test(context.pathname)) {
+            if (context.type === 'favorites' && this.isPrivateFavorites(context.pathname)) {
                 const query = encodeURIComponent(context.query);
                 const sort = encodeURIComponent(context.sort);
                 return fetchList(`/api/v2/favorites?q=${query}&sort=${sort}&page=${context.page}`);
@@ -12436,16 +12676,21 @@ dialog[open] .nh-library-toast {
             if (!context) return null;
             if (this.hasRecentFailure(context.signature)) return null;
 
-            const cachedEntry = this.getActiveEntry(context.signature);
-            if (this.isFresh(cachedEntry) && this.hasAllTargets(cachedEntry, targetIds)) return cachedEntry;
-
-            const seededEntry = this.seedFromUserscriptContext(context);
-            if (seededEntry && this.hasAllTargets(seededEntry, targetIds)) {
-                return seededEntry;
+            const privateFavorites = this.isPrivateFavorites();
+            if (privateFavorites && (session.conflict || session.accountMismatch || !session.loggedIn)) {
+                session.privateFavoritesBlocked = true;
+                return null;
             }
-            // 当前页列表已就绪时缺失的 id 不属于这一页（如无限滚动后地址栏已切到下一页），重复请求同一页也拿不到。
-            if (seededEntry) return seededEntry;
-            if (this.isFresh(cachedEntry)) return cachedEntry;
+            // 未验主或上次校验失败时，缺项必须走私人列表入口，不能用旧种子跳过核实。
+            const needsVerification = privateFavorites && this.blocksPassiveDetail(session, true);
+            const cachedEntry = needsVerification ? null : this.getActiveEntry(context.signature);
+            if (!needsVerification) {
+                if (this.isFresh(cachedEntry) && this.hasAllTargets(cachedEntry, targetIds)) return cachedEntry;
+                // 当前页列表已就绪时缺失的 id 不属于这一页，重复请求同一页也拿不到。
+                const seededEntry = this.seedFromUserscriptContext(context);
+                if (seededEntry) return seededEntry;
+                if (this.isFresh(cachedEntry)) return cachedEntry;
+            }
             if (RequestQueue.isRateLimited() || (passive && isViewportNetworkPaused())) return cachedEntry;
             if (this.inFlightPromise && this.inFlightSignature === context.signature
                 && this.inFlightGeneration === this.generation) return this.inFlightPromise;
@@ -12456,9 +12701,11 @@ dialog[open] .nh-library-toast {
             const requestPromise = this.fetchPageEntries(context, session, passive)
                 .then(entries => {
                     if (currentPageSession().generation !== sessionGeneration) return null;
+                    if (privateFavorites && this.isPrivateAccessBlocked(session)) return null;
                     return this.storeEntries(context.signature, entries, generation);
                 })
                 .catch(error => {
+                    if (privateFavorites && !error.paused && !error.accountChanged) session.privateFavoritesBlocked = true;
                     if (error?.status === 429) {
                         RequestQueue.handleRateLimitedResponse(error);
                         return null;
@@ -12489,6 +12736,9 @@ dialog[open] .nh-library-toast {
             if (!targetId) return null;
             const fullCached = cache.get(targetId);
             if (fullCached) return fullCached;
+            if (this.isPrivateFavorites() && this.isPrivateAccessBlocked(currentPageSession())) {
+                return this.getStoredMeta(this.getActiveEntry(), targetId, allowPartial);
+            }
             const userscriptMeta = this.getUserscriptMeta(targetId, { allowPartial });
             if (userscriptMeta) {
                 if (isCompleteMeta(userscriptMeta, targetId)) cache.set(targetId, userscriptMeta);
@@ -12510,7 +12760,7 @@ dialog[open] .nh-library-toast {
             if (!context) return null;
 
             const cachedEntry = this.getActiveEntry(context.signature);
-            if (this.isFresh(cachedEntry) && cachedEntry.byId.has(targetId)) {
+            if (this.isFresh(cachedEntry) && cachedEntry.byId.has(targetId) && !this.blocksPassiveDetail(session)) {
                 return this.getStoredMeta(cachedEntry, targetId, allowPartial);
             }
 
@@ -12528,12 +12778,13 @@ dialog[open] .nh-library-toast {
         },
 
         prewarm(galleryIds = []) {
-            currentPageSession();
+            const session = currentPageSession();
             const missingIds = galleryIds
                 .map(id => String(id || ''))
                 .filter(id => id && !this.resolveLocal(id, { allowPartial: true }));
             if (!missingIds.length) return;
             if (RequestQueue.isRateLimited() || isViewportNetworkPaused()) {
+                if (this.blocksPassiveDetail(session)) return;
                 return Promise.all(missingIds.map(id => RequestQueue.readStored(id)));
             }
             return this.ensureContextEntries(missingIds, { passive: true });
@@ -12580,6 +12831,12 @@ dialog[open] .nh-library-toast {
         PageMetaResolver.failedSignature = '';
         for (const store of [galleryListMetaCache, partialCache, cache]) {
             for (const meta of store.cache.values()) delete meta.blacklisted;
+        }
+        // 列表缓存可能已淘汰，或新账号尚未返回屏蔽字段，不能等待下一轮元数据覆盖。
+        for (const gallery of queryAll(document, GALLERY_SELECTORS.gallery)) {
+            delete gallery.dataset.nhBlacklisted;
+            delete gallery.dataset.nhUnblacklisted;
+            gallery.classList.toggle(GALLERY_STATE_CLASSES.blacklisted, false);
         }
     });
 
@@ -12661,10 +12918,13 @@ dialog[open] .nh-library-toast {
             const pending = this.storeReads.get(id);
             if (pending?.storeGeneration === storeGeneration) return pending.promise;
             const generation = PageMetaResolver.generation;
+            const privateSession = PageMetaResolver.isPrivateFavorites() ? currentPageSession() : null;
             const promise = GalleryMetaStore.get(id).then(stored => {
                 const current = cache.get(id);
                 if (current) return current;
                 if (!stored || storeGeneration !== GalleryMetaStore.generation) return null;
+                if (privateSession && (privateSession !== currentPageSession()
+                    || PageMetaResolver.isPrivateAccessBlocked(privateSession))) return null;
                 // 旧版 IDB 记录可能含有其他账号的屏蔽状态。
                 const { blacklisted, ...meta } = stored;
                 cache.set(id, meta);
@@ -12681,6 +12941,10 @@ dialog[open] .nh-library-toast {
         // 视口预取直接调用 enqueue。公开 get 显式传入 normal 或 interactive。
         enqueue(id, { priority = 'prefetch' } = {}) {
             const session = currentPageSession();
+            const privateFavorites = PageMetaResolver.isPrivateFavorites();
+            if (priority === 'prefetch' && PageMetaResolver.blocksPassiveDetail(session, privateFavorites)) {
+                return Promise.resolve(null);
+            }
             const pending = this.lookups.get(id) || this.queuedMap.get(id);
             const active = this.inFlight.get(id);
             const cached = cache.get(id);
@@ -12703,7 +12967,8 @@ dialog[open] .nh-library-toast {
                 return decision.promise;
             }
 
-            const task = { id, priority, passive: priority === 'prefetch', session, storeGeneration: GalleryMetaStore.generation };
+            const task = { id, priority, passive: priority === 'prefetch', session, privateFavorites,
+                storeGeneration: GalleryMetaStore.generation };
             this.lookups.set(id, task);
             task.promise = this.resolveOrQueue(task);
             return task.promise;
@@ -12743,7 +13008,8 @@ dialog[open] .nh-library-toast {
 
         shouldSkip(task) {
             return task.session !== currentPageSession()
-                || (task.passive && (isViewportNetworkPaused() || task.session.accountMismatch));
+                || (task.passive && (isViewportNetworkPaused()
+                    || PageMetaResolver.blocksPassiveDetail(task.session, task.privateFavorites)));
         },
 
         prioritize(id) {
@@ -12764,6 +13030,7 @@ dialog[open] .nh-library-toast {
         },
 
         handleRateLimitedResponse(res, now = GalleryMetaTransport.now(), maxHeaderBackoffMs = this.maxHeaderBackoffMs) {
+            if (res?.rateLimitNoted) return;
             RuntimeMetrics.fetch429++;
             RuntimeMetrics.recordFailure(now);
             this.last429At = now;
@@ -12814,11 +13081,12 @@ dialog[open] .nh-library-toast {
                     }
                     if (res.status === 429) {
                         this.handleRateLimitedResponse(res, GalleryMetaTransport.now());
+                        controller.abort();
                         return null;
                     }
                     if (!res.ok) throw new Error(res.statusText || `HTTP ${res.status}`);
                     data = await res.json();
-                    if (task.session !== currentPageSession()) return null;
+                    if (this.shouldSkip(task)) return null;
                     break;
                 }
 
@@ -12924,7 +13192,27 @@ dialog[open] .nh-library-toast {
         return typeof GalleryRuntimeBridge !== 'undefined' && !!GalleryRuntimeBridge.isPassiveNetworkPaused?.();
     }
 
-    const pageObserver = new IntersectionObserver((entries, obs) => {
+    // 角标也会观察筛选隐藏的卡片，生命周期独立于可见卡片的预取索引。
+    const pageObservedGalleries = new Set();
+    class PageCountObserver extends IntersectionObserver {
+        observe(gallery) {
+            if (pageObservedGalleries.has(gallery)) return;
+            super.observe(gallery);
+            pageObservedGalleries.add(gallery);
+        }
+
+        unobserve(gallery) {
+            super.unobserve(gallery);
+            pageObservedGalleries.delete(gallery);
+        }
+
+        disconnect() {
+            super.disconnect();
+            pageObservedGalleries.clear();
+        }
+    }
+
+    const pageObserver = new PageCountObserver((entries, obs) => {
         let detached = false;
         entries.forEach(entry => {
             if (!entry.target.isConnected) {
@@ -12981,6 +13269,7 @@ dialog[open] .nh-library-toast {
 
         cover.dataset.pageProcessed = 'true';
         const session = currentPageSession();
+        const privateFavorites = PageMetaResolver.isPrivateFavorites();
         const stillCurrent = () => gallery.isConnected && gallery.contains(cover)
             && cover.getAttribute('href') === href && Config.get('showPageNumbers');
 
@@ -12996,8 +13285,9 @@ dialog[open] .nh-library-toast {
                 ? PageMetaResolver.resolveLocal(id, { allowPartial: true })
                 : await PageMetaResolver.resolve(id, { allowPartial: true, passive: true });
             // 不在当前列表上下文里的画廊（如详情页“相似推荐”）回退到详情请求；与预取共享同一排队请求，不会重复发起。
-            if (!PageMetaResolver.hasPageCount(meta) && stillCurrent() && session === currentPageSession()) {
-                meta = isViewportNetworkPaused() || RequestQueue.isRateLimited() || session.accountMismatch
+            if (!PageMetaResolver.hasPageCount(meta) && stillCurrent() && session === currentPageSession()
+                && !PageMetaResolver.blocksPassiveDetail(session, privateFavorites)) {
+                meta = isViewportNetworkPaused() || RequestQueue.isRateLimited()
                     ? await RequestQueue.readStored(id) : await RequestQueue.enqueue(id);
             }
         } catch (error) {
@@ -13008,7 +13298,8 @@ dialog[open] .nh-library-toast {
         }
 
         if (!stillCurrent()) return;
-        if (session !== currentPageSession() || session.accountMismatch) {
+        if (session !== currentPageSession() || session.accountMismatch
+            || (privateFavorites && PageMetaResolver.isPrivateAccessBlocked(session))) {
             delete cover.dataset.pageProcessed;
             return;
         }
@@ -13017,6 +13308,10 @@ dialog[open] .nh-library-toast {
                 // 暂停不消耗重试次数。下一次解除暂停的扫描重新观察，避免可见节点反复触发。
                 delete cover.dataset.pageProcessed;
                 PrefetchManager.deferredPageCounts.add(gallery);
+                return;
+            }
+            if (PageMetaResolver.blocksPassiveDetail(session, privateFavorites)) {
+                delete cover.dataset.pageProcessed;
                 return;
             }
             schedulePageCountRetry(gallery, cover, href);
@@ -13120,6 +13415,7 @@ dialog[open] .nh-library-toast {
                 this.observer.disconnect();
                 this.observer = null;
             }
+            pageObserver.disconnect();
             this.pending.clear();
             this.activeGalleries.clear();
             this.observedIndexes.clear();
@@ -13161,10 +13457,12 @@ dialog[open] .nh-library-toast {
 
         // 纯删除和增量追加共用一次原地压缩，不重新查询整页或重复观察存活节点。
         pruneDetached() {
+            for (const gallery of pageObservedGalleries) {
+                if (!gallery.isConnected) pageObserver.unobserve(gallery);
+            }
             for (const pending of [this.pendingAppends, this.deferredPageCounts]) {
                 for (const gallery of pending) {
                     if (gallery.isConnected) continue;
-                    pageObserver.unobserve(gallery);
                     pending.delete(gallery);
                 }
             }
@@ -13172,7 +13470,6 @@ dialog[open] .nh-library-toast {
             for (const gallery of this.observedGalleries) {
                 if (!gallery.isConnected) {
                     this.observer?.unobserve(gallery);
-                    pageObserver.unobserve(gallery);
                     this.activeGalleries.delete(gallery);
                     this.observedIndexes.delete(gallery);
                     continue;
@@ -13258,12 +13555,14 @@ dialog[open] .nh-library-toast {
                 if (capacity <= 0) return;
                 const nearby = galleries.slice(start, end + 1).filter(gallery => this.isVisibleGallery(gallery));
                 const session = currentPageSession();
+                const privateFavorites = PageMetaResolver.isPrivateFavorites();
                 await PageMetaResolver.prewarm(nearby.map(gallery => this.getGalleryId(gallery)));
                 if (paused || isViewportNetworkPaused()) {
                     this.deferredScan = true;
                     return;
                 }
-                if (session !== currentPageSession() || session.accountMismatch || RequestQueue.isRateLimited()) return;
+                if (session !== currentPageSession() || PageMetaResolver.blocksPassiveDetail(session, privateFavorites)
+                    || RequestQueue.isRateLimited()) return;
                 if (!allowDetailPrefetch || !['inline', 'hover'].includes(Config.get('previewMode'))) return;
 
                 let dispatched = 0;
@@ -13321,7 +13620,10 @@ dialog[open] .nh-library-toast {
         },
 
         refresh(context = document, data = NhentaiUserscriptBridge.getData()) {
-            if (typeof currentPageSession === 'function') currentPageSession();
+            if (typeof currentPageSession === 'function') {
+                const session = currentPageSession();
+                if (PageMetaResolver.isPrivateFavorites() && PageMetaResolver.isPrivateAccessBlocked(session)) data = null;
+            }
             const pageContext = PageMetaResolver.getContext();
             const seeded = PageMetaResolver.seedFromUserscriptContext(pageContext, data);
             if (!seeded && Array.isArray(data?.galleries) && data.galleries.length) {
@@ -13351,7 +13653,7 @@ dialog[open] .nh-library-toast {
                 return;
             }
             const now = Date.now();
-            const delay = GalleryMetaQueuePolicy.getRateLimitBackoffMs(headers, now, 2147483647 - 20);
+            const delay = GalleryMetaQueuePolicy.getRateLimitBackoffMs(headers, now, 2147483647 - 20) || 5000;
             fallbackRateLimitedUntil = Math.max(fallbackRateLimitedUntil, now + delay);
         },
 
@@ -13673,9 +13975,9 @@ dialog[open] .nh-library-toast {
                 merged = 0;
                 for (const [galleryId, record] of Object.entries(incoming)) {
                     const existing = all[galleryId];
-                    // 墓碑淘汰后无法再区分首次打开和旧页退出，只有新的主动翻页可以重建。
-                    if (repeated || (preserveExisting && (existing || floor != null))) continue;
-                    if (record.updatedAt <= floor || existing?.deletedAt >= record.updatedAt
+                    // 未翻页时 updatedAt 是打开时间。下界只拦截此前的会话，之后新开的单页作品也要记为已读。
+                    if (repeated || (preserveExisting && existing)) continue;
+                    if ((floor != null && record.updatedAt <= floor) || existing?.deletedAt >= record.updatedAt
                         || existing?.updatedAt > record.updatedAt) continue;
                     if (replay && existing?.updatedAt === record.updatedAt && existing.page === record.page
                         && existing.total === record.total) continue;
@@ -14028,6 +14330,7 @@ dialog[open] .nh-library-toast {
         }
 
         function apply(gallery, id, meta) {
+            if (revealBlocked) syncRoute();
             const blocked = has(id);
             const revealed = blocked && revealBlocked;
             setGalleryClass(gallery, 'nh-gallery-blocked', blocked);
@@ -14061,18 +14364,23 @@ dialog[open] .nh-library-toast {
             return blocked && !revealed;
         }
 
-        function mountDetail() {
-            // 列表与详情的路由刷新都先挂载控件，再同步筛选条和卡片。锚点变化保留当前选择。
+        // 追加页可能只替换 URL，不触发列表挂载。先更新路由，再重算临时显示过的旧卡片。
+        function syncRoute() {
             const current = location.pathname + location.search;
-            if (route !== current) {
-                route = current;
-                if (revealBlocked) {
-                    revealBlocked = false;
-                    // 路由的第一次增量刷新可能只包含新卡片，复用的旧卡片也要立即恢复隐藏。
-                    const revealed = document.querySelectorAll('.gallery.nh-block-revealed');
-                    if (revealed.length) applyGalleryVisibility(revealed);
-                }
-            }
+            if (route === current) return;
+            route = current;
+            if (!revealBlocked) return;
+            revealBlocked = false;
+            const revealed = document.querySelectorAll('.gallery.nh-block-revealed');
+            if (revealed.length) applyGalleryVisibility(revealed);
+            if (typeof GalleryFilters !== 'undefined') GalleryFilters.syncBar?.();
+        }
+
+        window.addEventListener('popstate', syncRoute);
+        window.navigation?.addEventListener?.('currententrychange', syncRoute);
+
+        function mountDetail() {
+            syncRoute();
             const id = getCurrentGalleryIdFromLocation();
             const group = validReadingId(id) && (document.querySelector('#bigcontainer .buttons.btn-group')
                 || document.querySelector('#bigcontainer .buttons') || document.querySelector('#info .buttons'));
@@ -14102,6 +14410,7 @@ dialog[open] .nh-library-toast {
         }
 
         function setReveal(enabled) {
+            syncRoute();
             if (revealBlocked === Boolean(enabled)) return;
             revealBlocked = Boolean(enabled);
             runLanguageFilter();
@@ -14259,7 +14568,7 @@ dialog[open] .nh-library-toast {
         }
 
         return {
-            init: store.init, has, block, restore, exportData, merge, apply, mountDetail, openManager,
+            init: store.init, has, block, restore, exportData, merge, apply, syncRoute, mountDetail, openManager,
             closeManager: () => manager?.close(),
             get revealBlocked() { return revealBlocked; },
             setReveal
@@ -14278,18 +14587,60 @@ dialog[open] .nh-library-toast {
         let bar, observer, laterIds, lastLibrary, libraryRevision = 0;
         let quickBlock = false;
         let refillPaused = false;
+        const resumeEvents = ['wheel', 'touchmove', 'pointerdown', 'keydown'];
+
+        function cleanup() {
+            if (!refillPaused) return;
+            refillPaused = false;
+            for (const type of resumeEvents) window.removeEventListener(type, onBrowse);
+            window.removeEventListener('pagehide', cleanup);
+        }
+
+        function resumeRefill() {
+            if (!refillPaused) return;
+            cleanup();
+            // 也可能从视口扫描的暂停检查进入，等本轮回调结束再唤醒延迟的角标和预取。
+            queueMicrotask(() => {
+                if (refillPaused || !bar?.root.isConnected) return;
+                if (typeof GalleryMeta !== 'undefined' && typeof GalleryMeta.refresh === 'function') GalleryMeta.refresh(document);
+                else if (typeof pageObserver !== 'undefined' && Config.get('showPageNumbers')) {
+                    for (const card of getGalleryNodes()) {
+                        const cover = card.querySelector('.cover');
+                        if (cover && !cover.dataset.pageProcessed && !cover.querySelector('.nh-page-number')) {
+                            pageObserver.observe(card);
+                        }
+                    }
+                }
+            });
+        }
+
+        function onBrowse(event) {
+            if (!event.isTrusted || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey
+                || (typeof OverlayScrollLock !== 'undefined' && OverlayScrollLock.isLocked())) return;
+            if (event.type === 'keydown' || event.type === 'pointerdown') {
+                if (event.target?.closest?.('input, select, textarea, button, [contenteditable], dialog, #nh-gallery-filters')) return;
+                if (event.type === 'keydown' && (event.isComposing
+                    || !['ArrowDown', 'PageDown', 'End', ' ', 'Space'].includes(event.key))) return;
+                if (event.type === 'pointerdown' && event.button > 1) return;
+            }
+            if (event.type === 'wheel' && !event.deltaY) return;
+            if (event.type === 'touchmove' && event.touches?.length !== 1) return;
+            resumeRefill();
+        }
 
         function suppressAutoRefill(gallery) {
             // 新追加的一页仍走无限滚动原有的空页策略。只拦截已加载列表的本地重排。
-            if (!bar?.root.isConnected || (gallery && !counted.has(gallery)) || typeof InfiniteScroll === 'undefined') return;
+            if (!bar?.root.isConnected || (gallery && !counted.has(gallery))) return;
+            if (typeof InfiniteScroll !== 'undefined') InfiniteScroll.inputIntentSinceInit = false;
+            if (refillPaused) return;
             refillPaused = true;
-            InfiniteScroll.inputIntentSinceInit = false;
+            for (const type of resumeEvents) window.addEventListener(type, onBrowse, { passive: true });
+            window.addEventListener('pagehide', cleanup);
         }
 
         function isSuppressingAutoRefill() {
-            // 高度收缩本身也能触发 scroll，不能用 scrollY 或此前的滚动记录解除。
-            // 无限滚动仅在向下滚轮、触屏滑动、中键或手动点击哨兵时重新设置该标记。
-            if (refillPaused && InfiniteScroll.inputIntentSinceInit) refillPaused = false;
+            // 高度收缩也能触发 scroll。保留无限滚动的主动操作入口（如点击哨兵）。
+            if (refillPaused && typeof InfiniteScroll !== 'undefined' && InfiniteScroll.inputIntentSinceInit) resumeRefill();
             return refillPaused;
         }
 
@@ -14390,14 +14741,6 @@ dialog[open] .nh-library-toast {
 
         function observe() {
             guardGalleryAutoRefill(isSuppressingAutoRefill);
-            window.addEventListener('keydown', event => {
-                if (!refillPaused || !event.isTrusted || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-                if (event.target?.closest?.('input, select, textarea, button, [contenteditable], dialog')) return;
-                if (['ArrowDown', 'PageDown', 'End', ' '].includes(event.key)) refillPaused = false;
-            });
-            window.addEventListener('pointerdown', event => {
-                if (event.isTrusted && event.clientX >= document.documentElement.clientWidth) refillPaused = false;
-            });
             const pending = new Map();
             observeGalleryListEntries(entries => {
                 const scheduled = pending.size > 0;
@@ -14422,6 +14765,7 @@ dialog[open] .nh-library-toast {
             // ReadingModeStorage 已有自己的监听器，复用其角标变化，不覆盖该 GM 监听器。
             const dataNodes = '.nh-page-number, .nh-read-progress, .tag-pill, .tag, .tagchip, .caption, [data-tag-name]';
             observer = new MutationObserver(mutations => {
+                if (!bar?.root.isConnected) cleanup();
                 const changed = new Set();
                 const removed = new Set();
                 for (const mutation of mutations) {
@@ -14640,7 +14984,7 @@ dialog[open] .nh-library-toast {
             const detail = /^\/g\/\d+/.test(location.pathname);
             const first = !detail && document.querySelector(GALLERY_SELECTORS.listContainer);
             if (!first) {
-                refillPaused = false;
+                cleanup();
                 bar?.root.remove();
                 cardsById.clear();
                 GalleryBlocklist.closeManager();
@@ -14658,7 +15002,8 @@ dialog[open] .nh-library-toast {
             bar.sync();
         }
 
-        return { mount, apply, progress, updateCounts, setPreferredTags, change,
+        return { mount, apply, progress, updateCounts, setPreferredTags, change, cleanup,
+            syncBar: () => bar?.sync(),
             suppressAutoRefill, isSuppressingAutoRefill, isPassiveNetworkPaused: isSuppressingAutoRefill,
             getState: () => ({ ...state }) };
     })();
@@ -14741,7 +15086,7 @@ dialog[open] .nh-library-toast {
             const key = auth.startsWith('Key ');
             account = {
                 session, siteId, eligible: key || (!guest && (!!auth || session.loggedIn)),
-                expired: session.expired, entries: new Map(), controller: new AbortController(),
+                entries: new Map(), controller: new AbortController(),
                 userId: session.verifiedUserId
             };
             if (previous) {
@@ -14855,7 +15200,7 @@ dialog[open] .nh-library-toast {
             // 未知时点击只能重新查询。进行中的点击合并，绝不排队反向写入。
             const method = remove ? 'DELETE' : !change || entry.state === 'unknown' ? 'GET'
                 : entry.state === 'favorited' ? 'DELETE' : 'POST';
-            const ownerId = originalOwnerId || owner.userId || owner.session.verifiedUserId || owner.siteId;
+            const ownerId = originalOwnerId || owner.session.ownerId || owner.siteId;
             entry.method = method;
             entry.state = 'pending';
             entry.flight = Promise.resolve().then(async () => {
@@ -14863,11 +15208,10 @@ dialog[open] .nh-library-toast {
                 try {
                     checkRequest(owner);
                     const userId = await verifyRequestOwner(owner.session, {
-                        ownerId, requireIdentity: owner.expired,
+                        ownerId,
                         signal: owner.controller.signal, beforeFetch: () => checkRequest(owner)
                     });
                     owner.userId = userId;
-                    owner.expired = false;
                     const beforeFetch = () => {
                         checkRequest(owner);
                         assertAccountOwner(owner.session, userId, ownerId);
@@ -14946,13 +15290,15 @@ dialog[open] .nh-library-toast {
                 const alreadyOpen = [...mounted.values()].includes(id);
                 mounted.set(button, id);
                 signal?.addEventListener('abort', button.dispose, { once: true });
-                if (!alreadyOpen && account.eligible && !account.expired) void run(id, false);
+                if (!alreadyOpen && account.eligible && !account.session.expired) void run(id, false);
             }
             return button;
         }
 
-        function remove(id, generation, ownerId) {
-            if (generation !== undefined && generation !== currentPageSession().generation) {
+        function remove(id, accountEpoch, ownerId) {
+            const session = currentPageSession();
+            if ((accountEpoch !== undefined && accountEpoch !== session.accountEpoch)
+                || (ownerId && session.ownerId && ownerId !== session.ownerId)) {
                 report({ accountChanged: true });
                 return Promise.resolve('unknown');
             }
@@ -20209,6 +20555,7 @@ dialog[open] .nh-library-toast {
 
     function initCoreUI() {
         Styles.inject();
+        bindSiteBlacklist();
         SiteBlacklist.init();
         // 同步存储立即可用，GM4 回读完成后只更新受影响的卡片。
         if (typeof GalleryBlocklist !== 'undefined') void GalleryBlocklist.init?.();
@@ -20409,16 +20756,27 @@ dialog[open] .nh-library-toast {
         return isUserscriptPageName(data, ['galleryDetail', 'gallery']);
     }
 
-    const scheduleUserscriptListRefresh = debounce((data = NhentaiUserscriptBridge.getData()) => {
+    function debounceUserscriptRefresh(refresh) {
+        const delayed = debounce((data, receivedGen) => {
+            if (currentPageSession().generation === receivedGen) refresh(data);
+        }, 80);
+        return (data = NhentaiUserscriptBridge.getData()) => {
+            const receivedGen = currentPageSession().generation;
+            captureGalleryBlacklistGeneration(data, receivedGen);
+            delayed(data, receivedGen);
+        };
+    }
+
+    const scheduleUserscriptListRefresh = debounceUserscriptRefresh(data => {
         if (!isUserscriptListPage(data)) return;
         runUITranslation(document);
         refreshGalleryEnhancements(document, {
             translate: true,
             metaData: data
         });
-    }, 80);
+    });
 
-    const scheduleUserscriptDetailRefresh = debounce((data = NhentaiUserscriptBridge.getData()) => {
+    const scheduleUserscriptDetailRefresh = debounceUserscriptRefresh(data => {
         if (!isUserscriptDetailPage(data)) return;
         resetTagTranslationState(document);
         runUITranslation(document);
@@ -20428,7 +20786,7 @@ dialog[open] .nh-library-toast {
         });
         void refreshDetailQuickBlacklistButtons(document);
         ReadingMode.refresh();
-    }, 80);
+    });
 
     const PageScopedMounts = {
         galleryDetailUnsubscribe: null,
@@ -20472,12 +20830,12 @@ dialog[open] .nh-library-toast {
 
             this.galleryDataUnsubscribe = NhentaiUserscriptBridge.onGallery((gallery, data) => {
                 if (!gallery || !isUserscriptDetailPage(data)) return;
-                scheduleUserscriptDetailRefresh(data);
+                scheduleUserscriptDetailRefresh({ ...data, gallery });
             }) || null;
 
             this.galleriesUnsubscribe = NhentaiUserscriptBridge.onGalleries((galleries, data) => {
                 if (!isUserscriptListPage(data) || !Array.isArray(galleries) || galleries.length === 0) return;
-                scheduleUserscriptListRefresh(data);
+                scheduleUserscriptListRefresh({ ...data, galleries });
             }) || null;
         }
     };

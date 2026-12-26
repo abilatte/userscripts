@@ -827,7 +827,7 @@
 
     let langFilterOutsideClickBound = false;
 
-    const NAVBAR_MENU_SELECTOR = 'nav, header, .menu, .dropdown-menu, #site-menu';
+    const NAVBAR_MENU_SELECTOR = 'nav, #site-menu';
     const HIDDEN_PROMO_SELECTOR = 'li[data-nh-promo-hidden="1"]';
 
     function isNavbarPromotion(link) {
@@ -846,6 +846,8 @@
         if (scope.matches?.(HIDDEN_PROMO_SELECTOR)) previous.add(scope);
         // 按最近的菜单行处理。一个条目可能有多个链接，不能由最后一个链接决定是否恢复。
         for (const link of scope.querySelectorAll(':is(' + NAVBAR_MENU_SELECTOR + ') :is(a, button)')) {
+            // 正文也可能包含局部导航。跳过新匹配，仍让下方恢复被移入正文的旧菜单行。
+            if (link.closest('main, #content, article')) continue;
             const item = link.closest('li');
             if (!item?.closest(NAVBAR_MENU_SELECTOR) || !isNavbarPromotion(link)) continue;
             previous.delete(item);

@@ -97,6 +97,7 @@
         }
 
         function apply(gallery, id, meta) {
+            if (revealBlocked) syncRoute();
             const blocked = has(id);
             const revealed = blocked && revealBlocked;
             setGalleryClass(gallery, 'nh-gallery-blocked', blocked);
@@ -130,18 +131,23 @@
             return blocked && !revealed;
         }
 
-        function mountDetail() {
-            // 列表与详情的路由刷新都先挂载控件，再同步筛选条和卡片。锚点变化保留当前选择。
+        // 追加页可能只替换 URL，不触发列表挂载。先更新路由，再重算临时显示过的旧卡片。
+        function syncRoute() {
             const current = location.pathname + location.search;
-            if (route !== current) {
-                route = current;
-                if (revealBlocked) {
-                    revealBlocked = false;
-                    // 路由的第一次增量刷新可能只包含新卡片，复用的旧卡片也要立即恢复隐藏。
-                    const revealed = document.querySelectorAll('.gallery.nh-block-revealed');
-                    if (revealed.length) applyGalleryVisibility(revealed);
-                }
-            }
+            if (route === current) return;
+            route = current;
+            if (!revealBlocked) return;
+            revealBlocked = false;
+            const revealed = document.querySelectorAll('.gallery.nh-block-revealed');
+            if (revealed.length) applyGalleryVisibility(revealed);
+            if (typeof GalleryFilters !== 'undefined') GalleryFilters.syncBar?.();
+        }
+
+        window.addEventListener('popstate', syncRoute);
+        window.navigation?.addEventListener?.('currententrychange', syncRoute);
+
+        function mountDetail() {
+            syncRoute();
             const id = getCurrentGalleryIdFromLocation();
             const group = validReadingId(id) && (document.querySelector('#bigcontainer .buttons.btn-group')
                 || document.querySelector('#bigcontainer .buttons') || document.querySelector('#info .buttons'));
@@ -171,6 +177,7 @@
         }
 
         function setReveal(enabled) {
+            syncRoute();
             if (revealBlocked === Boolean(enabled)) return;
             revealBlocked = Boolean(enabled);
             runLanguageFilter();
@@ -328,7 +335,7 @@
         }
 
         return {
-            init: store.init, has, block, restore, exportData, merge, apply, mountDetail, openManager,
+            init: store.init, has, block, restore, exportData, merge, apply, syncRoute, mountDetail, openManager,
             closeManager: () => manager?.close(),
             get revealBlocked() { return revealBlocked; },
             setReveal

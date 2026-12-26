@@ -76,7 +76,7 @@
             const key = auth.startsWith('Key ');
             account = {
                 session, siteId, eligible: key || (!guest && (!!auth || session.loggedIn)),
-                expired: session.expired, entries: new Map(), controller: new AbortController(),
+                entries: new Map(), controller: new AbortController(),
                 userId: session.verifiedUserId
             };
             if (previous) {
@@ -190,7 +190,7 @@
             // 未知时点击只能重新查询。进行中的点击合并，绝不排队反向写入。
             const method = remove ? 'DELETE' : !change || entry.state === 'unknown' ? 'GET'
                 : entry.state === 'favorited' ? 'DELETE' : 'POST';
-            const ownerId = originalOwnerId || owner.userId || owner.session.verifiedUserId || owner.siteId;
+            const ownerId = originalOwnerId || owner.session.ownerId || owner.siteId;
             entry.method = method;
             entry.state = 'pending';
             entry.flight = Promise.resolve().then(async () => {
@@ -198,11 +198,10 @@
                 try {
                     checkRequest(owner);
                     const userId = await verifyRequestOwner(owner.session, {
-                        ownerId, requireIdentity: owner.expired,
+                        ownerId,
                         signal: owner.controller.signal, beforeFetch: () => checkRequest(owner)
                     });
                     owner.userId = userId;
-                    owner.expired = false;
                     const beforeFetch = () => {
                         checkRequest(owner);
                         assertAccountOwner(owner.session, userId, ownerId);
@@ -281,13 +280,15 @@
                 const alreadyOpen = [...mounted.values()].includes(id);
                 mounted.set(button, id);
                 signal?.addEventListener('abort', button.dispose, { once: true });
-                if (!alreadyOpen && account.eligible && !account.expired) void run(id, false);
+                if (!alreadyOpen && account.eligible && !account.session.expired) void run(id, false);
             }
             return button;
         }
 
-        function remove(id, generation, ownerId) {
-            if (generation !== undefined && generation !== currentPageSession().generation) {
+        function remove(id, accountEpoch, ownerId) {
+            const session = currentPageSession();
+            if ((accountEpoch !== undefined && accountEpoch !== session.accountEpoch)
+                || (ownerId && session.ownerId && ownerId !== session.ownerId)) {
                 report({ accountChanged: true });
                 return Promise.resolve('unknown');
             }

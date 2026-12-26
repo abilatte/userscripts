@@ -389,8 +389,36 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         assert.throws(() => openSettings(), /close failed/);
         assert.ok(!lock.isLocked() && !classes.has('nh-scroll-locked'));
         delete context.PreviewModal;
-        html.classList = previous;
         console.log('[PASS] 单独从灯箱、阅读中心或黑名单接管时滚动锁连续，关闭异常不泄漏设置锁');
+
+        transitions.length = 0;
+        openSettings();
+        assert.deepEqual(transitions, ['lock']);
+        for (const english of [true, false]) {
+            node('nh-lang-switch').onclick();
+            assert.equal(node('div').innerHTML.includes('nHentai Pro Settings'), english);
+            assert.deepEqual(transitions, ['lock']);
+            assert.ok(lock.isLocked() && classes.has('nh-scroll-locked'));
+        }
+        node('nh-settings-cancel').onclick();
+        assert.deepEqual(transitions, ['lock', 'unlock']);
+        assert.ok(!lock.isLocked());
+
+        // 覆盖生成模板前、挂载时和绑定监听器后的失败。
+        for (const [target, method] of [
+            [context.document, 'createElement'], [context.document.body, 'appendChild'], [node('#nh-settings-modal'), 'focus']
+        ]) {
+            transitions.length = 0;
+            openSettings();
+            const previousMethod = target[method];
+            target[method] = () => { throw Error('rebuild failed'); };
+            assert.throws(() => node('nh-lang-switch').onclick(), /rebuild failed/);
+            target[method] = previousMethod;
+            assert.deepEqual(transitions, ['lock', 'unlock']);
+            assert.ok(!lock.isLocked() && !classes.has('nh-settings-open'));
+        }
+        html.classList = previous;
+        console.log('[PASS] 设置单独打开、中英文往返重建、关闭全程只锁定和解锁各一次，重建异常释放锁');
     }
     for (const sync of [true, false]) {
         // 走真实的导出按钮、下载 Blob 和文件导入事件。GM4 首次预读不含扩展数据。
@@ -1115,12 +1143,31 @@ const bootstrap = fs.readFileSync('src/modules/bootstrap.js', 'utf8');
 {
     // 关闭汉化、没有左侧语言菜单时，桌面和移动下拉仍须各自净化。
     const hidden = 'nh-helper-hidden', rows = [];
-    const menu = { closest: sel => sel.includes('.dropdown-menu') ? menu : null };
+    // 按实际祖先匹配选择器，既能区分同名菜单，也能模拟 SPA 将菜单行搬入正文。
+    function container(name, parent = null) {
+        return {
+            closest(selector) {
+                return selector.split(/,\s*/).includes(name) ? this : parent?.closest(selector);
+            },
+            querySelectorAll(selector) {
+                const candidates = rows.filter(row => row.closest(name) === this);
+                if (selector === 'li[data-nh-promo-hidden="1"]') return candidates.filter(row => row.dataset.nhPromoHidden === '1');
+                const match = /^:is\(([^)]+)\) :is\(a, button\)$/.exec(selector);
+                assert.ok(match, selector);
+                return candidates.filter(row => row.closest(match[1])).flatMap(row => row.links);
+            }
+        };
+    }
+    const document = container('#document');
+    const nav = container('nav', container('header', document));
+    const menu = container('.dropdown-menu', nav);
+    const drawer = container('#site-menu', document);
+    const content = container('#content', document), contentMenu = container('.menu', content);
     function makeLink(textContent, href, parent = menu) {
         const classes = new Set();
         const li = {
             dataset:{}, parent, matches: () => false,
-            closest: selector => selector.includes('nav') ? li.parent : null,
+            closest: selector => li.parent?.closest(selector),
             classList: {
                 add: name => classes.add(name), remove: name => classes.delete(name),
                 contains: name => classes.has(name)
@@ -1136,22 +1183,24 @@ const bootstrap = fs.readFileSync('src/modules/bootstrap.js', 'utf8');
         rows.push(li);
         return link;
     }
-    const desktop = makeLink('AI Sluts😈', '/promo');
-    const mobile = makeLink('aISlUtS😈', '/more');
+    const desktop = makeLink('AI Sluts😈', '/promo', nav);
+    const mobile = makeLink('aISlUtS😈', '/more', container('.menu', drawer));
     const domain = makeLink('More', 'https://ads.tsyndicate.com./offer');
+    const promotions = [desktop, mobile, domain,
+        makeLink('More', 'https://tsyndicate.com', nav),
+        makeLink('More', 'https://tsyndicate.com', container('.dropdown-menu', drawer)),
+        makeLink('AI Sluts😈', '/offer', menu)];
     const ordinary = makeLink('More', 'https://tsyndicate.com.example.org');
-    const body = makeLink('AI Sluts', 'https://tsyndicate.com', null);
+    const body = makeLink('AI Sluts', 'https://tsyndicate.com', document);
+    const editorial = [
+        container('header', content), contentMenu, container('.dropdown-menu', content),
+        container('header', document), container('.menu', document), container('.dropdown-menu', document),
+        ...[content, container('main', document), container('article', document)].map(root => container('nav', root))
+    ].map(parent => makeLink('AI Sluts😈', 'https://tsyndicate.com', parent));
     const about = makeLink('About AI Sluts filters', '/help?q=tsyndicate.com');
     const help = makeLink('AI Porn filter', '/faq');
     const alreadyHidden = makeLink('AI Sluts', '/');
     alreadyHidden.li.classList.add(hidden);
-    const document = {querySelectorAll(selector) {
-        const candidates = rows.filter(row => this !== menu || row.parent === menu);
-        if (selector === 'li[data-nh-promo-hidden="1"]') return candidates.filter(row => row.dataset.nhPromoHidden === '1');
-        assert.match(selector, /^:is\(nav, header, \.menu, \.dropdown-menu, #site-menu\) :is\(a, button\)$/);
-        return candidates.filter(row => row.parent).flatMap(row => row.links);
-    }};
-    menu.querySelectorAll = document.querySelectorAll;
     const page = vm.createContext({document, Config:{get:()=>false}, LANG_IDS:{},
         GALLERY_STATE_CLASSES:{hidden:'nh-helper-hidden'},
         MutationObserver:class {constructor(fn) { this.fire = fn; }}});
@@ -1159,12 +1208,12 @@ const bootstrap = fs.readFileSync('src/modules/bootstrap.js', 'utf8');
         vm.runInContext(fs.readFileSync('src/modules/'+name+'.js','utf8'),page);
     }
     page.runUITranslation();
-    assert.ok([desktop,mobile,domain].every(link => link.li.hidden && link.li.dataset.nhPromoHidden === '1'));
-    assert.ok([ordinary, body, about, help].every(link => !link.li.hidden));
+    assert.ok(promotions.every(link => link.li.hidden && link.li.dataset.nhPromoHidden === '1'));
+    assert.ok([ordinary, body, about, help, ...editorial].every(link => !link.li.hidden));
     vm.runInContext(bootstrap.slice(0,bootstrap.indexOf('    function initCoreUI')),page);
     const late = makeLink('🔥 A.I. —  Sluts😈!', '/new');
     const observer = page.createContentObserver();
-    const updateMenu = () => observer.fire([{type:'childList',target:menu,addedNodes:[],removedNodes:[]}]);
+    const updateMenu = (target = menu) => observer.fire([{type:'childList',target,addedNodes:[],removedNodes:[]}]);
     updateMenu();
     assert.ok(late.li.hidden);
     domain.href = '/news?from=tsyndicate.com';
@@ -1177,12 +1226,14 @@ const bootstrap = fs.readFileSync('src/modules/bootstrap.js', 'utf8');
     alreadyHidden.textContent = 'Home';
     mobile.li.links.push({ ...about, closest: mobile.closest });
     updateMenu();
+    updateMenu(drawer);
     assert.ok(!late.li.hidden && mobile.li.hidden && alreadyHidden.li.hidden);
     assert.ok(!('nhPromoHidden' in alreadyHidden.li.dataset));
-    mobile.li.parent = null;
+    mobile.li.parent = contentMenu;
     page.runUITranslation();
-    assert.ok(!mobile.li.hidden && !body.li.hidden);
-    console.log('[PASS] 关闭翻译和晚挂载时仅隐藏导航推广，正文、相似域名、About AI Sluts filters 不受影响，SPA 复用恢复');
+    assert.ok(!mobile.li.hidden && !('nhPromoHidden' in mobile.li.dataset));
+    assert.ok([body, ...editorial].every(link => !link.li.hidden));
+    console.log('[PASS] 仅隐藏站点导航和移动抽屉内的推广，正文 header、菜单和局部导航不受影响，SPA 复用恢复');
 }
 // 首次详情页没有任何登录线索，直到黑名单重试结束后才插入右侧账号链接。
 for (const hasApp of [false,true]) {

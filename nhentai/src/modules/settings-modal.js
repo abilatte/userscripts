@@ -327,10 +327,40 @@
         ) || []) dialog.close?.();
     }
 
+    function endSettingsSession(session) {
+        try {
+            document.documentElement.classList.remove('nh-settings-open');
+            Config.rollbackDraft(session.draftValues);
+            if (session.trigger?.isConnected) session.trigger.focus({ preventScroll: true });
+        } finally {
+            OverlayScrollLock.release('settings');
+        }
+    }
+
+    function showSettingsModal({ session, ...options } = {}) {
+        if (!session && document.getElementById('nh-settings-overlay')) return;
+        try {
+            if (session) {
+                session.closeModal({ rebuilding: true });
+            } else {
+                // 滚动锁和返回焦点属于整个设置会话，切换语言只替换面板。
+                session = { draftValues: new Map(), pendingCacheClear: false, pendingKeys: new Set() };
+                OverlayScrollLock.acquire('settings');
+                closeTransientDialogs();
+                session.trigger = document.activeElement;
+                document.documentElement.classList.add('nh-settings-open');
+            }
+            mountSettingsModal(session, options);
+        } catch (error) {
+            // 模板创建失败时还没有面板，挂载后失败则同时清理面板和监听器。
+            if (session.closeModal) session.closeModal();
+            else endSettingsSession(session);
+            throw error;
+        }
+    }
+
     // draft：切换界面语言时带上尚未保存的表单值；activeTab：重建后停留的标签页。
-    function showSettingsModal({ draft = null, activeTab = 'browse', apiKeyDraft = '',
-        session = { draftValues: new Map(), pendingCacheClear: false, pendingKeys: new Set() } } = {}) {
-        if (document.getElementById('nh-settings-overlay')) return;
+    function mountSettingsModal(session, { draft = null, activeTab = 'browse', apiKeyDraft = '' }) {
         const overlay = document.createElement('div');
         overlay.id = 'nh-settings-overlay';
         const pick = (key) => (draft && key in draft ? draft[key] : Config.get(key));
@@ -743,26 +773,16 @@
             </div>
         </div>`;
 
-        // 先接管滚动锁，再让旧窗口归还焦点，保留首次打开时的滚动位置。
-        OverlayScrollLock.acquire('settings');
-        let trigger, host;
-        try {
-            closeTransientDialogs();
-            trigger = document.activeElement;
-            document.documentElement.classList.add('nh-settings-open');
-            // 全屏阅读器也在顶层，其同级元素无法覆盖它。
-            const fullscreen = document.fullscreenElement;
-            host = fullscreen?.id === 'nh-reading-overlay' ? fullscreen : document.body;
-            host.appendChild(overlay);
-        } catch (error) {
-            document.documentElement.classList.remove('nh-settings-open');
-            OverlayScrollLock.release('settings');
-            throw error;
-        }
+        // 全屏阅读器也在顶层，其同级元素无法覆盖它。
+        const fullscreen = document.fullscreenElement;
+        const host = fullscreen?.id === 'nh-reading-overlay' ? fullscreen : document.body;
         const confirmTimers = new Set();
         const leaveFullscreen = () => {
             if (document.fullscreenElement !== host) document.body.appendChild(overlay);
         };
+        let selects, isSaving = false;
+        session.closeModal = closeModal;
+        host.appendChild(overlay);
         if (host !== document.body) document.addEventListener('fullscreenchange', leaveFullscreen, { once: true });
         overlay.querySelectorAll('.nh-switch input, .nh-setting-control input, .nh-setting-control select').forEach(input => {
             const label = input.closest('.nh-setting-item')?.querySelector('.nh-setting-label');
@@ -770,7 +790,7 @@
         });
 
         const modal = overlay.querySelector('#nh-settings-modal');
-        const selects = setupSettingsSelects(overlay, modal);
+        selects = setupSettingsSelects(overlay, modal);
         function bindDependentControls(id, selector) {
             const master = document.getElementById(id);
             const sync = () => {
@@ -788,17 +808,16 @@
         bindDependentControls('cfg-reading-mode', '[id^="cfg-reading-mode-"]');
         bindDependentControls('cfg-suggestions', '#cfg-suggestion-mode');
         bindDependentControls('cfg-trans', '#cfg-trans-mode');
-        const syncDeviceDefaults = () => {
+        function syncDeviceDefaults() {
             const preload = document.getElementById('cfg-reading-mode-preload');
             const concurrency = document.getElementById('cfg-reading-mode-concurrency');
             preload.placeholder = autoLabel('preload');
             concurrency.options[0].textContent = autoLabel('concurrency');
             // 通过现有实例的 value setter 同步自定义按钮，不触发设置变更。
             if (concurrency.value === '0') concurrency.value = '0';
-        };
+        }
         window.addEventListener('resize', syncDeviceDefaults);
-        let isSaving = false;
-        const handleModalKeydown = (event) => {
+        function handleModalKeydown(event) {
             if (event.key === 'Escape' && !event.isComposing) {
                 event.preventDefault();
                 event.stopImmediatePropagation?.();
@@ -817,20 +836,21 @@
             }
             if (event.key !== 'Escape' || event.isComposing) return;
             closeModal();
-        };
-        const closeModal = ({ rebuilding = false } = {}) => {
-            if (isSaving) return;
-            if (!rebuilding) Config.rollbackDraft(session.draftValues);
-            selects.destroy();
-            window.removeEventListener?.('resize', syncDeviceDefaults);
-            document.removeEventListener('fullscreenchange', leaveFullscreen);
-            document.removeEventListener('keydown', handleModalKeydown);
-            confirmTimers.forEach(clearTimeout);
-            overlay.remove();
-            document.documentElement.classList.remove('nh-settings-open');
-            if (trigger?.isConnected) trigger.focus({ preventScroll: true });
-            OverlayScrollLock.release('settings');
-        };
+        }
+        function closeModal({ rebuilding = false } = {}) {
+            if (isSaving || session.closeModal !== closeModal) return;
+            session.closeModal = null;
+            try {
+                selects?.destroy();
+                window.removeEventListener?.('resize', syncDeviceDefaults);
+                document.removeEventListener('fullscreenchange', leaveFullscreen);
+                document.removeEventListener('keydown', handleModalKeydown);
+                confirmTimers.forEach(clearTimeout);
+                overlay.remove();
+            } finally {
+                if (!rebuilding) endSettingsSession(session);
+            }
+        }
         document.addEventListener('keydown', handleModalKeydown);
 
         // Tab Switching Logic
@@ -1098,7 +1118,7 @@
         // 切换界面语言时带上未保存的表单值和当前标签页，重建后不丢改动。
         const langSwitch = document.getElementById('nh-lang-switch');
         langSwitch.onclick = () => {
-            if (isSaving) return;
+            if (isSaving || session.closeModal !== closeModal) return;
             rememberScroll();
             const nextOptions = {
                 session,
@@ -1106,7 +1126,6 @@
                 activeTab: overlay.querySelector('.nh-tab-btn.active')?.dataset.tab || 'browse',
                 apiKeyDraft: apiKeyInput.value
             };
-            closeModal({ rebuilding: true });
             showSettingsModal(nextOptions);
         };
 

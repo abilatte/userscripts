@@ -2,7 +2,27 @@
         return typeof GalleryRuntimeBridge !== 'undefined' && !!GalleryRuntimeBridge.isPassiveNetworkPaused?.();
     }
 
-    const pageObserver = new IntersectionObserver((entries, obs) => {
+    // 角标也会观察筛选隐藏的卡片，生命周期独立于可见卡片的预取索引。
+    const pageObservedGalleries = new Set();
+    class PageCountObserver extends IntersectionObserver {
+        observe(gallery) {
+            if (pageObservedGalleries.has(gallery)) return;
+            super.observe(gallery);
+            pageObservedGalleries.add(gallery);
+        }
+
+        unobserve(gallery) {
+            super.unobserve(gallery);
+            pageObservedGalleries.delete(gallery);
+        }
+
+        disconnect() {
+            super.disconnect();
+            pageObservedGalleries.clear();
+        }
+    }
+
+    const pageObserver = new PageCountObserver((entries, obs) => {
         let detached = false;
         entries.forEach(entry => {
             if (!entry.target.isConnected) {
@@ -59,6 +79,7 @@
 
         cover.dataset.pageProcessed = 'true';
         const session = currentPageSession();
+        const privateFavorites = PageMetaResolver.isPrivateFavorites();
         const stillCurrent = () => gallery.isConnected && gallery.contains(cover)
             && cover.getAttribute('href') === href && Config.get('showPageNumbers');
 
@@ -74,8 +95,9 @@
                 ? PageMetaResolver.resolveLocal(id, { allowPartial: true })
                 : await PageMetaResolver.resolve(id, { allowPartial: true, passive: true });
             // 不在当前列表上下文里的画廊（如详情页“相似推荐”）回退到详情请求；与预取共享同一排队请求，不会重复发起。
-            if (!PageMetaResolver.hasPageCount(meta) && stillCurrent() && session === currentPageSession()) {
-                meta = isViewportNetworkPaused() || RequestQueue.isRateLimited() || session.accountMismatch
+            if (!PageMetaResolver.hasPageCount(meta) && stillCurrent() && session === currentPageSession()
+                && !PageMetaResolver.blocksPassiveDetail(session, privateFavorites)) {
+                meta = isViewportNetworkPaused() || RequestQueue.isRateLimited()
                     ? await RequestQueue.readStored(id) : await RequestQueue.enqueue(id);
             }
         } catch (error) {
@@ -86,7 +108,8 @@
         }
 
         if (!stillCurrent()) return;
-        if (session !== currentPageSession() || session.accountMismatch) {
+        if (session !== currentPageSession() || session.accountMismatch
+            || (privateFavorites && PageMetaResolver.isPrivateAccessBlocked(session))) {
             delete cover.dataset.pageProcessed;
             return;
         }
@@ -95,6 +118,10 @@
                 // 暂停不消耗重试次数。下一次解除暂停的扫描重新观察，避免可见节点反复触发。
                 delete cover.dataset.pageProcessed;
                 PrefetchManager.deferredPageCounts.add(gallery);
+                return;
+            }
+            if (PageMetaResolver.blocksPassiveDetail(session, privateFavorites)) {
+                delete cover.dataset.pageProcessed;
                 return;
             }
             schedulePageCountRetry(gallery, cover, href);
@@ -198,6 +225,7 @@
                 this.observer.disconnect();
                 this.observer = null;
             }
+            pageObserver.disconnect();
             this.pending.clear();
             this.activeGalleries.clear();
             this.observedIndexes.clear();
@@ -239,10 +267,12 @@
 
         // 纯删除和增量追加共用一次原地压缩，不重新查询整页或重复观察存活节点。
         pruneDetached() {
+            for (const gallery of pageObservedGalleries) {
+                if (!gallery.isConnected) pageObserver.unobserve(gallery);
+            }
             for (const pending of [this.pendingAppends, this.deferredPageCounts]) {
                 for (const gallery of pending) {
                     if (gallery.isConnected) continue;
-                    pageObserver.unobserve(gallery);
                     pending.delete(gallery);
                 }
             }
@@ -250,7 +280,6 @@
             for (const gallery of this.observedGalleries) {
                 if (!gallery.isConnected) {
                     this.observer?.unobserve(gallery);
-                    pageObserver.unobserve(gallery);
                     this.activeGalleries.delete(gallery);
                     this.observedIndexes.delete(gallery);
                     continue;
@@ -336,12 +365,14 @@
                 if (capacity <= 0) return;
                 const nearby = galleries.slice(start, end + 1).filter(gallery => this.isVisibleGallery(gallery));
                 const session = currentPageSession();
+                const privateFavorites = PageMetaResolver.isPrivateFavorites();
                 await PageMetaResolver.prewarm(nearby.map(gallery => this.getGalleryId(gallery)));
                 if (paused || isViewportNetworkPaused()) {
                     this.deferredScan = true;
                     return;
                 }
-                if (session !== currentPageSession() || session.accountMismatch || RequestQueue.isRateLimited()) return;
+                if (session !== currentPageSession() || PageMetaResolver.blocksPassiveDetail(session, privateFavorites)
+                    || RequestQueue.isRateLimited()) return;
                 if (!allowDetailPrefetch || !['inline', 'hover'].includes(Config.get('previewMode'))) return;
 
                 let dispatched = 0;

@@ -3,11 +3,20 @@
     // bridge 在切号后可能再次交出同一批旧对象。只复用公共字段，不重新认领屏蔽标记。
     const galleryBlacklistGenerations = new WeakMap();
 
-    function galleryBlacklistFlag(entry) {
-        if (typeof entry.blacklisted !== 'boolean') return undefined;
+    function galleryBlacklistFlag(entry, sessionGeneration) {
+        if (typeof entry?.blacklisted !== 'boolean') return undefined;
         const generation = (pageSession || currentPageSession()).generation;
-        if (!galleryBlacklistGenerations.has(entry)) galleryBlacklistGenerations.set(entry, generation);
-        return galleryBlacklistGenerations.get(entry) === generation ? entry.blacklisted : undefined;
+        const received = sessionGeneration ?? generation;
+        if (!galleryBlacklistGenerations.has(entry)) galleryBlacklistGenerations.set(entry, received);
+        return received === generation && galleryBlacklistGenerations.get(entry) === generation ? entry.blacklisted : undefined;
+    }
+
+    // 除了防抖回调，其他刷新入口也会重新读取 bridge 中的同一批对象。
+    function captureGalleryBlacklistGeneration(data, sessionGeneration) {
+        galleryBlacklistFlag(data?.gallery, sessionGeneration);
+        for (const entries of [data?.galleries, data?.gallery?.related]) {
+            if (Array.isArray(entries)) entries.forEach(entry => galleryBlacklistFlag(entry, sessionGeneration));
+        }
     }
 
     function normalizeGalleryTagIds(data) {
@@ -22,7 +31,7 @@
         return source.length && !ids.length ? undefined : ids;
     }
 
-    function normalizeGalleryMeta(data) {
+    function normalizeGalleryMeta(data, sessionGeneration) {
         const mediaId = data.media_id || null;
         const rawPages = Array.isArray(data.pages)
             ? data.pages
@@ -65,7 +74,7 @@
             total: Number(data.num_pages ?? data.total_pages ?? pages.length),
             tag_ids: tagIds,
             tagIds,
-            blacklisted: galleryBlacklistFlag(data),
+            blacklisted: galleryBlacklistFlag(data, sessionGeneration),
             tags: Array.isArray(data.tags) ? data.tags : [],
             thumbnail,
             thumbnailWidth: Number(data.thumbnail_width || data.thumbnail?.width || data.cover?.width) || 0,

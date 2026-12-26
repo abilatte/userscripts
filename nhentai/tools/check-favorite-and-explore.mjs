@@ -105,7 +105,7 @@ class Element {
     focus() {}
 }
 
-function fixture(pathname = '/g/42/') {
+function fixture(pathname = '/g/42/', gm) {
     const doc = new Element('document'), body = new Element('body'), head = new Element('head');
     const $ = selector => doc.querySelector(selector);
     doc.append(head, body);
@@ -143,6 +143,7 @@ function fixture(pathname = '/g/42/') {
         getUIText: key => key, getSettingsLanguage: () => config.settingsLanguage,
         GALLERY_SELECTORS: { coverLink: 'a.cover', gallery: '.gallery', listContainer: '.index-container, #favcontainer, .gallery-grid',
             pagination: '.pagination, section.pagination' },
+        GALLERY_STATE_CLASSES: { hidden: 'nh-helper-hidden', blacklisted: 'nh-site-blacklisted' },
         API_ENDPOINTS: { blacklist: '/api/v2/blacklist', blacklistIds: '/api/v2/blacklist/ids' },
         LANG_IDS: { CHINESE: 1, ENGLISH: 2, JAPANESE: 3 },
         LANG_CLASS_MAP: { 1: ['lang-cn'], 2: ['lang-gb', 'lang-en'], 3: ['lang-jp'] },
@@ -150,6 +151,12 @@ function fixture(pathname = '/g/42/') {
         ReadingMode: { isEnabled: () => false, isOpen: () => false },
         supportsPopupPreview: () => true, releasePreviewImages() {}
     });
+    if (gm) {
+        env.GM = gm;
+        for (const name of ['gm-compat', 'reader-policy', 'config-foundation']) {
+            vm.runInContext(read('modules/' + name + '.js'), env);
+        }
+    }
     for (const name of ['core-cache', 'dom-utils', 'nhentai-bridge', 'gallery-normalize', 'styles-utils',
         'detail-blacklist', 'search-ui', 'content-translation', 'reader-progress', 'cdn-utils', 'infinite-scroll',
         'gallery-meta-core', 'gallery-meta-transport', 'gallery-meta-queue-policy', 'gallery-meta-resolver',
@@ -248,6 +255,7 @@ function fixture(pathname = '/g/42/') {
 {
     const { login, service, delay, calls, respond, toasts } = fixture();
     login();
+    respond({ id: 7 });
     const slow = delay();
     respond({}, 401);
     const late = service.mountButton(21);
@@ -260,7 +268,7 @@ function fixture(pathname = '/g/42/') {
     assert.equal(late.dataset.state, 'unknown');
     const other = service.mountButton(23);
     await tick();
-    assert.equal(calls.length, 2);
+    assert.deepEqual(calls.map(c => c.endpoint), [identity, url(21), url(22)]);
     assert.equal(toasts.length, 1);
     respond({ id: 7 });
     respond({ favorited: false });
@@ -344,6 +352,7 @@ function fixture(pathname = '/g/42/') {
     profile.href = '/users/7/foo/';
     nav.append(profile);
     body.append(nav);
+    respond({ id: 7 });
     respond({ favorited: true });
     const btn = service.mountButton(42);
     await tick();
@@ -355,7 +364,7 @@ function fixture(pathname = '/g/42/') {
     assert.equal(btn.dataset.state, 'unknown');
     assert.ok(calls.at(-1).signal.aborted);
     assert.equal(await service.refresh(42), 'unknown', 'bridge 与导航冲突期间不能读取私人状态');
-    assert.equal(calls.length, 2);
+    assert.deepEqual(calls.map(c => c.endpoint), [identity, url(42), url(42)]);
     profile.href = '/users/8/bar/';
     window.observer.fire([{ target: profile, addedNodes: [], removedNodes: [] }]);
     assert.equal(btn.dataset.state, 'unknown');
@@ -373,7 +382,7 @@ function fixture(pathname = '/g/42/') {
     window.dispatchEvent(new Event('focus'));
     assert.ok(btn.disabled);
     assert.equal(await service.refresh(42), 'unknown');
-    assert.equal(calls.length, 4);
+    assert.equal(calls.length, 5);
     btn.dispose();
     assert.equal(window.observer, null);
     console.log('[PASS] 切号、导航链接变化、Key 替换与登出清空，旧写响应无法覆盖新账号');
@@ -388,6 +397,101 @@ function gallery(id) {
 }
 
 const clickEvent = { preventDefault() {}, stopPropagation() {} };
+
+// 走真实 GM4 预读、Config 监听与启动顺序。只在同步 UI 阶段替换无关挂载工作。
+function startGm4() {
+    const gate = Promise.withResolvers();
+    const listeners = new Map();
+    const values = new Map([['nh_reading_mode_layout_preset_v2', true]]);
+    const f = fixture('/g/42/', {
+        async getValue(key) { await gate.promise; return values.get(key); },
+        addValueChangeListener(key, listener) { listeners.set(key, listener); }
+    });
+    f.login();
+    f.window._n_app = { options: { blacklisted_tags: [5] } };
+    vm.runInContext(read('modules/gallery-runtime-bridge.js'), f.env);
+    const bootstrap = read('modules/bootstrap.js');
+    Object.assign(f.env, {
+        Diagnostics: { sync() {} }, setupSettingsUI() {}, updatePageSettingsButton() {}, setupLanguageFilterUI() {},
+        runLanguageFilter() {}, runUITranslation() {}, refreshDetailQuickBlacklistButtons() {}
+    });
+    f.env.ReadingMode.refresh = () => {};
+    vm.runInContext('Styles.inject = () => {};', f.env);
+    vm.runInContext(bootstrap.slice(bootstrap.indexOf('    function initCoreUI'), bootstrap.indexOf('    async function initSearchAndTranslation')), f.env);
+    vm.runInContext(bootstrap.slice(bootstrap.indexOf('    const Bootstrap ='), bootstrap.indexOf('    async function main')), f.env);
+    const { startup, site } = vm.runInContext(`({
+        startup: Bootstrap.start.call({ runSyncPhase: initCoreUI, runAsyncPhase() {} }),
+        site: SiteBlacklist
+    })`, f.env);
+    site.scheduleSync = () => {};
+    assert.equal(vm.runInContext('pageSession', f.env), null);
+    async function remote(key, record) {
+        const old = values.get(key);
+        values.set(key, JSON.stringify(record));
+        await listeners.get(key)(key, old, values.get(key), true);
+    }
+    return { ...f, gate, startup, site, remote };
+}
+
+for (const action of ['POST', 'DELETE', 'blacklist', 'sync']) {
+    const { doc, env, site, gate, startup, respond, calls, service, body, scroll } = startGm4();
+    doc.cookie = 'access_token=fixture-8';
+    gate.resolve();
+    await startup;
+    respond({ id: 8, favorited: false });
+    if (action === 'POST') {
+        const button = service.mountButton(42);
+        await tick();
+        await button.onclick();
+        assert.equal(button.dataset.state, 'unknown');
+    } else if (action === 'DELETE') {
+        const card = gallery(42);
+        body.append(card);
+        await scroll.createRemoveFavoriteButton(card, '42').onclick(clickEvent);
+        assert.ok(card.isConnected);
+    } else if (action === 'blacklist') {
+        await env.performQuickBlacklistChange(12, true, 'name');
+    } else {
+        await site.sync();
+    }
+    assert.deepEqual(calls.map(c => [c.endpoint, c.method, c.auth, c.cache]), [[identity, 'GET', 'User fixture-8', 'no-store']]);
+    assert.ok(!site.hasSyncedOnce && !site.tagSet.size);
+    console.log('[PASS] GM4 预读中切换 Cookie，' + action + ' 首次仅查实际用户，零跨账号读写');
+}
+
+{
+    const { gate, startup, remote, respond, service, calls, delay, scroll, body, toasts } = startGm4();
+    gate.resolve();
+    await startup;
+    respond({ id: 7 });
+    respond({ favorited: true });
+    const button = service.mountButton(42);
+    await tick();
+    assert.equal(button.dataset.state, 'favorited');
+    const card = gallery(42);
+    body.append(card);
+    const remove = scroll.createRemoveFavoriteButton(card, '42');
+    await remote('nh_api_credentials_v1', { apiKey: 'replacement', updatedAt: 10 });
+    assert.equal(button.dataset.state, 'unknown', '未点击也应立即刷新已打开按钮');
+    await remove.onclick(clickEvent);
+    assert.ok(card.isConnected);
+    assert.match(toasts.at(-1), /失效/);
+    assert.equal(calls.length, 2);
+    respond({ id: 7 });
+    respond({ favorited: false });
+    assert.equal(await button.onclick(), 'unfavorited');
+    assert.ok(calls.slice(2).every(c => c.auth === 'Key replacement'));
+    const slow = delay();
+    const pending = service.refresh(43);
+    await tick();
+    await remote('nh_api_credentials_cleared_v1', { clearedAt: 11 });
+    assert.equal(button.dataset.state, 'unknown');
+    assert.ok(calls.at(-1).signal.aborted);
+    slow.resolve(Response.json({ favorited: true }));
+    assert.equal(await pending, 'unknown');
+    assert.deepEqual(calls.map(c => c.endpoint), [identity, url(42), identity, url(42), url(43)]);
+    console.log('[PASS] GM4 远端换 Key 与清除墓碑立即发布 unknown、取消在途收藏并使旧卡片失效');
+}
 
 function loginWithoutToken({ data, doc, body }, id = 42) {
     data.user = { id };
@@ -436,6 +540,7 @@ console.log('[PASS] HttpOnly 会话与旧页面 ID 冲突，收藏 POST/DELETE �
 for (const action of ['refresh', 'remove']) {
     const { service, calls, doc, login, respond, toasts } = fixture();
     login();
+    respond({ id: 7 });
     respond({ favorited: true });
     await service.refresh(42);
     doc.cookie = 'access_token=new-cookie';
@@ -444,7 +549,7 @@ for (const action of ['refresh', 'remove']) {
     assert.equal(await service[action](42), 'unknown');
     assert.match(toasts.at(-1), /账号.*不一致/);
     assert.deepEqual(calls.map(c => [c.endpoint, c.method, c.auth]), [
-        [url(42), 'GET', 'User fixture-7'], [identity, 'GET', 'User new-cookie']
+        [identity, 'GET', 'User fixture-7'], [url(42), 'GET', 'User fixture-7'], [identity, 'GET', 'User new-cookie']
     ]);
 }
 console.log('[PASS] 仅 Cookie 变化时先核对新凭据，旧页面 ID 不能授权首次 GET 或直接 DELETE');
@@ -452,6 +557,7 @@ console.log('[PASS] 仅 Cookie 变化时先核对新凭据，旧页面 ID 不能
 {
     const { login, service, doc, respond, calls, toasts } = fixture();
     login();
+    respond({ id: 7 });
     respond({ favorited: false });
     const button = service.mountButton(42);
     await tick();
@@ -462,39 +568,41 @@ console.log('[PASS] 仅 Cookie 变化时先核对新凭据，旧页面 ID 不能
     respond({ id: 8 });
     await button.onclick();
     assert.match(toasts.at(-1), /账号.*不一致/);
-    assert.deepEqual(calls.map(c => c.endpoint), [url(42), identity]);
+    assert.deepEqual(calls.map(c => c.endpoint), [identity, url(42), identity]);
     console.log('[PASS] 仅 Cookie 变化时点击旧收藏按钮会收到失效提示，再次查询仍需核实身份');
 }
 
 {
     const { login, doc, service, respond, calls, delay } = fixture();
     login();
+    respond({ id: 7 });
     respond({ favorited: true });
     await service.refresh(42);
     doc.cookie = 'access_token=rotated';
     const gate = delay();
     const reading = service.refresh(42), writing = service.remove(43);
     await tick();
-    assert.deepEqual(calls.map(c => c.endpoint), [url(42), identity]);
+    assert.deepEqual(calls.map(c => c.endpoint), [identity, url(42), identity]);
     respond({ favorited: false });
     respond(null, 204);
     gate.resolve(Response.json({ id: 7 }));
     assert.deepEqual(await Promise.all([reading, writing]), ['unfavorited', 'unfavorited']);
     respond(null, 204);
     assert.equal(await service.toggle(42), 'favorited');
-    assert.deepEqual(calls.map(c => c.method), ['GET', 'GET', 'GET', 'DELETE', 'POST']);
-    assert.ok(calls.slice(1).every(c => c.auth === 'User rotated'));
+    assert.deepEqual(calls.map(c => c.method), ['GET', 'GET', 'GET', 'GET', 'DELETE', 'POST']);
+    assert.ok(calls.slice(2).every(c => c.auth === 'User rotated'));
     console.log('[PASS] 同账号 Cookie 轮换后跨作品身份单飞，核实完成后恢复操作');
 }
 
 {
     const { login, service, respond, calls, toasts } = fixture();
     login();
+    respond({ id: 7 });
     respond({}, 401);
     await service.refresh(42);
     respond({ id: 8 });
     assert.equal(await service.remove(42), 'unknown');
-    assert.deepEqual(calls.map(c => c.endpoint), [url(42), identity]);
+    assert.deepEqual(calls.map(c => c.endpoint), [identity, url(42), identity]);
     assert.match(toasts.at(-1), /账号.*不一致/);
     console.log('[PASS] 收藏凭据过期后不可凭旧页面 ID 直接写入');
 }
@@ -532,6 +640,7 @@ for (const source of ['bridge', 'nav']) {
     const button = first.querySelector('.remove-button');
     const states = [];
     service.subscribe(42, state => states.push(state));
+    respond({ id: 7 });
     respond({ error: 'denied' });
     await button.onclick(clickEvent);
     assert.ok(!button.disabled && first.isConnected && toasts.length);
@@ -548,7 +657,7 @@ for (const source of ['bridge', 'nav']) {
     await second.querySelector('.remove-button').onclick(clickEvent);
     assert.ok(second.isConnected);
     assert.match(toasts.at(-1), /切换/);
-    assert.deepEqual(calls.map(c => [c.endpoint, c.method]), [[url(42), 'DELETE'], [url(42), 'DELETE']]);
+    assert.deepEqual(calls.map(c => [c.endpoint, c.method]), [[identity, 'GET'], [url(42), 'DELETE'], [url(42), 'DELETE']]);
     console.log('[PASS] 追加卡片显式取消只发 DELETE，失败保留卡片、成功同步订阅，切号后旧按钮失效');
 }
 
@@ -557,6 +666,7 @@ for (const switchAccount of [false, true]) {
     login();
     const card = gallery(42);
     body.append(card);
+    respond({ id: 7 });
     const pending = delay();
     const read = service.refresh(42);
     await tick();
@@ -566,13 +676,14 @@ for (const switchAccount of [false, true]) {
     pending.resolve(Response.json({ favorited: true }));
     await Promise.all([read, click]);
     assert.equal(card.isConnected, switchAccount);
-    assert.deepEqual(calls.map(c => c.method), switchAccount ? ['GET'] : ['GET', 'DELETE']);
+    assert.deepEqual(calls.map(c => c.method), switchAccount ? ['GET', 'GET'] : ['GET', 'GET', 'DELETE']);
 }
 console.log('[PASS] 取消收藏遇到在途查询时先等待，只对同一账号的已收藏结果发送 DELETE');
 
 for (const on of [false, true]) {
     const { login, service, respond, replies, calls, toasts } = fixture();
     login();
+    respond({ id: 7 });
     for (const bad of [Response.json({}), Response.json({ error: 'denied', favorited: !on }),
         Response.json({ favorited: 1 }), new Response('invalid'), new Response(null, { status: 200 })]) {
         respond({ favorited: on });
@@ -592,13 +703,14 @@ for (const on of [false, true]) {
 for (const [headers, ms] of [[{ 'Retry-After': '3' }, 3000], [{ 'RateLimit-Reset': '7' }, 7000], [{}, 5000]]) {
     const { login, service, respond, replies, calls, clock, toasts } = fixture();
     login();
+    respond({ id: 7 });
     respond({ favorited: true });
     await service.refresh(42);
     replies.push(new Response(null, { status: 429, headers }));
     await service.refresh(43);
     clock.now += ms - 1;
     await Promise.all([service.refresh(44), service.remove(42), service.toggle(42)]);
-    assert.equal(calls.length, 2);
+    assert.deepEqual(calls.map(c => c.endpoint), [identity, url(42), url(43)]);
     assert.equal(service.getState(42), 'favorited');
     assert.equal(toasts.length, 4);
     assert.ok(toasts.every(t => t.includes('频繁')));
@@ -612,6 +724,7 @@ console.log('[PASS] 收藏服务跨作品共享 Retry-After、RateLimit-Reset �
 {
     const { login, service, respond, delay } = fixture();
     login();
+    respond({ id: 7 });
     const pending = delay();
     const first = service.refresh(1);
     await tick();
@@ -630,14 +743,14 @@ console.log('[PASS] 收藏服务跨作品共享 Retry-After、RateLimit-Reset �
     console.log('[PASS] 收藏 LRU 只保留 200 项，读取提升顺序、在途操作不被淘汰');
 }
 
-function blacklistFixture() {
+function blacklistFixture({ autoSync = false } = {}) {
     const f = fixture();
     const { env, login, window, body, toasts } = f;
     login();
     window._n_app = { options: { blacklisted_tags: [5] } };
     vm.runInContext(read('modules/gallery-runtime-bridge.js'), env);
     const site = vm.runInContext('SiteBlacklist', env);
-    site.scheduleSync = () => {};
+    if (!autoSync) site.scheduleSync = () => {};
     env.setTimeout = (fn, ms) => ms === 5000 ? 0 : setTimeout(fn, ms);
     env.showToast = (text, options) => {
         const el = new Element('div', 'toast', text);
@@ -650,7 +763,82 @@ function blacklistFixture() {
 }
 
 {
+    const { env, site, respond, calls } = blacklistFixture({ autoSync: true });
+    const timers = new Map();
+    env.setTimeout = (fn, ms) => { timers.set(fn, ms); return fn; };
+    env.clearTimeout = fn => timers.delete(fn);
+    respond({}, 401);
+    site.init();
+    const [[run, delay]] = timers;
+    assert.equal(delay, 120);
+    timers.delete(run);
+    await run();
+    assert.equal(timers.size, 0, '401 不能重置自动同步次数并无限重试');
+    assert.ok(!site.hasSyncedOnce);
+    respond({ id: 7 });
+    respond([5, 12]);
+    await site.sync();
+    assert.deepEqual([...site.tagSet], [5, 12]);
+    assert.deepEqual(calls.map(c => c.endpoint), [identity, identity, origin + '/api/v2/blacklist/ids']);
+    console.log('[PASS] 黑名单首次自动验主 401 停止定时重试，显式同步可重新验主');
+}
+
+{
+    const { env, config, doc, body, respond, calls, $ } = blacklistFixture();
+    config.enableDetailQuickBlacklist = true;
+    env.Node = { TEXT_NODE: 3 };
+    env.mapTagHeaders = {};
+    const container = new Element('div', 'tag-container'), link = new Element('a', 'tag');
+    link.href = '/tag/sky/';
+    link.insertAdjacentElement = (_, button) => { link.after(button); link.nextElementSibling = button; };
+    container.append(link);
+    body.append(container);
+    const query = doc.querySelectorAll.bind(doc);
+    doc.querySelectorAll = selector => selector === '#tags .tag-container' ? [container] : query(selector);
+    vm.runInContext('GalleryMeta', env).get = async () => ({ tags: [{ id: 12, type: 'tag', name: 'sky', url: link.href }] });
+    respond({}, 401);
+    await env.refreshDetailQuickBlacklistButtons();
+    const button = $('.nh-tag-blacklist-btn');
+    assert.ok(button?.isConnected && !button.disabled);
+    respond({ id: 7 });
+    respond({});
+    await env.handleQuickBlacklistToggle({ ...clickEvent, currentTarget: button });
+    assert.equal(button.dataset.blacklisted, 'true');
+    assert.deepEqual(calls.map(c => c.endpoint), [identity, identity, origin + '/api/v2/blacklist']);
+    console.log('[PASS] 详情首次挂载验主 401 后仍有快捷屏蔽入口，首次点击重新验主成功');
+}
+
+for (const recovery of ['click', 'sync']) {
+    const { env, site, respond, calls, body } = blacklistFixture();
+    respond({ id: 7 });
+    await site.sync();
+    const button = new Element('button', 'nh-tag-blacklist-btn');
+    body.append(button);
+    env.ensureQuickBlacklistButton({ nextElementSibling: button }, { id: 12, name: 'tag' });
+    const click = () => env.handleQuickBlacklistToggle({ ...clickEvent, currentTarget: button });
+    respond({}, 401);
+    if (recovery === 'click') await click();
+    else await site.syncFromApi();
+    assert.ok(button.isConnected && !button.disabled && !site.tagSet.size && !site.hasSyncedOnce);
+    assert.equal(vm.runInContext('DetailQuickBlacklistState.pendingTagIds.size', env), 0);
+    respond({ id: 7 });
+    if (recovery === 'click') {
+        respond({});
+        await click();
+    } else {
+        respond([12]);
+        await site.sync();
+    }
+    assert.equal(button.dataset.blacklisted, 'true');
+    assert.ok(button.isConnected && !button.disabled && site.tagSet.has(12));
+    const endpoint = origin + '/api/v2/blacklist' + (recovery === 'click' ? '' : '/ids');
+    assert.deepEqual(calls.map(c => c.endpoint), [identity, endpoint, identity, endpoint]);
+    console.log('[PASS] 快捷屏蔽 401 后保留原按钮，' + recovery + ' 重新验主并恢复状态');
+}
+
+{
     const { env, site, login, window, $, respond, calls, toasts, data, doc } = blacklistFixture();
+    respond({ id: 7 });
     await site.sync();
     assert.deepEqual([...site.tagSet], [5]);
     respond({});
@@ -668,7 +856,7 @@ function blacklistFixture() {
     site.applyDiff([7]);
     assert.ok(site.accountGeneration > oldGeneration);
     await undo.onclick();
-    assert.equal(calls.length, 1);
+    assert.deepEqual(calls.map(c => c.endpoint), [identity, origin + '/api/v2/blacklist']);
     assert.ok(site.tagSet.has(7));
     delete data.user;
     doc.cookie = '';
@@ -721,6 +909,7 @@ function blacklistFixture() {
 
 {
     const { env, site, login, calls, respond, $, toasts } = blacklistFixture();
+    respond({ id: 7 });
     await site.sync();
     respond({});
     await env.performQuickBlacklistChange(7, true, 'name');
@@ -729,7 +918,7 @@ function blacklistFixture() {
     assert.deepEqual([...site.tagSet], [5]);
     env.Config.refreshCredentials = async () => login(8);
     await env.performQuickBlacklistChange(9, true, 'name');
-    assert.equal(calls.length, 2);
+    assert.deepEqual(calls.map(c => c.method), ['GET', 'POST', 'POST']);
     assert.match(toasts.at(-1), /账号.*失效/);
     console.log('[PASS] 正常撤销仅反转单项，刷新凭据时切号可在 fetch 前中止');
 }
@@ -768,24 +957,76 @@ function paginationFixture(path = '/list/') {
     return { ...f, root, errors, handleLoadError };
 }
 
+for (const recovery of ['same', 'rotated', 'other']) {
+    const { login, doc, env, scroll, root, calls, errors, respond, service, toasts } = paginationFixture('/user/favorites/');
+    login();
+    respond({ id: 7 });
+    respond({ result: [{ id: 777 }], num_pages: 2 });
+    await scroll.loadNextPage();
+    assert.deepEqual(errors, []);
+    const button = root.querySelector('.remove-button');
+    const owner = env.currentPageSession();
+    respond({}, 401);
+    await button.onclick(clickEvent);
+    const expired = env.currentPageSession();
+    assert.ok(expired.expired && !expired.verifiedUserId && expired.generation > owner.generation);
+    assert.equal(expired.accountEpoch, owner.accountEpoch);
+    assert.ok(button.isConnected && !button.disabled);
+    assert.equal(service.getState(777), 'unknown');
+    if (recovery === 'rotated') doc.cookie = 'access_token=updated';
+    respond({ id: recovery === 'other' ? 8 : 7 });
+    if (recovery !== 'other') respond(null, 204);
+    await button.onclick(clickEvent);
+    const expected = [[identity, 'GET'], [origin + '/api/v2/favorites?q=&sort=date&page=2', 'GET'],
+        [url(777), 'DELETE'], [identity, 'GET']];
+    if (recovery === 'other') {
+        assert.ok(env.currentPageSession().accountEpoch > owner.accountEpoch);
+        await button.onclick(clickEvent);
+        assert.match(toasts.at(-1), /失效/);
+        assert.ok(button.isConnected);
+    } else {
+        expected.push([url(777), 'DELETE']);
+        assert.ok(!button.isConnected);
+        assert.equal(service.getState(777), 'unfavorited');
+    }
+    assert.deepEqual(calls.map(c => [c.endpoint, c.method]), expected);
+    console.log('[PASS] 追加取消收藏 401 后 ' + recovery + '，同账号重新验主可删除，异账号旧按钮失效');
+}
+
+{
+    const { scroll, env, location } = fixture('/');
+    const seen = [];
+    const initial = location.href, next = origin + '/?page=2';
+    env.history = { state: {}, replaceState(state, title, url) { location.href = url; } };
+    env.GalleryBlocklist = { syncRoute() { seen.push(location.href); } };
+    scroll.hasReadingOverlay = () => true;
+    scroll.syncRouteAfterAppend(next, initial);
+    assert.deepEqual(seen, []);
+    scroll.hasReadingOverlay = () => false;
+    scroll.syncRouteAfterAppend(next, initial);
+    assert.deepEqual(seen, [next]);
+    console.log('[PASS] 分页仅在 replaceState 更新 URL 后通知 GalleryBlocklist.syncRoute');
+}
+
 for (const mode of ['cookie', 'key', 'httpOnly']) {
     const f = blacklistFixture();
     const { site, doc, config, env, respond, calls, toasts, $ } = f;
+    respond({ id: 7 });
     await site.sync();
     if (mode === 'cookie') doc.cookie = 'access_token=different';
     if (mode === 'key') config.apiKey = 'different';
     if (mode === 'httpOnly') doc.cookie = '';
     respond({ id: 8 });
     await env.performQuickBlacklistChange(11, true, 'name');
-    assert.deepEqual(calls.map(c => [c.endpoint, c.method]), [[identity, 'GET']]);
+    assert.deepEqual(calls.map(c => [c.endpoint, c.method]), [[identity, 'GET'], [identity, 'GET']]);
     assert.ok(!site.tagSet.has(11) && !$('.nh-blacklist-undo'));
     assert.match(toasts.at(-1), /账号.*不一致/);
 }
 console.log('[PASS] Cookie 单独切换、Key 错配或 HttpOnly 切号时，快捷黑名单零 POST');
 
-{
+for (const auth of ['User fixture-7', 'Key authorized']) {
     const { env, config, service, calls, delay, respond } = blacklistFixture();
-    config.apiKey = 'authorized';
+    if (auth.startsWith('Key ')) config.apiKey = 'authorized';
     const session = env.currentPageSession();
     const gate = delay();
     const operations = [service.refresh(42), env.verifyPageSessionOwner(session), env.verifyPrivateFavoritesAccess(session)];
@@ -797,8 +1038,8 @@ console.log('[PASS] Cookie 单独切换、Key 错配或 HttpOnly 切号时，快
     respond({});
     await env.performQuickBlacklistChange(7, true, 'name');
     assert.deepEqual(calls.map(c => c.endpoint), [identity, url(42), origin + '/api/v2/blacklist']);
-    assert.ok(calls.every(c => c.auth === 'Key authorized'));
-    console.log('[PASS] 正确 Key 的收藏、私人分页和黑名单共用同一会话身份单飞');
+    assert.ok(calls.every(c => c.auth === auth));
+    console.log('[PASS] ' + (config.apiKey ? 'Key' : '初始 Cookie') + ' 的收藏、私人分页和黑名单共用同一会话身份单飞');
 }
 
 {
@@ -919,6 +1160,7 @@ console.log('[PASS] 无令牌账号 42 追加取消写前逐次验主，403 重�
     const { doc, env, scroll, login, service, respond, calls } = fixture();
     login();
     doc.baseURI = 'https://evil.invalid/hijack/';
+    respond({ id: 7 });
     respond({ favorited: false });
     assert.equal(await service.refresh(42), 'unfavorited');
     const cover = scroll.buildGalleryListContainerFromEntries([{ id: 42 }]).querySelector('.cover');
@@ -928,7 +1170,7 @@ console.log('[PASS] 无令牌账号 42 追加取消写前逐次验主，403 重�
         'https://evil.invalid/api/v2/user', 'blob:https://nhentai.net/unsafe']) {
         await assert.rejects(env.fetchNhentaiJson(endpoint), /same-origin/);
     }
-    assert.deepEqual(calls.map(c => [c.endpoint, c.mode]), [[url(42), 'same-origin']]);
+    assert.deepEqual(calls.map(c => [c.endpoint, c.mode]), [[identity, 'same-origin'], [url(42), 'same-origin']]);
     console.log('[PASS] 跨源 base 无法改变站内 API 和作品详情绝对地址，异源端点在 fetch 前拒绝');
 }
 
@@ -1064,6 +1306,7 @@ for (const desktop of [true, false]) {
     body.append(card);
     modal.mount(card, card.querySelector('a.cover'), '55', controller.signal);
     assert.equal(calls.length, 0);
+    respond({ id: 7 });
     respond({ favorited: true });
     $('.nh-preview-launch-btn').click();
     await tick();
@@ -1093,7 +1336,7 @@ for (const desktop of [true, false]) {
     }
     assert.equal($('#nh-preview-modal'), null);
     assert.equal(window.observer, null);
-    assert.deepEqual(calls.map(c => c.method), ['GET', 'DELETE']);
+    assert.deepEqual(calls.map(c => c.method), ['GET', 'GET', 'DELETE']);
     console.log('[PASS] ' + (desktop ? '桌面顶栏与独立阅读库' : '手机底栏与屏蔽操作') + '，灯箱内提示和关闭退订');
 }
 

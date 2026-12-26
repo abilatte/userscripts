@@ -144,9 +144,9 @@
                 merged = 0;
                 for (const [galleryId, record] of Object.entries(incoming)) {
                     const existing = all[galleryId];
-                    // 墓碑淘汰后无法再区分首次打开和旧页退出，只有新的主动翻页可以重建。
-                    if (repeated || (preserveExisting && (existing || floor != null))) continue;
-                    if (record.updatedAt <= floor || existing?.deletedAt >= record.updatedAt
+                    // 未翻页时 updatedAt 是打开时间。下界只拦截此前的会话，之后新开的单页作品也要记为已读。
+                    if (repeated || (preserveExisting && existing)) continue;
+                    if ((floor != null && record.updatedAt <= floor) || existing?.deletedAt >= record.updatedAt
                         || existing?.updatedAt > record.updatedAt) continue;
                     if (replay && existing?.updatedAt === record.updatedAt && existing.page === record.page
                         && existing.total === record.total) continue;
