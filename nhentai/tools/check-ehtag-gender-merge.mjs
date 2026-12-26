@@ -1,113 +1,49 @@
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import path from 'node:path';
+import vm from 'node:vm';
 
-const rootDir = process.cwd();
-const failures = [];
-
-function pass(message) {
-  console.log(`[PASS] ${message}`);
+// 两条生产路径共用同一组优先级。直接运行模块，避免在测试中复制合并逻辑。
+const context = vm.createContext({ window: { addEventListener() {} }, GMCompat: { watchValues() {} } });
+for (const name of ['reader-policy', 'config-foundation', 'db']) {
+    const filename = `src/modules/${name}.js`;
+    vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename });
 }
+const { DB, DB_VERSION, priority } = vm.runInContext('({ DB, DB_VERSION, priority: EHTAG_TAG_FILE_PRIORITY })', context);
+assert.equal(DB_VERSION, 7);
+assert.equal(priority.female, 100);
+assert.equal(priority.male, 40);
+console.log('[PASS] 生产配置 DB_VERSION=7，female=100，male=40');
 
-function fail(message) {
-  failures.push(message);
-  console.log(`[FAIL] ${message}`);
-}
-
-function containsChinese(text) {
-  return /[\u4e00-\u9fff]/.test(String(text || ''));
-}
-
-function mergeTranslationEntry(map, enName, cnName, priority = 0, priorityMap = null) {
-  const en = String(enName || '').trim().toLowerCase();
-  const cn = String(cnName || '').trim();
-  if (!en || !cn || cn === '-') return;
-  const current = map[en];
-  const isNewChinese = containsChinese(cn);
-  const isOldChinese = current ? containsChinese(current) : false;
-  const nextPriority = Number(priority) || 0;
-
-  if (priorityMap) {
-    const prevPriority = Object.prototype.hasOwnProperty.call(priorityMap, en)
-      ? priorityMap[en]
-      : Number.NEGATIVE_INFINITY;
-    if (nextPriority < prevPriority) return;
-    if (nextPriority > prevPriority) {
-      map[en] = cn;
-      priorityMap[en] = nextPriority;
-      return;
+const names = { female: '雌小鬼', male: '雄小鬼' };
+for (const order of [['male', 'female'], ['female', 'male']]) {
+    const map = {}, priorities = {};
+    for (const ns of order) {
+        DB.mergeTranslationEntry(map, ' Mesugaki ', names[ns], priority[ns], priorities);
     }
-    if (!current) {
-      map[en] = cn;
-      priorityMap[en] = nextPriority;
-      return;
-    }
-    if (!isOldChinese && isNewChinese) {
-      map[en] = cn;
-      priorityMap[en] = nextPriority;
-    }
-    return;
-  }
-
-  if (isNewChinese) {
-    if (!current || !isOldChinese) map[en] = cn;
-  } else if (!current) {
-    map[en] = cn;
-  } else if (!isOldChinese) {
-    map[en] = cn;
-  }
+    assert.equal(map.mesugaki, names.female);
+    assert.equal(priorities.mesugaki, priority.female);
+    const data = order.map(namespace => ({ namespace, data: {
+        mesugaki: { name: names[namespace] },
+        ...(namespace === 'male' ? { 'sole male': { name: '唯一男性' } } : {})
+    } }));
+    const { tag } = DB.convertReleaseDatabase({ data });
+    assert.equal(tag.mesugaki, names.female);
+    assert.equal(tag['sole male'], '唯一男性');
+    console.log('[PASS] DB.mergeTranslationEntry 与 DB.convertReleaseDatabase', order.join(' → '));
 }
 
-// 模拟 EhTag female/male 同名冲突
-{
-  const map = {};
-  const priorityMap = {};
-  mergeTranslationEntry(map, 'mesugaki', '雄小鬼', 40, priorityMap);
-  mergeTranslationEntry(map, 'mesugaki', '雌小鬼', 100, priorityMap);
-  if (map.mesugaki === '雌小鬼') pass('male 先写、female 后写 → mesugaki=雌小鬼');
-  else fail(`期望雌小鬼，实际 ${map.mesugaki}`);
+const map = {}, priorities = {};
+DB.mergeTranslationEntry(map, 'sole male', '唯一男性', priority.male, priorities);
+assert.equal(map['sole male'], '唯一男性');
+for (const name of ['First', '中文名', '其他中文名', 'Last']) {
+    DB.mergeTranslationEntry(map, 'sample', name, priority.male, priorities);
 }
+DB.mergeTranslationEntry(map, 'sample', '-', priority.female, priorities);
+assert.equal(map.sample, '中文名');
+assert.equal(priorities.sample, priority.male);
+console.log('[PASS] 独有词条保留，同优先级使用首个中文译名，无效译名不覆盖');
 
-{
-  const map = {};
-  const priorityMap = {};
-  mergeTranslationEntry(map, 'mesugaki', '雌小鬼', 100, priorityMap);
-  mergeTranslationEntry(map, 'mesugaki', '雄小鬼', 40, priorityMap);
-  if (map.mesugaki === '雌小鬼') pass('female 先写、male 后写仍保持雌小鬼');
-  else fail(`期望雌小鬼，实际 ${map.mesugaki}`);
-}
-
-{
-  const map = {};
-  const priorityMap = {};
-  mergeTranslationEntry(map, 'sole male', '唯一男性', 40, priorityMap);
-  if (map['sole male'] === '唯一男性') pass('仅 male 存在的词条仍可写入');
-  else fail('仅 male 词条写入失败');
-}
-
-const config = fs.readFileSync(path.join(rootDir, 'src/modules/config-foundation.js'), 'utf8');
-const db = fs.readFileSync(path.join(rootDir, 'src/modules/db.js'), 'utf8');
-
-if (/female:\s*100/.test(config) && /male:\s*40/.test(config)) {
-  pass('配置中 female 优先级高于 male');
-} else {
-  fail('配置缺少正确的 gender 优先级');
-}
-
-if (db.includes('priorityMap') && db.includes('nextPriority < prevPriority')) {
-  pass('db 合并实现包含优先级比较');
-} else {
-  fail('db 合并实现未使用优先级比较');
-}
-
-if (/DB_VERSION\s*=\s*7/.test(config)) {
-  pass('DB_VERSION=7 将触发词库重拉');
-} else {
-  fail('DB_VERSION 未提升到 7');
-}
-
-if (failures.length) {
-  console.log(`\n[SUMMARY] ${failures.length} 项 gender 合并检查失败`);
-  process.exit(1);
-}
-
-console.log('\n[SUMMARY] EhTag gender 合并检查通过');
+DB.fetchText = async ns => ({ ok: true, text: '| mesugaki | ' + names[ns] + ' |' });
+const merged = await DB.fetchAndParseNamespace('tag', ['female', 'male'].map(ns => ({ url: ns, priority: priority[ns] })));
+assert.equal(merged.data.mesugaki, names.female);
+console.log('[PASS] 兜底 Markdown 合并与主源规则一致');

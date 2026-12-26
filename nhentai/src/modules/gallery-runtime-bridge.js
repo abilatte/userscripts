@@ -19,6 +19,10 @@
         return Array.from(unique);
     }
 
+    function setGalleryClass(gallery, name, enabled) {
+        if (gallery.classList.contains(name) !== enabled) gallery.classList.toggle(name, enabled);
+    }
+
     const SiteBlacklist = {
         tagSet: new Set(),
         invalidatedBlacklistIds: new WeakMap(),
@@ -201,9 +205,12 @@
                 } else this.invalidatedBlacklistIds.delete(gallery);
             }
             const blocked = this.isBlacklistedGallery(gallery, tags);
-            if (tags?.length && !tags.some(tagId => this.tagSet.has(tagId))) gallery.dataset.nhUnblacklisted = '1';
-            else delete gallery.dataset.nhUnblacklisted;
-            gallery.classList.toggle(GALLERY_STATE_CLASSES.blacklisted, blocked);
+            if (tags?.length && !tags.some(tagId => this.tagSet.has(tagId))) {
+                if (gallery.dataset.nhUnblacklisted !== '1') gallery.dataset.nhUnblacklisted = '1';
+            } else if (gallery.dataset.nhUnblacklisted !== undefined) {
+                delete gallery.dataset.nhUnblacklisted;
+            }
+            setGalleryClass(gallery, GALLERY_STATE_CLASSES.blacklisted, blocked);
         },
 
         syncHideClass() {
@@ -260,12 +267,9 @@
         const showAllLangs = langIds.length === 0 || langIds.length === 3;
 
         galleries.forEach(gallery => {
-            gallery.classList.remove(GALLERY_STATE_CLASSES.hidden);
             SiteBlacklist.applyToGallery(gallery);
-
-            if (!showAllLangs && !resolveGalleryLanguageMatch(gallery, langIds)) {
-                gallery.classList.add(GALLERY_STATE_CLASSES.hidden);
-            }
+            const hidden = !showAllLangs && !resolveGalleryLanguageMatch(gallery, langIds);
+            setGalleryClass(gallery, GALLERY_STATE_CLASSES.hidden, hidden);
         });
     }
 

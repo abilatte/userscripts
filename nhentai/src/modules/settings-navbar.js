@@ -12,9 +12,13 @@
             "hint_off": "封面只保留原有链接。",
             "preview_close": "关闭预览",
             "preview_detail": "详情",
+            "preview_read_current": "从当前预览页读",
+            "preview_resume_page": "继续第 {page} 页",
             "desc_mirror": "主源不可用时会尝试备用词库。启动时每隔至少 24 小时重试主源，期间保留本地译名。",
             "title": "nHentai Pro 设置",
             "tab_browse": "浏览",
+            "tab_reading": "阅读",
+            "grp_reading": "卷轴阅读器",
             "tab_translate": "翻译",
             "tab_search": "搜索与筛选",
             "tab_blacklist": "黑名单",
@@ -63,8 +67,10 @@
             "reading_mode_off": "关",
             "reading_mode_desc_background": "选择图片周围的底色",
             "reading_mode_desc_corner": "收起工具栏后在左下角显示当前页码",
-            "reading_mode_desc_preload": "留空自动选择（桌面 3 页，移动 2 页），填 0 关闭预取",
-            "reading_mode_desc_concurrency": "仅限阅读器，自动为桌面 4 张、移动 2 张",
+            "reading_mode_desc_preload": "留空使用自动值，填 0 关闭预取",
+            "reading_mode_desc_concurrency": "限制阅读器同时加载的图片数量",
+            "reading_auto_preload": "自动 · 当前 {count} 页",
+            "reading_auto_concurrency": "自动 · 当前 {count} 张",
             "reading_mode_desc_step": "适宽时每次按键滚动的屏幕比例",
             "reading_mode_tool_step_label": "翻屏",
             "reading_mode_tool_step_tip": "适宽模式下按键翻屏幅度",
@@ -114,6 +120,9 @@
             "desc_blacklist_filter_tools": "在账号设置黑名单页显示独立的类型筛选条，并支持数量徽标",
             "quick_blacklist_add": "加入黑名单",
             "quick_blacklist_remove": "取消黑名单",
+            "quick_blacklist_added": "已屏蔽「{tag}」",
+            "quick_blacklist_removed": "已取消屏蔽「{tag}」",
+            "quick_blacklist_undo": "撤销",
             "quick_blacklist_error": "快捷屏蔽操作失败，请检查网络后重试",
             "quick_blacklist_auth": "无法更改黑名单，请重新登录或检查 API Key 权限",
             "quick_blacklist_limited": "黑名单请求过于频繁，请稍后重试",
@@ -150,6 +159,7 @@
             "api_key_not_configured": "未配置",
             "btn_cancel": "取消",
             "btn_save": "保存设置",
+            "btn_save_reload": "保存并刷新",
             "confirm_update": "确定要从 EhTagTranslation 重新下载汉化词库吗？将直接拉取社区维护的最新数据。",
             "btn_confirm_again": "再次点击确认",
             "grp_backup": "备份与重置",
@@ -170,6 +180,18 @@
             "qt_groups": "社团",
             "qt_languages": "语言",
             "qt_pages": "页数",
+            "qt_exclude": "⊖ 排除",
+            "qt_exclude_hint": "下次选择联想词或快捷标签时排除该词，页数除外",
+            "qt_saved": "★ 常用",
+            "saved_searches": "常用检索组合",
+            "saved_search_name": "组合名称（可选）",
+            "saved_search_add": "保存当前搜索",
+            "saved_search_empty": "还没有常用组合",
+            "saved_search_no_query": "请先在搜索框输入检索词",
+            "saved_search_full": "最多保存 30 条，请先删除一条组合",
+            "saved_search_delete": "删除「{name}」",
+            "saved_search_read_failed": "无法读取常用组合，请检查脚本管理器存储",
+            "lang_all": "全部语言",
             "btn_settings": "设置",
             "lbl_all_lang": "全部语言",
             "lang_cn": "中文",
@@ -187,6 +209,17 @@
             "reading_mode_enter": "卷轴阅读",
             "reading_mode_continue": "继续阅读",
             "reading_mode_retry": "加载失败，点击重试",
+            "reading_mode_page_number": "第 {page} 页",
+            "reading_mode_failed_count": "{count} 页失败",
+            "reading_mode_locate": "定位",
+            "reading_mode_retry_page": "重试",
+            "reading_mode_retry_all": "全部重试",
+            "reading_mode_cancel_retry": "取消重试",
+            "reading_mode_dismiss": "关闭",
+            "reading_mode_finished": "已读完",
+            "reading_mode_back_list": "返回列表",
+            "reading_mode_detail": "作品详情",
+            "reading_mode_restart": "从头再读",
             "reading_mode_close": "退出阅读",
             "reading_mode_short_close": "退出",
             "reading_mode_short_width": "适宽",
@@ -244,9 +277,13 @@
             "hint_off": "Keep the original cover link only.",
             "preview_close": "Close preview",
             "preview_detail": "Details",
+            "preview_read_current": "Read from this page",
+            "preview_resume_page": "Resume at page {page}",
             "desc_mirror": "If the primary database is unavailable, a mirror is tried. The script checks the primary again on a later launch (at most daily) and keeps local translations.",
             "title": "nHentai Pro Settings",
             "tab_browse": "Browse",
+            "tab_reading": "Reading",
+            "grp_reading": "Scroll reader",
             "tab_translate": "Translate",
             "tab_search": "Search",
             "tab_blacklist": "Blacklist",
@@ -295,8 +332,10 @@
             "reading_mode_off": "Off",
             "reading_mode_desc_background": "Choose the color around the pages",
             "reading_mode_desc_corner": "Show the page number when the toolbar is hidden",
-            "reading_mode_desc_preload": "Leave blank for auto (desktop 3, mobile 2). Use 0 to disable preloading",
-            "reading_mode_desc_concurrency": "Reader only. Auto loads 4 images on desktop or 2 on mobile",
+            "reading_mode_desc_preload": "Leave blank for auto. Use 0 to disable preloading",
+            "reading_mode_desc_concurrency": "Limit how many images the reader loads at once",
+            "reading_auto_preload": "Auto · {count} pages",
+            "reading_auto_concurrency": "Auto · {count} images",
             "reading_mode_desc_step": "Percentage of the viewport per keypress in fit width mode",
             "reading_mode_tool_step_label": "Scroll",
             "reading_mode_tool_step_tip": "Keyboard scroll in fit width mode",
@@ -346,6 +385,9 @@
             "desc_blacklist_filter_tools": "Show a standalone type filter with counts on the account blacklist page",
             "quick_blacklist_add": "Add to blacklist",
             "quick_blacklist_remove": "Remove from blacklist",
+            "quick_blacklist_added": "Blocked “{tag}”",
+            "quick_blacklist_removed": "Unblocked “{tag}”",
+            "quick_blacklist_undo": "Undo",
             "quick_blacklist_error": "Could not change the blacklist. Check your connection and try again.",
             "quick_blacklist_auth": "Cannot change the blacklist. Sign in again or check API Key permissions.",
             "quick_blacklist_limited": "Too many blacklist requests. Please try again later.",
@@ -382,6 +424,7 @@
             "api_key_not_configured": "Not configured",
             "btn_cancel": "Cancel",
             "btn_save": "Save Settings",
+            "btn_save_reload": "Save & Reload",
             "confirm_update": "Redownload translation database from EhTagTranslation?",
             "btn_confirm_again": "Click again to confirm",
             "grp_backup": "Backup & Reset",
@@ -402,6 +445,18 @@
             "qt_groups": "Groups",
             "qt_languages": "Languages",
             "qt_pages": "Pages",
+            "qt_exclude": "⊖ Exclude",
+            "qt_exclude_hint": "Exclude the next suggestion or quick tag, except pages",
+            "qt_saved": "★ Saved",
+            "saved_searches": "Saved searches",
+            "saved_search_name": "Name (optional)",
+            "saved_search_add": "Save search",
+            "saved_search_empty": "No saved searches yet",
+            "saved_search_no_query": "Enter a search query first",
+            "saved_search_full": "Limit of 30 searches reached. Delete one to save another.",
+            "saved_search_delete": "Delete “{name}”",
+            "saved_search_read_failed": "Could not load saved searches. Check your userscript manager’s storage.",
+            "lang_all": "All",
             "btn_settings": "Settings",
             "lbl_all_lang": "All Languages",
             "lang_cn": "Chinese",
@@ -419,6 +474,17 @@
             "reading_mode_enter": "Scroll Reader",
             "reading_mode_continue": "Continue",
             "reading_mode_retry": "Failed to load. Click to retry",
+            "reading_mode_page_number": "Page {page}",
+            "reading_mode_failed_count": "{count} failed",
+            "reading_mode_locate": "Go to",
+            "reading_mode_retry_page": "Retry",
+            "reading_mode_retry_all": "Retry all",
+            "reading_mode_cancel_retry": "Cancel retries",
+            "reading_mode_dismiss": "Close",
+            "reading_mode_finished": "End of gallery",
+            "reading_mode_back_list": "Back to list",
+            "reading_mode_detail": "Gallery details",
+            "reading_mode_restart": "Read again",
             "reading_mode_close": "Exit Reader",
             "reading_mode_short_close": "Exit",
             "reading_mode_short_width": "Width",
@@ -633,41 +699,51 @@
         menu.setAttribute('role', 'menu');
         menu.setAttribute('aria-label', getUIText('lbl_all_lang'));
 
-        const currentSelection = Config.get('langFilter');
-
-        const renderMenu = () => {
-            menu.innerHTML = '';
+        const options = [...navbarLanguages, { val: LANG_IDS.ALL, key: 'lang_all' }];
+        const syncMenu = () => {
+            const current = Config.get('langFilter');
             navbarLanguages.forEach((opt, index) => {
-                const isSelected = currentSelection.includes(opt.val);
-                const item = document.createElement('button');
-                item.type = 'button';
-                item.setAttribute('role', 'menuitemcheckbox');
-                item.setAttribute('aria-checked', String(isSelected));
-                item.className = 'nh-lang-item';
-                item.textContent = getUIText(opt.key);
-
-                item.onclick = (e) => {
-                    e.stopPropagation();
-                    handleSelection(opt.val);
-                    menu.children[index].focus();
-                };
-                menu.appendChild(item);
+                menu.children[index].setAttribute('aria-checked', String(current.includes(opt.val)));
             });
-        };
-
-        const handleSelection = (val) => {
-            const idx = currentSelection.indexOf(val);
-            if (idx > -1) {
-                currentSelection.splice(idx, 1);
-            } else {
-                currentSelection.push(val);
-            }
-
-            Config.set('langFilter', currentSelection);
             updateLanguageFilterLabel(navLeft);
-            renderMenu();
-            runLanguageFilter(document, currentSelection);
         };
+        const handleSelection = async val => {
+            const current = Config.get('langFilter');
+            const next = val === LANG_IDS.ALL ? [] : current.includes(val)
+                ? current.filter(id => id !== val) : [...current, val];
+            if (!current.length && !next.length) return;
+            const draft = new Map();
+            let saved = false;
+            try {
+                const write = Config.setMany({ langFilter: next }, draft);
+                syncMenu();
+                runLanguageFilter(document, next);
+                saved = await write;
+            } catch (error) {
+                console.warn('[nHentai Pro] 语言筛选保存失败', error);
+            }
+            if (!saved) {
+                // 仅回滚本次仍未提交的值，保留之后的选择。
+                Config.rollbackDraft(draft);
+                syncMenu();
+                runLanguageFilter(document, Config.get('langFilter'));
+                showToast(getUIText('storage_write_failed'), { type: 'error' });
+            }
+        };
+        options.forEach(opt => {
+            const item = document.createElement('button');
+            const reset = opt.val === LANG_IDS.ALL;
+            item.type = 'button';
+            item.setAttribute('role', reset ? 'menuitem' : 'menuitemcheckbox');
+            item.className = reset ? 'nh-lang-all' : 'nh-lang-item';
+            item.textContent = getUIText(opt.key);
+            item.onclick = e => {
+                e.stopPropagation();
+                item.focus();
+                return handleSelection(opt.val);
+            };
+            menu.appendChild(item);
+        });
 
         btn.onclick = (e) => {
             e.stopPropagation();
@@ -707,14 +783,12 @@
             });
         }
 
-        renderMenu();
-
         wrapper.appendChild(btn);
         wrapper.appendChild(menu);
         li.appendChild(wrapper);
 
         navLeft.appendChild(li);
         syncNavbarLayout();
-        updateLanguageFilterLabel(navLeft);
+        syncMenu();
     }
 

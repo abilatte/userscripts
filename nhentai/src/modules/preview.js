@@ -41,10 +41,7 @@
             return state.popupFrameRatio;
         }
         const pages = Array.isArray(meta?.pages) ? meta.pages : [];
-        if (!pages.length) {
-            if (state) state.popupFrameRatio = 0.72;
-            return 0.72;
-        }
+        if (!pages.length) return 0.72;
 
         const sampleOrder = [3, 4, 2, 5, 1, 6];
         const ratios = [];
@@ -57,10 +54,7 @@
             }
         });
 
-        if (!ratios.length) {
-            if (state) state.popupFrameRatio = 0.72;
-            return 0.72;
-        }
+        if (!ratios.length) return 0.72;
 
         ratios.sort((a, b) => a - b);
         const medianRatio = ratios[Math.floor(ratios.length / 2)];
@@ -95,20 +89,13 @@
         };
 
         primaryOrder.forEach(pushSample);
-        if (samples.length === 0) {
-            fallbackOrder.some(pushSample);
-        } else if (samples.length === 1) {
-            fallbackOrder.some(pushSample);
-        }
+        if (samples.length < 2) fallbackOrder.some(pushSample);
 
         if (!samples.length) {
+            // 元数据尚未返回或缺少尺寸，临时占位不参与后续缓存命中。
             const fallbackRatio = resolvePopupFrameRatio(meta, state);
             const fallbackWidth = 900;
             const fallbackHeight = Math.round(fallbackWidth / fallbackRatio);
-            if (state) {
-                state.popupFrameWidth = fallbackWidth;
-                state.popupFrameHeight = fallbackHeight;
-            }
             return { width: fallbackWidth, height: fallbackHeight };
         }
 
@@ -726,7 +713,7 @@
             PreviewModal.mount(gallery, link, id, signal);
             return;
         }
-        let stopInlineSeekDragging = () => {};
+        let inlinePointerId = null;
 
         if (!usePopupMode) {
             const uiLang = getSettingsLanguage();
@@ -772,15 +759,37 @@
                 tip,
                 getContext: () => ({ gallery, id }),
                 getPagePrefix: () => pagePrefix,
-                requestPreview: ({ gallery: currentGallery }, page) => updatePreview(currentGallery, page, true)
+                requestPreview: ({ gallery: currentGallery }, page) => updatePreview(currentGallery, page, true),
+                onDragStateChange: dragging => ui.classList.toggle('is-dragging', dragging)
             });
-            stopInlineSeekDragging = inlineSeekController.stop;
-            signal.addEventListener('abort', stopInlineSeekDragging, { once: true });
-
-            seek.onmousedown = (event) => inlineSeekController.start(event);
-            seek.onmousemove = (event) => inlineSeekController.move(event);
-            seek.onmouseup = (event) => inlineSeekController.pointerUp(event);
-            seek.onmouseleave = () => inlineSeekController.pointerLeave();
+            const releasePointer = () => {
+                const id = inlinePointerId;
+                inlinePointerId = null;
+                if (id !== null && seek.hasPointerCapture(id)) seek.releasePointerCapture(id);
+            };
+            const cancelSeek = () => {
+                releasePointer();
+                inlineSeekController.stop();
+            };
+            signal.addEventListener('abort', cancelSeek, { once: true });
+            seek.onpointerdown = event => {
+                if (inlinePointerId !== null || event.button !== 0) return;
+                seek.setPointerCapture(event.pointerId);
+                inlinePointerId = event.pointerId;
+                inlineSeekController.start(event);
+            };
+            seek.onpointermove = event => {
+                if (inlinePointerId === null || event.pointerId === inlinePointerId) inlineSeekController.move(event);
+            };
+            seek.onpointerup = event => {
+                if (event.pointerId !== inlinePointerId) return;
+                // 正常松手后的 lostpointercapture 不应取消等待元数据的跳页。
+                releasePointer();
+                inlineSeekController.pointerUp(event);
+            };
+            seek.onpointercancel = seek.onlostpointercapture = event => {
+                if (event.pointerId === inlinePointerId) cancelSeek();
+            };
             seek.onclick = (event) => inlineSeekController.click(event);
 
             const position = link.style.position;
@@ -822,9 +831,9 @@
                 scheduleHidePreviewPopup();
                 return;
             }
+            if (inlinePointerId !== null) return;
             stopPreviewPreload(gallery);
             hoveredGallery = null;
-            stopInlineSeekDragging();
         }, { signal });
     }
 

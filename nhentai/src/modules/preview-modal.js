@@ -14,8 +14,63 @@
     const PreviewModal = (() => {
         let active = null;
         const t = key => getUIText(key);
+        function previewLabel(key, zh, en) {
+            const label = t(key);
+            return label && label !== key ? label : getSettingsLanguage() === 'en' ? en : zh;
+        }
+        const resizeOwners = new WeakMap();
+        const dirtyCards = new Set();
+        let resizeObserver = null;
+        let layoutPending = false;
+
+        function unobserveCard(card) {
+            dirtyCards.delete(card);
+            for (const node of card.targets) {
+                if (resizeOwners.get(node) !== card) continue;
+                resizeObserver.unobserve(node);
+                resizeOwners.delete(node);
+            }
+        }
+
+        function positionButtons() {
+            layoutPending = false;
+            const updates = [];
+            for (const card of dirtyCards) {
+                const { gallery, img, remove, btn } = card;
+                if (!btn.isConnected || !gallery.isConnected) {
+                    unobserveCard(card);
+                    continue;
+                }
+                // caption 可能在流内，也可能悬在卡片下方。读完本帧所有矩形再写样式。
+                const rect = gallery.getBoundingClientRect();
+                const cover = img.getBoundingClientRect();
+                const corner = remove?.getBoundingClientRect();
+                const collision = corner?.width && corner.right > cover.right - 48 && corner.bottom > cover.bottom - 48;
+                updates.push({
+                    btn,
+                    bottom: Math.max(8, rect.bottom - cover.bottom + 8) + 'px',
+                    right: Math.max(8, rect.right - (collision ? corner.left : cover.right) + 8) + 'px'
+                });
+            }
+            dirtyCards.clear();
+            for (const { btn, bottom, right } of updates) {
+                if (btn.style.bottom !== bottom) btn.style.bottom = bottom;
+                if (btn.style.right !== right) btn.style.right = right;
+            }
+        }
+
+        function onResize(entries) {
+            for (const entry of entries) {
+                const card = resizeOwners.get(entry.target);
+                if (card) dirtyCards.add(card);
+            }
+            if (layoutPending || !dirtyCards.size) return;
+            layoutPending = true;
+            requestAnimationFrame(positionButtons);
+        }
 
         function mount(gallery, link, id, signal) {
+            if (signal.aborted) return;
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'nh-preview-launch-btn';
@@ -25,21 +80,15 @@
             btn.innerHTML = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 9V4h5m8 0h5v5m0 6v5h-5M8 20H3v-5"/><circle cx="12" cy="12" r="3"/></svg>';
             gallery.append(btn);
             const img = link.querySelector('img') || link;
-            const observer = new ResizeObserver(() => {
-                // caption 可能在流内，也可能悬在卡片下方。
-                const rect = gallery.getBoundingClientRect();
-                const cover = img.getBoundingClientRect();
-                const remove = gallery.querySelector('.remove-button')?.getBoundingClientRect();
-                const collision = remove?.width && remove.right > cover.right - 48 && remove.bottom > cover.bottom - 48;
-                btn.style.bottom = Math.max(8, rect.bottom - cover.bottom + 8) + 'px';
-                btn.style.right = Math.max(8, rect.right - (collision ? remove.left : cover.right) + 8) + 'px';
-            });
-            observer.observe(gallery);
-            observer.observe(img);
             const remove = gallery.querySelector('.remove-button');
-            if (remove) observer.observe(remove);
+            const card = { gallery, img, remove, btn, targets: remove ? [gallery, img, remove] : [gallery, img] };
+            resizeObserver ??= new ResizeObserver(onResize);
+            for (const node of card.targets) {
+                resizeOwners.set(node, card);
+                resizeObserver.observe(node);
+            }
             signal.addEventListener('abort', () => {
-                observer.disconnect();
+                unobserveCard(card);
                 if (active?.btn === btn) close(location.href === active.route ? undefined : 'navigation');
             }, { once: true });
             btn.onclick = event => {
@@ -116,7 +165,7 @@
                         <span hidden></span>
                     </div>
                 </div>
-                ${button('read','reading_mode_enter')}
+                <div class="nh-light-actions">${button('read','reading_mode_enter')}</div>
                 <aside id="nh-light-drawer" tabindex="0" hidden></aside>`;
             const s = active = {
                 root, btn, id, controller: new AbortController(), sessionId: crypto.randomUUID(),
@@ -141,14 +190,16 @@
             const $ = selector => root.querySelector(selector);
             const title = $('#nh-preview-title'), drawer = $('aside'), tags = $('.nh-light-tags');
             const read = $('.nh-light-read'), retry = $('.nh-light-retry'), wait = $('.nh-light-wait');
-            const img = $('img'), seek = $('input'), tip = $('.nh-light-slider span');
+            const actions = $('.nh-light-actions'), seek = $('input'), tip = $('.nh-light-slider span');
+            let img = $('img'), firstImage = img, pendingImage = null;
+            let resume = null;
             const prev = $('.nh-light-prev'), next = $('.nh-light-next');
             title.textContent = link.closest('.gallery').querySelector('.caption')?.textContent || '#' + id;
             $('a').href = link.href;
             tags.setAttribute('aria-controls', drawer.id);
             tags.setAttribute('aria-expanded', 'false');
-            read.hidden = !ReadingMode.isEnabled();
-            (supportsPopupPreview() ? $('.nh-light-top') : $('.nh-light-bottom')).append(read);
+            actions.hidden = !ReadingMode.isEnabled();
+            (supportsPopupPreview() ? $('.nh-light-top') : $('.nh-light-bottom')).append(actions);
             document.body.append(root);
             document.documentElement.classList.add('nh-preview-open');
             root.showModal();
@@ -166,19 +217,27 @@
             }, { capture: true, signal });
             const current = () => isSessionCurrent(sessionId);
             const setStatus = status => {
-                img.hidden = status !== 'ok';
                 retry.hidden = status !== 'error';
                 wait.hidden = status !== 'loading';
                 root.setAttribute('aria-busy', String(!wait.hidden));
             };
+            function discardPendingImage() {
+                if (!pendingImage) return;
+                pendingImage.onload = pendingImage.onerror = null;
+                pendingImage.removeAttribute('src');
+                pendingImage = null;
+            }
+            signal.addEventListener('abort', discardPendingImage, { once: true });
+
             function show(page, force = false) {
                 if (!current() || !s.meta || s.openingReader) return;
                 page = clampPreviewPage(page, s.meta.pages.length);
                 if (!force && page === s.curr) return;
                 s.curr = page;
                 const req = ++s.req;
+                const isLatest = () => current() && s.req === req;
+                discardPendingImage();
                 setStatus('loading');
-                img.removeAttribute('src');
                 $('output').textContent = page + ' / ' + seek.max;
                 prev.disabled = page === 1;
                 next.disabled = page === Number(seek.max);
@@ -191,13 +250,32 @@
                 s.currentImage = request;
                 preloadPreviewImages(s.meta, s);
                 request.promise.then(url => {
-                    if (!current() || s.curr !== page || s.req !== req) return;
+                    if (!isLatest()) return;
                     s.currentImage = null;
-                    if (url) {
+                    if (!url) return setStatus('error');
+                    // 预取成功不保证展示请求成功。每次使用独立节点，旧页保留到新图真正加载完成。
+                    const incoming = firstImage || document.createElement('img');
+                    firstImage = null;
+                    pendingImage = incoming;
+                    incoming.alt = '';
+                    incoming.referrerPolicy = 'no-referrer';
+                    incoming.onload = () => {
+                        if (!isLatest() || pendingImage !== incoming) return;
+                        incoming.onload = incoming.onerror = null;
+                        pendingImage = null;
+                        incoming.hidden = false;
+                        if (incoming !== img) img.replaceWith(incoming);
+                        img = incoming;
                         s.preloaded.add(urls[0]);
-                        img.src = url;
-                    }
-                    setStatus(url ? 'ok' : 'error');
+                        setStatus('ok');
+                    };
+                    incoming.onerror = () => {
+                        if (!isLatest() || pendingImage !== incoming) return;
+                        discardPendingImage();
+                        s.preloaded.delete(urls[0]);
+                        setStatus('error');
+                    };
+                    incoming.src = url;
                 });
             }
             async function load() {
@@ -211,12 +289,33 @@
                 title.textContent = meta.title || title.textContent;
                 drawer.innerHTML = buildTagList(meta.tags || []);
                 seek.max = meta.pages.length;
+                const saved = !actions.hidden && ReadingModeStorage.get(id);
+                const savedPage = Math.min(saved?.page || 1, meta.pages.length);
+                if (savedPage > 1) {
+                    read.textContent = previewLabel('preview_read_current', '从当前预览页读', 'Read from this page');
+                    read.setAttribute('aria-label', read.textContent);
+                    resume = document.createElement('button');
+                    resume.type = 'button';
+                    resume.className = 'nh-light-resume';
+                    resume.textContent = previewLabel('preview_resume_page', '继续第 {page} 页', 'Resume at page {page}')
+                        .replace('{page}', String(savedPage));
+                    resume.onclick = () => openReader(resume, savedPage);
+                    actions.append(resume);
+                }
                 tags.disabled = read.disabled = seek.disabled = false;
                 show(1, true);
             }
             retry.onclick = () => s.meta ? show(s.curr, true) : load();
             $('.nh-light-close').onclick = () => close();
-            root.oncancel = event => { event.preventDefault(); close(); };
+            function dismiss(event) {
+                event.preventDefault();
+                if (event.repeat) return;
+                if (drawer.hidden) return close();
+                drawer.hidden = true;
+                tags.setAttribute('aria-expanded', 'false');
+                tags.focus({ preventScroll: true });
+            }
+            root.oncancel = dismiss;
             root.onclick = event => {
                 if (event.target === root || event.target.matches('.nh-light-stage')) close();
             };
@@ -224,14 +323,16 @@
                 drawer.hidden = !drawer.hidden;
                 tags.setAttribute('aria-expanded', String(!drawer.hidden));
             };
-            read.onclick = async () => {
-                if (read.disabled || !current()) return;
-                const label = read.textContent;
+            read.onclick = () => openReader(read, s.curr);
+            async function openReader(button, startPage) {
+                if (button.disabled || actions.hidden || !current()) return;
+                const label = button.textContent;
                 s.openingReader = read.disabled = seek.disabled = true;
-                read.textContent = t('preview_loading');
+                if (resume) resume.disabled = true;
+                button.textContent = t('preview_loading');
                 try {
                     const ok = await ReadingMode.openGallery({
-                        galleryId: id, startPage: s.curr, source: 'preview', returnFocus: btn, previewSessionId: sessionId
+                        galleryId: id, startPage, source: 'preview', returnFocus: btn, previewSessionId: sessionId
                     });
                     if (ok && active === s) {
                         close('reader');
@@ -242,10 +343,11 @@
                 } finally {
                     if (active === s) {
                         s.openingReader = read.disabled = seek.disabled = false;
-                        read.textContent = label;
+                        if (resume) resume.disabled = false;
+                        button.textContent = label;
                     }
                 }
-            };
+            }
             const turn = delta => { if (tip.hidden) show(s.curr + delta); };
             prev.onclick = () => turn(-1);
             next.onclick = () => turn(1);
@@ -260,6 +362,7 @@
             seek.onlostpointercapture = () => { tip.hidden = true; };
             let sum = 0, last = 0, blocked = 0;
             root.addEventListener('wheel', event => {
+                if (event.ctrlKey || event.metaKey) return;
                 event.stopPropagation();
                 if (drawer.contains(event.target)) return;
                 event.preventDefault();
@@ -278,7 +381,7 @@
                 trapModalTab(event, root);
                 if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
                 const key = event.key.toLowerCase();
-                if (key === 'escape') { event.preventDefault(); close(); return; }
+                if (key === 'escape') return dismiss(event);
                 if (isEditableKeyTarget(event.target)) return;
                 if (['arrowleft','arrowright','a','d'].includes(key)) {
                     event.preventDefault();

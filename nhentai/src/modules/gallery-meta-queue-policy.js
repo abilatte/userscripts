@@ -73,15 +73,22 @@
             return { action: 'enqueue' };
         },
 
-        // 丢弃最旧任务；返回被 drop 的 id 列表，供调用方 resolve(null)。
-        trimOverflow(queue, maxQueueSize) {
+        // 同级先淘汰旧任务。若全部为交互请求，保住刚刚提到队首的一项。
+        trimOverflow(queue, maxQueueSize, visibleIds = new Set()) {
             const overflow = queue.length - maxQueueSize;
             if (overflow <= 0) return [];
             const dropped = [];
-            for (let i = 0; i < overflow; i++) {
-                const task = queue.shift();
-                if (!task) break;
-                dropped.push(task.id);
+            const rank = task => {
+                if (task.priority === 'interactive') return 4;
+                return (task.priority === 'prefetch' ? 0 : 2) + Number(visibleIds.has(task.id));
+            };
+            while (queue.length && dropped.length < overflow) {
+                let victim = 0;
+                for (let i = 1; i < queue.length; i++) {
+                    if (rank(queue[i]) < rank(queue[victim])) victim = i;
+                }
+                if (queue[victim].priority === 'interactive') victim = queue.length - 1;
+                dropped.push(queue.splice(victim, 1)[0].id);
             }
             return dropped;
         },
@@ -89,7 +96,9 @@
         // 批量前移：命中项及其后 BATCH_SIZE-1 项整体提到队首。
         prioritizeBatch(queue, id, batchSize = this.PRIORITY_BATCH_SIZE) {
             const idx = queue.findIndex(task => task.id === id);
-            if (idx <= 0) return false;
+            if (idx < 0) return false;
+            queue[idx].priority = 'interactive';
+            if (idx === 0) return false;
             const priorityBatch = queue.splice(idx, batchSize);
             queue.unshift(...priorityBatch);
             return true;

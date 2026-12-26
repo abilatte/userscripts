@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
+import { createRequire } from 'node:module';
+import path from 'node:path';
 
 // 无需网络或真实 GM 存储，读取与构建相同的模块。
 const store = new Map();
@@ -79,6 +81,201 @@ for (const [position, page] of [[0, 1], [1050, 1], [1460, 2], [1510, 2], [1650, 
     assert.equal(findReadingPage(pages, position, 800, 2620), page);
 }
 assert.equal(findReadingPage(pages.slice(0, 1), 0, 900, 900), 1);
+
+const readerSource = ['reader-policy', 'reader-view', 'reader-images', 'reading-mode']
+    .map(name => fs.readFileSync('src/modules/' + name + '.js', 'utf8')).join('\n');
+{
+    const frames = [];
+    const saved = [];
+    const makeNode = () => ({ dataset: {}, style: {}, classList: { add() {}, remove() {}, toggle() {} } });
+    const { ReaderView, mode } = vm.runInNewContext(readerSource + '\n({ReaderView, mode: ReadingMode})', {
+        document: { createElement: makeNode }, window: { matchMedia: () => ({ matches: false }) },
+        requestAnimationFrame: fn => frames.push(fn), cancelAnimationFrame() {},
+        ReadingModeStorage: { set: (id, record) => saved.push([id, record.page, record.total]) }
+    });
+    let reads = 0;
+    const heights = Array(500).fill(300);
+    heights[0] = 1100;
+    heights[499] = 95;
+    const children = heights.map((_, i) => ({
+        get offsetHeight() { reads++; return heights[i]; },
+        dataset: { pageNumber: String(i + 1) }
+    }));
+    const view = Object.assign(Object.create(ReaderView.prototype), {
+        totalPages: 500, pagesRoot: { children }, scrollbarItems: new Map(), pageStates: new Map(),
+        scrollbarTrack: { appendChild() {}, clientHeight: 600 }, scrollbarThumb: makeNode(),
+        scrollbarRoot: makeNode(), scrollContainer: { clientHeight: 800, scrollHeight: 151000, scrollTop: 0 }
+    });
+    mode.view = view;
+    view.syncScrollbarItems();
+    assert.equal(view.scrollbarItems.size, 100);
+    assert.equal(view.segmentFor(1).style.flexGrow, '2300');
+    assert.equal(view.segmentFor(6).style.flexGrow, '1500');
+    assert.equal(view.segmentFor(500).style.flexGrow, '1295');
+    const initialReads = reads;
+    for (let page = 1; page <= 500; page++) {
+        view.updateScrollbarItem(page, 'loaded');
+        view.updateActiveScrollbarItem(page);
+        view.scrollContainer.scrollTop += 300;
+        mode.updateScrollbarThumb();
+    }
+    assert.equal(reads, initialReads, '滚动和图片状态变化不重新测量高度');
+    heights[0] = 100;
+    view.measureScrollbarItems();
+    assert.equal(view.segmentFor(1).style.flexGrow, '1300');
+    heights.fill(0);
+    view.measureScrollbarItems();
+    assert.equal(view.segmentFor(1).style.flexGrow, '5');
+    view.updateScrollbarItem(2, 'evicted');
+    assert.equal(view.segmentFor(1).dataset.state, 'loaded');
+    view.updateScrollbarItem(1, 'error');
+    view.updateScrollbarItem(3, 'loading');
+    assert.equal(view.segmentFor(1).dataset.state, 'error');
+    console.log('[PASS] 500 页按实际高度分组、无布局回退、滚动不重测、回收保留浅灰且失败优先');
+
+    // 短尾页在正文底部仍应该算作最后一页，收尾区再高也不影响阅读进度。
+    const last = [
+        { offsetTop: 0, offsetHeight: 1000 },
+        { offsetTop: 1010, offsetHeight: 1200 },
+        { offsetTop: 2220, offsetHeight: 100 }
+    ].map((figure, i) => ({ ...figure, dataset: { pageNumber: String(i + 1), loadState: 'loaded' } }));
+    view.pagesRoot = { children: last, offsetHeight: 2320 };
+    const scroller = view.scrollContainer = { scrollTop: 1520, clientHeight: 800, scrollHeight: 2720 };
+    Object.assign(mode, {
+        currentGalleryId: '42', totalPages: 3, currentPage: 2, images: { primeNearbyImages() {} },
+        updateStatus() {}, scheduleSaveProgress() {}, hideTools() {}, updateAutoScrollButton() {},
+        getAutoScrollSpeed: () => 200
+    });
+    assert.equal(findReadingPage(last, 1520, 800, scroller.scrollHeight), 2, '对照含收尾区的错误边界');
+    for (const top of [1520, 1600, 1920]) {
+        scroller.scrollTop = top;
+        mode.syncCurrentPage();
+        assert.equal(mode.currentPage, 3);
+        mode.persistProgress();
+        assert.deepEqual(saved.at(-1), ['42', 3, 3]);
+    }
+    scroller.scrollTop = 1500;
+    mode.syncCurrentPage();
+    assert.equal(mode.currentPage, 2);
+    mode.startAutoScroll();
+    const frame = time => frames.shift()(time);
+    frame(10);
+    for (const [time, state] of [[100, 'wait'], [200, 'evicted'], [5000, 'loading']]) {
+        last[1].dataset.loadState = state;
+        frame(time);
+        assert.equal(scroller.scrollTop, 1500);
+        assert.ok(mode.autoScrolling);
+    }
+    last[1].dataset.loadState = 'loaded';
+    frame(5020);
+    assert.equal(scroller.scrollTop, 1504);
+    frame(5120);
+    assert.equal(scroller.scrollTop, 1520);
+    assert.ok(!mode.autoScrolling && !frames.length);
+    mode.syncCurrentPage();
+    assert.equal(mode.currentPage, 3);
+    console.log('[PASS] 短尾页定位、收尾区内保存、自动滚动等图后平滑恢复并停在正文底部');
+}
+
+// 可选 --jsdom <本地模块目录>，离线挂载源码验证 DOM 结构、焦点和点击，不依赖打包产物。
+const domFlag = process.argv.indexOf('--jsdom');
+if (domFlag !== -1) {
+    const { JSDOM } = createRequire(import.meta.url)(path.resolve(process.argv[domFlag + 1]));
+    const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://offline.invalid/search/?q=test' });
+    const { window } = dom;
+    const { document } = window;
+    const actions = [];
+    const requests = new Map();
+    let lang = 'zh';
+    let detail = false;
+    const env = {
+        window, document, URL, getUIText: key => key, Config: { get: () => lang },
+        AbortController: window.AbortController, clearTimeout,
+        ImageLoader: {
+            snapshot: () => ({ readerLimit: 2 }), setReaderLimit() {},
+            subscribe(path) {
+                const { promise, resolve } = Promise.withResolvers();
+                requests.set(path, resolve);
+                return { promise, cancel: () => resolve(null) };
+            }
+        },
+        queryOne: (root, selector) => root.querySelector(selector),
+        queryAll: (root, selector) => Array.from(root.querySelectorAll(selector)),
+        isGalleryDetailRoute: () => detail, getCurrentGalleryIdFromLocation: () => detail ? '42' : '',
+        location: { origin: window.location.origin, assign: url => actions.push(url) }
+    };
+    window.matchMedia = () => Object.assign(new window.EventTarget(), { matches: false });
+    const mode = vm.runInNewContext(readerSource + '\nReadingMode', env);
+    Object.assign(mode, {
+        totalPages: 3, currentGalleryId: '42', scheduleToolsAutoHide() {}, applyOverlayPreferences() {},
+        scrollToPage: n => actions.push(n), close: opts => actions.push(opts.fromNavigation)
+    });
+    mode.buildOverlay({ title: 'Test', pages: [1, 2, 3].map(n => ({ path: 'p' + n, width: 800, height: 1000 })) });
+    const { view, images } = mode;
+    mode.showTools();
+    assert.equal(view.pagesRoot.nextElementSibling, view.endNode);
+    assert.equal(view.endNode.parentElement, view.scrollContainer);
+    assert.equal(view.endNode.querySelector('strong').textContent, '已读完');
+    assert.ok(view.endFailures.hidden && view.failureButton.hidden && view.failurePanel.hidden);
+    const figures = [...view.pagesRoot.children];
+    const img = n => figures[n - 1].querySelector('img');
+    const click = (action, root = view.overlay) => root.querySelector('[data-reader-action="' + action + '"]').click();
+    for (const n of [3, 1, 2]) images.setImageState(img(n), 'error');
+    assert.equal(view.failureButton.textContent, '3 页失败');
+    assert.ok(!view.endFailures.hidden && !view.failureButton.hidden);
+    assert.deepEqual([...view.failureList.children].map(row => row.dataset.page), ['1', '2', '3']);
+    click('failures');
+    assert.ok(!view.failurePanel.hidden && view.failurePanel.contains(document.activeElement));
+    mode.requestClose();
+    assert.ok(view.failurePanel.hidden && document.activeElement === view.failureButton);
+    click('failures');
+    click('retry', view.failureRows.get(2));
+    assert.equal(img(2).dataset.loadState, 'loading');
+    click('locate', view.failureRows.get(3));
+    assert.equal(actions.pop(), 3);
+    assert.equal(document.activeElement, figures[2].querySelector('.nh-reading-retry'));
+    lang = 'en';
+    click('retry-all', view.endNode);
+    assert.ok(images.batch);
+    assert.equal(view.failureButton.textContent, '3 failed');
+    assert.ok(view.failureRows.get(1).querySelector('[data-reader-action="retry"]').disabled);
+    assert.ok(view.retryButtons.every(button => button.textContent === 'Cancel retries'));
+    mode.showTools();
+    click('failures');
+    click('retry-all', view.failurePanel);
+    assert.ok(!images.batch);
+    assert.equal(img(1).dataset.loadState, 'error');
+    assert.equal(img(2).dataset.loadState, 'loading');
+    figures[0].querySelector('.nh-reading-retry').click();
+    click('retry', view.failureRows.get(3));
+    for (const n of [1, 2, 3]) {
+        requests.get('p' + n)('p' + n);
+        await Promise.resolve();
+        img(n).dispatchEvent(new window.Event('load'));
+    }
+    assert.equal(images.failures.size, 0);
+    assert.ok(view.failureButton.hidden && view.endFailures.hidden && view.failurePanel.hidden);
+    assert.equal(view.failureList.childElementCount, 0);
+    assert.equal(view.pagesRoot.childElementCount, 3);
+    for (const action of ['restart', 'list', 'detail', 'exit']) click(action);
+    assert.deepEqual(actions, [1, false, true, '/g/42/', false]);
+    detail = true;
+    click('detail');
+    click('list');
+    assert.deepEqual(actions.slice(-3), [false, true, '/']);
+    for (const [referrer, expected] of [
+        ['https://example.org/search/', '/'], ['https://offline.invalid/g/1/', '/'],
+        ['https://offline.invalid/search/?q=test', 'https://offline.invalid/search/?q=test']
+    ]) {
+        Object.defineProperty(document, 'referrer', { configurable: true, value: referrer });
+        click('list');
+        assert.equal(actions.at(-1), expected);
+    }
+    images.dispose();
+    mode.unbindToolLayout();
+    window.close();
+    console.log('[PASS] 离线 DOM 验证浮层开关、焦点、双语、定位、单页/全部重试、取消及四个尾页操作');
+}
 
 // 控制时间以覆盖惯性刹停和长按边界，不依赖真实定时器的调度精度。
 let now=10000;

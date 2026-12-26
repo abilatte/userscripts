@@ -1,10 +1,63 @@
-    // 每个阅读会话持有独立订阅。页面占位与已经挂载的图片保留到关闭。
+    // 只遍历仍持有原图的小窗口，保留所有页面的排版和加载记录。
+    class ReaderImageRetention {
+        constructor(owner) {
+            this.owner = owner;
+            this.resident = new Set();
+        }
+
+        moveTo(index, mobile, preload) {
+            const behind = mobile ? 5 : 10;
+            this.first = index - behind;
+            this.last = index + Math.max(behind - 1, readingPreloadCount(mobile, preload) + 2);
+            this.trim();
+        }
+
+        outside(img) {
+            const index = Number(img.dataset.pageNumber) - 1;
+            return index < this.first || index > this.last;
+        }
+
+        loaded(img) {
+            this.resident.add(img);
+            if (this.owner.paused || !this.outside(img)) return;
+            // 合并远处迟到的加载事件。连续命中缓存时不等定时器，避免批量重试撑大窗口。
+            if (this.resident.size > this.last - this.first + 1) this.trim();
+            else if (!this.timer) this.timer = setTimeout(() => this.trim(), 250);
+        }
+
+        trim() {
+            this.cancelTimer();
+            if (this.owner.paused) return;
+            const discard = [...this.resident].filter(img => this.outside(img)
+                && !this.owner.isVisible(img.closest('.nh-reading-page')));
+            for (const img of discard) {
+                this.resident.delete(img);
+                this.owner.setImageState(img, 'evicted');
+                img.removeAttribute('src');
+                this.owner.lazyObserver?.observe(img);
+            }
+        }
+
+        cancelTimer() {
+            clearTimeout(this.timer);
+            this.timer = null;
+        }
+
+        dispose() {
+            this.cancelTimer();
+            this.resident.clear();
+        }
+    }
+
     class ReaderImages {
         constructor(meta, view) {
             this.pagesRoot = view.pagesRoot;
             this.scrollContainer = view.scrollContainer;
             this.view = view;
             this.pending = new Map();
+            this.retention = new ReaderImageRetention(this);
+            this.failures = new Map();
+            this.batch = null;
             this.paused = false;
             this.preload = Config.get('readingModePreloadAhead');
             this.events = new AbortController();
@@ -23,6 +76,9 @@
             this.events.abort();
             this.lazyObserver?.disconnect();
             this.lazyObserver = null;
+            this.retention?.dispose();
+            this.batch = null;
+            this.failures?.clear();
             this.releasePending();
             ImageLoader.setReaderLimit(0);
         }
@@ -36,6 +92,7 @@
             if (this.paused === paused) return;
             this.paused = paused;
             if (paused) {
+                this.retention?.cancelTimer();
                 this.lazyObserver?.disconnect();
                 this.lazyObserver = null;
             } else {
@@ -43,62 +100,138 @@
             }
         }
 
-        setFigureLoadState(figure, loadState) {
+        setImageState(img, loadState) {
+            img.dataset.loadState = loadState;
+            if (loadState === 'wait' || loadState === 'evicted') delete img.dataset.loaded;
+            else img.dataset.loaded = loadState === 'loaded' ? 'true' : loadState;
+            const figure = img.closest('.nh-reading-page');
             if (!figure) return;
+            const page = Number(figure.dataset.pageNumber);
             figure.dataset.loadState = loadState;
             figure.classList.toggle('is-loading', loadState === 'loading');
             figure.classList.toggle('is-loaded', loadState === 'loaded');
             figure.classList.toggle('is-error', loadState === 'error');
+            figure.classList.toggle('is-evicted', loadState === 'evicted');
             this.view.updateScrollbarItem(figure.dataset.pageNumber, loadState);
+            if (loadState === 'error') {
+                this.failures.set(page, figure);
+                if (!figure.querySelector('.nh-reading-retry')) {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'nh-reading-action nh-reading-retry';
+                    button.textContent = readerPageLabel(page) + ' · ' + readerText('reading_mode_retry', '加载失败，点击重试', 'Failed to load. Click to retry');
+                    figure.appendChild(button);
+                }
+            } else if (!this.failures?.has(page)) return;
+            else if (loadState === 'loading') figure.querySelector('.nh-reading-retry')?.remove();
+            else if (loadState === 'loaded') this.failures.delete(page);
+
+            // 重试中仍计入未解决页，直到 DOM 图片真正加载完成。
+            if (loadState !== 'loading' && this.batch?.running.delete(figure)) this.pumpRetries();
+            this.view.updateFailures(this.failures, !!this.batch, figure);
+        }
+
+        setPageRatio(img, width, height) {
+            if (!(width > 0 && height > 0)) return;
+            const figure = img.closest('.nh-reading-page');
+            figure.style.aspectRatio = img.style.aspectRatio = `${width}/${height}`;
+            figure.classList.add('has-ratio');
+        }
+
+        isMountedRequest(img) {
+            return img.matches('img[data-page-number]') && img.dataset.loadState === 'loading'
+                && !this.pending.has(img) && img.hasAttribute('src');
         }
 
         handleImageLoad(event) {
             const img = event.target;
-            if (!img.matches('img[data-page-number]')) return;
-            const figure = img.closest('.nh-reading-page');
-            if (!img.style.aspectRatio && img.naturalWidth && img.naturalHeight) {
-                img.style.aspectRatio = `${img.naturalWidth}/${img.naturalHeight}`;
-            }
-            img.dataset.loadState = 'loaded';
-            img.dataset.loaded = 'true';
-            this.setFigureLoadState(figure, 'loaded');
+            if (!this.isMountedRequest(img)) return;
+            if (!img.style.aspectRatio) this.setPageRatio(img, img.naturalWidth, img.naturalHeight);
+            this.setImageState(img, 'loaded');
+            this.retention.loaded(img);
         }
 
         handleImageError(event) {
             const img = event.target;
-            if (!img.matches('img[data-page-number]')) return;
-            const figure = img.closest('.nh-reading-page');
-            img.dataset.loadState = 'error';
-            img.dataset.loaded = 'error';
-            this.setFigureLoadState(figure, 'error');
+            if (!this.isMountedRequest(img)) return;
+            img.removeAttribute('src');
+            this.setImageState(img, 'error');
         }
 
         // 所有图片服务器都失败后，点击该页从第一个服务器重新加载。
-        retryFigure(figure) {
-            if (figure?.dataset.loadState !== 'error') return;
+        retryFigure(figure, priority = 'current') {
+            if (this.paused || figure?.dataset.loadState !== 'error') return;
             const img = queryOne(figure, 'img');
             if (!img) return;
-            // 先清空 src，确保同一地址会重新发起请求。
-            img.removeAttribute('src');
+            if (this.batch?.waiting.delete(figure)) this.batch.running.add(figure);
             img.dataset.loadState = 'wait';
-            this.loadImage(img, 'current');
+            this.loadImage(img, priority);
+        }
+
+        isVisible(figure) {
+            const root = this.scrollContainer;
+            return root && figure.offsetTop < root.scrollTop + root.clientHeight
+                && figure.offsetTop + figure.offsetHeight > root.scrollTop;
+        }
+
+        retryAll() {
+            if (this.batch || !this.failures.size) return;
+            // 只处理点击瞬间的失败快照。再次失败或后来新增的页不进入本轮。
+            const failed = [...this.failures.values()].filter(figure => figure.dataset.loadState === 'error');
+            if (!failed.length) return;
+            this.batch = { waiting: new Set(failed), running: new Set() };
+            this.prioritizeVisibleRetries();
+            this.pumpRetries();
+            this.view.updateFailures(this.failures, !!this.batch);
+        }
+
+        prioritizeVisibleRetries() {
+            if (!this.batch?.waiting.size) return;
+            const { waiting } = this.batch;
+            const visible = [...waiting].filter(figure => this.isVisible(figure));
+            if (visible.length) this.batch.waiting = new Set([...visible, ...waiting]);
+        }
+
+        pumpRetries() {
+            const batch = this.batch;
+            if (!batch) return;
+            if (!batch.waiting.size && !batch.running.size) this.batch = null;
+            if (!batch.waiting.size || this.paused) return;
+            const limit = ImageLoader.snapshot().readerLimit;
+            for (const figure of batch.waiting) {
+                if (batch.running.size >= limit) break;
+                this.retryFigure(figure, this.isVisible(figure) ? 'current' : 'preload');
+            }
+        }
+
+        cancelRetries() {
+            if (!this.batch) return;
+            const { running } = this.batch;
+            this.batch = null;
+            for (const figure of running) {
+                const img = queryOne(figure, 'img');
+                this.pending.get(img)?.cancel();
+                this.pending.delete(img);
+                img.removeAttribute('src');
+                this.setImageState(img, 'error');
+            }
+            this.view.updateFailures(this.failures, false);
         }
 
         loadImage(img, priority = 'nearby') {
             if (!img || this.paused || this.events.signal.aborted) return;
             if (this.pending.has(img)) return this.pending.get(img).promote(priority);
-            if (img.dataset.loadState !== 'wait') return;
+            if (!['wait', 'evicted'].includes(img.dataset.loadState)) return;
             const request = ImageLoader.subscribe(img.dataset.path || [img.dataset.src], priority, true);
+            request.previousState = img.dataset.loadState;
             this.pending.set(img, request);
-            img.dataset.loadState = 'loading';
-            img.dataset.loaded = 'loading';
-            this.setFigureLoadState(img.closest('.nh-reading-page'), 'loading');
+            this.setImageState(img, 'loading');
             request.promise.then(url => {
                 if (this.pending.get(img) !== request) return;
                 this.pending.delete(img);
                 this.lazyObserver?.unobserve?.(img);
                 if (url) img.src = url;
-                else this.handleImageError({ target: img });
+                else this.setImageState(img, 'error');
             });
         }
 
@@ -113,25 +246,26 @@
         releaseOutsideWindow(img, request) {
             if (!request.queued || this.nearby?.has(img)) return;
             const figure = img.closest('.nh-reading-page');
-            const root = this.scrollContainer;
-            if (root && figure.offsetTop < root.scrollTop + root.clientHeight
-                && figure.offsetTop + figure.offsetHeight > root.scrollTop) return;
+            if (this.isVisible(figure) || this.failures?.has(Number(figure.dataset.pageNumber))) return;
             request.cancel();
             this.pending.delete(img);
-            img.dataset.loadState = 'wait';
-            delete img.dataset.loaded;
-            this.setFigureLoadState(figure, 'wait');
+            this.setImageState(img, request.previousState);
             this.lazyObserver?.observe(img);
         }
 
         primeNearbyImages(pageIndex, priority = 'current') {
-            if (this.paused) return;
+            if (this.paused || this.events?.signal.aborted) return;
             const figures = this.pagesRoot.children;
-            const offsets = nearbyReadingOffsets(ImageLoader.mobile(), Config.get('readingModePreloadAhead'));
+            const mobile = ImageLoader.mobile();
+            const preload = Config.get('readingModePreloadAhead');
+            this.retention?.moveTo(pageIndex, mobile, preload);
+            const offsets = nearbyReadingOffsets(mobile, preload);
             const targets = offsets.map(offset => figures[pageIndex + offset]?.querySelector('img'));
             this.nearby = new Set(targets);
             for (const [img, request] of this.pending) this.releaseOutsideWindow(img, request);
             targets.forEach((img, i) => this.loadImage(img, i === 0 ? priority : 'nearby'));
+            this.prioritizeVisibleRetries();
+            this.pumpRetries();
         }
 
         setupLazyObserver() {
@@ -153,7 +287,7 @@
             });
 
             queryAll(this.pagesRoot, 'img').forEach(img => {
-                if (img.dataset.loadState === 'wait' || this.pending.get(img)?.queued) this.lazyObserver.observe(img);
+                if (['wait', 'evicted'].includes(img.dataset.loadState) || this.pending.get(img)?.queued) this.lazyObserver.observe(img);
             });
         }
 
@@ -162,7 +296,6 @@
             figure.className = 'nh-reading-page';
             figure.dataset.pageNumber = String(index + 1);
             figure.dataset.loadState = 'wait';
-            figure.dataset.retryText = getUIText('reading_mode_retry');
 
             const img = document.createElement('img');
             img.alt = `Page ${index + 1}`;
@@ -180,11 +313,8 @@
                 if (fallbackSrc) img.dataset.src = fallbackSrc;
             }
 
-            if (pageData.width && pageData.height) {
-                img.style.aspectRatio = `${pageData.width}/${pageData.height}`;
-            }
-
             figure.appendChild(img);
+            this.setPageRatio(img, pageData.width, pageData.height);
             return figure;
         }
     }

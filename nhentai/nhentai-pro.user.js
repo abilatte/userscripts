@@ -1882,8 +1882,15 @@
 .nh-helper-suggestion-box { position: absolute; top: 100%; left: 0; right: 0; background: var(--nh-color-bg); border: 1px solid var(--nh-color-border); border-top: none; font-size: var(--nh-font-size-lg); color: var(--nh-color-text); z-index: 1001; width: 100%; max-height: 300px; overflow-y: auto; box-shadow: 0 8px 16px rgba(0,0,0,0.6); border-radius: 0 0 5px 5px; }
 .nh-helper-suggestion-box::-webkit-scrollbar { width: 6px; }
 .nh-helper-suggestion-box::-webkit-scrollbar-thumb { background: var(--nh-color-border); border-radius: 3px; }
-form[action="/search/"].nh-helper-cn-suggestion-active > [role="listbox"]:not(.nh-helper-suggestion-box) { display: none !important; }
-form[action="/search/"]:has(.nh-helper-suggestion-box) #nh-helper-quick-tags { display: none !important; }
+/* 快捷栏独占一行。原站收藏和历史可能位于同一个 listbox，偏移只作用一次。 */
+form[action="/search/"].nh-quick-open { --nh-quick-height: 56px; }
+form[action="/search/"].nh-quick-open > :is([role="listbox"], nh-saved-searches, nh-recent-searches, .nh-saved-searches, .nh-recent-searches, #nh-saved-searches, #nh-recent-searches):not(.nh-helper-suggestion-box) {
+    translate: 0 var(--nh-quick-height);
+}
+form[action="/search/"]:is(.nh-saved-open, .nh-helper-cn-suggestion-active, :has(.nh-helper-suggestion-box))
+    > :is([role="listbox"], nh-saved-searches, nh-recent-searches, .nh-saved-searches, .nh-recent-searches, #nh-saved-searches, #nh-recent-searches):not(.nh-helper-suggestion-box) { display: none !important; }
+.nh-quick-open .nh-helper-suggestion-box { top: calc(100% + var(--nh-quick-height)); overscroll-behavior: contain; }
+.nh-exclude-next .nh-helper-suggestion-item .type-badge::before { content: "− "; color: #ff91aa; }
 .nh-helper-suggestion-item { min-height: 42px; box-sizing: border-box; padding: 6px 12px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--nh-color-bg-elevated); display: flex; align-items: center; transition: background-color 0.1s; }
 .nh-helper-suggestion-item:hover, .nh-helper-suggestion-item.active { background-color: var(--nh-color-accent); color: #fff; }
 body.nh-shift-pressed .nh-helper-suggestion-item:hover, body.nh-shift-pressed .nh-helper-suggestion-item.active { background-color: var(--nh-color-danger); }
@@ -1895,13 +1902,49 @@ body.nh-shift-pressed .nh-helper-suggestion-item:hover::after { content: attr(da
 .nh-helper-suggestion-item .meta { font-size: var(--nh-font-size-sm); opacity: 0.82; margin-left: 8px; }
 .nh-helper-suggestion-item:hover .meta { opacity: 0.9; color: #eee; }
 
-#nh-helper-quick-tags { display: none; position: absolute; top: 100%; left: 0; right: 0; z-index: 1000; background-color: var(--nh-color-bg); border: 1px solid var(--nh-color-border); border-top: none; box-shadow: var(--nh-shadow-sm); border-radius: 0 0 5px 5px; gap: 8px; flex-wrap: wrap; padding: 8px; animation: fadeIn 0.2s ease-out; }
+#nh-helper-quick-tags {
+    display: none; position: absolute; top: 100%; left: 0; right: 0; z-index: 1000;
+    height: var(--nh-quick-height); padding: 6px; align-items: center; gap: 6px;
+    background: var(--nh-color-bg); border: 1px solid var(--nh-color-border); border-top: none;
+    box-shadow: var(--nh-shadow-sm); border-radius: 0 0 5px 5px;
+}
+.nh-quick-open #nh-helper-quick-tags { display: flex; }
+.nh-quick-scroll { display: flex; gap: 6px; min-width: 0; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; }
+#nh-helper-quick-tags button { flex: none; white-space: nowrap; font-family: var(--nh-font-family); }
+#nh-helper-quick-tags button[aria-pressed=true] { background: var(--nh-color-danger); border-color: transparent; color: white; }
+#nh-helper-quick-tags button[aria-expanded=true] { color: #ff91aa; border-color: currentColor; }
+#nh-helper-quick-tags .nh-saved-panel {
+    position: absolute; top: 100%; inset-inline: -1px; overflow-y: auto; overscroll-behavior: contain;
+    box-sizing: border-box; padding: 8px; color: var(--nh-color-text); background: var(--nh-color-bg);
+    border: 1px solid var(--nh-color-border); border-radius: 0 0 8px 8px; box-shadow: var(--nh-shadow-md);
+    font: 14px/1.5 var(--nh-font-family);
+}
+#nh-helper-quick-tags .nh-saved-panel[hidden] { display: none; }
+.nh-saved-editor, .nh-saved-row { display: flex; gap: 6px; }
+#nh-helper-quick-tags .nh-saved-editor input {
+    flex: 1; min-width: 0; width: 0; height: 42px; box-sizing: border-box; font-size: 16px; padding: 6px 8px;
+    background: var(--nh-color-bg-muted); color: white; border-radius: 6px; border: 1px solid var(--nh-color-border-strong);
+}
+#nh-helper-quick-tags .nh-saved-panel button {
+    appearance: none; cursor: pointer; border: none; border-radius: 6px; background: transparent; color: inherit;
+    font-size: 14px; min-width: 42px; min-height: 42px; padding: 6px 10px; text-align: center;
+}
+#nh-helper-quick-tags .nh-saved-editor button { background: var(--nh-color-accent); color: white; }
+.nh-saved-list { margin-top: 8px; color: var(--nh-color-text-muted); text-align: center; }
+.nh-saved-row { border-top: 1px solid var(--nh-color-border); }
+#nh-helper-quick-tags .nh-saved-row button:first-child {
+    flex: 1; min-width: 0; text-align: left; color: white; overflow: hidden; text-overflow: ellipsis;
+}
+.nh-saved-row small { display: block; overflow: hidden; text-overflow: ellipsis; color: var(--nh-color-text-muted); }
+#nh-helper-quick-tags .nh-saved-row button:last-child { font-size: 20px; }
+#nh-helper-quick-tags .nh-saved-row button:hover { background: var(--nh-color-bg-muted); }
+#nh-helper-quick-tags :is(input, button):focus-visible { outline: 2px solid #ff91aa; outline-offset: -2px; }
 @keyframes fadeIn { from { opacity: 0; transform: translateY(-5px); } to { opacity: 1; transform: translateY(0); } }
 /* 仅重置脚本控件，避免覆盖宿主表单。 */
 #nh-settings-overlay button,
 #nh-settings-modal .nh-mode-options input[type="radio"],
 #nh-helper-quick-tags .nh-helper-tag-btn,
-#nh-lang-filter :is(.nh-lang-btn,.nh-lang-item),
+#nh-lang-filter :is(.nh-lang-btn,.nh-lang-item,.nh-lang-all),
 button.nh-tag-blacklist-btn, button.nh-blacklist-filter-btn,
 #nh-infinite-sentinel { appearance: none; }
 #nh-helper-quick-tags .nh-helper-tag-btn { padding: 7px 12px; line-height: 20px; font-size: var(--nh-font-size-sm); background: var(--nh-color-bg-muted); border: 1px solid var(--nh-color-border-strong); border-radius: 6px; cursor: pointer; color: #ddd; transition: all 0.2s; }
@@ -1917,7 +1960,8 @@ body.nh-shift-pressed #nh-helper-quick-tags .nh-helper-tag-btn:not([data-no-excl
 #nh-toast-root { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 10101; display: flex; flex-direction: column; align-items: center; gap: 8px; width: max-content; max-width: calc(100vw - 32px); pointer-events: none; }
 .nh-toast { padding: 9px 16px; border-radius: var(--nh-radius-md); background: rgba(20,20,20,0.94); color: var(--nh-color-text); border: 1px solid var(--nh-color-border-strong); box-shadow: var(--nh-shadow-md); font-family: var(--nh-font-family); font-size: var(--nh-font-size-md); line-height: 1.4; animation: fadeIn 0.2s ease-out; }
 .nh-toast-error { color: #ffd3dd; border-color: rgba(255, 99, 132, 0.55); }
-#nh-db-status button { pointer-events: auto; margin-left: 8px; padding: 4px 8px; background: transparent; color: inherit; border: 1px solid currentColor; border-radius: var(--nh-radius-sm); cursor: pointer; }
+#nh-db-status button, .nh-toast .nh-blacklist-undo { pointer-events: auto; margin-left: 8px; padding: 4px 8px; background: transparent; color: inherit; border: 1px solid currentColor; border-radius: var(--nh-radius-sm); cursor: pointer; }
+.nh-toast .nh-blacklist-undo { min-height: 36px; color: #ff91aa; }
 
 /* ===== Settings modal (preference sheet) ===== */
 /* 原站 html/body 为 height:100%；仅锁 html，避免锁 body 导致视口 scrollHeight 塌缩、scrollY 归零。 */
@@ -2092,7 +2136,7 @@ input:checked + .nh-slider:before { transform: translateX(18px); }
     overflow: auto; overscroll-behavior: contain; scrollbar-width: thin;
 }
 .nh-select-menu { position: fixed; z-index: 10101; top: 0; left: 0; width: max-content; }
-.nh-select-option, .nh-lang-item {
+.nh-select-option, .nh-lang-item, .nh-lang-all {
     box-sizing: border-box; display: flex; align-items: center; justify-content: space-between;
     width: 100%; min-height: 34px; padding: 5px 9px; gap: 12px; margin: 0;
     background: transparent; border: 0; border-radius: 7px; box-shadow: none;
@@ -2106,10 +2150,11 @@ input:checked + .nh-slider:before { transform: translateX(18px); }
 .nh-select-option[aria-selected=true], .nh-lang-item[aria-checked=true] { color: #ff91aa; }
 .nh-select-option[aria-selected=true]::after, .nh-lang-item[aria-checked=true]::after { border-color: #ff557c; }
 .nh-select-option:disabled { opacity: .45; cursor: default; }
-.nh-select-option.is-active, .nh-select-option:enabled:hover, .nh-lang-item:hover, .nh-lang-item:focus-visible {
+.nh-select-option.is-active, .nh-select-option:enabled:hover, .nh-lang-menu button:is(:hover, :focus-visible) {
     background: rgba(255,255,255,.07);
 }
-.nh-lang-item:focus-visible { outline: 1px solid #ff88a3; outline-offset: -1px; }
+.nh-lang-menu button:focus-visible { outline: 1px solid #ff88a3; outline-offset: -1px; }
+.nh-lang-all { justify-content: center; margin-top: 4px; min-height: 40px; color: #ff91aa; background: #ffffff08; }
 
 .nh-settings-actions {
     display: flex;
@@ -2263,6 +2308,9 @@ input:checked + .nh-slider:before { transform: translateX(18px); }
     -moz-appearance: textfield;
 }
 #nh-settings-modal input.nh-number-input:focus { outline: none; }
+#nh-settings-modal #cfg-reading-mode-preload:placeholder-shown { width: 120px; }
+#nh-settings-modal #cfg-reading-mode-preload::placeholder { color: #d2d2da; font-size: 13px; font-weight: 500; opacity: 1; }
+#cfg-reading-mode-preload:placeholder-shown + .nh-setting-unit { display: none; }
 .nh-number-input::-webkit-outer-spin-button,
 .nh-number-input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
 .nh-setting-control:not(.nh-setting-control-select):focus-within {
@@ -2312,7 +2360,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-btn {
 ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-menu {
     position: static; width: 100%; min-width: 0; max-width: 100%; margin-top: 6px; box-shadow: none;
 }
-ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-item { min-height: 44px; }
+ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-menu button { min-height: 44px; }
 ul.menu.left[data-nh-nav-layout="drawer"] #nh-lang-label { display: inline; }
 ul.menu.left[data-nh-nav-layout="drawer"] .nh-lang-short { display: none; }
 .nh-helper-hidden { display: none !important; }
@@ -2437,6 +2485,12 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     line-height: 1;
     pointer-events: none;
 }
+@media (pointer: coarse), (max-width: 720px) {
+    .nh-tag-blacklist-btn { position: relative; touch-action: manipulation; }
+    .nh-tag-blacklist-btn::before { content: ""; position: absolute; inset: -9px -5px; }
+    #nh-helper-quick-tags .nh-helper-tag-btn { padding-inline: 9px; }
+    .nh-quick-scroll { scrollbar-width: none; }
+}
 .nh-blacklist-filter-bar {
     display: flex;
     flex-wrap: wrap;
@@ -2509,7 +2563,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         grid-template-columns: minmax(0,1fr); grid-template-rows: auto auto minmax(0,1fr) auto;
         --nh-settings-pad-x: 14px;
     }
-    .nh-tabs { flex-direction: row; border-bottom: var(--nh-line); padding: 4px 10px; scrollbar-width: none; }
+    .nh-tabs { flex-direction: row; overflow-x: auto; overscroll-behavior-x: contain; scroll-padding-inline: 10px; border-bottom: var(--nh-line); padding: 4px 10px; scrollbar-width: none; }
     .nh-tab-btn { padding-inline: 10px; font-size: 13px; }
     .nh-tab-btn.active { box-shadow: inset 0 -2px var(--nh-color-accent); }
     .nh-setting-item, .nh-mode-group { padding: 12px; gap: 10px; }
@@ -2642,8 +2696,13 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     border-radius: 0;
     box-shadow: none;
 }
-.nh-reading-page:not(.is-loaded) img { min-height: 120px; }
+/* 比例已知时由 figure 独立占位，移除 src 和短横页都不会触发最小高度变化。 */
+.nh-reading-page.has-ratio { width: 100%; }
+.nh-reading-page.has-ratio img { position: absolute; inset: 0; height: 100%; }
+.nh-reading-page:not(.has-ratio) img { min-height: 120px; }
+.nh-reading-page img:not([src]) { color: transparent; font-size: 0; }
 #nh-reading-overlay[data-fit="height"] .nh-reading-pages { width: 100%; }
+#nh-reading-overlay[data-fit="height"] .nh-reading-page.has-ratio,
 #nh-reading-overlay[data-fit="height"] .nh-reading-page img {
     /* 横页按实际高度连续排版，不强制补齐一屏。 */
     max-height: 100vh;
@@ -2982,8 +3041,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 .nh-reading-page.is-error {
     cursor: pointer;
 }
-.nh-reading-page.is-error::after {
-    content: attr(data-retry-text);
+.nh-reading-page .nh-reading-retry {
     position: absolute;
     left: 50%;
     top: 50%;
@@ -2993,9 +3051,79 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     background: var(--nh-cinema-bar);
     border: 1px solid rgba(255, 99, 132, 0.45);
     color: #ffd3dd;
-    font-size: var(--nh-font-size-md);
-    white-space: nowrap;
-    pointer-events: none;
+    max-width: 95%;
+    min-height: 42px;
+    height: auto;
+    font-size: 14px;
+    white-space: normal;
+}
+.nh-reading-page.is-error:hover .nh-reading-retry {
+    background: #46232e;
+    border-color: var(--nh-color-accent);
+}
+.nh-reading-failure-count,
+.nh-reading-failures {
+    position: absolute;
+    right: max(30px, calc(26px + env(safe-area-inset-right)));
+    top: calc(var(--nh-reading-top) + 4px);
+    z-index: 6;
+    background: var(--nh-cinema-bar);
+    border: 1px solid #ffffff24;
+    border-radius: 12px;
+    box-shadow: 0 4px 18px #0003;
+    backdrop-filter: blur(16px);
+}
+#nh-reading-overlay:not(.is-tools-visible) :is(.nh-reading-failure-count, .nh-reading-failures) {
+    visibility: hidden;
+}
+.nh-reading-failure-count {
+    color: #ffb1bf;
+    padding-inline: 12px;
+    font-size: 13px;
+}
+.nh-reading-failure-count:enabled:hover,
+.nh-reading-failure-count[aria-expanded="true"] { background: #46232e; }
+.nh-reading-failures {
+    top: calc(var(--nh-reading-top) + 56px);
+    display: flex;
+    flex-direction: column;
+    width: min(320px, calc(100% - 52px - env(safe-area-inset-left) - env(safe-area-inset-right)));
+    max-height: min(460px, calc(100dvh - var(--nh-reading-top) - var(--nh-reading-bottom) - 188px));
+    padding: 6px;
+    background: #1c1d21f7;
+}
+@media (max-height: 460px) {
+    .nh-reading-failures { max-height: calc(100dvh - var(--nh-reading-top) - var(--nh-reading-bottom) - 120px); }
+}
+.nh-reading-failure-list { overflow-y: auto; overscroll-behavior: contain; }
+.nh-reading-failure-header, .nh-reading-failure-row, .nh-reading-end-failures, .nh-reading-end-actions {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+}
+.nh-reading-failure-header { justify-content: space-between; }
+.nh-reading-failure-header .nh-reading-action:first-child, .nh-reading-end-failures {
+    color: #ffb1bf;
+}
+.nh-reading-failure-row { border-top: 1px solid #ffffff16; }
+.nh-reading-failure-row span { margin: 0 auto 0 10px; }
+.nh-reading-failures .nh-reading-action, .nh-reading-end .nh-reading-action {
+    padding-inline: 10px;
+    font-size: 13px;
+}
+.nh-reading-end {
+    position: sticky;
+    left: 0;
+    width: 100%;
+    text-align: center;
+    padding: 36px 20px calc(80px + var(--nh-reading-bottom));
+    color: #ceced5;
+}
+.nh-reading-end strong { display: block; margin-bottom: 10px; font-size: 15px; }
+.nh-reading-end-actions { flex-wrap: wrap; }
+@media (max-width: 720px) and (height > 460px) {
+    .nh-reading-end { padding-bottom: calc(126px + var(--nh-reading-bottom)); }
 }
 .nh-reading-scrollbar {
     position: absolute;
@@ -3041,7 +3169,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     pointer-events: none;
     transform: translateY(var(--nh-reading-scrollbar-popper-y, 0px));
 }
-.nh-reading-scrollbar:is(.is-hovering,.is-dragging) .nh-reading-scrollbar-popper { opacity: 1; }
+.nh-reading-scrollbar.is-hovering .nh-reading-scrollbar-popper { opacity: 1; }
 .nh-reading-scrollbar-thumb {
     position: absolute;
     top: 0;
@@ -3065,7 +3193,8 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     background-repeat: no-repeat;
 }
 .nh-reading-scrollbar-item[data-state="loading"] { background: rgba(56,189,248,.78); }
-.nh-reading-scrollbar-item[data-state="loaded"] { background: rgba(255,255,255,.36); }
+.nh-reading-scrollbar-item[data-state="loaded"],
+.nh-reading-scrollbar-item[data-state="evicted"] { background: rgba(255,255,255,.36); }
 .nh-reading-scrollbar-track .nh-reading-scrollbar-item[data-state="error"] { background: #ef4444; }
 
 @media (max-width: 720px), (max-height: 460px) {
@@ -3086,7 +3215,6 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     #nh-reading-overlay input[type="range"].nh-reading-seek { min-width: 56px; }
     .nh-reading-actions { gap: 0; padding: 0 3px 0 11px; }
 }
-.nh-reading-page.is-error:hover::after { background: #46232e; border-color: var(--nh-color-accent); }
 `;
     const previewCss = `
 /* Preview Feature Styles */
@@ -3098,6 +3226,9 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 .hotzone { position: absolute; top: 0; height: calc(100% - 15px); width: 40%; cursor: default; z-index: 20; }
 .hotzone-left { left: 0; } .hotzone-right { right: 0; }
 .seek-container { position: absolute; bottom: 0; left: 0; width: 100%; height: 20px; z-index: 40; cursor: pointer; display: flex; align-items: flex-end; }
+.inline-preview-ui .seek-container { touch-action: none; user-select: none; }
+.inline-preview-ui.is-dragging { display: block; }
+.inline-preview-ui.is-dragging .seek-tooltip { opacity: 1; }
 .seek-bg { width: 100%; height: 3px; background: rgba(255,255,255,0.2); transition: height 0.1s; position: relative; backdrop-filter: blur(2px); }
 .seek-container:hover .seek-bg { height: 15px; background: rgba(255,255,255,0.3); }
 .seek-fill { height: 100%; background: var(--nh-color-accent); width: 0%; transition: width 0.1s; }
@@ -3269,12 +3400,19 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     background: var(--nh-cinema-bar); padding: 6px max(14px,env(safe-area-inset-right)) 6px max(14px,env(safe-area-inset-left));
 }
 .nh-light-top { padding-top: max(6px,env(safe-area-inset-top)); }
+.nh-light-actions { display: flex; gap: 6px; }
 #nh-preview-title { flex: 1; margin: 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 15px; }
 #nh-preview-modal .nh-light-close { font-size: 25px; padding: 0; font-weight: 400; }
 .nh-light-stage { display: grid; place-items: center; min-height: 0; grid-template: 100% / 100%; touch-action: pan-y pinch-zoom; }
+.nh-light-stage > * { grid-area: 1 / 1; }
 .nh-light-stage img { width: auto; height: auto; max-height: 100%; max-width: 100%; object-fit: contain; }
 .nh-light-wait { display: grid; place-items: center; height: 85%; width: min(80%,54vh); background: #18181b; color: #bfbfc6; }
-#nh-preview-modal .nh-light-retry { color: #ffb8c7; border: 1px solid #ed255380; }
+.nh-light-stage img:not([hidden]) ~ .nh-light-wait {
+    align-self: end; margin-bottom: 12px; padding: 5px 12px; border-radius: 16px;
+    width: auto; height: auto; background: #101014db; color: white; font-size: 12px; pointer-events: none;
+}
+#nh-preview-modal .nh-light-retry { background: #221820f2; color: #ffb8c7; border: 1px solid #ed255380; }
+#nh-preview-modal .nh-light-retry:enabled:hover { background: #482330; }
 #nh-preview-modal :is(.nh-light-prev,.nh-light-next) { font: 32px/1 Arial; padding: 0; width: 44px; height: 44px; }
 @media (min-width: 901px) and (hover: hover) and (pointer: fine) {
     #nh-preview-modal :is(.nh-light-prev,.nh-light-next) { position: absolute; top: calc(50% - 22px); background: #252529e8; }
@@ -3351,7 +3489,11 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     #nh-preview-title { margin: 0 4px; font-size: 14px; }
     .nh-light-bottom { display: grid; grid-template-columns: auto auto auto 1fr; padding: 0 12px max(8px,env(safe-area-inset-bottom)); }
     .nh-light-slider { grid-area: 1 / 1 / 2 / -1; margin-inline: 10px; }
-    .nh-light-read { justify-self: end; }
+    .nh-light-actions { justify-self: end; }
+    .nh-light-actions:has(.nh-light-resume) {
+        grid-column: 1 / -1; justify-self: stretch; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .nh-light-bottom:has(.nh-light-resume) { grid-template-columns: auto 1fr auto; }
     .nh-light-top, .nh-light-bottom { padding-left: max(8px,env(safe-area-inset-left)); padding-right: max(8px,env(safe-area-inset-right)); }
 }
 `;
@@ -3507,6 +3649,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         cnToItem: Object.create(null),
         cnByNs: Object.create(null),
         indexReady: false,
+        workerListeners: new Set(),
+        notifyWorkerState() {
+            this.workerListeners.forEach(listener => listener(this.indexReady));
+        },
         worker: null,
         workerUrl: null,
         // 搜索索引只在用户第一次聚焦搜索框后才构建；之前只需要 data / cnToItem。
@@ -3695,6 +3841,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 console.error(e);
                 // 远端失败时继续使用本地已有词库，避免版本升级/完整性检查失败后汉化与联想整体失效。
                 const canUseLocal = this.hasRequiredNamespaces(currentData);
+                if (!canUseLocal) {
+                    this.workerFailed = true;
+                    this.notifyWorkerState();
+                }
                 if (canUseLocal && this.data !== currentData) {
                     this.data = currentData;
                     this.rebuildCnIndex();
@@ -3973,6 +4123,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.indexReady = false;
             this.pendingSearches.forEach(resolve => resolve([]));
             this.pendingSearches.clear();
+            this.notifyWorkerState();
         },
         // 搜索框首次聚焦时调用：标记需要索引，并在词库就绪时启动 Worker。
         ensureWorker() {
@@ -3995,8 +4146,6 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         initWorker() {
             if (this.worker) this.terminateWorker();
             const workerScript = `
-            let index = { all: [] };
-            let sortedIndex = { all: [] };
             const NS_PLURAL_MAP = {
                 'tag': 'tags',
                 'artist': 'artists',
@@ -4005,6 +4154,24 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 'character': 'characters',
                 'language': 'languages'
             };
+            const QUERY_CACHE_SIZE = 32;
+            const PREFIX_WINDOW = 256;
+            const TOP_K = 20;
+            const queryCache = new Map();
+            let index;
+            ${hasCjkText}
+
+            function bucket() {
+                return { han: [], other: [] };
+            }
+
+            function addTerm(item) {
+                const han = hasCjkText(item.term);
+                // 混合译名仍可通过其中的英文或数字检索。
+                if (han) index.all.han.push(item);
+                if (!han || /[^\u3400-\u9fff\uf900-\ufaff]/.test(item.term)) index.all.other.push(item);
+            }
+
             const TOKEN_REGEX = ${TOKEN_REGEX};
             ${parseSearchTokens}
             ${normalizeSearchNamespace}
@@ -4013,12 +4180,12 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 const msg = e.data;
                 if (msg.type === 'init') {
                     const rawData = msg.data;
-                    index = { all: [] };
-                    sortedIndex = { all: [] };
+                    index = { all: bucket() };
+                    queryCache.clear();
                     const nsDisplayMap = { 'tag': 'TAG', 'artist': 'ARTIST', 'group': 'GROUP', 'parody': 'PARODY', 'character': 'CHAR', 'language': 'LANG' };
 
                     for (const ns of Object.keys(rawData)) {
-                        index[ns] = []; // Init namespace bucket
+                        index[ns] = bucket();
                         const map = rawData[ns];
                         const nsBadge = nsDisplayMap[ns] || ns.toUpperCase();
 
@@ -4026,24 +4193,28 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                             if (ns === 'tag' && ['chinese', 'english', 'japanese'].includes(en)) continue;
                             const cn = map[en];
                             // 展示用 HTML 不在建索引时生成（8 万多条），只在返回结果时为命中项生成。
-                            const item = { term: en, value: en, namespace: ns, badge: nsBadge, cn: cn, isCnInput: false };
-                            index.all.push(item);
-                            index[ns].push(item);
-
-                            if (cn) {
-                                const cnItem = { term: cn.toLowerCase(), value: en, namespace: ns, badge: nsBadge, cn: cn, isCnInput: true };
-                                index.all.push(cnItem);
-                                index[ns].push(cnItem);
+                            const item = { term: en.toLowerCase(), value: en, namespace: ns, badge: nsBadge, cn, isCnInput: false };
+                            addTerm(item);
+                            if (cn && cn.toLowerCase() !== item.term) {
+                                addTerm({ ...item, term: cn.toLowerCase(), isCnInput: true });
                             }
                         }
-
-                        sortedIndex[ns] = index[ns].slice().sort(compareIndexItems);
                     }
-                    sortedIndex.all = index.all.slice().sort(compareIndexItems);
+                    // 全局索引只排一次序，各分类线性分发并保留相同顺序。
+                    for (const [key, items] of Object.entries(index.all)) {
+                        items.sort(compareIndexItems);
+                        for (const item of items) index[item.namespace][key].push(item);
+                    }
                     self.postMessage({ type: 'initReady' });
                 } else if (msg.type === 'search') {
                     const { id, query } = msg;
-                    const results = getSuggestions(query);
+                    // 范围和负号与原始输入绑定，不能用规整后的词作为缓存键。
+                    const results = queryCache.get(query) ?? getSuggestions(query);
+                    if (query.length <= 512) {
+                        queryCache.delete(query);
+                        queryCache.set(query, results);
+                        if (queryCache.size > QUERY_CACHE_SIZE) queryCache.delete(queryCache.keys().next().value);
+                    }
                     self.postMessage({ type: 'searchResult', id, results });
                 }
             };
@@ -4086,45 +4257,43 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 return left;
             }
 
-            function scoreMatch(itemTerm, cleanTerm, lookBackSize, matchType) {
-                let score = matchType === 'exact' ? 100 : matchType === 'prefix' ? 80 : 50;
-                score -= (itemTerm.length - cleanTerm.length) * 0.5;
-                if (lookBackSize > 1) score += 20 * lookBackSize;
-                score += cleanTerm.length * 2;
-                return score;
+            function compareMatches(a, b) {
+                return a.rank - b.rank || b.lookBackSize - a.lookBackSize
+                    || a.item.term.length - b.item.term.length || compareIndexItems(a.item, b.item);
             }
 
-            function collectPrefixMatches(targetIndex, cleanTerm, lookBackSize, originalMatch, prefix, limit) {
-                const results = [];
-                const start = lowerBound(targetIndex, cleanTerm);
-                for (let i = start; i < targetIndex.length; i += 1) {
-                    const item = targetIndex[i];
-                    if (!item.term.startsWith(cleanTerm)) break;
-                    results.push({
-                        item,
-                        score: scoreMatch(item.term, cleanTerm, lookBackSize, item.term === cleanTerm ? 'exact' : 'prefix'),
-                        originalMatch,
-                        nsPrefix: prefix
-                    });
-                    if (results.length >= limit) break;
+            function matchSlice(items, term, lookBackSize, originalMatch, nsPrefix) {
+                const best = [];
+                function offer(item, rank) {
+                    const hit = { item, rank, lookBackSize, originalMatch, nsPrefix };
+                    if (best.length === TOP_K && compareMatches(hit, best.at(-1)) >= 0) return;
+                    const duplicate = best.findIndex(m => m.item.namespace === item.namespace && m.item.value === item.value);
+                    if (duplicate !== -1) {
+                        if (compareMatches(hit, best[duplicate]) >= 0) return;
+                        best.splice(duplicate, 1);
+                    }
+                    const pos = best.findIndex(m => compareMatches(hit, m) < 0);
+                    best.splice(pos === -1 ? best.length : pos, 0, hit);
+                    if (best.length > TOP_K) best.pop();
                 }
-                return results;
-            }
 
-            function collectContainsMatches(targetIndex, cleanTerm, lookBackSize, originalMatch, prefix, limit) {
-                const results = [];
-                for (let i = 0; i < targetIndex.length; i += 1) {
-                    const item = targetIndex[i];
-                    if (item.term.startsWith(cleanTerm) || !item.term.includes(cleanTerm)) continue;
-                    results.push({
-                        item,
-                        score: scoreMatch(item.term, cleanTerm, lookBackSize, 'contains'),
-                        originalMatch,
-                        nsPrefix: prefix
-                    });
-                    if (results.length >= limit) break;
+                const start = lowerBound(items, term);
+                const end = Math.min(items.length, start + PREFIX_WINDOW);
+                for (let i = start; i < end && items[i].term.startsWith(term); i++) {
+                    offer(items[i], items[i].term === term ? 0 : 1);
                 }
-                return results;
+                // 前缀已占满时，不会有更优的非前缀。否则扫描整个对应语言桶，边评分边保留前 K。
+                if (best.length < TOP_K) {
+                    for (const item of items) {
+                        let pos = item.term.indexOf(term);
+                        if (pos <= 0) continue;
+                        while (pos > 0 && /[\\p{L}\\p{N}]/u.test(item.term[pos - 1])) {
+                            pos = item.term.indexOf(term, pos + 1);
+                        }
+                        offer(item, pos > 0 ? 2 : 3);
+                    }
+                }
+                return best;
             }
 
             function getSuggestions(inputStr) {
@@ -4138,24 +4307,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                     if (first.namespace && !searchNs) return;
                     const cleanTerm = term.toLowerCase();
                     if (!cleanTerm) return;
-                    const slice = inputStr.slice(first.start);
-                    const prefix = first.prefix;
-                    let targetIndex = index.all;
-                    let targetSortedIndex = sortedIndex.all;
-                    if (searchNs && Object.hasOwn(NS_PLURAL_MAP, searchNs) && Object.hasOwn(index, searchNs)) {
-                        targetIndex = index[searchNs];
-                        targetSortedIndex = sortedIndex[searchNs] || index[searchNs];
-                    } else if (searchNs) {
-                        return;
-                    }
-
-                    const tempResults = collectPrefixMatches(targetSortedIndex, cleanTerm, lookBackSize, slice, prefix, 24);
-                    if (tempResults.length < 12) {
-                        const containsResults = collectContainsMatches(targetIndex, cleanTerm, lookBackSize, slice, prefix, 12 - tempResults.length);
-                        tempResults.push(...containsResults);
-                    }
-                    tempResults.sort((a, b) => b.score - a.score);
-                    matches.push(...tempResults.slice(0, 20));
+                    const source = index[searchNs || 'all'];
+                    if (!source) return;
+                    const items = hasCjkText(cleanTerm) ? source.han : source.other;
+                    matches.push(...matchSlice(items, cleanTerm, lookBackSize, inputStr.slice(first.start), first.prefix));
                 };
 
                 // 只规整检索词的空白，回填范围保留用户输入的空格与负号。
@@ -4175,7 +4330,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 }
 
                 const uniqueMap = new Map();
-                matches.sort((a, b) => b.score - a.score);
+                matches.sort(compareMatches);
                 matches.forEach(m => {
                     const uniqueKey = m.item.namespace + ':' + m.item.value;
                     if (!uniqueMap.has(uniqueKey)) {
@@ -4222,6 +4377,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                     URL.revokeObjectURL(this.workerUrl);
                     this.workerUrl = null;
                     this.indexReady = true;
+                    this.notifyWorkerState();
                 } else if (msg.type === 'searchResult') {
                     const { id, results } = msg;
                     if (this.pendingSearches.has(id)) {
@@ -4270,9 +4426,13 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             "hint_off": "封面只保留原有链接。",
             "preview_close": "关闭预览",
             "preview_detail": "详情",
+            "preview_read_current": "从当前预览页读",
+            "preview_resume_page": "继续第 {page} 页",
             "desc_mirror": "主源不可用时会尝试备用词库。启动时每隔至少 24 小时重试主源，期间保留本地译名。",
             "title": "nHentai Pro 设置",
             "tab_browse": "浏览",
+            "tab_reading": "阅读",
+            "grp_reading": "卷轴阅读器",
             "tab_translate": "翻译",
             "tab_search": "搜索与筛选",
             "tab_blacklist": "黑名单",
@@ -4321,8 +4481,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             "reading_mode_off": "关",
             "reading_mode_desc_background": "选择图片周围的底色",
             "reading_mode_desc_corner": "收起工具栏后在左下角显示当前页码",
-            "reading_mode_desc_preload": "留空自动选择（桌面 3 页，移动 2 页），填 0 关闭预取",
-            "reading_mode_desc_concurrency": "仅限阅读器，自动为桌面 4 张、移动 2 张",
+            "reading_mode_desc_preload": "留空使用自动值，填 0 关闭预取",
+            "reading_mode_desc_concurrency": "限制阅读器同时加载的图片数量",
+            "reading_auto_preload": "自动 · 当前 {count} 页",
+            "reading_auto_concurrency": "自动 · 当前 {count} 张",
             "reading_mode_desc_step": "适宽时每次按键滚动的屏幕比例",
             "reading_mode_tool_step_label": "翻屏",
             "reading_mode_tool_step_tip": "适宽模式下按键翻屏幅度",
@@ -4372,6 +4534,9 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             "desc_blacklist_filter_tools": "在账号设置黑名单页显示独立的类型筛选条，并支持数量徽标",
             "quick_blacklist_add": "加入黑名单",
             "quick_blacklist_remove": "取消黑名单",
+            "quick_blacklist_added": "已屏蔽「{tag}」",
+            "quick_blacklist_removed": "已取消屏蔽「{tag}」",
+            "quick_blacklist_undo": "撤销",
             "quick_blacklist_error": "快捷屏蔽操作失败，请检查网络后重试",
             "quick_blacklist_auth": "无法更改黑名单，请重新登录或检查 API Key 权限",
             "quick_blacklist_limited": "黑名单请求过于频繁，请稍后重试",
@@ -4408,6 +4573,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             "api_key_not_configured": "未配置",
             "btn_cancel": "取消",
             "btn_save": "保存设置",
+            "btn_save_reload": "保存并刷新",
             "confirm_update": "确定要从 EhTagTranslation 重新下载汉化词库吗？将直接拉取社区维护的最新数据。",
             "btn_confirm_again": "再次点击确认",
             "grp_backup": "备份与重置",
@@ -4428,6 +4594,18 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             "qt_groups": "社团",
             "qt_languages": "语言",
             "qt_pages": "页数",
+            "qt_exclude": "⊖ 排除",
+            "qt_exclude_hint": "下次选择联想词或快捷标签时排除该词，页数除外",
+            "qt_saved": "★ 常用",
+            "saved_searches": "常用检索组合",
+            "saved_search_name": "组合名称（可选）",
+            "saved_search_add": "保存当前搜索",
+            "saved_search_empty": "还没有常用组合",
+            "saved_search_no_query": "请先在搜索框输入检索词",
+            "saved_search_full": "最多保存 30 条，请先删除一条组合",
+            "saved_search_delete": "删除「{name}」",
+            "saved_search_read_failed": "无法读取常用组合，请检查脚本管理器存储",
+            "lang_all": "全部语言",
             "btn_settings": "设置",
             "lbl_all_lang": "全部语言",
             "lang_cn": "中文",
@@ -4445,6 +4623,17 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             "reading_mode_enter": "卷轴阅读",
             "reading_mode_continue": "继续阅读",
             "reading_mode_retry": "加载失败，点击重试",
+            "reading_mode_page_number": "第 {page} 页",
+            "reading_mode_failed_count": "{count} 页失败",
+            "reading_mode_locate": "定位",
+            "reading_mode_retry_page": "重试",
+            "reading_mode_retry_all": "全部重试",
+            "reading_mode_cancel_retry": "取消重试",
+            "reading_mode_dismiss": "关闭",
+            "reading_mode_finished": "已读完",
+            "reading_mode_back_list": "返回列表",
+            "reading_mode_detail": "作品详情",
+            "reading_mode_restart": "从头再读",
             "reading_mode_close": "退出阅读",
             "reading_mode_short_close": "退出",
             "reading_mode_short_width": "适宽",
@@ -4502,9 +4691,13 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             "hint_off": "Keep the original cover link only.",
             "preview_close": "Close preview",
             "preview_detail": "Details",
+            "preview_read_current": "Read from this page",
+            "preview_resume_page": "Resume at page {page}",
             "desc_mirror": "If the primary database is unavailable, a mirror is tried. The script checks the primary again on a later launch (at most daily) and keeps local translations.",
             "title": "nHentai Pro Settings",
             "tab_browse": "Browse",
+            "tab_reading": "Reading",
+            "grp_reading": "Scroll reader",
             "tab_translate": "Translate",
             "tab_search": "Search",
             "tab_blacklist": "Blacklist",
@@ -4553,8 +4746,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             "reading_mode_off": "Off",
             "reading_mode_desc_background": "Choose the color around the pages",
             "reading_mode_desc_corner": "Show the page number when the toolbar is hidden",
-            "reading_mode_desc_preload": "Leave blank for auto (desktop 3, mobile 2). Use 0 to disable preloading",
-            "reading_mode_desc_concurrency": "Reader only. Auto loads 4 images on desktop or 2 on mobile",
+            "reading_mode_desc_preload": "Leave blank for auto. Use 0 to disable preloading",
+            "reading_mode_desc_concurrency": "Limit how many images the reader loads at once",
+            "reading_auto_preload": "Auto · {count} pages",
+            "reading_auto_concurrency": "Auto · {count} images",
             "reading_mode_desc_step": "Percentage of the viewport per keypress in fit width mode",
             "reading_mode_tool_step_label": "Scroll",
             "reading_mode_tool_step_tip": "Keyboard scroll in fit width mode",
@@ -4604,6 +4799,9 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             "desc_blacklist_filter_tools": "Show a standalone type filter with counts on the account blacklist page",
             "quick_blacklist_add": "Add to blacklist",
             "quick_blacklist_remove": "Remove from blacklist",
+            "quick_blacklist_added": "Blocked “{tag}”",
+            "quick_blacklist_removed": "Unblocked “{tag}”",
+            "quick_blacklist_undo": "Undo",
             "quick_blacklist_error": "Could not change the blacklist. Check your connection and try again.",
             "quick_blacklist_auth": "Cannot change the blacklist. Sign in again or check API Key permissions.",
             "quick_blacklist_limited": "Too many blacklist requests. Please try again later.",
@@ -4640,6 +4838,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             "api_key_not_configured": "Not configured",
             "btn_cancel": "Cancel",
             "btn_save": "Save Settings",
+            "btn_save_reload": "Save & Reload",
             "confirm_update": "Redownload translation database from EhTagTranslation?",
             "btn_confirm_again": "Click again to confirm",
             "grp_backup": "Backup & Reset",
@@ -4660,6 +4859,18 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             "qt_groups": "Groups",
             "qt_languages": "Languages",
             "qt_pages": "Pages",
+            "qt_exclude": "⊖ Exclude",
+            "qt_exclude_hint": "Exclude the next suggestion or quick tag, except pages",
+            "qt_saved": "★ Saved",
+            "saved_searches": "Saved searches",
+            "saved_search_name": "Name (optional)",
+            "saved_search_add": "Save search",
+            "saved_search_empty": "No saved searches yet",
+            "saved_search_no_query": "Enter a search query first",
+            "saved_search_full": "Limit of 30 searches reached. Delete one to save another.",
+            "saved_search_delete": "Delete “{name}”",
+            "saved_search_read_failed": "Could not load saved searches. Check your userscript manager’s storage.",
+            "lang_all": "All",
             "btn_settings": "Settings",
             "lbl_all_lang": "All Languages",
             "lang_cn": "Chinese",
@@ -4677,6 +4888,17 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             "reading_mode_enter": "Scroll Reader",
             "reading_mode_continue": "Continue",
             "reading_mode_retry": "Failed to load. Click to retry",
+            "reading_mode_page_number": "Page {page}",
+            "reading_mode_failed_count": "{count} failed",
+            "reading_mode_locate": "Go to",
+            "reading_mode_retry_page": "Retry",
+            "reading_mode_retry_all": "Retry all",
+            "reading_mode_cancel_retry": "Cancel retries",
+            "reading_mode_dismiss": "Close",
+            "reading_mode_finished": "End of gallery",
+            "reading_mode_back_list": "Back to list",
+            "reading_mode_detail": "Gallery details",
+            "reading_mode_restart": "Read again",
             "reading_mode_close": "Exit Reader",
             "reading_mode_short_close": "Exit",
             "reading_mode_short_width": "Width",
@@ -4891,41 +5113,51 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         menu.setAttribute('role', 'menu');
         menu.setAttribute('aria-label', getUIText('lbl_all_lang'));
 
-        const currentSelection = Config.get('langFilter');
-
-        const renderMenu = () => {
-            menu.innerHTML = '';
+        const options = [...navbarLanguages, { val: LANG_IDS.ALL, key: 'lang_all' }];
+        const syncMenu = () => {
+            const current = Config.get('langFilter');
             navbarLanguages.forEach((opt, index) => {
-                const isSelected = currentSelection.includes(opt.val);
-                const item = document.createElement('button');
-                item.type = 'button';
-                item.setAttribute('role', 'menuitemcheckbox');
-                item.setAttribute('aria-checked', String(isSelected));
-                item.className = 'nh-lang-item';
-                item.textContent = getUIText(opt.key);
-
-                item.onclick = (e) => {
-                    e.stopPropagation();
-                    handleSelection(opt.val);
-                    menu.children[index].focus();
-                };
-                menu.appendChild(item);
+                menu.children[index].setAttribute('aria-checked', String(current.includes(opt.val)));
             });
-        };
-
-        const handleSelection = (val) => {
-            const idx = currentSelection.indexOf(val);
-            if (idx > -1) {
-                currentSelection.splice(idx, 1);
-            } else {
-                currentSelection.push(val);
-            }
-
-            Config.set('langFilter', currentSelection);
             updateLanguageFilterLabel(navLeft);
-            renderMenu();
-            runLanguageFilter(document, currentSelection);
         };
+        const handleSelection = async val => {
+            const current = Config.get('langFilter');
+            const next = val === LANG_IDS.ALL ? [] : current.includes(val)
+                ? current.filter(id => id !== val) : [...current, val];
+            if (!current.length && !next.length) return;
+            const draft = new Map();
+            let saved = false;
+            try {
+                const write = Config.setMany({ langFilter: next }, draft);
+                syncMenu();
+                runLanguageFilter(document, next);
+                saved = await write;
+            } catch (error) {
+                console.warn('[nHentai Pro] 语言筛选保存失败', error);
+            }
+            if (!saved) {
+                // 仅回滚本次仍未提交的值，保留之后的选择。
+                Config.rollbackDraft(draft);
+                syncMenu();
+                runLanguageFilter(document, Config.get('langFilter'));
+                showToast(getUIText('storage_write_failed'), { type: 'error' });
+            }
+        };
+        options.forEach(opt => {
+            const item = document.createElement('button');
+            const reset = opt.val === LANG_IDS.ALL;
+            item.type = 'button';
+            item.setAttribute('role', reset ? 'menuitem' : 'menuitemcheckbox');
+            item.className = reset ? 'nh-lang-all' : 'nh-lang-item';
+            item.textContent = getUIText(opt.key);
+            item.onclick = e => {
+                e.stopPropagation();
+                item.focus();
+                return handleSelection(opt.val);
+            };
+            menu.appendChild(item);
+        });
 
         btn.onclick = (e) => {
             e.stopPropagation();
@@ -4965,15 +5197,13 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             });
         }
 
-        renderMenu();
-
         wrapper.appendChild(btn);
         wrapper.appendChild(menu);
         li.appendChild(wrapper);
 
         navLeft.appendChild(li);
         syncNavbarLayout();
-        updateLanguageFilterLabel(navLeft);
+        syncMenu();
     }
 
     // 数组按集合比较（语言筛选的顺序可能不同），对象按键比较，其余按值比较。
@@ -5266,6 +5496,11 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         });
         qtHtml += '</div>';
 
+        const autoLabel = name => {
+            if (typeof ImageLoader === 'undefined') return t('reading_mode_auto');
+            const count = name === 'preload' ? readingPreloadCount(ImageLoader.mobile(), null) : ImageLoader.snapshot().limit;
+            return t('reading_auto_' + name).replace('{count}', count);
+        };
         const readingRow = (name, control) => `
             <div class="nh-setting-item">
                 <div class="nh-setting-content">
@@ -5278,14 +5513,14 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             <div class="nh-setting-control nh-setting-control-select">
                 <select class="nh-select" id="cfg-reading-mode-${name}">
                     ${values.map(value => `<option value="${value}" ${pick(key) === value ? 'selected' : ''}>${
-                        typeof value === 'number' && value ? value : t('reading_mode_' + (value || 'auto'))}</option>`).join('')}
+                        typeof value === 'number' ? value || autoLabel(name) : t('reading_mode_' + value)}</option>`).join('')}
                 </select>
             </div>`);
         const readingNumber = (name, key, unit) => {
             const { min, max, step = 1 } = ReaderSettings[name];
             return readingRow(name, `<div class="nh-setting-control">
                 <input type="number" id="cfg-reading-mode-${name}" class="nh-number-input" min="${min}" max="${max}" step="${step}"
-                    value="${pick(key) ?? ''}" placeholder="${t('reading_mode_auto')}">
+                    value="${pick(key) ?? ''}" placeholder="${name === 'preload' ? autoLabel(name) : ''}">
                 <span class="nh-setting-unit">${unit}</span>
             </div>`);
         };
@@ -5304,6 +5539,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 
             <div class="nh-tabs" role="tablist">
                 <button type="button" class="nh-tab-btn active" data-tab="browse" role="tab" aria-selected="true">${t('tab_browse')}</button>
+                <button type="button" class="nh-tab-btn" data-tab="reading" role="tab" aria-selected="false">${t('tab_reading')}</button>
                 <button type="button" class="nh-tab-btn" data-tab="translate" role="tab" aria-selected="false">${t('tab_translate')}</button>
                 <button type="button" class="nh-tab-btn" data-tab="search" role="tab" aria-selected="false">${t('tab_search')}</button>
                 <button type="button" class="nh-tab-btn" data-tab="blacklist" role="tab" aria-selected="false">${t('tab_blacklist')}</button>
@@ -5366,6 +5602,18 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                     </div>
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
+                            <span class="nh-setting-label">${t('lbl_infinite')}</span>
+                            <div class="nh-info-text">${t('desc_infinite')}</div>
+                        </div>
+                        <label class="nh-switch"><input type="checkbox" id="cfg-infinite-scroll" ${config.infinite ? 'checked' : ''}><span class="nh-slider"></span></label>
+                    </div>
+                </div>
+
+                <!-- Tab: Reading -->
+                <div id="tab-reading" class="nh-tab-content">
+                    <div class="nh-setting-group-title">${t('grp_reading')}</div>
+                    <div class="nh-setting-item">
+                        <div class="nh-setting-content">
                             <span class="nh-setting-label">${t('lbl_reading_mode')}</span>
                             <div class="nh-info-text">${t('desc_reading_mode')}</div>
                         </div>
@@ -5417,13 +5665,6 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                             <input type="number" id="cfg-reading-mode-autoscroll-speed" class="nh-number-input" min="${ReaderSettings.speed.min}" max="${ReaderSettings.speed.max}" step="1" value="${config.readingModeAutoScrollSpeed}">
                             <span class="nh-setting-unit">px/s</span>
                         </div>
-                    </div>
-                    <div class="nh-setting-item">
-                        <div class="nh-setting-content">
-                            <span class="nh-setting-label">${t('lbl_infinite')}</span>
-                            <div class="nh-info-text">${t('desc_infinite')}</div>
-                        </div>
-                        <label class="nh-switch"><input type="checkbox" id="cfg-infinite-scroll" ${config.infinite ? 'checked' : ''}><span class="nh-slider"></span></label>
                     </div>
                 </div>
 
@@ -5629,6 +5870,16 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         }
         bindDependentControls('cfg-reading-mode', '[id^="cfg-reading-mode-"]');
         bindDependentControls('cfg-suggestions', '#cfg-suggestion-mode');
+        bindDependentControls('cfg-trans', '#cfg-trans-mode');
+        const syncDeviceDefaults = () => {
+            const preload = document.getElementById('cfg-reading-mode-preload');
+            const concurrency = document.getElementById('cfg-reading-mode-concurrency');
+            preload.placeholder = autoLabel('preload');
+            concurrency.options[0].textContent = autoLabel('concurrency');
+            // 通过现有实例的 value setter 同步自定义按钮，不触发设置变更。
+            if (concurrency.value === '0') concurrency.value = '0';
+        };
+        window.addEventListener('resize', syncDeviceDefaults);
         let isSaving = false;
         const handleModalKeydown = (event) => {
             if (isSaving && event.key === 'Escape') return;
@@ -5651,6 +5902,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             if (isSaving) return;
             if (!rebuilding) Config.rollbackDraft(session.draftValues);
             selects.destroy();
+            window.removeEventListener?.('resize', syncDeviceDefaults);
             document.removeEventListener('keydown', handleModalKeydown);
             confirmTimers.forEach(clearTimeout);
             overlay.remove();
@@ -5663,10 +5915,18 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         // Tab Switching Logic
         const tabs = overlay.querySelectorAll('.nh-tab-btn');
         const contents = overlay.querySelectorAll('.nh-tab-content');
+        const body = overlay.querySelector('.nh-modal-body');
+        session.scrollPositions ??= new Map();
+        let currentTabName;
+        const rememberScroll = () => {
+            if (currentTabName) session.scrollPositions.set(currentTabName, body.scrollTop);
+        };
         const activateTab = (name) => {
             selects.close();
             const target = Array.from(tabs).find(tab => tab.dataset.tab === name);
             if (!target) return;
+            rememberScroll();
+            currentTabName = name;
             tabs.forEach(btn => {
                 btn.tabIndex = -1;
                 btn.classList.remove('active');
@@ -5675,10 +5935,11 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             contents.forEach(c => c.classList.remove('active'));
 
             target.tabIndex = 0;
-            overlay.querySelector('.nh-modal-body').scrollTop = 0;
             target.classList.add('active');
             target.setAttribute('aria-selected', 'true');
             document.getElementById(`tab-${name}`).classList.add('active');
+            body.scrollTop = session.scrollPositions.get(name) ?? 0;
+            target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
         };
 
         tabs.forEach(tab => {
@@ -5914,6 +6175,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         const langSwitch = document.getElementById('nh-lang-switch');
         langSwitch.onclick = () => {
             if (isSaving) return;
+            rememberScroll();
             const nextOptions = {
                 session,
                 draft: { ...readSettingsForm(), settingsLanguage: lang === 'zh' ? 'en' : 'zh' },
@@ -5928,13 +6190,19 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         settingsCancel.onclick = () => closeModal();
         overlay.onclick = (e) => { if (e.target === overlay) closeModal(); };
 
-        const RELOAD_REQUIRED_KEYS = new Set([
-            'settingsLanguage',
-            'enableTranslation',
-            'enableInfiniteScroll'
-        ]);
-
+        // 保留弹窗首次打开时的生效值，保存失败或清缓存重试时也使用同一判断。
+        session.reloadBaseline ??= {
+            settingsLanguage: Config.get('settingsLanguage'),
+            enableTranslation: Config.get('enableTranslation'),
+            enableInfiniteScroll: Config.get('enableInfiniteScroll')
+        };
+        const requiresReload = patch => Object.entries(session.reloadBaseline).some(([key, value]) => patch[key] !== value);
         const settingsSave = document.getElementById('nh-settings-save');
+        const syncSaveLabel = () => {
+            settingsSave.textContent = t(requiresReload(readSettingsForm()) ? 'btn_save_reload' : 'btn_save');
+        };
+        overlay.addEventListener('change', syncSaveLabel);
+        syncSaveLabel();
         settingsSave.onclick = async () => {
             if (isSaving) return;
             const patch = readSettingsForm();
@@ -5959,7 +6227,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             }
             const changedKeys = [...session.pendingKeys];
             closeModal();
-            if (changedKeys.some(key => RELOAD_REQUIRED_KEYS.has(key))) {
+            if (requiresReload(patch)) {
                 location.reload();
                 return;
             }
@@ -6033,6 +6301,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     }
 
     function normalizeTagUrlPath(url = '') {
+        if (!url) return '';
         try {
             const parsed = new URL(url, window.location.origin);
             return parsed.pathname.replace(/\/+$/, '') || parsed.pathname;
@@ -6249,7 +6518,28 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         return payload;
     }
 
-    async function handleQuickBlacklistToggle(event) {
+    function showQuickBlacklistUndo(tagId, name, blocked) {
+        const id = 'nh-blacklist-undo-' + tagId;
+        document.getElementById(id)?.remove();
+        const message = getUIText(blocked ? 'quick_blacklist_added' : 'quick_blacklist_removed');
+        const toast = showToast(message.replace('{tag}', () => name), { duration: 5000 });
+        if (!toast) return;
+        toast.id = id;
+        const undo = document.createElement('button');
+        undo.type = 'button';
+        undo.className = 'nh-blacklist-undo';
+        undo.textContent = getUIText('quick_blacklist_undo');
+        undo.onclick = () => {
+            if (!toast.isConnected || DetailQuickBlacklistState.pendingTagIds.has(tagId)) return;
+            toast.remove();
+            // 只反转这一项，不覆盖其余标签，也不反转之后已经被其他操作修改的状态。
+            if (SiteBlacklist.tagSet.has(tagId) !== blocked || !isUserLoggedIn()) return;
+            return performQuickBlacklistChange(tagId, !blocked);
+        };
+        toast.appendChild(undo);
+    }
+
+    function handleQuickBlacklistToggle(event) {
         event.preventDefault();
         event.stopPropagation();
 
@@ -6257,12 +6547,16 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         const tagId = Number(button?.dataset?.tagId || 0);
         if (!tagId || DetailQuickBlacklistState.pendingTagIds.has(tagId)) return;
 
-        const shouldBlacklist = button.dataset.blacklisted !== 'true';
+        return performQuickBlacklistChange(tagId, button.dataset.blacklisted !== 'true', button.dataset.tagName || String(tagId));
+    }
+
+    async function performQuickBlacklistChange(tagId, shouldBlacklist, name) {
         DetailQuickBlacklistState.pendingTagIds.add(tagId);
         refreshRenderedQuickBlacklistButtons(document);
 
         try {
             await updateQuickBlacklist(tagId, shouldBlacklist);
+            if (name) showQuickBlacklistUndo(tagId, name, shouldBlacklist);
         } catch (error) {
             console.error('[nHentai Pro] Failed to update quick blacklist:', error);
             showToast(getApiFailureText('quick_blacklist', error.status), { type: 'error' });
@@ -6284,51 +6578,35 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         }
         button.dataset.tagId = String(tag.id);
         button.dataset.tagType = tag.type || '';
+        button.dataset.tagName = tag.name || link.textContent?.trim() || String(tag.id);
         renderQuickBlacklistButton(button, tag.id);
+        return button;
     }
 
     async function refreshDetailQuickBlacklistButtons(context = document) {
-        if (!isGalleryDetailRoute()) return;
-
-        const containers = queryAll(context, '#tags .tag-container');
-        if (!containers.length) return;
-
-        if (!Config.get('enableDetailQuickBlacklist')) {
-            containers.forEach(container => {
-                queryAll(container, '.nh-tag-blacklist-btn').forEach(button => button.remove());
-            });
-            return;
-        }
-
-        if (!isUserLoggedIn()) {
-            containers.forEach(container => {
-                queryAll(container, '.nh-tag-blacklist-btn').forEach(button => button.remove());
-            });
-            return;
-        }
-
         const galleryId = getCurrentGalleryIdFromLocation();
+        if (!galleryId || !Config.get('enableDetailQuickBlacklist') || !isUserLoggedIn()
+            || !queryAll(context, '#tags .tag-container').length) return clearDetailQuickBlacklistButtons(context);
         await SiteBlacklist.sync();
         if (galleryId !== getCurrentGalleryIdFromLocation()) return;
         const meta = await getDetailBlacklistMeta(galleryId);
-        if (!meta?.tags?.length || galleryId !== getCurrentGalleryIdFromLocation()
-            || !Config.get('enableDetailQuickBlacklist') || !isUserLoggedIn()) return;
+        if (galleryId !== getCurrentGalleryIdFromLocation()) return;
+        if (!meta?.tags?.length || !Config.get('enableDetailQuickBlacklist') || !isUserLoggedIn()) {
+            return clearDetailQuickBlacklistButtons(context);
+        }
         const tagMap = createDetailBlacklistTagMap(meta);
-
-        containers.forEach(container => {
-            if (!container.isConnected) return;
-            if (shouldSkipQuickBlacklistContainer(container)) {
-                queryAll(container, '.nh-tag-blacklist-btn').forEach(button => button.remove());
-                return;
-            }
-
+        // 异步等待期间原站可能替换了链接，按当前 DOM 复用匹配项并清除其余按钮。
+        const stale = new Set(queryAll(context, '.nh-tag-blacklist-btn'));
+        queryAll(context, '#tags .tag-container').forEach(container => {
+            if (!container.isConnected || shouldSkipQuickBlacklistContainer(container)) return;
             const links = queryAll(container, 'a.tag, a.tagchip');
             links.forEach(link => {
                 const tag = tagMap.get(normalizeTagUrlPath(link.getAttribute('href') || link.href || ''));
-                if (!tag || !['tag', 'artist', 'character', 'parody', 'group', 'language', 'category'].includes(tag.type)) return;
-                ensureQuickBlacklistButton(link, tag);
+                if (!(Number(tag?.id) > 0) || !['tag', 'artist', 'character', 'parody', 'group', 'language', 'category'].includes(tag.type)) return;
+                stale.delete(ensureQuickBlacklistButton(link, tag));
             });
         });
+        stale.forEach(button => button.remove());
     }
 
     function clearDetailQuickBlacklistButtons(context = document) {
@@ -6617,6 +6895,66 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         return tokens;
     }
 
+    // 保存和正常提交走相同的分词及命名空间转换，不依赖 Worker 的启动状态。
+    function normalizeSearchQuery(raw) {
+        if (!DB.data?.tag) return raw.trim();
+        return parseSearchTokens(raw).map(({ value, prefix, namespace, term }) => {
+            const ns = normalizeSearchNamespace(namespace);
+            if (namespace && !ns) return value;
+            const item = DB.lookupCnItem(term, ns, !!ns);
+            if (!item) return value;
+            return prefix + (NS_PLURAL_MAP[item.namespace] || item.namespace) + ':"' + item.value + '"';
+        }).join(' ');
+    }
+
+    const SavedSearches = {
+        key: 'nh_saved_searches_v1',
+        limit: 30,
+        watching: false,
+        watch() {
+            if (this.watching) return;
+            this.watching = true;
+            GMCompat.watchValues([this.key], () => searchBinding?.renderSaved?.());
+        },
+        parse(raw) {
+            const items = typeof raw === 'string' ? JSON.parse(raw) : raw ?? [];
+            if (!Array.isArray(items) || !items.every(item => item &&
+                ['name', 'raw', 'query'].every(key => typeof item[key] === 'string' && item[key].trim()))) {
+                throw new Error('Invalid saved searches');
+            }
+            return items;
+        },
+        read() {
+            const raw = GMCompat.getValue(this.key);
+            if (GMCompat.hasReadError(this.key)) throw new Error('Saved searches unavailable');
+            return this.parse(raw);
+        },
+        async change(transform) {
+            // GMCompat 在实际写入时重读，避免用面板打开时的快照覆盖其他页。
+            let error = '';
+            const saved = await GMCompat.updateValue(this.key, raw => {
+                const items = transform(this.parse(raw));
+                if (items.length > this.limit) {
+                    error = 'saved_search_full';
+                    return undefined;
+                }
+                return JSON.stringify(items);
+            });
+            await GMCompat.flush();
+            return saved ? error : 'storage_write_failed';
+        },
+        save(raw, name) {
+            const query = normalizeSearchQuery(raw);
+            if (!query) return 'saved_search_no_query';
+            const entry = { name: name.trim() || raw.trim(), raw, query };
+            return this.change(items => [entry, ...items.filter(item => item.query !== query)]);
+        },
+        remove(entry) {
+            return this.change(items => items.filter(item =>
+                item.query !== entry.query || item.name !== entry.name || item.raw !== entry.raw));
+        }
+    };
+
     function clearSearchSuggestionBox() {
         document.querySelectorAll('.nh-helper-suggestion-box').forEach(box => box.remove());
         // 只清理本脚本设置的 aria-activedescendant，不动官方联想自己的属性。
@@ -6652,11 +6990,11 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         return /[\u3400-\u9fff\uf900-\ufaff]/.test(String(text));
     }
 
-    function resolveHelperSuggestions(form, suggestions) {
+    function resolveHelperSuggestions(form, suggestions, exclude = false) {
         if (!Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') {
             return { items: [], suppressOfficial: false };
         }
-        if (getSearchSuggestionMode() === 'helper') {
+        if (exclude || getSearchSuggestionMode() === 'helper') {
             return { items: suggestions, suppressOfficial: suggestions.length > 0 };
         }
         if (!isOfficialSearchAutocompleteVisible(form)) {
@@ -6682,13 +7020,21 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     // 搜索框在窄屏导航中未必居中。以宿主实际坐标约束菜单两侧的留白。
     function fitSearchMenu(node) {
         if (!node?.parentElement) return;
-        const compact = window.innerWidth <= 520;
+        const viewport = window.visualViewport;
+        const viewWidth = viewport?.width ?? window.innerWidth;
+        const viewLeft = viewport?.offsetLeft ?? 0;
         const host = node.parentElement.getBoundingClientRect();
-        const width = Math.min(window.innerWidth - 16, Math.max(280, host.width));
-        const left = Math.max(8, Math.min(host.left, window.innerWidth - width - 8));
+        const compact = viewWidth <= 520 || host.width < 280;
+        const width = Math.max(0, Math.min(viewWidth - 16, Math.max(280, host.width)));
+        const left = Math.max(viewLeft + 8, Math.min(host.left, viewLeft + viewWidth - width - 8));
         node.style.width = compact ? width + 'px' : '';
         node.style.left = compact ? (left - host.left) + 'px' : '';
         node.style.right = compact ? 'auto' : '';
+        const bottom = (viewport?.offsetTop ?? 0) + (viewport?.height ?? window.innerHeight);
+        const panel = node.querySelector('.nh-saved-panel');
+        if (panel?.hidden) return;
+        const top = (panel || node).getBoundingClientRect().top;
+        (panel || node).style.maxHeight = Math.max(0, Math.min(panel ? 380 : 300, bottom - top - 8)) + 'px';
     }
 
     function setupSearchUI() {
@@ -6710,7 +7056,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         let lastSuggestions = [];
         let suggestionSnapshot = null;
         let activeSearchToken = 0;
-        let loadingCheckInterval = null;
+        let composing = false;
+        let excludeNext = false;
+        let excludeButton, savedButton, savedPanel, renderSaved;
+        let submittingSaved = false;
         let loadingBox = null;
 
         if (!searchUiGlobalListenersBound) {
@@ -6737,8 +7086,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 }
                 if (!activeForm || !activeForm.contains(e.target)) {
                     clearSearchSuggestionBox();
-                    const quickTags = activeQuickTags || document.getElementById('nh-helper-quick-tags');
-                    if (quickTags) quickTags.style.display = 'none';
+                    searchBinding?.hideQuickTags();
                 }
             });
         }
@@ -6752,18 +7100,165 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             input.dispatchEvent(event);
         }
 
-        const createQuickTags = () => {
-            if (!Config.get('enableQuickTags')) return null;
-            const existing = document.getElementById('nh-helper-quick-tags');
-            if (existing) {
-                if (existing.parentElement !== form) {
-                    existing.remove();
-                } else {
-                    return existing;
+        function setExclude(active) {
+            excludeNext = active;
+            excludeButton?.setAttribute('aria-pressed', String(active));
+            form.classList.toggle('nh-exclude-next', active);
+        }
+
+        function consumeExclude(value, shiftKey) {
+            const exclude = excludeNext || shiftKey;
+            if (excludeNext) setExclude(false);
+            return exclude && !/^(?:-|pages:)/i.test(value) ? '-' + value : value;
+        }
+
+        function toggleSaved(open) {
+            if (!savedPanel || savedPanel.hidden === !open) return;
+            savedPanel.hidden = !open;
+            savedButton.setAttribute('aria-expanded', String(open));
+            form.classList.toggle('nh-saved-open', open);
+            if (!open) return;
+            invalidateSuggestions();
+            fitSearchMenu(qtContainer);
+            renderSaved();
+            void GMCompat.refreshValues([SavedSearches.key]);
+        }
+
+        function hideQuickTags() {
+            toggleSaved(false);
+            setExclude(false);
+            form.classList.remove('nh-quick-open');
+        }
+
+        function createSavedPanel(container) {
+            SavedSearches.watch();
+            const panel = document.createElement('section');
+            panel.id = 'nh-helper-saved-panel';
+            panel.className = 'nh-saved-panel';
+            panel.hidden = true;
+            panel.setAttribute('aria-label', getUIText('saved_searches'));
+            const editor = document.createElement('div');
+            editor.className = 'nh-saved-editor';
+            const name = document.createElement('input');
+            name.type = 'text';
+            // 避免原站只有一个搜索框且没有提交按钮时，新增文本框阻止 Enter 隐式提交。
+            name.setAttribute('form', '');
+            name.maxLength = 80;
+            name.autocomplete = 'off';
+            name.placeholder = getUIText('saved_search_name');
+            name.setAttribute('aria-label', name.placeholder);
+            const add = document.createElement('button');
+            add.type = 'button';
+            add.textContent = getUIText('saved_search_add');
+            const list = document.createElement('div');
+            list.className = 'nh-saved-list';
+            list.setAttribute('aria-live', 'polite');
+            editor.append(name, add);
+            panel.append(editor, list);
+            container.appendChild(panel);
+
+            async function change(button, operation) {
+                button.disabled = true;
+                try {
+                    const error = await operation();
+                    if (error) showToast(getUIText(error), { type: 'error' });
+                    else if (button === add) name.value = '';
+                } finally {
+                    button.disabled = false;
                 }
             }
+            add.onclick = () => change(add, () => SavedSearches.save(input.value, name.value));
+            panel.addEventListener('keydown', e => {
+                e.stopPropagation();
+                if (e.isComposing || e.keyCode === 229) return;
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    toggleSaved(false);
+                    savedButton.focus();
+                } else if (e.target === name && e.key === 'Enter') {
+                    e.preventDefault();
+                    add.click();
+                }
+            });
+            name.addEventListener('input', e => e.stopPropagation());
+            renderSaved = () => {
+                if (panel.hidden || signal.aborted) return;
+                let items;
+                try {
+                    items = SavedSearches.read();
+                } catch {
+                    list.textContent = getUIText('saved_search_read_failed');
+                    add.disabled = true;
+                    return;
+                }
+                add.disabled = false;
+                list.textContent = items.length ? '' : getUIText('saved_search_empty');
+                for (const entry of items) {
+                    const row = document.createElement('div');
+                    row.className = 'nh-saved-row';
+                    const run = document.createElement('button');
+                    run.type = 'button';
+                    run.textContent = entry.name;
+                    run.title = entry.query;
+                    if (entry.name !== entry.raw) {
+                        const raw = document.createElement('small');
+                        raw.textContent = entry.raw;
+                        run.appendChild(raw);
+                    }
+                    run.onclick = () => {
+                        toggleSaved(false);
+                        fillSearchInput(entry.query, entry.query.length);
+                        hideQuickTags();
+                        submittingSaved = true;
+                        try { form.requestSubmit(); } finally { submittingSaved = false; }
+                    };
+                    const remove = document.createElement('button');
+                    remove.type = 'button';
+                    remove.textContent = '×';
+                    remove.title = getUIText('saved_search_delete').replace('{name}', () => entry.name);
+                    remove.setAttribute('aria-label', remove.title);
+                    remove.onclick = () => change(remove, () => SavedSearches.remove(entry));
+                    row.append(run, remove);
+                    list.appendChild(row);
+                }
+            };
+            return panel;
+        }
+
+        const createQuickTags = () => {
+            if (!Config.get('enableQuickTags')) return null;
+            document.getElementById('nh-helper-quick-tags')?.remove();
             const container = document.createElement('div');
             container.id = 'nh-helper-quick-tags';
+            // 同步 GM 删除时点击目标会在冒泡前离开 DOM，不能让外部点击处理器误关面板。
+            container.addEventListener('click', e => e.stopPropagation());
+            const action = key => {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'nh-helper-tag-btn';
+                button.dataset.noExclude = '1';
+                button.textContent = getUIText(key);
+                button.addEventListener('pointerdown', e => e.preventDefault());
+                container.appendChild(button);
+                return button;
+            };
+            excludeButton = action('qt_exclude');
+            excludeButton.title = getUIText('qt_exclude_hint');
+            excludeButton.setAttribute('aria-pressed', 'false');
+            excludeButton.onclick = () => {
+                toggleSaved(false);
+                setExclude(!excludeNext);
+                if (document.activeElement !== input) input.focus();
+                else if (!lastSuggestions.length || !excludeNext) handleInput();
+            };
+            savedButton = action('qt_saved');
+            savedPanel = createSavedPanel(container);
+            savedButton.setAttribute('aria-controls', savedPanel.id);
+            savedButton.setAttribute('aria-expanded', 'false');
+            savedButton.onclick = () => toggleSaved(savedPanel.hidden);
+            const scroll = document.createElement('div');
+            scroll.className = 'nh-quick-scroll';
+            container.appendChild(scroll);
             const qtSettings = Config.get('quickTagsSettings');
             const uiLang = getSettingsLanguage();
             const tags = [{
@@ -6799,15 +7294,17 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 btn.onclick = (e) => {
                     e.preventDefault();
                     e.stopPropagation();
+                    toggleSaved(false);
                     const val = input.value.trim();
                     const suffix = t.suffix || ':""';
-                    const prefix = e.shiftKey && !btn.dataset.noExclude ? '-' : '';
-                    const append = prefix + t.ns + suffix;
-                    const value = val ? val + ' ' + append : append;
+                    const trailingMinus = /(?:^|\s)-$/.test(val);
+                    const head = trailingMinus ? val.slice(0, -1).trimEnd() : val;
+                    const append = consumeExclude(t.ns + suffix, e.shiftKey || trailingMinus);
+                    const value = head ? head + ' ' + append : append;
                     const pad = suffix.endsWith('""') ? 1 : 0;
                     fillSearchInput(value, value.length - pad);
                 };
-                container.appendChild(btn);
+                scroll.appendChild(btn);
             });
             form.appendChild(container);
             return container;
@@ -6816,20 +7313,8 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         searchUiActiveQuickTags = qtContainer;
         searchUiActiveSuggestionHost = input.parentNode;
         input.dataset.nhSearchEnhanced = '1';
-        form.addEventListener('submit', (e) => {
-            // 中文转英文语法只依赖 cnToItem，不需要等搜索索引（Worker）就绪。
-            if (!DB.data?.tag) return;
-            const tokens = parseSearchTokens(input.value);
-            if (!tokens.length) return;
-            const processed = tokens.map(({ value, prefix, namespace, term }) => {
-                const ns = normalizeSearchNamespace(namespace);
-                if (namespace && !ns) return value;
-                const item = DB.lookupCnItem(term, ns, !!ns);
-                if (!item) return value;
-                const pluralNs = NS_PLURAL_MAP[item.namespace] || item.namespace;
-                return `${prefix}${pluralNs}:"${item.value}"`;
-            });
-            input.value = processed.join(' ');
+        form.addEventListener('submit', () => {
+            if (!submittingSaved) input.value = normalizeSearchQuery(input.value);
         }, { signal });
         function invalidateSuggestions() {
             activeSearchToken++;
@@ -6843,14 +7328,15 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         }
         const handleInput = (event) => {
             invalidateSuggestions();
-            if (event?.[internalInput]) {
-                clearLoadingWatcher();
-                return;
-            }
+            if (composing || event?.isComposing || event?.[internalInput] || document.activeElement !== input) return;
+            toggleSaved(false);
+            if (qtContainer) form.classList.add('nh-quick-open');
+            if (!Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') return;
+            DB.workerListeners.add(onWorkerState);
             scheduleSearch(activeSearchToken);
         };
         const scheduleSearch = debounce(async searchToken => {
-            if (signal.aborted || searchToken !== activeSearchToken || document.activeElement !== input) return;
+            if (signal.aborted || composing || searchToken !== activeSearchToken || document.activeElement !== input) return;
             if (!DB.indexReady || !Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') {
                 clearSearchSuggestionBox();
                 lastSuggestions = [];
@@ -6865,7 +7351,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             const suggestions = await DB.search(query);
             if (signal.aborted || searchToken !== activeSearchToken || !matchesSnapshot(snapshot)
                 || !input.isConnected || document.activeElement !== input) return;
-            const helperState = resolveHelperSuggestions(form, suggestions);
+            const helperState = resolveHelperSuggestions(form, suggestions, excludeNext);
             lastSuggestions = helperState.items;
             clearSearchSuggestionBox();
             if (!lastSuggestions.length) return;
@@ -6914,27 +7400,50 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 tail = tail.slice(1);
             }
             tail = tail.replace(/^\s+/, '');
-            let finalValue = suggestionItem.finalValue;
-            if (event && event.shiftKey && !finalValue.startsWith('-')) finalValue = '-' + finalValue;
+            const finalValue = consumeExclude(suggestionItem.finalValue, event?.shiftKey);
             const nextHead = raw.slice(0, start) + finalValue + ' ';
             fillSearchInput(nextHead + tail, nextHead.length);
         }
         input.addEventListener('input', handleInput, { signal });
+        input.addEventListener('compositionstart', () => {
+            composing = true;
+            invalidateSuggestions();
+        }, { signal });
+        input.addEventListener('compositionend', () => {
+            composing = false;
+            if (document.activeElement === input) handleInput();
+        }, { signal });
+
+        const refit = () => {
+            if (qtContainer && form.classList.contains('nh-quick-open')) fitSearchMenu(qtContainer);
+            fitSearchMenu(input.parentNode.querySelector('.nh-helper-suggestion-box'));
+        };
+        window.addEventListener('resize', refit, { signal });
+        window.visualViewport?.addEventListener('resize', refit, { signal });
+        window.visualViewport?.addEventListener('scroll', refit, { signal });
+        // 同步 GM 管理器没有变更监听时，在标签页重新激活后按需读取当前值。
+        window.addEventListener('focus', () => {
+            if (GMCompat.capabilities.storage === 'sync') renderSaved?.();
+        }, { signal });
+
+        const onWorkerState = ready => {
+            if (!input.isConnected) return searchBinding?.dispose();
+            loadingBox?.remove();
+            loadingBox = null;
+            if (ready && document.activeElement === input && (!savedPanel || savedPanel.hidden)) handleInput();
+            else invalidateSuggestions();
+        };
         const clearLoadingWatcher = () => {
-            if (loadingCheckInterval) {
-                clearInterval(loadingCheckInterval);
-                loadingCheckInterval = null;
-            }
-            if (loadingBox && loadingBox.isConnected) {
-                loadingBox.remove();
-            }
+            DB.workerListeners.delete(onWorkerState);
+            loadingBox?.remove();
             loadingBox = null;
         };
         searchBinding = {
-            form, input, signature,
+            form, input, signature, renderSaved, hideQuickTags,
             dispose() {
                 controller.abort();
                 clearLoadingWatcher();
+                hideQuickTags();
                 invalidateSuggestions();
                 qtContainer?.remove();
                 delete input.dataset.nhSearchEnhanced;
@@ -6946,51 +7455,43 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             searchUiActiveInput = input;
             searchUiActiveQuickTags = qtContainer;
             searchUiActiveSuggestionHost = input.parentNode;
+            toggleSaved(false);
+            if (qtContainer) {
+                form.classList.add('nh-quick-open');
+                fitSearchMenu(qtContainer);
+            }
             if (!Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') {
-                clearSearchSuggestionBox();
-                lastSuggestions = [];
-                if (searchUiActiveQuickTags) searchUiActiveQuickTags.style.display = 'flex';
+                invalidateSuggestions();
                 return;
             }
-            // 搜索索引懒加载：第一次聚焦搜索框时才启动 Worker 建索引。
-            fitSearchMenu(qtContainer);
+            // 已就绪（包括同步完成）直接搜索，未就绪由 Worker 消息唤醒。
             DB.ensureWorker();
-            if (!DB.indexReady) {
-                if (shouldShowSuggestionLoading(form) && (!loadingBox || !loadingBox.isConnected)) {
-                    loadingBox = document.createElement('div');
-                    loadingBox.className = 'nh-helper-suggestion-box';
-                    loadingBox.innerHTML = `<div class="nh-helper-loading">${getUIText('loading_index')}</div>`;
-                    input.parentNode.appendChild(loadingBox);
-                }
-                if (!loadingCheckInterval) {
-                    loadingCheckInterval = setInterval(() => {
-                        if (!input.isConnected) return searchBinding?.dispose();
-                        if (DB.workerFailed || DB.initialized && !DB.data?.tag) return clearLoadingWatcher();
-                        if (DB.indexReady) {
-                            clearLoadingWatcher();
-                            if (document.activeElement === input) {
-                                handleInput();
-                            }
-                        }
-                    }, 500);
-                }
-            } else handleInput();
-            if (searchUiActiveQuickTags) searchUiActiveQuickTags.style.display = 'flex';
+            DB.workerListeners.add(onWorkerState);
+            if (DB.indexReady) return handleInput();
+            if (DB.workerFailed || DB.initialized && !DB.data?.tag) return;
+            if (shouldShowSuggestionLoading(form) && !loadingBox?.isConnected) {
+                loadingBox = document.createElement('div');
+                loadingBox.className = 'nh-helper-suggestion-box';
+                loadingBox.innerHTML = `<div class="nh-helper-loading">${getUIText('loading_index')}</div>`;
+                input.parentNode.appendChild(loadingBox);
+                fitSearchMenu(loadingBox);
+            }
         };
         input.addEventListener('focus', onFocus, { signal });
         if (document.activeElement === input) onFocus();
         input.addEventListener('blur', () => {
+            composing = false;
             clearLoadingWatcher();
             invalidateSuggestions();
         }, { signal });
         input.addEventListener('keydown', (e) => {
             // 输入法组字中的 Enter/方向键属于输入法，不能当作选择联想项。
-            if (e.isComposing || e.keyCode === 229) return;
+            if (composing || e.isComposing || e.keyCode === 229) return;
             const box = document.querySelector('.nh-helper-suggestion-box');
             if (e.key === 'Escape') {
                 clearLoadingWatcher();
                 invalidateSuggestions();
-                if (searchUiActiveQuickTags) searchUiActiveQuickTags.style.display = 'none';
+                hideQuickTags();
                 return;
             }
             if (!box) return;
@@ -8026,6 +8527,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         return Array.from(unique);
     }
 
+    function setGalleryClass(gallery, name, enabled) {
+        if (gallery.classList.contains(name) !== enabled) gallery.classList.toggle(name, enabled);
+    }
+
     const SiteBlacklist = {
         tagSet: new Set(),
         invalidatedBlacklistIds: new WeakMap(),
@@ -8208,9 +8713,12 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 } else this.invalidatedBlacklistIds.delete(gallery);
             }
             const blocked = this.isBlacklistedGallery(gallery, tags);
-            if (tags?.length && !tags.some(tagId => this.tagSet.has(tagId))) gallery.dataset.nhUnblacklisted = '1';
-            else delete gallery.dataset.nhUnblacklisted;
-            gallery.classList.toggle(GALLERY_STATE_CLASSES.blacklisted, blocked);
+            if (tags?.length && !tags.some(tagId => this.tagSet.has(tagId))) {
+                if (gallery.dataset.nhUnblacklisted !== '1') gallery.dataset.nhUnblacklisted = '1';
+            } else if (gallery.dataset.nhUnblacklisted !== undefined) {
+                delete gallery.dataset.nhUnblacklisted;
+            }
+            setGalleryClass(gallery, GALLERY_STATE_CLASSES.blacklisted, blocked);
         },
 
         syncHideClass() {
@@ -8267,12 +8775,9 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         const showAllLangs = langIds.length === 0 || langIds.length === 3;
 
         galleries.forEach(gallery => {
-            gallery.classList.remove(GALLERY_STATE_CLASSES.hidden);
             SiteBlacklist.applyToGallery(gallery);
-
-            if (!showAllLangs && !resolveGalleryLanguageMatch(gallery, langIds)) {
-                gallery.classList.add(GALLERY_STATE_CLASSES.hidden);
-            }
+            const hidden = !showAllLangs && !resolveGalleryLanguageMatch(gallery, langIds);
+            setGalleryClass(gallery, GALLERY_STATE_CLASSES.hidden, hidden);
         });
     }
 
@@ -8537,7 +9042,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         isListPage() {
             if (!Config.get('enableInfiniteScroll')) return false;
             if (/^\/g\/\d+/.test(location.pathname)) return false;
-            return getGalleryNodes(document).length > 0;
+            return Boolean(document.querySelector(GALLERY_SELECTORS.gallery));
         },
 
         getContentRoot() {
@@ -9003,7 +9508,14 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             }
         },
 
-        cleanup({ keepLoadedUrls = false } = {}) {
+        cleanup(options) {
+            this.userscriptPaginationUnsubscribe?.();
+            this.userscriptPaginationUnsubscribe = null;
+            this.cleanupList(options);
+        },
+
+        // 分页订阅跨列表复用，切页只释放本次列表的资源。
+        cleanupList({ keepLoadedUrls = false } = {}) {
             const contentRoot = this.getContentRoot();
             this.nextGeneration();
             this.disconnectObserver();
@@ -9027,10 +9539,6 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             if (this.middleClickHandler) {
                 window.removeEventListener('mousedown', this.middleClickHandler);
                 this.middleClickHandler = null;
-            }
-            if (this.userscriptPaginationUnsubscribe) {
-                this.userscriptPaginationUnsubscribe();
-                this.userscriptPaginationUnsubscribe = null;
             }
             if (this.sentinel?.isConnected) {
                 this.sentinel.remove();
@@ -9350,7 +9858,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         },
 
         resetForList(contentRoot, listKey, nextUrl) {
-            this.cleanup();
+            this.cleanupList();
             this.currentListKey = listKey;
             this.basePageNumber = this.getPageNumberFromUrl(location.href);
             this.originRouteUrl = this.getCurrentRouteUrl();
@@ -9632,7 +10140,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         pruneDelayMs: 8000,
         dbPromise: null,
         unavailable: false,
-        pruneScheduled: false,
+        pruneTimer: null,
+        pruneEvery: 100,
+        writesSincePrune: 0,
+        hasPruned: false,
         generation: 0,
 
         isEnabled() {
@@ -9712,40 +10223,42 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             const db = await this.open();
             if (!db || generation !== this.generation || !this.isEnabled()) return;
             try {
-                db.transaction(this.storeName, 'readwrite').objectStore(this.storeName).put({
+                const transaction = db.transaction(this.storeName, 'readwrite');
+                transaction.objectStore(this.storeName).put({
                     id: String(id),
                     savedAt: Date.now(),
                     meta
                 });
-                this.schedulePrune();
+                transaction.oncomplete = () => {
+                    if (generation === this.generation) this.schedulePrune();
+                };
             } catch (error) {
                 this.markUnavailable(error);
             }
         },
 
-        // 每次会话清理一次：先删过期，再按写入时间删到上限以内。
+        // 首次写入和之后每 100 次成功写入触发一次，延迟期间的写入由同一轮清理覆盖。
         schedulePrune() {
-            if (this.pruneScheduled) return;
-            this.pruneScheduled = true;
-            setTimeout(() => void this.prune(), this.pruneDelayMs);
+            if (this.pruneTimer !== null) return;
+            if (this.hasPruned && ++this.writesSincePrune < this.pruneEvery) return;
+            this.pruneTimer = setTimeout(() => {
+                this.pruneTimer = null;
+                this.writesSincePrune = 0;
+                this.hasPruned = true;
+                void this.prune();
+            }, this.pruneDelayMs);
         },
 
         async prune() {
             if (!this.isEnabled()) return;
+            const generation = this.generation;
             const db = await this.open();
-            if (!db) return;
+            if (!db || generation !== this.generation || !this.isEnabled()) return;
             try {
                 const store = db.transaction(this.storeName, 'readwrite').objectStore(this.storeName);
                 const index = store.index('savedAt');
-                index.openCursor(IDBKeyRange.upperBound(Date.now() - this.ttlMs)).onsuccess = (event) => {
-                    const cursor = event.target.result;
-                    if (!cursor) return;
-                    cursor.delete();
-                    cursor.continue();
-                };
-                const countRequest = store.count();
-                countRequest.onsuccess = () => {
-                    let overflow = countRequest.result - this.maxEntries;
+                const trimOverflow = event => {
+                    let overflow = event.target.result - this.maxEntries;
                     if (overflow <= 0) return;
                     index.openCursor().onsuccess = (event) => {
                         const cursor = event.target.result;
@@ -9755,6 +10268,16 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                         cursor.continue();
                     };
                 };
+                index.openCursor(IDBKeyRange.upperBound(Date.now() - this.ttlMs)).onsuccess = event => {
+                    const cursor = event.target.result;
+                    if (cursor) {
+                        cursor.delete();
+                        cursor.continue();
+                    } else {
+                        // 必须等过期游标走完再计数，否则会把已删除的记录再次计入溢出量。
+                        store.count().onsuccess = trimOverflow;
+                    }
+                };
             } catch (error) {
                 this.markUnavailable(error);
             }
@@ -9763,6 +10286,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         // 关闭持久缓存时删除整个数据库，不留下浏览记录相关的数据。
         async clear() {
             this.generation++;
+            if (this.pruneTimer !== null) clearTimeout(this.pruneTimer);
+            this.pruneTimer = null;
+            this.hasPruned = false;
+            this.writesSincePrune = 0;
             const db = this.dbPromise ? await this.dbPromise : null;
             db?.close();
             this.dbPromise = null;
@@ -9872,15 +10399,22 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             return { action: 'enqueue' };
         },
 
-        // 丢弃最旧任务；返回被 drop 的 id 列表，供调用方 resolve(null)。
-        trimOverflow(queue, maxQueueSize) {
+        // 同级先淘汰旧任务。若全部为交互请求，保住刚刚提到队首的一项。
+        trimOverflow(queue, maxQueueSize, visibleIds = new Set()) {
             const overflow = queue.length - maxQueueSize;
             if (overflow <= 0) return [];
             const dropped = [];
-            for (let i = 0; i < overflow; i++) {
-                const task = queue.shift();
-                if (!task) break;
-                dropped.push(task.id);
+            const rank = task => {
+                if (task.priority === 'interactive') return 4;
+                return (task.priority === 'prefetch' ? 0 : 2) + Number(visibleIds.has(task.id));
+            };
+            while (queue.length && dropped.length < overflow) {
+                let victim = 0;
+                for (let i = 1; i < queue.length; i++) {
+                    if (rank(queue[i]) < rank(queue[victim])) victim = i;
+                }
+                if (queue[victim].priority === 'interactive') victim = queue.length - 1;
+                dropped.push(queue.splice(victim, 1)[0].id);
             }
             return dropped;
         },
@@ -9888,7 +10422,9 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         // 批量前移：命中项及其后 BATCH_SIZE-1 项整体提到队首。
         prioritizeBatch(queue, id, batchSize = this.PRIORITY_BATCH_SIZE) {
             const idx = queue.findIndex(task => task.id === id);
-            if (idx <= 0) return false;
+            if (idx < 0) return false;
+            queue[idx].priority = 'interactive';
+            if (idx === 0) return false;
             const priorityBatch = queue.splice(idx, batchSize);
             queue.unshift(...priorityBatch);
             return true;
@@ -10022,12 +10558,24 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             return targetIds.every(id => entry.byId.has(String(id)));
         },
 
+        // 无限滚动传入的列表没有站点页签名。按作品复用，不能把它认作地址栏对应的整页。
+        getListMeta(id) {
+            const key = String(id);
+            const cached = partialCache.get(key);
+            if (cached) return cached;
+            const meta = galleryListMetaCache.get(key);
+            if (!meta || String(meta.galleryId) !== key || !Number.isSafeInteger(meta.total) || meta.total < 1) return null;
+            return meta.tag_ids?.length || meta.tags?.length || isCompleteMeta(meta, key) ? meta : null;
+        },
+
         getStoredMeta(entry, id, allowPartial = false) {
-            if (!entry?.byId || !id) return null;
-            const record = entry.byId.get(String(id));
-            if (!record) return null;
-            if (!allowPartial && (!record.complete || !isCompleteMeta(record.meta, id))) return null;
-            return record.meta || null;
+            if (!id) return null;
+            const record = entry?.byId?.get(String(id));
+            if (record?.complete && isCompleteMeta(record.meta, id)) return record.meta;
+            const listMeta = this.getListMeta(id);
+            // 列表 LRU 比完整详情 LRU 大，完整记录可能只剩这一份。
+            if (!allowPartial) return isCompleteMeta(listMeta, id) ? listMeta : null;
+            return listMeta || record?.meta || null;
         },
 
         hasRecentFailure(signature) {
@@ -10106,42 +10654,31 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             return [];
         },
 
-        normalizeStoredMeta(entry) {
-            const normalized = normalizeGalleryMeta(entry || {});
-            return {
-                meta: normalized,
-                complete: isCompleteMeta(normalized)
-            };
-        },
-
-        storeInlineEntries(entries = []) {
+        storeInlineEntries(entries = [], byId = null) {
             if (!Array.isArray(entries) || !entries.length) return;
-            entries.forEach(entry => {
-                const id = String(entry?.id || entry?.galleryId || '');
-                if (!id) return;
-                const stored = this.normalizeStoredMeta(entry);
-                partialCache.set(id, stored.meta);
-                if (stored.complete) {
-                    cache.set(id, stored.meta);
+            const normalized = [];
+            for (const entry of entries) {
+                if (!entry?.id && !entry?.galleryId) continue;
+                const meta = entry.galleryId && Array.isArray(entry.tag_ids) ? entry : normalizeGalleryMeta(entry);
+                const id = String(meta.galleryId || '');
+                if (!id) continue;
+                const complete = isCompleteMeta(meta, id);
+                if (complete) cache.set(id, meta);
+                // 归一化会把缺失标签也变成 []，须在原始数据上判断列表字段是否齐全。
+                if (complete || (Number.isSafeInteger(meta.total) && meta.total > 0
+                    && (Array.isArray(entry.tag_ids) || Array.isArray(entry.tags)))) {
+                    partialCache.set(id, meta);
                 }
-            });
-            rememberGalleryListEntries(entries);
+                byId?.set(id, { meta, complete });
+                normalized.push(meta);
+            }
+            rememberGalleryListEntries(normalized);
         },
 
         storeEntries(signature, entries, generation = ++this.generation) {
             if (generation !== this.generation || signature !== this.getContext()?.signature) return null;
             const byId = new Map();
-            entries.forEach(entry => {
-                const id = String(entry?.id || '');
-                if (!id) return;
-                const stored = this.normalizeStoredMeta(entry);
-                byId.set(id, stored);
-                partialCache.set(id, stored.meta);
-                if (stored.complete) {
-                    cache.set(id, stored.meta);
-                }
-            });
-            rememberGalleryListEntries(entries);
+            this.storeInlineEntries(entries, byId);
             const stored = { signature, fetchedAt: Date.now(), byId };
             this.activeSignature = signature;
             this.activeEntry = stored;
@@ -10212,7 +10749,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             return requestPromise;
         },
 
-        async resolve(id, { allowPartial = false } = {}) {
+        resolveLocal(id, { allowPartial = false } = {}) {
             const targetId = String(id || '');
             if (!targetId) return null;
             const fullCached = cache.get(targetId);
@@ -10220,13 +10757,18 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             const userscriptMeta = this.getUserscriptMeta(targetId, { allowPartial });
             if (userscriptMeta) {
                 if (isCompleteMeta(userscriptMeta, targetId)) cache.set(targetId, userscriptMeta);
-                else partialCache.set(targetId, userscriptMeta);
                 return userscriptMeta;
             }
-            if (allowPartial) {
-                const partialCached = partialCache.get(targetId);
-                if (partialCached) return partialCached;
-            }
+            return this.getStoredMeta(this.getActiveEntry(), targetId, allowPartial);
+        },
+
+        async resolve(id, { allowPartial = false } = {}) {
+            const targetId = String(id || '');
+            if (!targetId) return null;
+            const local = this.resolveLocal(targetId, { allowPartial });
+            if (local) return local;
+            // 已有页数与标签时，缺的是详情页路径，重取同一列表也无法补齐。
+            if (this.getListMeta(targetId)) return null;
             const context = this.getContext();
             if (!context) return null;
 
@@ -10239,13 +10781,9 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             const resolved = this.getStoredMeta(entry, targetId, allowPartial);
             if (resolved) return resolved;
 
-            if (allowPartial) {
-                const partialAfterEnsure = partialCache.get(targetId);
-                if (partialAfterEnsure) return partialAfterEnsure;
-                if (context.type === 'home') {
-                    await this.ensurePopularEntries();
-                    return partialCache.get(targetId) || null;
-                }
+            if (allowPartial && context.type === 'home') {
+                await this.ensurePopularEntries();
+                return this.getListMeta(targetId);
             }
             return null;
         },
@@ -10253,7 +10791,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         prewarm(galleryIds = []) {
             const missingIds = galleryIds
                 .map(id => String(id || ''))
-                .filter(id => id && !cache.has(id));
+                .filter(id => id && !cache.has(id) && !this.getListMeta(id));
             if (!missingIds.length) return;
             return this.ensureContextEntries(missingIds);
         },
@@ -10290,6 +10828,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     const RequestQueue = {
         queue: [],
         queuedMap: new Map(),
+        lookups: new Map(),
         inFlight: new Map(),
         processing: false,
         lastRequestTime: 0,
@@ -10311,28 +10850,6 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         rateLimitedUntil: 0,
         lastRateLimitDelayMs: 0,
         maxHeaderBackoffMs: 10 * 60 * 1000,
-        // 已确认持久缓存里没有的 id，避免同一任务反复查库。
-        storeMisses: new Set(),
-
-        // 发网络请求前先查持久缓存；命中则直接完成该任务，不占用限流额度。
-        async resolveFromStore(id) {
-            const generation = PageMetaResolver.generation;
-            const stored = await GalleryMetaStore.get(id);
-            if (!stored) {
-                if (this.storeMisses.size > 2000) this.storeMisses.clear();
-                this.storeMisses.add(id);
-                return false;
-            }
-            const index = this.queue.findIndex(item => item.id === id);
-            if (index !== -1) this.queue.splice(index, 1);
-            const queued = this.queuedMap.get(id);
-            this.queuedMap.delete(id);
-            cache.set(id, stored);
-            PageMetaResolver.rememberResolvedMeta(id, stored, generation);
-            RuntimeMetrics.storeHit++;
-            queued?.resolve(stored);
-            return true;
-        },
 
         pruneRecentRequests(now = GalleryMetaTransport.now()) {
             const threshold = now - this.requestWindowMs;
@@ -10342,7 +10859,12 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         },
 
         trimQueue() {
-            const droppedIds = GalleryMetaQueuePolicy.trimOverflow(this.queue, this.maxQueueSize);
+            if (this.queue.length <= this.maxQueueSize) return;
+            const visibleIds = new Set();
+            for (const gallery of PrefetchManager.activeGalleries) {
+                visibleIds.add(PrefetchManager.getGalleryId(gallery));
+            }
+            const droppedIds = GalleryMetaQueuePolicy.trimOverflow(this.queue, this.maxQueueSize, visibleIds);
             for (const id of droppedIds) {
                 const pending = this.queuedMap.get(id);
                 if (pending) {
@@ -10360,38 +10882,75 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             await GalleryMetaTransport.sleep(waitMs);
         },
 
-        enqueue(id, storeGeneration = GalleryMetaStore.generation) {
+        // 视口预取直接调用 enqueue。公开 get 显式传入 normal 或 interactive。
+        enqueue(id, { priority = 'prefetch' } = {}) {
+            const pending = this.lookups.get(id) || this.queuedMap.get(id);
+            const cached = cache.get(id);
             const decision = GalleryMetaQueuePolicy.decideEnqueue(id, {
-                cached: cache.get(id),
-                pageCached: PageMetaResolver.getStoredMeta(PageMetaResolver.getActiveEntry(), id, false),
+                cached,
+                pageCached: !cached && PageMetaResolver.resolveLocal(id),
                 inFlight: this.inFlight.get(id) || null,
-                queued: this.queuedMap.get(id)?.promise || null
+                queued: pending?.promise
             });
 
-            if (decision.action === 'cached') {
-                return Promise.resolve(decision.value);
-            }
-            if (decision.action === 'page-cached') {
-                cache.set(id, decision.value);
+            if (decision.action === 'cached' || decision.action === 'page-cached') {
+                RuntimeMetrics.cacheHit++;
+                if (!cached) cache.set(id, decision.value);
                 return Promise.resolve(decision.value);
             }
             if (decision.action === 'share-inflight' || decision.action === 'share-queued') {
+                if (priority === 'interactive') this.prioritize(id);
+                else if (priority === 'normal' && pending?.priority === 'prefetch') pending.priority = priority;
                 return decision.promise;
             }
 
-            let resolveFn;
-            const promise = new Promise(resolve => {
-                resolveFn = resolve;
-            });
+            const task = { id, priority, storeGeneration: GalleryMetaStore.generation };
+            this.lookups.set(id, task);
+            task.promise = this.resolveOrQueue(task);
+            return task.promise;
+        },
 
-            this.queuedMap.set(id, { promise, resolve: resolveFn, storeGeneration });
-            this.queue.push({ id });
-            this.trimQueue();
-            this.process();
-            return promise;
+        // 本地查询按 id 共享，不占用网络队列、窗口额度或 429 休眠时间。
+        async resolveOrQueue(task) {
+            const { id, storeGeneration } = task;
+            const generation = PageMetaResolver.generation;
+            try {
+                const stored = await GalleryMetaStore.get(id);
+                const current = cache.get(id);
+                if (current) return current;
+                if (stored && storeGeneration === GalleryMetaStore.generation) {
+                    cache.set(id, stored);
+                    PageMetaResolver.rememberResolvedMeta(id, stored, generation);
+                    RuntimeMetrics.storeHit++;
+                    return stored;
+                }
+                // 预取已执行 prewarm。429 期间的详情未命中直接排队，不旁路发起列表请求。
+                if (task.priority !== 'prefetch' && this.rateLimitedUntil <= GalleryMetaTransport.now()) {
+                    const meta = await PageMetaResolver.resolve(id);
+                    if (isCompleteMeta(meta, id)) {
+                        RuntimeMetrics.cacheHit++;
+                        cache.set(id, meta);
+                        return meta;
+                    }
+                }
+            } finally {
+                this.lookups.delete(id);
+            }
+
+            RuntimeMetrics.cacheMiss++;
+            return new Promise(resolve => {
+                task.resolve = resolve;
+                this.queuedMap.set(id, task);
+                if (task.priority === 'interactive') this.queue.unshift(task);
+                else this.queue.push(task);
+                this.trimQueue();
+                this.process();
+            });
         },
 
         prioritize(id) {
+            const lookup = this.lookups.get(id);
+            if (lookup) lookup.priority = 'interactive';
             GalleryMetaQueuePolicy.prioritizeBatch(
                 this.queue,
                 id,
@@ -10493,13 +11052,6 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.processing = true;
 
             while (this.queue.length > 0) {
-                const headId = this.queue[0].id;
-                if (!this.storeMisses.has(headId)) {
-                    // 命中或未命中都重新取队首：等待期间队列可能被 prioritize 重排。
-                    await this.resolveFromStore(headId);
-                    continue;
-                }
-
                 let now = GalleryMetaTransport.now();
                 if (this.rateLimitedUntil > now) {
                     await GalleryMetaTransport.sleep(this.rateLimitedUntil - now);
@@ -10513,15 +11065,14 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 await this.waitForWindowSlot();
 
                 const { id } = this.queue.shift();
-                if (!this.storeMisses.has(id)) {
-                    // 限流等待期间队首换成了尚未查过持久缓存的任务，放回去先查库。
-                    this.queue.unshift({ id });
-                    continue;
-                }
-                this.storeMisses.delete(id);
                 const queued = this.queuedMap.get(id);
                 if (!queued) continue;
                 this.queuedMap.delete(id);
+                const cached = cache.get(id);
+                if (cached) {
+                    queued.resolve(cached);
+                    continue;
+                }
 
                 this.pruneRecentRequests();
                 this.recentRequests.push(GalleryMetaTransport.now());
@@ -10568,27 +11119,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     };
 
     function getCompleteMeta(id, { priority = 'normal' } = {}) {
-        const cached = cache.get(id);
-        if (cached) {
-            RuntimeMetrics.cacheHit++;
-            return Promise.resolve(cached);
-        }
-
-        const storeGeneration = GalleryMetaStore.generation;
-        return PageMetaResolver.resolve(id).then(meta => {
-            if (isCompleteMeta(meta, id)) {
-                RuntimeMetrics.cacheHit++;
-                cache.set(id, meta);
-                return meta;
-            }
-            RuntimeMetrics.cacheMiss++;
-            const request = RequestQueue.enqueue(id, storeGeneration);
-            // 调用方入口处的 prioritize 只对已排队的 id 生效；新入队的交互请求在这里提到队首。
-            if (priority === 'interactive') {
-                RequestQueue.prioritize(id);
-            }
-            return request;
-        });
+        return RequestQueue.enqueue(id, { priority });
     }
 
     const pageObserver = new IntersectionObserver((entries, obs) => {
@@ -10682,9 +11213,14 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     }
 
     function runPageNumberDisplay(context = document) {
-        if (!Config.get('showPageNumbers')) return;
-
+        // GalleryMeta.refresh 总会传入本批上下文。记录增量，等本轮筛选完成后再判定可见性。
+        const showNumbers = Config.get('showPageNumbers');
+        const appended = context?.dataset?.nhInfiniteAppended === '1';
+        if (!appended) PrefetchManager.needsFullSync = true;
+        if (!showNumbers && !appended) return;
         const galleries = getGalleryNodes(context);
+        if (appended) galleries.forEach(gallery => PrefetchManager.pendingAppends.add(gallery));
+        if (!showNumbers) return;
         galleries.forEach(gallery => {
             cleanupLegacyPageBadges(gallery);
             const cover = gallery.querySelector('.cover');
@@ -10703,8 +11239,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         pauseQueueThreshold: 80,
         pending: new Set(),
         activeGalleries: new Set(),
-        observedGallerySet: new Set(),
+        observedIndexes: new Map(),
         observedGalleries: [],
+        pendingAppends: new Set(),
+        needsFullSync: true,
         initialized: false,
         scanTimer: null,
         resizeHandler: null,
@@ -10716,7 +11254,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.initialized = true;
             this.observer = new IntersectionObserver((entries) => {
                 entries.forEach(entry => {
-                    if (entry.isIntersecting) {
+                    if (entry.isIntersecting && this.observedIndexes.has(entry.target)) {
                         this.activeGalleries.add(entry.target);
                     } else {
                         this.activeGalleries.delete(entry.target);
@@ -10747,8 +11285,11 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             }
             this.pending.clear();
             this.activeGalleries.clear();
-            this.observedGallerySet.clear();
+            this.observedIndexes.clear();
             this.observedGalleries = [];
+            this.pendingAppends.clear();
+            this.needsFullSync = true;
+            this.needsSync = false;
             this.initialized = false;
         },
 
@@ -10779,36 +11320,48 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                     && Config.get('enableFullBlacklistHide'));
         },
 
-        getEligibleGalleries() {
-            return getGalleryNodes(document).filter(gallery =>
-                this.isVisibleGallery(gallery) && gallery.querySelector(GALLERY_SELECTORS.coverLink)
-            );
+        isEligible(gallery) {
+            return this.isVisibleGallery(gallery) && gallery.querySelector(GALLERY_SELECTORS.coverLink);
         },
 
         syncObservedGalleries() {
             if (!this.observer) return;
-            const galleries = this.getEligibleGalleries();
-            const nextSet = new Set(galleries);
+            if (!this.needsFullSync && this.pendingAppends.size) {
+                for (const gallery of this.pendingAppends) {
+                    if (this.observedIndexes.has(gallery) || !this.isEligible(gallery)) continue;
+                    this.observedIndexes.set(gallery, this.observedGalleries.length);
+                    this.observedGalleries.push(gallery);
+                    this.observer.observe(gallery);
+                }
+                this.pendingAppends.clear();
+                return;
+            }
 
-            this.observedGallerySet.forEach(gallery => {
-                if (nextSet.has(gallery)) return;
+            // 路由替换、重排或全量刷新时才重建顺序并解除失效节点。
+            this.needsFullSync = false;
+            this.pendingAppends.clear();
+            const galleries = getGalleryNodes(document).filter(gallery => this.isEligible(gallery));
+            const indexes = new Map();
+            galleries.forEach((gallery, index) => {
+                indexes.set(gallery, index);
+                if (!this.observedIndexes.has(gallery)) this.observer.observe(gallery);
+            });
+            this.observedIndexes.forEach((_, gallery) => {
+                if (indexes.has(gallery)) return;
                 this.observer.unobserve(gallery);
                 this.activeGalleries.delete(gallery);
             });
-
-            galleries.forEach(gallery => {
-                if (this.observedGallerySet.has(gallery)) return;
-                this.observer.observe(gallery);
-            });
-
-            this.observedGallerySet = nextSet;
+            this.observedIndexes = indexes;
             this.observedGalleries = galleries;
         },
 
-        getAnchorIndex(galleries) {
-            if (!galleries.length) return -1;
-            const firstActiveIndex = galleries.findIndex(gallery => this.activeGalleries.has(gallery) && this.isVisibleGallery(gallery));
-            return firstActiveIndex;
+        getAnchorIndex() {
+            let first = -1;
+            for (const gallery of this.activeGalleries) {
+                const index = this.observedIndexes.get(gallery);
+                if (index !== undefined && (first < 0 || index < first) && this.isVisibleGallery(gallery)) first = index;
+            }
+            return first;
         },
 
         async dispatchPrefetch() {
@@ -10824,7 +11377,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 const galleries = this.observedGalleries;
                 if (!galleries.length) return;
 
-                const anchor = this.getAnchorIndex(galleries);
+                const anchor = this.getAnchorIndex();
                 if (anchor < 0) return;
 
                 const start = Math.max(0, anchor - this.before);
@@ -10884,18 +11437,15 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             const targetId = String(id || '').trim();
             if (!/^\d+$/.test(targetId)) return Promise.resolve(null);
 
-            if (priority === 'interactive') {
-                RequestQueue.prioritize(targetId);
-            }
             return getCompleteMeta(targetId, { priority });
         },
 
         refresh(context = document, data = NhentaiUserscriptBridge.getData()) {
-            if (Array.isArray(data?.galleries) && data.galleries.length) {
+            const pageContext = PageMetaResolver.getContext();
+            const seeded = PageMetaResolver.seedFromUserscriptContext(pageContext, data);
+            if (!seeded && Array.isArray(data?.galleries) && data.galleries.length) {
                 PageMetaResolver.storeInlineEntries(data.galleries);
             }
-            const pageContext = PageMetaResolver.getContext();
-            PageMetaResolver.seedFromUserscriptContext(pageContext, data);
             PageMetaResolver.rememberUserscriptCurrentGallery(data);
             PrefetchManager.init();
             runPageNumberDisplay(context);
@@ -11040,11 +11590,41 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     })();
 
     const READING_MODE_PROGRESS_KEY = 'nh_reading_mode_progress_v1';
+    const READING_LIBRARY_KEY = 'nh_reading_library_v1';
+    const READING_RECORD_LIMIT = 200;
+
+    // 兼容旧备份的数字字符串，避免 true、[1] 等经 Number 转成有效页码。
+    function readingNumber(value) {
+        return typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
+    }
+
+    function validReadingTimestamp(value) {
+        return Number.isSafeInteger(value) && value >= 0 && value <= Date.now() + 86400000;
+    }
 
     const ReadingModeStorage = {
+        lastSave: null,
+
+        normalize(record) {
+            const page = readingNumber(record?.page);
+            const total = readingNumber(record?.total ?? 0);
+            const updatedAt = readingNumber(record?.updatedAt ?? 0);
+            // 旧版允许缺少总页数与时间，此时 0 代表未知。
+            if (!Number.isSafeInteger(page) || page < 1 || !Number.isSafeInteger(total) || total < 0
+                || (total && page > total) || !validReadingTimestamp(updatedAt)) return null;
+            return { page, total, updatedAt };
+        },
+
         parse(raw) {
             const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
-            return data && typeof data === 'object' && !Array.isArray(data) ? { ...data } : {};
+            if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
+            const all = {};
+            for (const [id, record] of Object.entries(data)) {
+                if (!/^\d+$/.test(id)) continue;
+                const normalized = this.normalize(record);
+                if (normalized) all[id] = normalized;
+            }
+            return all;
         },
 
         readAll() {
@@ -11056,48 +11636,48 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         },
 
         get(galleryId) {
-            if (!galleryId) return null;
-            const all = this.readAll();
-            const record = all[galleryId];
-            if (!record || typeof record !== 'object') return null;
-            const page = Number(record.page);
-            if (!Number.isSafeInteger(page) || page < 1) return null;
-            return {
-                page,
-                total: Number(record.total) || 0,
-                updatedAt: Number(record.updatedAt) || 0
-            };
+            return /^\d+$/.test(galleryId) ? this.readAll()[galleryId] || null : null;
         },
 
         set(galleryId, record, preserveExisting = false) {
-            if (!galleryId) return;
-            return this.merge({ [galleryId]: { ...record, updatedAt: record.updatedAt ?? Date.now() } }, preserveExisting);
+            const id = String(galleryId);
+            const next = this.normalize({ ...record, updatedAt: record?.updatedAt ?? Date.now() });
+            if (!/^\d+$/.test(id) || !next) return 0;
+
+            // close 会再次提交当前页。hasChangedPage 在首次翻页后一直为真，
+            // 因而还要比较本会话上次提交的页码，不能用远端页码的大小判断回读。
+            const active = typeof ReadingMode !== 'undefined' && ReadingMode.sessionId
+                && String(ReadingMode.currentGalleryId) === id;
+            const sessionId = active ? ReadingMode.sessionId : null;
+            const repeated = this.lastSave?.sessionId === sessionId
+                && this.lastSave.id === id && this.lastSave.page === next.page;
+            if (active) preserveExisting ||= !ReadingMode.hasChangedPage || repeated;
+            else if (record.updatedAt == null) preserveExisting ||= repeated || this.get(id)?.page === next.page;
+            this.lastSave = { sessionId, id, page: next.page };
+            return this.merge({ [id]: next }, preserveExisting);
         },
 
         // 只保留最近更新的 200 本。
         trim(all) {
             return Object.fromEntries(
                 Object.entries(all)
-                    .sort((a, b) => (Number(b[1]?.updatedAt) || 0) - (Number(a[1]?.updatedAt) || 0))
-                    .slice(0, 200)
+                    .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+                    .slice(0, READING_RECORD_LIMIT)
             );
         },
 
         // 只提交本次阅读或导入的记录，避免把旧缓存中已淘汰的作品带回来。
         merge(records, preserveExisting = false) {
-            if (!records || typeof records !== 'object') return 0;
+            if (!records || typeof records !== 'object' || Array.isArray(records)) return 0;
+            const incoming = this.parse(records);
             let merged = 0;
             GMCompat.updateValue(READING_MODE_PROGRESS_KEY, raw => {
                 const all = this.parse(raw);
                 merged = 0;
-                for (const [galleryId, record] of Object.entries(records)) {
-                    const page = Number(record?.page);
-                    if (!/^\d+$/.test(galleryId) || !Number.isSafeInteger(page) || page < 1) continue;
-                    const updatedAt = Number(record.updatedAt) || 0;
+                for (const [galleryId, record] of Object.entries(incoming)) {
                     const existing = all[galleryId];
-                    if (preserveExisting && existing?.page > 0) continue;
-                    if ((Number(existing?.updatedAt) || 0) > updatedAt) continue;
-                    all[galleryId] = { page, total: Number(record.total) || 0, updatedAt };
+                    if (existing && (preserveExisting || existing.updatedAt > record.updatedAt)) continue;
+                    all[galleryId] = record;
                     merged++;
                 }
                 return merged ? JSON.stringify(this.trim(all)) : undefined;
@@ -11105,6 +11685,167 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             return merged;
         }
     };
+
+    // watchValues 统一处理两种 GM 监听器及 focus / visibilitychange 兜底。
+    // 阅读中的远端变更只更新缓存，不移动正在看的页面。
+    GMCompat.watchValues([READING_MODE_PROGRESS_KEY], () => {
+        if (typeof ReadingMode === 'undefined' || typeof getGalleryNodes !== 'function' || ReadingMode.isOpen()) return;
+        ReadingMode.updateEntryButtonText();
+        applyReadingProgressBadges(document);
+    });
+
+    // 独立于页码进度的阅读库。公开方法均可 await，GM4 首次读取不依赖启动预读。
+    // 摘要与稍后阅读分别按 lastOpenedAt / readLaterAt 合并，取消标记也保留时间。
+    const ReadingLibrary = (() => {
+        const key = READING_LIBRARY_KEY;
+        let loading;
+
+        function normalize(input) {
+            if (typeof input?.galleryId !== 'string' && typeof input?.galleryId !== 'number') return null;
+            const galleryId = String(input.galleryId);
+            const total = readingNumber(input.total ?? 0);
+            const lastOpenedAt = readingNumber(input.lastOpenedAt ?? 0);
+            const readLaterAt = readingNumber(input.readLaterAt ?? 0);
+            if (!/^[1-9]\d*$/.test(galleryId) || !Number.isSafeInteger(total) || total < 0
+                || !validReadingTimestamp(lastOpenedAt) || !validReadingTimestamp(readLaterAt)) return null;
+            const languageIds = Array.isArray(input.languageIds) ? input.languageIds : [];
+            return {
+                galleryId,
+                title: typeof input.title === 'string' ? input.title.trim().slice(0, 512) : '',
+                thumbnail: typeof input.thumbnail === 'string' ? input.thumbnail.trim().slice(0, 2048) : '',
+                total,
+                languageIds: [...new Set(languageIds.map(readingNumber)
+                    .filter(id => Number.isSafeInteger(id) && id > 0).map(String))].slice(0, 32),
+                lastOpenedAt,
+                readLater: input.readLater === true,
+                readLaterAt
+            };
+        }
+
+        function combine(entries, input) {
+            const next = normalize(input);
+            if (!next) return false;
+            const current = entries[next.galleryId];
+            if (!current) {
+                entries[next.galleryId] = next;
+                return true;
+            }
+            const newer = next.lastOpenedAt >= current.lastOpenedAt;
+            const marked = next.readLaterAt > current.readLaterAt
+                || (!current.readLaterAt && !current.readLater && next.readLater);
+            if (!newer && !marked) return false;
+            const summary = newer ? next : current;
+            const flag = marked ? next : current;
+            entries[next.galleryId] = { ...summary, readLater: flag.readLater, readLaterAt: flag.readLaterAt };
+            return true;
+        }
+
+        function parse(raw) {
+            const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            const entries = {};
+            for (const record of Object.values(data?.entries ?? {})) combine(entries, record);
+            return { paused: data?.paused === true, entries };
+        }
+
+        function recent(state) {
+            const activity = item => Math.max(item.lastOpenedAt, item.readLaterAt);
+            return Object.values(state.entries).sort((a, b) => activity(b) - activity(a)).slice(0, READING_RECORD_LIMIT);
+        }
+
+        async function read() {
+            // 一次渲染的多次并发查询共享读取，下一次读取可见无监听器管理器上的跨页更改。
+            loading ??= GMCompat.refreshValues([key]).finally(() => { loading = null; });
+            await loading;
+            const raw = GMCompat.getValue(key);
+            if (GMCompat.hasReadError(key)) throw new Error('Reading library read failed');
+            return parse(raw);
+        }
+
+        async function update(edit) {
+            let result;
+            const ok = await GMCompat.updateValue(key, raw => {
+                const state = parse(raw);
+                result = edit(state);
+                if (result === undefined) return;
+                state.entries = Object.fromEntries(recent(state).map(item => [item.galleryId, item]));
+                return JSON.stringify(state);
+            });
+            if (!ok) throw new Error('Reading library write failed');
+            return result;
+        }
+
+        return {
+            async getAll() {
+                return recent(await read());
+            },
+            async get(galleryId) {
+                if (!/^[1-9]\d*$/.test(galleryId)) return null;
+                return (await read()).entries[galleryId] || null;
+            },
+            async upsert(summary) {
+                const lastOpenedAt = summary?.lastOpenedAt ?? Date.now();
+                return await update(({ entries, paused }) => {
+                    if (paused) return;
+                    const current = entries[summary?.galleryId];
+                    const item = { ...current, ...summary, lastOpenedAt };
+                    if (combine(entries, item)) return entries[item.galleryId];
+                }) ?? null;
+            },
+            async remove(galleryId) {
+                return await update(({ entries }) => {
+                    if (!Object.hasOwn(entries, galleryId)) return;
+                    delete entries[galleryId];
+                    return true;
+                }) ?? false;
+            },
+            clear() {
+                return update(state => {
+                    state.entries = {};
+                    return true;
+                });
+            },
+            async merge(records) {
+                if (!records || typeof records !== 'object') return 0;
+                return await update(({ entries }) => {
+                    let count = 0;
+                    for (const record of Object.values(records)) {
+                        if (combine(entries, record)) count++;
+                    }
+                    return count || undefined;
+                }) ?? 0;
+            },
+            async getReadLater() {
+                return recent(await read()).filter(item => item.readLater).sort((a, b) => b.readLaterAt - a.readLaterAt);
+            },
+            async toggleReadLater(galleryId, summary = {}) {
+                if (!/^[1-9]\d*$/.test(galleryId)) return null;
+                return await update(({ entries }) => {
+                    const current = entries[galleryId];
+                    const item = normalize({
+                        ...summary, ...current, galleryId,
+                        lastOpenedAt: current?.lastOpenedAt ?? 0,
+                        readLater: !current?.readLater,
+                        readLaterAt: Math.max(Date.now(), (current?.readLaterAt ?? 0) + 1)
+                    });
+                    if (!item) return;
+                    entries[galleryId] = item;
+                    return item.readLater;
+                }) ?? null;
+            },
+            async isReadLater(galleryId) {
+                return (await this.get(galleryId))?.readLater === true;
+            },
+            async isPaused() {
+                return (await read()).paused;
+            },
+            setPaused(paused) {
+                return update(state => {
+                    state.paused = paused === true;
+                    return state.paused;
+                });
+            }
+        };
+    })();
 
     // 列表封面上的阅读进度角标：与详情页按钮一致，读到第 2 页及以后才显示。
     function applyReadingProgressBadges(context, targetId = '') {
@@ -11138,6 +11879,15 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 ? getUIText('reading_progress_finished')
                 : `${page}${total ? `/${total}` : ''}`;
         });
+    }
+
+    function readerText(key, zh, en) {
+        const value = getUIText(key);
+        return value && value !== key ? value : Config.get('settingsLanguage') === 'en' ? en : zh;
+    }
+
+    function readerPageLabel(page) {
+        return readerText('reading_mode_page_number', '第 {page} 页', 'Page {page}').replace('{page}', page);
     }
 
     class ReaderView {
@@ -11186,6 +11936,19 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             overlay.innerHTML = `
                 <div class="nh-reading-scroller" tabindex="-1">
                     <div class="nh-reading-pages"></div>
+                    <div class="nh-reading-end">
+                        <strong>${readerText('reading_mode_finished', '已读完', 'End of gallery')}</strong>
+                        <div class="nh-reading-end-failures" hidden>
+                            <span></span>
+                            <button type="button" class="nh-reading-action" data-reader-action="retry-all"></button>
+                        </div>
+                        <div class="nh-reading-end-actions">
+                            <button type="button" class="nh-reading-action" data-reader-action="list">${readerText('reading_mode_back_list', '返回列表', 'Back to list')}</button>
+                            <button type="button" class="nh-reading-action" data-reader-action="detail">${readerText('reading_mode_detail', '作品详情', 'Gallery details')}</button>
+                            <button type="button" class="nh-reading-action" data-reader-action="restart">${readerText('reading_mode_restart', '从头再读', 'Read again')}</button>
+                            <button type="button" class="nh-reading-action" data-reader-action="exit">${readerText('reading_mode_close', '退出阅读', 'Exit reader')}</button>
+                        </div>
+                    </div>
                 </div>
                 <div class="nh-reading-corner" hidden></div>
                 <div class="nh-reading-scrollbar">
@@ -11195,6 +11958,15 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                     </div>
                 </div>
                 <div class="nh-reading-tools">
+                    <button type="button" class="nh-reading-action nh-reading-failure-count" hidden
+                        aria-expanded="false" aria-controls="nh-reading-failures" data-reader-action="failures"></button>
+                    <div id="nh-reading-failures" class="nh-reading-failures" hidden>
+                        <div class="nh-reading-failure-header">
+                            <button type="button" class="nh-reading-action" data-reader-action="retry-all"></button>
+                            <button type="button" class="nh-reading-action" data-reader-action="dismiss">${readerText('reading_mode_dismiss', '关闭', 'Close')}</button>
+                        </div>
+                        <div class="nh-reading-failure-list"></div>
+                    </div>
                     <div class="nh-reading-topbar">
                         ${action('close', 'reading_mode_close', 'reading_mode_close', 'reading_mode_short_close')}
                         <div class="nh-reading-title"></div>
@@ -11244,6 +12016,13 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.panel = 'display';
             this.scrollContainer = queryOne(overlay, '.nh-reading-scroller');
             this.pagesRoot = queryOne(overlay, '.nh-reading-pages');
+            this.endNode = queryOne(overlay, '.nh-reading-end');
+            this.endFailures = queryOne(overlay, '.nh-reading-end-failures');
+            this.failureButton = queryOne(overlay, '.nh-reading-failure-count');
+            this.failurePanel = queryOne(overlay, '.nh-reading-failures');
+            this.failureList = queryOne(overlay, '.nh-reading-failure-list');
+            this.retryButtons = queryAll(overlay, '[data-reader-action="retry-all"]');
+            this.failureRows = new Map();
             this.seekNode = queryOne(overlay, '.nh-reading-seek');
             this.adjustButtonNode = queryOne(overlay, '.nh-reading-adjust');
             this.adjustmentsNode = queryOne(overlay, '.nh-reading-adjustments');
@@ -11265,6 +12044,48 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.scrollbarItems = new Map();
             this.pageStates = new Map();
             this.syncScrollbarItems();
+        }
+
+        setFailuresVisible(visible) {
+            this.failurePanel.hidden = !visible;
+            this.failureButton.setAttribute('aria-expanded', String(visible));
+            if (visible) queryOne(this.failurePanel, '[data-reader-action="dismiss"]').focus({ preventScroll: true });
+            else if (this.failurePanel.contains(document.activeElement)) {
+                (this.failureButton.hidden ? this.overlay : this.failureButton).focus({ preventScroll: true });
+            }
+        }
+
+        updateFailures(failures, retrying, figure) {
+            const label = readerText('reading_mode_failed_count', '{count} 页失败', '{count} failed').replace('{count}', failures.size);
+            this.failureButton.textContent = queryOne(this.endFailures, 'span').textContent = label;
+            this.failureButton.hidden = this.endFailures.hidden = !failures.size;
+            if (!failures.size) this.setFailuresVisible(false);
+            const action = retrying ? readerText('reading_mode_cancel_retry', '取消重试', 'Cancel retries')
+                : readerText('reading_mode_retry_all', '全部重试', 'Retry all');
+            for (const button of this.retryButtons) button.textContent = action;
+            if (!figure) return;
+
+            // 只更新发生变化的行，保留长列表滚动位置及其他按钮的焦点。
+            const page = Number(figure.dataset.pageNumber);
+            let row = this.failureRows.get(page);
+            if (!failures.has(page)) {
+                row?.remove();
+                this.failureRows.delete(page);
+                return;
+            }
+            if (!row) {
+                row = document.createElement('div');
+                row.className = 'nh-reading-failure-row';
+                row.dataset.page = String(page);
+                row.innerHTML = `<span>${readerPageLabel(page)}</span>
+                    <button type="button" class="nh-reading-action" data-reader-action="locate">${readerText('reading_mode_locate', '定位', 'Go to')}</button>
+                    <button type="button" class="nh-reading-action" data-reader-action="retry">${readerText('reading_mode_retry_page', '重试', 'Retry')}</button>`;
+                this.failureRows.set(page, row);
+                let next = this.failureList.lastElementChild;
+                while (next && Number(next.dataset.page) > page) next = next.previousElementSibling;
+                this.failureList.insertBefore(row, next ? next.nextElementSibling : this.failureList.firstElementChild);
+            }
+            queryOne(row, '[data-reader-action="retry"]').disabled = figure.dataset.loadState === 'loading';
         }
 
         // 移动原节点，确保焦点顺序、快捷键与点击监听在横竖屏间保持一致。
@@ -11293,11 +12114,24 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 const last = Math.floor((i + 1) * this.totalPages / count);
                 const item = this.createScrollbarItem(first);
                 item.dataset.lastPage = String(last);
-                item.style.flexGrow = String(last - first + 1);
                 this.scrollbarTrack.appendChild(item);
                 this.paintSegment(item);
             }
             this.updateActiveScrollbarItem(this.activePage);
+            this.measureScrollbarItems();
+        }
+
+        // 轨道建立或页面重新排版时才读高度。没有布局时整条轨道统一按页数计权。
+        measureScrollbarItems() {
+            if (!this.scrollbarItems.size) return;
+            const heights = Array.from(this.pagesRoot?.children || [], figure => figure.offsetHeight);
+            const measured = heights.length === this.totalPages && heights.every(height => height > 0);
+            for (const [first, item] of this.scrollbarItems) {
+                const last = Number(item.dataset.lastPage);
+                let weight = 0;
+                for (let i = first; i <= last; i++) weight += measured ? heights[i - 1] : 1;
+                item.style.flexGrow = String(weight);
+            }
         }
 
         segmentFor(page) {
@@ -11317,17 +12151,19 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             const first = Number(item.dataset.pageNumber);
             const last = Number(item.dataset.lastPage);
             let loaded = 0;
+            let evicted = 0;
             let loading = false;
             let error = false;
             for (let i = first; i <= last; i++) {
                 const state = this.pageStates.get(i);
-                if (state === 'loaded') loaded++;
+                if (state === 'loaded' || state === 'evicted') loaded++;
+                if (state === 'evicted') evicted++;
                 if (state === 'loading') loading = true;
                 if (state === 'error') error = true;
             }
             // 部分加载、没有在途请求时按比例着色，避免一直显示加载中。
             const size = last - first + 1;
-            item.dataset.state = error ? 'error' : loading ? 'loading' : loaded === size ? 'loaded' : 'wait';
+            item.dataset.state = error ? 'error' : loading ? 'loading' : evicted === size ? 'evicted' : loaded === size ? 'loaded' : 'wait';
             item.style.backgroundSize = loaded && loaded < size ? '100% ' + (loaded / size * 100) + '%' : '';
         }
 
@@ -11348,13 +12184,66 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         }
     }
 
-    // 每个阅读会话持有独立订阅。页面占位与已经挂载的图片保留到关闭。
+    // 只遍历仍持有原图的小窗口，保留所有页面的排版和加载记录。
+    class ReaderImageRetention {
+        constructor(owner) {
+            this.owner = owner;
+            this.resident = new Set();
+        }
+
+        moveTo(index, mobile, preload) {
+            const behind = mobile ? 5 : 10;
+            this.first = index - behind;
+            this.last = index + Math.max(behind - 1, readingPreloadCount(mobile, preload) + 2);
+            this.trim();
+        }
+
+        outside(img) {
+            const index = Number(img.dataset.pageNumber) - 1;
+            return index < this.first || index > this.last;
+        }
+
+        loaded(img) {
+            this.resident.add(img);
+            if (this.owner.paused || !this.outside(img)) return;
+            // 合并远处迟到的加载事件。连续命中缓存时不等定时器，避免批量重试撑大窗口。
+            if (this.resident.size > this.last - this.first + 1) this.trim();
+            else if (!this.timer) this.timer = setTimeout(() => this.trim(), 250);
+        }
+
+        trim() {
+            this.cancelTimer();
+            if (this.owner.paused) return;
+            const discard = [...this.resident].filter(img => this.outside(img)
+                && !this.owner.isVisible(img.closest('.nh-reading-page')));
+            for (const img of discard) {
+                this.resident.delete(img);
+                this.owner.setImageState(img, 'evicted');
+                img.removeAttribute('src');
+                this.owner.lazyObserver?.observe(img);
+            }
+        }
+
+        cancelTimer() {
+            clearTimeout(this.timer);
+            this.timer = null;
+        }
+
+        dispose() {
+            this.cancelTimer();
+            this.resident.clear();
+        }
+    }
+
     class ReaderImages {
         constructor(meta, view) {
             this.pagesRoot = view.pagesRoot;
             this.scrollContainer = view.scrollContainer;
             this.view = view;
             this.pending = new Map();
+            this.retention = new ReaderImageRetention(this);
+            this.failures = new Map();
+            this.batch = null;
             this.paused = false;
             this.preload = Config.get('readingModePreloadAhead');
             this.events = new AbortController();
@@ -11373,6 +12262,9 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.events.abort();
             this.lazyObserver?.disconnect();
             this.lazyObserver = null;
+            this.retention?.dispose();
+            this.batch = null;
+            this.failures?.clear();
             this.releasePending();
             ImageLoader.setReaderLimit(0);
         }
@@ -11386,6 +12278,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             if (this.paused === paused) return;
             this.paused = paused;
             if (paused) {
+                this.retention?.cancelTimer();
                 this.lazyObserver?.disconnect();
                 this.lazyObserver = null;
             } else {
@@ -11393,62 +12286,138 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             }
         }
 
-        setFigureLoadState(figure, loadState) {
+        setImageState(img, loadState) {
+            img.dataset.loadState = loadState;
+            if (loadState === 'wait' || loadState === 'evicted') delete img.dataset.loaded;
+            else img.dataset.loaded = loadState === 'loaded' ? 'true' : loadState;
+            const figure = img.closest('.nh-reading-page');
             if (!figure) return;
+            const page = Number(figure.dataset.pageNumber);
             figure.dataset.loadState = loadState;
             figure.classList.toggle('is-loading', loadState === 'loading');
             figure.classList.toggle('is-loaded', loadState === 'loaded');
             figure.classList.toggle('is-error', loadState === 'error');
+            figure.classList.toggle('is-evicted', loadState === 'evicted');
             this.view.updateScrollbarItem(figure.dataset.pageNumber, loadState);
+            if (loadState === 'error') {
+                this.failures.set(page, figure);
+                if (!figure.querySelector('.nh-reading-retry')) {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'nh-reading-action nh-reading-retry';
+                    button.textContent = readerPageLabel(page) + ' · ' + readerText('reading_mode_retry', '加载失败，点击重试', 'Failed to load. Click to retry');
+                    figure.appendChild(button);
+                }
+            } else if (!this.failures?.has(page)) return;
+            else if (loadState === 'loading') figure.querySelector('.nh-reading-retry')?.remove();
+            else if (loadState === 'loaded') this.failures.delete(page);
+
+            // 重试中仍计入未解决页，直到 DOM 图片真正加载完成。
+            if (loadState !== 'loading' && this.batch?.running.delete(figure)) this.pumpRetries();
+            this.view.updateFailures(this.failures, !!this.batch, figure);
+        }
+
+        setPageRatio(img, width, height) {
+            if (!(width > 0 && height > 0)) return;
+            const figure = img.closest('.nh-reading-page');
+            figure.style.aspectRatio = img.style.aspectRatio = `${width}/${height}`;
+            figure.classList.add('has-ratio');
+        }
+
+        isMountedRequest(img) {
+            return img.matches('img[data-page-number]') && img.dataset.loadState === 'loading'
+                && !this.pending.has(img) && img.hasAttribute('src');
         }
 
         handleImageLoad(event) {
             const img = event.target;
-            if (!img.matches('img[data-page-number]')) return;
-            const figure = img.closest('.nh-reading-page');
-            if (!img.style.aspectRatio && img.naturalWidth && img.naturalHeight) {
-                img.style.aspectRatio = `${img.naturalWidth}/${img.naturalHeight}`;
-            }
-            img.dataset.loadState = 'loaded';
-            img.dataset.loaded = 'true';
-            this.setFigureLoadState(figure, 'loaded');
+            if (!this.isMountedRequest(img)) return;
+            if (!img.style.aspectRatio) this.setPageRatio(img, img.naturalWidth, img.naturalHeight);
+            this.setImageState(img, 'loaded');
+            this.retention.loaded(img);
         }
 
         handleImageError(event) {
             const img = event.target;
-            if (!img.matches('img[data-page-number]')) return;
-            const figure = img.closest('.nh-reading-page');
-            img.dataset.loadState = 'error';
-            img.dataset.loaded = 'error';
-            this.setFigureLoadState(figure, 'error');
+            if (!this.isMountedRequest(img)) return;
+            img.removeAttribute('src');
+            this.setImageState(img, 'error');
         }
 
         // 所有图片服务器都失败后，点击该页从第一个服务器重新加载。
-        retryFigure(figure) {
-            if (figure?.dataset.loadState !== 'error') return;
+        retryFigure(figure, priority = 'current') {
+            if (this.paused || figure?.dataset.loadState !== 'error') return;
             const img = queryOne(figure, 'img');
             if (!img) return;
-            // 先清空 src，确保同一地址会重新发起请求。
-            img.removeAttribute('src');
+            if (this.batch?.waiting.delete(figure)) this.batch.running.add(figure);
             img.dataset.loadState = 'wait';
-            this.loadImage(img, 'current');
+            this.loadImage(img, priority);
+        }
+
+        isVisible(figure) {
+            const root = this.scrollContainer;
+            return root && figure.offsetTop < root.scrollTop + root.clientHeight
+                && figure.offsetTop + figure.offsetHeight > root.scrollTop;
+        }
+
+        retryAll() {
+            if (this.batch || !this.failures.size) return;
+            // 只处理点击瞬间的失败快照。再次失败或后来新增的页不进入本轮。
+            const failed = [...this.failures.values()].filter(figure => figure.dataset.loadState === 'error');
+            if (!failed.length) return;
+            this.batch = { waiting: new Set(failed), running: new Set() };
+            this.prioritizeVisibleRetries();
+            this.pumpRetries();
+            this.view.updateFailures(this.failures, !!this.batch);
+        }
+
+        prioritizeVisibleRetries() {
+            if (!this.batch?.waiting.size) return;
+            const { waiting } = this.batch;
+            const visible = [...waiting].filter(figure => this.isVisible(figure));
+            if (visible.length) this.batch.waiting = new Set([...visible, ...waiting]);
+        }
+
+        pumpRetries() {
+            const batch = this.batch;
+            if (!batch) return;
+            if (!batch.waiting.size && !batch.running.size) this.batch = null;
+            if (!batch.waiting.size || this.paused) return;
+            const limit = ImageLoader.snapshot().readerLimit;
+            for (const figure of batch.waiting) {
+                if (batch.running.size >= limit) break;
+                this.retryFigure(figure, this.isVisible(figure) ? 'current' : 'preload');
+            }
+        }
+
+        cancelRetries() {
+            if (!this.batch) return;
+            const { running } = this.batch;
+            this.batch = null;
+            for (const figure of running) {
+                const img = queryOne(figure, 'img');
+                this.pending.get(img)?.cancel();
+                this.pending.delete(img);
+                img.removeAttribute('src');
+                this.setImageState(img, 'error');
+            }
+            this.view.updateFailures(this.failures, false);
         }
 
         loadImage(img, priority = 'nearby') {
             if (!img || this.paused || this.events.signal.aborted) return;
             if (this.pending.has(img)) return this.pending.get(img).promote(priority);
-            if (img.dataset.loadState !== 'wait') return;
+            if (!['wait', 'evicted'].includes(img.dataset.loadState)) return;
             const request = ImageLoader.subscribe(img.dataset.path || [img.dataset.src], priority, true);
+            request.previousState = img.dataset.loadState;
             this.pending.set(img, request);
-            img.dataset.loadState = 'loading';
-            img.dataset.loaded = 'loading';
-            this.setFigureLoadState(img.closest('.nh-reading-page'), 'loading');
+            this.setImageState(img, 'loading');
             request.promise.then(url => {
                 if (this.pending.get(img) !== request) return;
                 this.pending.delete(img);
                 this.lazyObserver?.unobserve?.(img);
                 if (url) img.src = url;
-                else this.handleImageError({ target: img });
+                else this.setImageState(img, 'error');
             });
         }
 
@@ -11463,25 +12432,26 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         releaseOutsideWindow(img, request) {
             if (!request.queued || this.nearby?.has(img)) return;
             const figure = img.closest('.nh-reading-page');
-            const root = this.scrollContainer;
-            if (root && figure.offsetTop < root.scrollTop + root.clientHeight
-                && figure.offsetTop + figure.offsetHeight > root.scrollTop) return;
+            if (this.isVisible(figure) || this.failures?.has(Number(figure.dataset.pageNumber))) return;
             request.cancel();
             this.pending.delete(img);
-            img.dataset.loadState = 'wait';
-            delete img.dataset.loaded;
-            this.setFigureLoadState(figure, 'wait');
+            this.setImageState(img, request.previousState);
             this.lazyObserver?.observe(img);
         }
 
         primeNearbyImages(pageIndex, priority = 'current') {
-            if (this.paused) return;
+            if (this.paused || this.events?.signal.aborted) return;
             const figures = this.pagesRoot.children;
-            const offsets = nearbyReadingOffsets(ImageLoader.mobile(), Config.get('readingModePreloadAhead'));
+            const mobile = ImageLoader.mobile();
+            const preload = Config.get('readingModePreloadAhead');
+            this.retention?.moveTo(pageIndex, mobile, preload);
+            const offsets = nearbyReadingOffsets(mobile, preload);
             const targets = offsets.map(offset => figures[pageIndex + offset]?.querySelector('img'));
             this.nearby = new Set(targets);
             for (const [img, request] of this.pending) this.releaseOutsideWindow(img, request);
             targets.forEach((img, i) => this.loadImage(img, i === 0 ? priority : 'nearby'));
+            this.prioritizeVisibleRetries();
+            this.pumpRetries();
         }
 
         setupLazyObserver() {
@@ -11503,7 +12473,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             });
 
             queryAll(this.pagesRoot, 'img').forEach(img => {
-                if (img.dataset.loadState === 'wait' || this.pending.get(img)?.queued) this.lazyObserver.observe(img);
+                if (['wait', 'evicted'].includes(img.dataset.loadState) || this.pending.get(img)?.queued) this.lazyObserver.observe(img);
             });
         }
 
@@ -11512,7 +12482,6 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             figure.className = 'nh-reading-page';
             figure.dataset.pageNumber = String(index + 1);
             figure.dataset.loadState = 'wait';
-            figure.dataset.retryText = getUIText('reading_mode_retry');
 
             const img = document.createElement('img');
             img.alt = `Page ${index + 1}`;
@@ -11530,11 +12499,8 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 if (fallbackSrc) img.dataset.src = fallbackSrc;
             }
 
-            if (pageData.width && pageData.height) {
-                img.style.aspectRatio = `${pageData.width}/${pageData.height}`;
-            }
-
             figure.appendChild(img);
+            this.setPageRatio(img, pageData.width, pageData.height);
             return figure;
         }
     }
@@ -11695,6 +12661,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.overlay.style.setProperty('--nh-cinema', ReaderSettings.backgrounds[background]);
             this.view.corner.hidden = !corner;
             ImageLoader.setReaderLimit(concurrency);
+            this.images.pumpRetries();
             const choices = { panel: this.view.panel, background, concurrency };
             queryAll(this.view.adjustmentsNode, '[data-panel]').forEach(node => {
                 node.hidden = node.dataset.panel !== this.view.panel;
@@ -11720,6 +12687,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         },
 
         setAdjustmentsVisible(visible) {
+            if (visible) this.view.setFailuresVisible(false);
             this.view.adjustmentsNode.parentElement.classList.toggle('is-adjusting', visible);
             this.view.adjustmentsNode.hidden = !visible;
             this.view.adjustButtonNode.setAttribute('aria-expanded', String(visible));
@@ -11738,7 +12706,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.overlay.classList.toggle('is-tools-visible', isVisible);
             this.view.toolRoot.setAttribute('aria-hidden', isVisible ? 'false' : 'true');
             this.view.toolRoot.inert = !isVisible;
-            if (!isVisible) this.setAdjustmentsVisible(false);
+            if (!isVisible) {
+                this.setAdjustmentsVisible(false);
+                this.view.setFailuresVisible(false);
+            }
         },
 
         scheduleToolsAutoHide(delay = 3500) {
@@ -11756,7 +12727,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 
         hideTools(options = {}) {
             const force = options.force === true;
-            if (!force && !this.view.adjustmentsNode?.hidden) return;
+            if (!force && (!this.view.adjustmentsNode?.hidden || this.view.failurePanel?.hidden === false)) return;
             if (!force && (this.isDraggingScrollbar || this.view.toolRoot?.matches(':active'))) {
                 this.scheduleToolsAutoHide();
                 return;
@@ -11788,9 +12759,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 this.view.fitButtonNode.setAttribute('aria-label', label);
             }
             this.updateToolValues();
-            requestAnimationFrame(() => {
-                this.updateScrollbarThumb();
-            });
+            this.scheduleScrollbarThumbUpdate();
         },
 
         // 拖动时没有空闲计时器，停在中途也不会启动加载。滚轮缩放则在布局稳定后恢复。
@@ -11867,10 +12836,12 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         },
 
         toggleFitMode() {
+            this.pauseImages();
             Config.set('readingModeFitMode', this.getFitMode() === 'height' ? 'width' : 'height');
             this.applyOverlayPreferences();
             this.scrollToPage(this.currentPage);
             this.scrollContainer.scrollLeft = (this.scrollContainer.scrollWidth - this.scrollContainer.clientWidth) / 2;
+            this.resumeImages(140);
         },
 
         setAutoScrollSpeed(value) {
@@ -11884,6 +12855,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.view.autoScrollButtonNode?.setAttribute('aria-pressed', this.autoScrolling ? 'true' : 'false');
         },
 
+        readingHeight() {
+            return this.pagesRoot.offsetHeight || this.scrollContainer.scrollHeight;
+        },
+
         startAutoScroll() {
             if (this.autoScrolling || !this.scrollContainer) return;
             this.autoScrolling = true;
@@ -11894,16 +12869,24 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             const step = (timestamp) => {
                 const scroller = this.scrollContainer;
                 if (!this.autoScrolling || !scroller) return;
+                const state = this.pagesRoot.children[this.currentPage - 1]?.dataset.loadState;
+                if (state === 'loading' || state === 'wait' || state === 'evicted' || this.images.paused) {
+                    // 等待期间不积累位移。失败页仍可手动重试，不把自动滚动永久卡住。
+                    lastTimestamp = timestamp;
+                    this.autoScrollFrame = requestAnimationFrame(step);
+                    return;
+                }
                 if (lastTimestamp) {
                     // 标签页切到后台再回来时 dt 会很大，限制单帧位移。
                     const elapsed = Math.min(100, timestamp - lastTimestamp);
                     this.autoScrollCarry += (this.getAutoScrollSpeed() * elapsed) / 1000;
                     const distance = Math.trunc(this.autoScrollCarry);
-                    if (distance > 0) {
+                    const end = this.readingHeight() - scroller.clientHeight;
+                    if (distance > 0 && scroller.scrollTop < end) {
                         this.autoScrollCarry -= distance;
-                        scroller.scrollTop += distance;
+                        scroller.scrollTop = Math.min(end, scroller.scrollTop + distance);
                     }
-                    if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1) {
+                    if (scroller.scrollTop >= end - 1) {
                         this.stopAutoScroll();
                         return;
                     }
@@ -11995,6 +12978,11 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         },
 
         requestClose() {
+            if (this.view.failurePanel?.hidden === false) {
+                this.view.setFailuresVisible(false);
+                this.scheduleToolsAutoHide();
+                return;
+            }
             if (this.view.adjustmentsNode.hidden) {
                 this.close();
                 return;
@@ -12104,13 +13092,12 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 this.stopAutoScroll();
                 return;
             }
-            if (this.pinchState || event.target.closest('.nh-reading-page.is-error')) return;
+            if (this.pinchState || event.target.closest('.nh-reading-page.is-error, .nh-reading-end button')) return;
             if (start.wasScrolling || Date.now() - start.downAt > 320
                 || Math.abs(this.scrollContainer.scrollTop - start.scrollTop) > 2
                 || Date.now() - this.lastReaderScrollAt < 180) return;
-            if (!this.view.adjustmentsNode.hidden) {
-                this.setAdjustmentsVisible(false);
-                this.scheduleToolsAutoHide();
+            if (!this.view.adjustmentsNode.hidden || this.view.failurePanel?.hidden === false) {
+                this.requestClose();
                 return;
             }
             if (this.overlay.classList.contains('is-tools-visible')) this.hideTools({ force: true });
@@ -12239,7 +13226,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             const y = view.pointerY == null ? -1 : view.pointerY - view.scrollbarTrack.getBoundingClientRect().top;
             const hit = y >= top && y <= top + height;
             view.scrollbarRoot.classList.toggle('is-hovering', hit);
-            if (hit || this.isDraggingScrollbar) {
+            if (hit) {
                 const label = this.pageLabel();
                 if (view.scrollbarPopper.textContent !== label) view.scrollbarPopper.textContent = label;
                 this.positionScrollbarPopper(top + height / 2);
@@ -12352,7 +13339,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         syncCurrentPage() {
             const scroller = this.scrollContainer;
             if (!scroller || this.viewportChanged() || scroller.scrollTop === this.layoutScrollTop) return;
-            const page = findReadingPage(this.pagesRoot.children, scroller.scrollTop, scroller.clientHeight, scroller.scrollHeight);
+            const page = findReadingPage(this.pagesRoot.children, scroller.scrollTop, scroller.clientHeight, this.readingHeight());
             this.updateCurrentPageByFigure(this.pagesRoot.children[page - 1]);
         },
 
@@ -12393,12 +13380,21 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 
             if (event.key === 'Tab') {
                 this.showTools();
-                const controls = queryAll(this.view.toolRoot, 'button:enabled, input:enabled').filter(node => node.getClientRects().length);
-                const index = controls.indexOf(document.activeElement);
-                if (index < 0 || (event.shiftKey ? index === 0 : index === controls.length - 1)) {
-                    consume();
-                    controls[event.shiftKey ? controls.length - 1 : 0]?.focus();
+                const panel = this.view.failurePanel;
+                const controls = queryAll(panel.hidden ? this.view.toolRoot : panel, 'button:enabled, input:enabled')
+                    .filter(node => node.getClientRects().length);
+                // 页内重试和收尾操作仅在当前视口参与 Tab，避免从开头跳到几百页后。
+                if (panel.hidden) {
+                    const { top, bottom } = this.scrollContainer.getBoundingClientRect();
+                    for (const button of queryAll(this.scrollContainer, 'button:enabled')) {
+                        const rect = button.getBoundingClientRect();
+                        if (rect.height && rect.bottom > top && rect.top < bottom) controls.push(button);
+                    }
                 }
+                const index = controls.indexOf(document.activeElement);
+                consume();
+                const next = event.shiftKey ? (index <= 0 ? controls.length - 1 : index - 1) : (index + 1) % controls.length;
+                controls[next]?.focus();
                 return;
             }
             if (event.key === ' ' && event.target.closest?.('button')) return;
@@ -12508,6 +13504,42 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             updateLayout();
         },
 
+        handleReaderAction(event) {
+            const button = event.target.closest('[data-reader-action]');
+            if (!button) return;
+            const action = button.dataset.readerAction;
+            const page = Number(button.closest('[data-page]')?.dataset.page);
+            this.stopAutoScroll();
+            if (action === 'failures') {
+                this.setAdjustmentsVisible(false);
+                this.view.setFailuresVisible(this.view.failurePanel.hidden);
+            } else if (action === 'dismiss') {
+                this.requestClose();
+            } else if (action === 'retry-all') {
+                if (this.images.batch) this.images.cancelRetries();
+                else this.images.retryAll();
+            } else if (action === 'retry') {
+                this.images.retryFigure(this.images.failures.get(page));
+            } else if (action === 'locate' || action === 'restart') {
+                this.hideTools({ force: true });
+                this.scrollToPage(action === 'restart' ? 1 : page);
+                const target = action === 'locate' && this.images.failures.get(page)?.querySelector('.nh-reading-retry');
+                (target || this.overlay).focus({ preventScroll: true });
+            } else if (action === 'list' || action === 'detail' || action === 'exit') {
+                let url;
+                if (action === 'detail' && getCurrentGalleryIdFromLocation() !== this.currentGalleryId) {
+                    url = `/g/${this.currentGalleryId}/`;
+                } else if (action === 'list' && isGalleryDetailRoute()) {
+                    // 直达详情时没有可靠的站内列表历史，不盲目 history.back()。
+                    const previous = document.referrer ? new URL(document.referrer) : null;
+                    const list = /^\/(?:search|user\/favorites|(?:tag|artist|group|parody|character|language|category)\/[^/]+)?\/?$/;
+                    url = previous?.origin === location.origin && list.test(previous.pathname) ? previous.href : '/';
+                }
+                this.close({ fromNavigation: !!url });
+                if (url) location.assign(url);
+            }
+        },
+
         buildOverlay(meta) {
             this.view = new ReaderView(this.totalPages);
             const overlay = this.overlay;
@@ -12531,7 +13563,11 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.updateAutoScrollButton();
 
             this.view.toolRoot?.addEventListener('pointerdown', (event) => this.handleToolPanelActivity(event));
-            this.view.toolRoot.addEventListener('click', event => event.stopPropagation());
+            this.view.toolRoot.addEventListener('click', event => {
+                event.stopPropagation();
+                this.handleReaderAction(event);
+            });
+            this.view.endNode.addEventListener('click', event => this.handleReaderAction(event));
             this.view.toolRoot.addEventListener('focusin', event => {
                 this.handleToolPanelActivity(event);
                 if (event.target.matches('input[type=number]')) event.target.select();
@@ -12660,8 +13696,14 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 this.images.setupLazyObserver();
                 // 横竖屏或全屏切换后，适应高度以滚动区的实际高度为准。
                 this.viewport = { width: this.scrollContainer.clientWidth, height: this.scrollContainer.clientHeight };
+                const view = this.view;
                 this.resizeObserver = new ResizeObserver(entries => {
-                    if (!this.view) return;
+                    if (this.view !== view) return;
+                    if (entries.some(entry => entry.target === this.pagesRoot)) {
+                        view.measureScrollbarItems();
+                        this.updateScrollbarThumb();
+                    }
+                    if (entries.some(entry => entry.target === view.endNode)) this.updateScrollbarThumb();
                     // 轨道独立于工具栏，仅在视口变化或切换紧凑布局时重新测量。
                     if (entries.some(entry => entry.target === this.view.scrollbarTrack)) {
                         if (!this.view.scrollbarTrack.clientHeight) {
@@ -12674,16 +13716,20 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                     const { clientWidth, clientHeight } = this.scrollContainer;
                     this.view.syncScrollbarItems();
                     if (this.viewportChanged()) {
+                        this.pauseImages();
                         const anchor = this.resizeAnchor;
                         if (anchor?.page.offsetHeight) {
                             this.scrollContainer.scrollTop = anchor.page.offsetTop + anchor.ratio * anchor.page.offsetHeight;
                             this.layoutScrollTop = this.scrollContainer.scrollTop;
                         }
+                        this.resumeImages(140);
                     }
                     this.viewport = { width: clientWidth, height: clientHeight };
                     this.updateScrollbarThumb();
                 });
                 this.resizeObserver.observe(this.scrollContainer);
+                this.resizeObserver.observe(this.pagesRoot);
+                this.resizeObserver.observe(this.view.endNode);
                 this.resizeObserver.observe(this.view.scrollbarTrack);
                 this.bindKeydown();
                 this.bindPopstate();
@@ -13241,8 +14287,63 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     const PreviewModal = (() => {
         let active = null;
         const t = key => getUIText(key);
+        function previewLabel(key, zh, en) {
+            const label = t(key);
+            return label && label !== key ? label : getSettingsLanguage() === 'en' ? en : zh;
+        }
+        const resizeOwners = new WeakMap();
+        const dirtyCards = new Set();
+        let resizeObserver = null;
+        let layoutPending = false;
+
+        function unobserveCard(card) {
+            dirtyCards.delete(card);
+            for (const node of card.targets) {
+                if (resizeOwners.get(node) !== card) continue;
+                resizeObserver.unobserve(node);
+                resizeOwners.delete(node);
+            }
+        }
+
+        function positionButtons() {
+            layoutPending = false;
+            const updates = [];
+            for (const card of dirtyCards) {
+                const { gallery, img, remove, btn } = card;
+                if (!btn.isConnected || !gallery.isConnected) {
+                    unobserveCard(card);
+                    continue;
+                }
+                // caption 可能在流内，也可能悬在卡片下方。读完本帧所有矩形再写样式。
+                const rect = gallery.getBoundingClientRect();
+                const cover = img.getBoundingClientRect();
+                const corner = remove?.getBoundingClientRect();
+                const collision = corner?.width && corner.right > cover.right - 48 && corner.bottom > cover.bottom - 48;
+                updates.push({
+                    btn,
+                    bottom: Math.max(8, rect.bottom - cover.bottom + 8) + 'px',
+                    right: Math.max(8, rect.right - (collision ? corner.left : cover.right) + 8) + 'px'
+                });
+            }
+            dirtyCards.clear();
+            for (const { btn, bottom, right } of updates) {
+                if (btn.style.bottom !== bottom) btn.style.bottom = bottom;
+                if (btn.style.right !== right) btn.style.right = right;
+            }
+        }
+
+        function onResize(entries) {
+            for (const entry of entries) {
+                const card = resizeOwners.get(entry.target);
+                if (card) dirtyCards.add(card);
+            }
+            if (layoutPending || !dirtyCards.size) return;
+            layoutPending = true;
+            requestAnimationFrame(positionButtons);
+        }
 
         function mount(gallery, link, id, signal) {
+            if (signal.aborted) return;
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'nh-preview-launch-btn';
@@ -13252,21 +14353,15 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             btn.innerHTML = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 9V4h5m8 0h5v5m0 6v5h-5M8 20H3v-5"/><circle cx="12" cy="12" r="3"/></svg>';
             gallery.append(btn);
             const img = link.querySelector('img') || link;
-            const observer = new ResizeObserver(() => {
-                // caption 可能在流内，也可能悬在卡片下方。
-                const rect = gallery.getBoundingClientRect();
-                const cover = img.getBoundingClientRect();
-                const remove = gallery.querySelector('.remove-button')?.getBoundingClientRect();
-                const collision = remove?.width && remove.right > cover.right - 48 && remove.bottom > cover.bottom - 48;
-                btn.style.bottom = Math.max(8, rect.bottom - cover.bottom + 8) + 'px';
-                btn.style.right = Math.max(8, rect.right - (collision ? remove.left : cover.right) + 8) + 'px';
-            });
-            observer.observe(gallery);
-            observer.observe(img);
             const remove = gallery.querySelector('.remove-button');
-            if (remove) observer.observe(remove);
+            const card = { gallery, img, remove, btn, targets: remove ? [gallery, img, remove] : [gallery, img] };
+            resizeObserver ??= new ResizeObserver(onResize);
+            for (const node of card.targets) {
+                resizeOwners.set(node, card);
+                resizeObserver.observe(node);
+            }
             signal.addEventListener('abort', () => {
-                observer.disconnect();
+                unobserveCard(card);
                 if (active?.btn === btn) close(location.href === active.route ? undefined : 'navigation');
             }, { once: true });
             btn.onclick = event => {
@@ -13343,7 +14438,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                         <span hidden></span>
                     </div>
                 </div>
-                ${button('read','reading_mode_enter')}
+                <div class="nh-light-actions">${button('read','reading_mode_enter')}</div>
                 <aside id="nh-light-drawer" tabindex="0" hidden></aside>`;
             const s = active = {
                 root, btn, id, controller: new AbortController(), sessionId: crypto.randomUUID(),
@@ -13368,14 +14463,16 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             const $ = selector => root.querySelector(selector);
             const title = $('#nh-preview-title'), drawer = $('aside'), tags = $('.nh-light-tags');
             const read = $('.nh-light-read'), retry = $('.nh-light-retry'), wait = $('.nh-light-wait');
-            const img = $('img'), seek = $('input'), tip = $('.nh-light-slider span');
+            const actions = $('.nh-light-actions'), seek = $('input'), tip = $('.nh-light-slider span');
+            let img = $('img'), firstImage = img, pendingImage = null;
+            let resume = null;
             const prev = $('.nh-light-prev'), next = $('.nh-light-next');
             title.textContent = link.closest('.gallery').querySelector('.caption')?.textContent || '#' + id;
             $('a').href = link.href;
             tags.setAttribute('aria-controls', drawer.id);
             tags.setAttribute('aria-expanded', 'false');
-            read.hidden = !ReadingMode.isEnabled();
-            (supportsPopupPreview() ? $('.nh-light-top') : $('.nh-light-bottom')).append(read);
+            actions.hidden = !ReadingMode.isEnabled();
+            (supportsPopupPreview() ? $('.nh-light-top') : $('.nh-light-bottom')).append(actions);
             document.body.append(root);
             document.documentElement.classList.add('nh-preview-open');
             root.showModal();
@@ -13393,19 +14490,27 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             }, { capture: true, signal });
             const current = () => isSessionCurrent(sessionId);
             const setStatus = status => {
-                img.hidden = status !== 'ok';
                 retry.hidden = status !== 'error';
                 wait.hidden = status !== 'loading';
                 root.setAttribute('aria-busy', String(!wait.hidden));
             };
+            function discardPendingImage() {
+                if (!pendingImage) return;
+                pendingImage.onload = pendingImage.onerror = null;
+                pendingImage.removeAttribute('src');
+                pendingImage = null;
+            }
+            signal.addEventListener('abort', discardPendingImage, { once: true });
+
             function show(page, force = false) {
                 if (!current() || !s.meta || s.openingReader) return;
                 page = clampPreviewPage(page, s.meta.pages.length);
                 if (!force && page === s.curr) return;
                 s.curr = page;
                 const req = ++s.req;
+                const isLatest = () => current() && s.req === req;
+                discardPendingImage();
                 setStatus('loading');
-                img.removeAttribute('src');
                 $('output').textContent = page + ' / ' + seek.max;
                 prev.disabled = page === 1;
                 next.disabled = page === Number(seek.max);
@@ -13418,13 +14523,32 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 s.currentImage = request;
                 preloadPreviewImages(s.meta, s);
                 request.promise.then(url => {
-                    if (!current() || s.curr !== page || s.req !== req) return;
+                    if (!isLatest()) return;
                     s.currentImage = null;
-                    if (url) {
+                    if (!url) return setStatus('error');
+                    // 预取成功不保证展示请求成功。每次使用独立节点，旧页保留到新图真正加载完成。
+                    const incoming = firstImage || document.createElement('img');
+                    firstImage = null;
+                    pendingImage = incoming;
+                    incoming.alt = '';
+                    incoming.referrerPolicy = 'no-referrer';
+                    incoming.onload = () => {
+                        if (!isLatest() || pendingImage !== incoming) return;
+                        incoming.onload = incoming.onerror = null;
+                        pendingImage = null;
+                        incoming.hidden = false;
+                        if (incoming !== img) img.replaceWith(incoming);
+                        img = incoming;
                         s.preloaded.add(urls[0]);
-                        img.src = url;
-                    }
-                    setStatus(url ? 'ok' : 'error');
+                        setStatus('ok');
+                    };
+                    incoming.onerror = () => {
+                        if (!isLatest() || pendingImage !== incoming) return;
+                        discardPendingImage();
+                        s.preloaded.delete(urls[0]);
+                        setStatus('error');
+                    };
+                    incoming.src = url;
                 });
             }
             async function load() {
@@ -13438,12 +14562,33 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 title.textContent = meta.title || title.textContent;
                 drawer.innerHTML = buildTagList(meta.tags || []);
                 seek.max = meta.pages.length;
+                const saved = !actions.hidden && ReadingModeStorage.get(id);
+                const savedPage = Math.min(saved?.page || 1, meta.pages.length);
+                if (savedPage > 1) {
+                    read.textContent = previewLabel('preview_read_current', '从当前预览页读', 'Read from this page');
+                    read.setAttribute('aria-label', read.textContent);
+                    resume = document.createElement('button');
+                    resume.type = 'button';
+                    resume.className = 'nh-light-resume';
+                    resume.textContent = previewLabel('preview_resume_page', '继续第 {page} 页', 'Resume at page {page}')
+                        .replace('{page}', String(savedPage));
+                    resume.onclick = () => openReader(resume, savedPage);
+                    actions.append(resume);
+                }
                 tags.disabled = read.disabled = seek.disabled = false;
                 show(1, true);
             }
             retry.onclick = () => s.meta ? show(s.curr, true) : load();
             $('.nh-light-close').onclick = () => close();
-            root.oncancel = event => { event.preventDefault(); close(); };
+            function dismiss(event) {
+                event.preventDefault();
+                if (event.repeat) return;
+                if (drawer.hidden) return close();
+                drawer.hidden = true;
+                tags.setAttribute('aria-expanded', 'false');
+                tags.focus({ preventScroll: true });
+            }
+            root.oncancel = dismiss;
             root.onclick = event => {
                 if (event.target === root || event.target.matches('.nh-light-stage')) close();
             };
@@ -13451,14 +14596,16 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 drawer.hidden = !drawer.hidden;
                 tags.setAttribute('aria-expanded', String(!drawer.hidden));
             };
-            read.onclick = async () => {
-                if (read.disabled || !current()) return;
-                const label = read.textContent;
+            read.onclick = () => openReader(read, s.curr);
+            async function openReader(button, startPage) {
+                if (button.disabled || actions.hidden || !current()) return;
+                const label = button.textContent;
                 s.openingReader = read.disabled = seek.disabled = true;
-                read.textContent = t('preview_loading');
+                if (resume) resume.disabled = true;
+                button.textContent = t('preview_loading');
                 try {
                     const ok = await ReadingMode.openGallery({
-                        galleryId: id, startPage: s.curr, source: 'preview', returnFocus: btn, previewSessionId: sessionId
+                        galleryId: id, startPage, source: 'preview', returnFocus: btn, previewSessionId: sessionId
                     });
                     if (ok && active === s) {
                         close('reader');
@@ -13469,10 +14616,11 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 } finally {
                     if (active === s) {
                         s.openingReader = read.disabled = seek.disabled = false;
-                        read.textContent = label;
+                        if (resume) resume.disabled = false;
+                        button.textContent = label;
                     }
                 }
-            };
+            }
             const turn = delta => { if (tip.hidden) show(s.curr + delta); };
             prev.onclick = () => turn(-1);
             next.onclick = () => turn(1);
@@ -13487,6 +14635,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             seek.onlostpointercapture = () => { tip.hidden = true; };
             let sum = 0, last = 0, blocked = 0;
             root.addEventListener('wheel', event => {
+                if (event.ctrlKey || event.metaKey) return;
                 event.stopPropagation();
                 if (drawer.contains(event.target)) return;
                 event.preventDefault();
@@ -13505,7 +14654,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 trapModalTab(event, root);
                 if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
                 const key = event.key.toLowerCase();
-                if (key === 'escape') { event.preventDefault(); close(); return; }
+                if (key === 'escape') return dismiss(event);
                 if (isEditableKeyTarget(event.target)) return;
                 if (['arrowleft','arrowright','a','d'].includes(key)) {
                     event.preventDefault();
@@ -13570,10 +14719,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             return state.popupFrameRatio;
         }
         const pages = Array.isArray(meta?.pages) ? meta.pages : [];
-        if (!pages.length) {
-            if (state) state.popupFrameRatio = 0.72;
-            return 0.72;
-        }
+        if (!pages.length) return 0.72;
 
         const sampleOrder = [3, 4, 2, 5, 1, 6];
         const ratios = [];
@@ -13586,10 +14732,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             }
         });
 
-        if (!ratios.length) {
-            if (state) state.popupFrameRatio = 0.72;
-            return 0.72;
-        }
+        if (!ratios.length) return 0.72;
 
         ratios.sort((a, b) => a - b);
         const medianRatio = ratios[Math.floor(ratios.length / 2)];
@@ -13624,20 +14767,13 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         };
 
         primaryOrder.forEach(pushSample);
-        if (samples.length === 0) {
-            fallbackOrder.some(pushSample);
-        } else if (samples.length === 1) {
-            fallbackOrder.some(pushSample);
-        }
+        if (samples.length < 2) fallbackOrder.some(pushSample);
 
         if (!samples.length) {
+            // 元数据尚未返回或缺少尺寸，临时占位不参与后续缓存命中。
             const fallbackRatio = resolvePopupFrameRatio(meta, state);
             const fallbackWidth = 900;
             const fallbackHeight = Math.round(fallbackWidth / fallbackRatio);
-            if (state) {
-                state.popupFrameWidth = fallbackWidth;
-                state.popupFrameHeight = fallbackHeight;
-            }
             return { width: fallbackWidth, height: fallbackHeight };
         }
 
@@ -14255,7 +15391,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             PreviewModal.mount(gallery, link, id, signal);
             return;
         }
-        let stopInlineSeekDragging = () => {};
+        let inlinePointerId = null;
 
         if (!usePopupMode) {
             const uiLang = getSettingsLanguage();
@@ -14301,15 +15437,37 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 tip,
                 getContext: () => ({ gallery, id }),
                 getPagePrefix: () => pagePrefix,
-                requestPreview: ({ gallery: currentGallery }, page) => updatePreview(currentGallery, page, true)
+                requestPreview: ({ gallery: currentGallery }, page) => updatePreview(currentGallery, page, true),
+                onDragStateChange: dragging => ui.classList.toggle('is-dragging', dragging)
             });
-            stopInlineSeekDragging = inlineSeekController.stop;
-            signal.addEventListener('abort', stopInlineSeekDragging, { once: true });
-
-            seek.onmousedown = (event) => inlineSeekController.start(event);
-            seek.onmousemove = (event) => inlineSeekController.move(event);
-            seek.onmouseup = (event) => inlineSeekController.pointerUp(event);
-            seek.onmouseleave = () => inlineSeekController.pointerLeave();
+            const releasePointer = () => {
+                const id = inlinePointerId;
+                inlinePointerId = null;
+                if (id !== null && seek.hasPointerCapture(id)) seek.releasePointerCapture(id);
+            };
+            const cancelSeek = () => {
+                releasePointer();
+                inlineSeekController.stop();
+            };
+            signal.addEventListener('abort', cancelSeek, { once: true });
+            seek.onpointerdown = event => {
+                if (inlinePointerId !== null || event.button !== 0) return;
+                seek.setPointerCapture(event.pointerId);
+                inlinePointerId = event.pointerId;
+                inlineSeekController.start(event);
+            };
+            seek.onpointermove = event => {
+                if (inlinePointerId === null || event.pointerId === inlinePointerId) inlineSeekController.move(event);
+            };
+            seek.onpointerup = event => {
+                if (event.pointerId !== inlinePointerId) return;
+                // 正常松手后的 lostpointercapture 不应取消等待元数据的跳页。
+                releasePointer();
+                inlineSeekController.pointerUp(event);
+            };
+            seek.onpointercancel = seek.onlostpointercapture = event => {
+                if (event.pointerId === inlinePointerId) cancelSeek();
+            };
             seek.onclick = (event) => inlineSeekController.click(event);
 
             const position = link.style.position;
@@ -14351,9 +15509,9 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 scheduleHidePreviewPopup();
                 return;
             }
+            if (inlinePointerId !== null) return;
             stopPreviewPreload(gallery);
             hoveredGallery = null;
-            stopInlineSeekDragging();
         }, { signal });
     }
 

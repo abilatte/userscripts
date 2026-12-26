@@ -369,6 +369,7 @@ export async function exercise() {
         click(cfg);
         check($('#nh-settings-title').textContent.endsWith('设置'),'language restored '+cancel);
     }
+    click('#nh-tab-reading');
     const master=$('#cfg-reading-mode');
     const children=all('[id^="cfg-reading-mode-"]');
     check(children.length===9 && children.every(el=>master.compareDocumentPosition(el)&Node.DOCUMENT_POSITION_FOLLOWING),
@@ -383,7 +384,7 @@ export async function exercise() {
     check($('#cfg-suggestion-mode').disabled && $('#cfg-suggestion-mode + .nh-select-trigger').disabled,
         'search dependent controls disabled');
     click('#cfg-suggestions');
-    click('#nh-tab-browse');
+    click('#nh-tab-reading');
     check(all('.nh-tab-btn').every(tab=>mobile ? tab.offsetTop===$('.nh-tab-btn').offsetTop : tab.offsetLeft===$('.nh-tab-btn').offsetLeft),'tab alignment');
     const fit = '#cfg-reading-mode-fit';
     const fitButton = fit + ' + .nh-select-trigger';
@@ -439,6 +440,7 @@ export async function exercise() {
         'keyboard commits native select once');
     click('#nh-settings-cancel');
     click(cfg);
+    click('#nh-tab-reading');
     check($(fit).value==='width','select cancel discards draft');
     click(fitButton);
     all('.nh-select-option')[1].click();
@@ -455,6 +457,7 @@ export async function exercise() {
     check($('#cfg-auto-db-update').checked && JSON.parse(lab.gm.user_settings).disableAutoDbUpdate===false,
         'background update preference saved');
     click('#cfg-auto-db-update');
+    click('#nh-tab-reading');
     check($(fit).value==='height' && JSON.parse(lab.gm.user_settings).readingModeFitMode==='height',
         'select save persists');
     check($('#cfg-reading-mode-background').value==='warm' && $('#cfg-reading-mode-concurrency').value==='6'
@@ -472,7 +475,7 @@ export async function exercise() {
     click(cfg);
     check($(fit).value==='width','restore fit after save');
     key('ArrowRight');
-    check($('.nh-tab-btn.active').dataset.tab==='translate','settings arrow');
+    check($('.nh-tab-btn.active').dataset.tab==='reading','settings arrow');
     click('#nh-lang-switch');
     check($('#nh-settings-title').textContent.endsWith('Settings'),'English');
     click('#nh-tab-search');

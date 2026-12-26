@@ -100,12 +100,24 @@
             return targetIds.every(id => entry.byId.has(String(id)));
         },
 
+        // 无限滚动传入的列表没有站点页签名。按作品复用，不能把它认作地址栏对应的整页。
+        getListMeta(id) {
+            const key = String(id);
+            const cached = partialCache.get(key);
+            if (cached) return cached;
+            const meta = galleryListMetaCache.get(key);
+            if (!meta || String(meta.galleryId) !== key || !Number.isSafeInteger(meta.total) || meta.total < 1) return null;
+            return meta.tag_ids?.length || meta.tags?.length || isCompleteMeta(meta, key) ? meta : null;
+        },
+
         getStoredMeta(entry, id, allowPartial = false) {
-            if (!entry?.byId || !id) return null;
-            const record = entry.byId.get(String(id));
-            if (!record) return null;
-            if (!allowPartial && (!record.complete || !isCompleteMeta(record.meta, id))) return null;
-            return record.meta || null;
+            if (!id) return null;
+            const record = entry?.byId?.get(String(id));
+            if (record?.complete && isCompleteMeta(record.meta, id)) return record.meta;
+            const listMeta = this.getListMeta(id);
+            // 列表 LRU 比完整详情 LRU 大，完整记录可能只剩这一份。
+            if (!allowPartial) return isCompleteMeta(listMeta, id) ? listMeta : null;
+            return listMeta || record?.meta || null;
         },
 
         hasRecentFailure(signature) {
@@ -184,42 +196,31 @@
             return [];
         },
 
-        normalizeStoredMeta(entry) {
-            const normalized = normalizeGalleryMeta(entry || {});
-            return {
-                meta: normalized,
-                complete: isCompleteMeta(normalized)
-            };
-        },
-
-        storeInlineEntries(entries = []) {
+        storeInlineEntries(entries = [], byId = null) {
             if (!Array.isArray(entries) || !entries.length) return;
-            entries.forEach(entry => {
-                const id = String(entry?.id || entry?.galleryId || '');
-                if (!id) return;
-                const stored = this.normalizeStoredMeta(entry);
-                partialCache.set(id, stored.meta);
-                if (stored.complete) {
-                    cache.set(id, stored.meta);
+            const normalized = [];
+            for (const entry of entries) {
+                if (!entry?.id && !entry?.galleryId) continue;
+                const meta = entry.galleryId && Array.isArray(entry.tag_ids) ? entry : normalizeGalleryMeta(entry);
+                const id = String(meta.galleryId || '');
+                if (!id) continue;
+                const complete = isCompleteMeta(meta, id);
+                if (complete) cache.set(id, meta);
+                // 归一化会把缺失标签也变成 []，须在原始数据上判断列表字段是否齐全。
+                if (complete || (Number.isSafeInteger(meta.total) && meta.total > 0
+                    && (Array.isArray(entry.tag_ids) || Array.isArray(entry.tags)))) {
+                    partialCache.set(id, meta);
                 }
-            });
-            rememberGalleryListEntries(entries);
+                byId?.set(id, { meta, complete });
+                normalized.push(meta);
+            }
+            rememberGalleryListEntries(normalized);
         },
 
         storeEntries(signature, entries, generation = ++this.generation) {
             if (generation !== this.generation || signature !== this.getContext()?.signature) return null;
             const byId = new Map();
-            entries.forEach(entry => {
-                const id = String(entry?.id || '');
-                if (!id) return;
-                const stored = this.normalizeStoredMeta(entry);
-                byId.set(id, stored);
-                partialCache.set(id, stored.meta);
-                if (stored.complete) {
-                    cache.set(id, stored.meta);
-                }
-            });
-            rememberGalleryListEntries(entries);
+            this.storeInlineEntries(entries, byId);
             const stored = { signature, fetchedAt: Date.now(), byId };
             this.activeSignature = signature;
             this.activeEntry = stored;
@@ -290,7 +291,7 @@
             return requestPromise;
         },
 
-        async resolve(id, { allowPartial = false } = {}) {
+        resolveLocal(id, { allowPartial = false } = {}) {
             const targetId = String(id || '');
             if (!targetId) return null;
             const fullCached = cache.get(targetId);
@@ -298,13 +299,18 @@
             const userscriptMeta = this.getUserscriptMeta(targetId, { allowPartial });
             if (userscriptMeta) {
                 if (isCompleteMeta(userscriptMeta, targetId)) cache.set(targetId, userscriptMeta);
-                else partialCache.set(targetId, userscriptMeta);
                 return userscriptMeta;
             }
-            if (allowPartial) {
-                const partialCached = partialCache.get(targetId);
-                if (partialCached) return partialCached;
-            }
+            return this.getStoredMeta(this.getActiveEntry(), targetId, allowPartial);
+        },
+
+        async resolve(id, { allowPartial = false } = {}) {
+            const targetId = String(id || '');
+            if (!targetId) return null;
+            const local = this.resolveLocal(targetId, { allowPartial });
+            if (local) return local;
+            // 已有页数与标签时，缺的是详情页路径，重取同一列表也无法补齐。
+            if (this.getListMeta(targetId)) return null;
             const context = this.getContext();
             if (!context) return null;
 
@@ -317,13 +323,9 @@
             const resolved = this.getStoredMeta(entry, targetId, allowPartial);
             if (resolved) return resolved;
 
-            if (allowPartial) {
-                const partialAfterEnsure = partialCache.get(targetId);
-                if (partialAfterEnsure) return partialAfterEnsure;
-                if (context.type === 'home') {
-                    await this.ensurePopularEntries();
-                    return partialCache.get(targetId) || null;
-                }
+            if (allowPartial && context.type === 'home') {
+                await this.ensurePopularEntries();
+                return this.getListMeta(targetId);
             }
             return null;
         },
@@ -331,7 +333,7 @@
         prewarm(galleryIds = []) {
             const missingIds = galleryIds
                 .map(id => String(id || ''))
-                .filter(id => id && !cache.has(id));
+                .filter(id => id && !cache.has(id) && !this.getListMeta(id));
             if (!missingIds.length) return;
             return this.ensureContextEntries(missingIds);
         },

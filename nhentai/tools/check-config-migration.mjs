@@ -468,6 +468,8 @@ console.log('[PASS] 灯箱、阅读器和设置阻止在途分页改写路由，
     const url = n => 'https://local.invalid' + route(n);
     const address = new URL(url(1));
     let preview = false, appended = false, next = '';
+    const subscriptions = new Set();
+    let subscribed = 0, unsubscribed = 0;
     const history = { state: { site: 'kept' }, replaceState(state, _, href) {
         assert.equal(state, history.state);
         address.href = href;
@@ -476,7 +478,14 @@ console.log('[PASS] 灯箱、阅读器和设置阻止在途分页改写路由，
         URL, history, location: address, clearTimeout,
         document: { getElementById: id => preview && id === 'nh-preview-modal' ? {} : null },
         ReadingMode: { isOpen: () => false },
-        NhentaiUserscriptBridge: { onPagination: () => () => {}, getData: () => null }
+        NhentaiUserscriptBridge: {
+            onPagination(fn) {
+                subscribed++;
+                subscriptions.add(fn);
+                return () => { unsubscribed++; subscriptions.delete(fn); };
+            },
+            getData: () => null, buildPageUrl: url
+        }
     });
     const { pages, syncObservedUrl, isRouteRefreshSuppressed } = vm.runInContext(
         fs.readFileSync('src/modules/infinite-scroll.js', 'utf8') +
@@ -494,7 +503,15 @@ console.log('[PASS] 灯箱、阅读器和设置阻止在途分页改写路由，
         pages.lastLoadedPageUrl = url(n);
         pages.syncRouteAfterAppend(url(n), address.href);
     }
-    pages.resetForList(gridParent, pages.getListKey(), '');
+    next = url(2);
+    pages.init();
+    assert.equal(subscriptions.size, 1);
+    const [notify] = subscriptions;
+    notify({ page: 2, numPages: 5 });
+    assert.equal(pages.nextUrl, url(3));
+    pages.init(true);
+    assert.equal(pages.nextUrl, url(2));
+    next = '';
     const generation = pages.generation;
     for (const [page, blocked, synced] of [[2,true,1],[3,false,3],[4,false,4],[5,false,5],[6,false,6],[7,true,6]]) {
         append(page, blocked);
@@ -554,6 +571,12 @@ console.log('[PASS] 灯箱、阅读器和设置阻止在途分页改写路由，
         assert.ok(!pages.loadedUrls.has(next));
     }
     console.log('[PASS] 快速往返、SPA 替换列表及分页控件晚挂载均清理旧去重记录');
+    assert.deepEqual([subscribed, unsubscribed, subscriptions.has(notify)], [1, 0, true]);
+    pages.isListPage = () => false;
+    pages.init();
+    pages.cleanup();
+    assert.deepEqual([subscriptions.size, unsubscribed, pages.userscriptPaginationUnsubscribe], [0, 1, null]);
+    console.log('[PASS] 无限滚动首次初始化及跨页重置保留同一分页订阅，关闭只退订一次');
 }
 const { testKey, request } = vm.runInContext('({testKey:testConfiguredApiKey, request:requestNhentaiApiJson})',context);
 const originalFetch = context.fetch;
@@ -580,7 +603,8 @@ console.log('[PASS] 覆盖层和路由切换隔离分页、API Key JSON 校验�
     const makeCard = (id, tags) => {
         const classes = new Set(['blacklisted']);
         return { id, classes, dataset: {tags,nhBlacklisted:'true'}, classList: {
-            toggle(key,on) { if (on) classes.add(key); else classes.delete(key); }
+            changes: 0, contains: key => classes.has(key),
+            toggle(key,on) { this.changes++; if (on) classes.add(key); else classes.delete(key); }
         } };
     };
     const gallery = makeCard('101','17'), retained = makeCard('103','19'), unknown = makeCard('104','');
@@ -590,7 +614,7 @@ console.log('[PASS] 覆盖层和路由切换隔离分页、API Key JSON 校验�
     const page = vm.createContext({
         document: {documentElement:{classList:{toggle(key,on){ if(on)html.add(key); else html.delete(key); }}},
             querySelectorAll:()=>[gallery,retained,unknown]},
-        GALLERY_SELECTORS:{gallery:'.gallery'}, GALLERY_STATE_CLASSES:{blacklisted:'nh-site-blacklisted'},
+        GALLERY_SELECTORS:{gallery:'.gallery'}, GALLERY_STATE_CLASSES:{blacklisted:'nh-site-blacklisted',hidden:'hidden'},
         Config:{get:()=>enabled}, syncGalleryNodeMetaState(){}, getGalleryNodeId:()=>gallery.id
     });
     vm.runInContext(fs.readFileSync('src/modules/gallery-runtime-bridge.js','utf8'),page);
@@ -604,6 +628,14 @@ console.log('[PASS] 覆盖层和路由切换隔离分页、API Key JSON 校验�
     site.apply();
     assert.equal(visible(),false);
     assert.ok(html.has('nh-full-blacklist-hide') && classes.has('nh-site-blacklisted'));
+    page.resolveGalleryLanguageMatch = () => false;
+    page.applyGalleryVisibility([gallery], ['17']);
+    page.applyGalleryVisibility([gallery], ['17']);
+    assert.equal(gallery.classList.changes, 2);
+    assert.ok(classes.has('hidden'));
+    page.applyGalleryVisibility([gallery], []);
+    assert.equal(gallery.classList.changes, 3);
+    assert.ok(!classes.has('hidden'));
     enabled=false;
     site.apply();
     assert.ok(!html.size && !classes.has('nh-site-blacklisted') && classes.has('blacklisted'));
@@ -1004,3 +1036,298 @@ attributes.fire();
 frames.shift()();
 assert.equal(bar.left.dataset.nhNavLayout,'inline');
 console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节点替换与观察器重绑');
+
+// 走实际 GalleryMeta.refresh，统计追加页是否再次查询旧列表。
+{
+    let scans = 0, flush;
+    const card = () => ({
+        isConnected: true, classList: { contains: () => false },
+        querySelector() { this.queries++; return {}; }, queries: 0
+    });
+    const old = Array.from({ length: 500 }, card);
+    const doc = { galleries: [...old], hidden: true };
+    const env = vm.createContext({
+        document: doc, window: { addEventListener() {}, removeEventListener() {} },
+        Config: { get: () => false }, GALLERY_STATE_CLASSES: {}, GALLERY_SELECTORS: {},
+        PageMetaResolver: { getContext() {}, seedFromUserscriptContext() {}, rememberUserscriptCurrentGallery() {} },
+        getGalleryNodes(root) {
+            if (root === doc) scans++;
+            return root.galleries;
+        },
+        debounce: fn => fn, setTimeout(fn) { flush = fn; return 1; }, clearTimeout() {},
+        IntersectionObserver: class extends Watcher {
+            calls = 0;
+            observe(node) { this.calls++; super.observe(node); }
+            unobserve(node) { this.targets.delete(node); }
+        }
+    });
+    for (const name of ['gallery-meta-viewport', 'gallery-meta']) {
+        vm.runInContext(fs.readFileSync('src/modules/' + name + '.js', 'utf8'), env);
+    }
+    const { GalleryMeta, prefetch } = vm.runInContext('({ GalleryMeta, prefetch: PrefetchManager })', env);
+    GalleryMeta.refresh(doc, {});
+    flush();
+    const io = prefetch.observer;
+    const more = [card(), card(), card()];
+    const append = galleries => GalleryMeta.refresh({ dataset: { nhInfiniteAppended: '1' }, galleries }, {});
+    doc.galleries.push(...more);
+    append(more.slice(0, 2));
+    append(more.slice(1));
+    more[1].classList.contains = () => true;
+    flush();
+    assert.equal(scans, 1);
+    assert.ok(old.every(gallery => gallery.queries === 1));
+    assert.equal(io.calls, 502);
+    assert.deepEqual([...io.targets], [...old, more[0], more[2]]);
+    io.fire([more[2], more[0]].map(target => ({ target, isIntersecting: true })));
+    assert.equal(prefetch.getAnchorIndex(), 500);
+    doc.galleries = [more[2]];
+    GalleryMeta.refresh(doc, {});
+    flush();
+    assert.deepEqual([...io.targets], [more[2]]);
+    assert.equal(prefetch.getAnchorIndex(), 0);
+    prefetch.teardown();
+    assert.equal(io.targets.size, 0);
+    console.log('[PASS] 关闭页数时仍增量注册预取，追加去重且不重扫 500 张旧卡，整页替换释放旧观察');
+}
+
+// 用独立的帧、展示图片事件和真实滚动锁验证灯箱。图片订阅成功和 img.onload 分开驱动。
+{
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const layout = [], raf = [], resize = [], images = [], starts = [];
+    const controls = new Map();
+    let root, enabled = true, saved = 7, lang = 'zh';
+    const control = () => ({
+        style: { setProperty() {} }, isConnected: true, hidden: false,
+        setAttribute(key, value) { this[key] = value; },
+        removeAttribute(key) { delete this[key]; },
+        addEventListener(type, fn) { this[type] = fn; },
+        append(node) { controls.set('.' + node.className, node); },
+        focus(options) { this.focused = options?.preventScroll; },
+        replaceWith(node) {
+            assert.equal(controls.get('img'), this);
+            controls.set('img', node);
+        }
+    });
+    const $ = key => controls.get(key);
+    const doc = {
+        documentElement: { clientWidth: 1600, classList: { add() {}, remove() {} } },
+        body: { append(node) { root = node; } },
+        createElement(type) {
+            const el = control();
+            if (type === 'img') images.push(el);
+            if (type !== 'dialog') return el;
+            controls.clear();
+            controls.set('img', { ...control(), hidden: true });
+            controls.set('aside', { ...control(), hidden: true, id: 'nh-light-drawer', contains: () => false });
+            controls.set('.nh-light-slider span', { ...control(), hidden: true });
+            return Object.assign(el, {
+                querySelector(key) {
+                    if (!controls.has(key)) controls.set(key, control());
+                    return $(key);
+                },
+                showModal() { this.open = true; }, close() { this.open = false; }, remove() {}
+            });
+        }
+    };
+    const win = {
+        addEventListener() {}, innerWidth: 1600, innerHeight: 720, scrollY: 421, scrollX: 0,
+        scrollTo({ top }) { this.scrollY = top; }
+    };
+    const meta = { pages: Array.from({ length: 9 }, (_, i) => ({ path: 'p' + (i + 1) })), total: 9 };
+    const env = vm.createContext({
+        document: doc, window: win, location: new URL('https://local.invalid/'), crypto,
+        history: { replaceState: assert.fail, pushState: assert.fail, back: assert.fail },
+        AbortController, matchMedia: () => ({ matches: false }), setTimeout, clearTimeout,
+        requestAnimationFrame(fn) { return raf.push(fn); },
+        ResizeObserver: class {
+            targets = new Set();
+            constructor(fn) { this.fire = fn; resize.push(this); }
+            observe(node) { this.targets.add(node); }
+            unobserve(node) { assert.ok(this.targets.delete(node)); }
+        },
+        getUIText: key => key, getSettingsLanguage: () => lang, getGalleryNodeId: g => g.id,
+        Config: { get: () => 'inline' }, GalleryMeta: { get: async () => meta },
+        buildImageCandidateUrls: path => [path], Styles: { ensureFeatureStyles() {} },
+        ImageLoader: { mobile: () => false, subscribe: ([url]) => ({ promise: Promise.resolve(url), cancel() {} }) },
+        ReadingModeStorage: { get(id) { assert.equal(id, '1'); return { page: saved }; } },
+        ReadingMode: {
+            isEnabled: () => enabled, isOpen: () => false,
+            async openGallery(request) { starts.push(request); return false; }
+        },
+        console: { error: assert.fail, warn: assert.fail }
+    });
+    for (const name of ['dom-utils','preview-session','preview-seek','preview-modal','preview']) {
+        const filename = 'src/modules/' + name + '.js';
+        vm.runInContext(fs.readFileSync(filename, 'utf8'), env, { filename });
+    }
+    const { modal, lock } = vm.runInContext('({ modal: PreviewModal, lock: OverlayScrollLock })', env);
+    const state = env.getPreviewState('1');
+    const popup = control();
+    env.applyPopupFrameSize(popup, state);
+    const placeholder = popup.style.width;
+    env.applyPopupFrameSize(popup, state, { pages: [{ width: 0, height: 1 }] });
+    assert.deepEqual([state.popupFrameWidth, state.popupFrameHeight, state.popupFrameRatio], [null, null, null]);
+    env.applyPopupFrameSize(popup, state, { pages: [{ width: 1600, height: 900 }] });
+    assert.deepEqual([state.popupFrameWidth, state.popupFrameHeight], [1600, 900]);
+    assert.equal(state.popupFrameRatio, 1600 / 900);
+    assert.notEqual(popup.style.width, placeholder);
+    console.log('[PASS] 悬停占位和无效尺寸不污染缓存，元数据到达后按横图重算');
+
+    function mount(id) {
+        const controller = new AbortController();
+        const rect = bottom => () => { layout.push('read'); return { bottom, right: 160, width: 160, top: 50 }; };
+        const img = { getBoundingClientRect: rect(200) };
+        const remove = id === '1' ? { getBoundingClientRect: rect(50) } : null;
+        const gallery = {
+            isConnected: true, id, getBoundingClientRect: rect(216),
+            querySelector: key => key === '.remove-button' ? remove : null,
+            append(btn) {
+                this.button = btn;
+                btn.closest = () => this;
+                btn.style = new Proxy({}, {
+                    set(target, key, value) { layout.push('write'); target[key] = value; return true; }
+                });
+            }
+        };
+        const link = { href: '/g/' + id + '/', closest: () => gallery, querySelector: () => img };
+        modal.mount(gallery, link, id, controller.signal);
+        return { gallery, img, controller, button: gallery.button };
+    }
+    const a = mount('1'), b = mount('2'), c = mount('3');
+    assert.equal(resize.length, 1);
+    const [observer] = resize;
+    assert.equal(observer.targets.size, 7);
+    observer.fire([...observer.targets].map(target => ({ target })));
+    observer.fire([{ target: a.img }]);
+    c.controller.abort();
+    assert.equal(raf.length, 1);
+    raf.shift()();
+    assert.deepEqual(layout, [...Array(5).fill('read'), ...Array(4).fill('write')]);
+    assert.equal(a.button.style.bottom, '24px');
+    b.gallery.isConnected = false;
+    observer.fire([{ target: b.img }]);
+    raf.shift()();
+    b.controller.abort();
+    assert.equal(observer.targets.size, 3);
+    assert.ok(observer.targets.has(a.img) && observer.targets.has(a.gallery));
+    console.log('[PASS] 三张卡片共用一个 ResizeObserver，一帧内先读后写，移除和中止只释放对应目标');
+
+    const launch = async () => {
+        a.button.onclick({ stopPropagation() {} });
+        await tick();
+        assert.ok(root.open && lock.isLocked());
+        while (raf.length) raf.shift()();
+    };
+    await launch();
+    const first = $('img');
+    assert.equal(first.src, 'p1');
+    assert.ok(first.hidden && !$('.nh-light-wait').hidden);
+    first.onload();
+    assert.ok(!first.hidden && $('.nh-light-wait').hidden);
+    for (const modifier of ['ctrlKey','metaKey']) {
+        root.wheel({ [modifier]: true, deltaY: 100, preventDefault: assert.fail, stopPropagation: assert.fail });
+    }
+    assert.equal($('input').value, 1);
+    $('.nh-light-next').onclick();
+    assert.ok(!first.hidden && first.src === 'p1' && !$('.nh-light-wait').hidden);
+    await tick();
+    assert.equal($('img'), first);
+    images.at(-1).onerror();
+    assert.ok(!$('.nh-light-retry').hidden && !first.hidden && first.src === 'p1');
+    $('.nh-light-retry').onclick();
+    await tick();
+    const stale = images.at(-1);
+    const lateLoad = stale.onload;
+    $('.nh-light-next').onclick();
+    await tick();
+    assert.equal(stale.onload, null);
+    lateLoad();
+    assert.equal($('img'), first);
+    images.at(-1).onload();
+    assert.equal($('img').src, 'p3');
+    assert.ok(!$('img').hidden && $('.nh-light-wait').hidden && $('.nh-light-retry').hidden);
+    console.log('[PASS] 修饰键滚轮放行，灯箱换页保留旧图，真实图片报错可重试且迟到事件不覆盖新页');
+
+    const read = $('.nh-light-read'), resume = $('.nh-light-resume');
+    assert.equal(read.textContent, '从当前预览页读');
+    assert.equal(resume.textContent, '继续第 7 页');
+    const opening = read.onclick();
+    assert.ok(read.disabled && resume.disabled);
+    await resume.onclick();
+    await opening;
+    await resume.onclick();
+    assert.deepEqual(starts.map(r => [r.galleryId, r.source, r.startPage]), [['1','preview',3], ['1','preview',7]]);
+    assert.ok(starts.every(r => r.previewSessionId === modal.sessionId && r.returnFocus === a.button));
+    const tags = $('.nh-light-tags');
+    const esc = { key: 'Escape', stopPropagation() {}, preventDefault() {} };
+    tags.onclick();
+    assert.ok(!$('aside').hidden);
+    root.onkeydown(esc);
+    assert.ok($('aside').hidden && tags.focused && root.open && lock.isLocked());
+    assert.equal(tags['aria-expanded'], 'false');
+    root.onkeydown({ ...esc, repeat: true });
+    assert.ok(root.open);
+    win.scrollY = 0;
+    root.onkeydown(esc);
+    assert.ok(!root.open && !lock.isLocked());
+    assert.equal(win.scrollY, 421);
+    lang = 'en';
+    saved = 17;
+    await launch();
+    assert.equal($('.nh-light-resume').textContent, 'Resume at page 9');
+    $('.nh-light-tags').onclick();
+    root.oncancel(esc);
+    assert.ok(root.open && $('aside').hidden);
+    root.oncancel(esc);
+    saved = 1;
+    await launch();
+    assert.ok(!$('.nh-light-resume') && !$('.nh-light-actions').hidden);
+    modal.close();
+    enabled = false;
+    saved = 7;
+    await launch();
+    assert.ok(!$('.nh-light-resume') && $('.nh-light-actions').hidden);
+    a.controller.abort();
+    assert.equal(observer.targets.size, 0);
+    assert.ok(!root.open && !lock.isLocked());
+    console.log('[PASS] Esc 与 cancel 优先关闭标签抽屉，续读与当前页分流，单按钮、禁用和滚动恢复正常');
+
+    // 复用真实 seek 控制器，区分丢失捕获与正常松手后的隐式释放。
+    const seek = {
+        getBoundingClientRect: () => ({ left: 0, width: 90 }),
+        setPointerCapture(id) { this.captured = id; },
+        hasPointerCapture(id) { return id === this.captured; },
+        releasePointerCapture() { this.captured = null; }
+    };
+    const ui = { ...control(), classList: { toggle(_, on) { ui.dragging = on; } },
+        querySelector: key => key === '.seek-container' ? seek : control() };
+    doc.createElement = () => ui;
+    const link = { href: '/g/12/', style: {}, appendChild() {} };
+    const gallery = { ...control(), dataset: {}, id: '12', querySelector: () => link };
+    env.GALLERY_SELECTORS = { coverLink: 'a.cover' };
+    const jumps = [];
+    env.updatePreview = (_, page) => jumps.push(page);
+    env.initPreviewUI(gallery);
+    const pointer = (pointerId, clientX) => ({ pointerId, clientX, button: 0, preventDefault() {}, stopPropagation() {} });
+    const down = pointer(8, 12), up = pointer(8, 89);
+    for (const cancel of ['onpointercancel','onlostpointercapture']) {
+        seek.onpointerdown(down);
+        assert.ok(ui.dragging && seek.hasPointerCapture(8));
+        seek[cancel](down);
+        seek.onpointerup(up);
+        await tick();
+        assert.ok(!ui.dragging && !seek.hasPointerCapture(8));
+        assert.deepEqual(jumps, []);
+    }
+    seek.onpointerdown(down);
+    seek.onpointerup(pointer(9, 50));
+    assert.ok(ui.dragging);
+    seek.onpointermove(pointer(8, 60));
+    seek.onpointerup(up);
+    seek.onlostpointercapture(up);
+    await tick();
+    assert.deepEqual(jumps, [9]);
+    assert.ok(!ui.dragging && !seek.hasPointerCapture(8));
+    console.log('[PASS] 内联拖动区分多指、取消、丢失捕获与正常松手，元数据晚返回时只提交有效跳页');
+}

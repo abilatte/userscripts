@@ -2,6 +2,7 @@
     const RequestQueue = {
         queue: [],
         queuedMap: new Map(),
+        lookups: new Map(),
         inFlight: new Map(),
         processing: false,
         lastRequestTime: 0,
@@ -23,28 +24,6 @@
         rateLimitedUntil: 0,
         lastRateLimitDelayMs: 0,
         maxHeaderBackoffMs: 10 * 60 * 1000,
-        // 已确认持久缓存里没有的 id，避免同一任务反复查库。
-        storeMisses: new Set(),
-
-        // 发网络请求前先查持久缓存；命中则直接完成该任务，不占用限流额度。
-        async resolveFromStore(id) {
-            const generation = PageMetaResolver.generation;
-            const stored = await GalleryMetaStore.get(id);
-            if (!stored) {
-                if (this.storeMisses.size > 2000) this.storeMisses.clear();
-                this.storeMisses.add(id);
-                return false;
-            }
-            const index = this.queue.findIndex(item => item.id === id);
-            if (index !== -1) this.queue.splice(index, 1);
-            const queued = this.queuedMap.get(id);
-            this.queuedMap.delete(id);
-            cache.set(id, stored);
-            PageMetaResolver.rememberResolvedMeta(id, stored, generation);
-            RuntimeMetrics.storeHit++;
-            queued?.resolve(stored);
-            return true;
-        },
 
         pruneRecentRequests(now = GalleryMetaTransport.now()) {
             const threshold = now - this.requestWindowMs;
@@ -54,7 +33,12 @@
         },
 
         trimQueue() {
-            const droppedIds = GalleryMetaQueuePolicy.trimOverflow(this.queue, this.maxQueueSize);
+            if (this.queue.length <= this.maxQueueSize) return;
+            const visibleIds = new Set();
+            for (const gallery of PrefetchManager.activeGalleries) {
+                visibleIds.add(PrefetchManager.getGalleryId(gallery));
+            }
+            const droppedIds = GalleryMetaQueuePolicy.trimOverflow(this.queue, this.maxQueueSize, visibleIds);
             for (const id of droppedIds) {
                 const pending = this.queuedMap.get(id);
                 if (pending) {
@@ -72,38 +56,75 @@
             await GalleryMetaTransport.sleep(waitMs);
         },
 
-        enqueue(id, storeGeneration = GalleryMetaStore.generation) {
+        // 视口预取直接调用 enqueue。公开 get 显式传入 normal 或 interactive。
+        enqueue(id, { priority = 'prefetch' } = {}) {
+            const pending = this.lookups.get(id) || this.queuedMap.get(id);
+            const cached = cache.get(id);
             const decision = GalleryMetaQueuePolicy.decideEnqueue(id, {
-                cached: cache.get(id),
-                pageCached: PageMetaResolver.getStoredMeta(PageMetaResolver.getActiveEntry(), id, false),
+                cached,
+                pageCached: !cached && PageMetaResolver.resolveLocal(id),
                 inFlight: this.inFlight.get(id) || null,
-                queued: this.queuedMap.get(id)?.promise || null
+                queued: pending?.promise
             });
 
-            if (decision.action === 'cached') {
-                return Promise.resolve(decision.value);
-            }
-            if (decision.action === 'page-cached') {
-                cache.set(id, decision.value);
+            if (decision.action === 'cached' || decision.action === 'page-cached') {
+                RuntimeMetrics.cacheHit++;
+                if (!cached) cache.set(id, decision.value);
                 return Promise.resolve(decision.value);
             }
             if (decision.action === 'share-inflight' || decision.action === 'share-queued') {
+                if (priority === 'interactive') this.prioritize(id);
+                else if (priority === 'normal' && pending?.priority === 'prefetch') pending.priority = priority;
                 return decision.promise;
             }
 
-            let resolveFn;
-            const promise = new Promise(resolve => {
-                resolveFn = resolve;
-            });
+            const task = { id, priority, storeGeneration: GalleryMetaStore.generation };
+            this.lookups.set(id, task);
+            task.promise = this.resolveOrQueue(task);
+            return task.promise;
+        },
 
-            this.queuedMap.set(id, { promise, resolve: resolveFn, storeGeneration });
-            this.queue.push({ id });
-            this.trimQueue();
-            this.process();
-            return promise;
+        // 本地查询按 id 共享，不占用网络队列、窗口额度或 429 休眠时间。
+        async resolveOrQueue(task) {
+            const { id, storeGeneration } = task;
+            const generation = PageMetaResolver.generation;
+            try {
+                const stored = await GalleryMetaStore.get(id);
+                const current = cache.get(id);
+                if (current) return current;
+                if (stored && storeGeneration === GalleryMetaStore.generation) {
+                    cache.set(id, stored);
+                    PageMetaResolver.rememberResolvedMeta(id, stored, generation);
+                    RuntimeMetrics.storeHit++;
+                    return stored;
+                }
+                // 预取已执行 prewarm。429 期间的详情未命中直接排队，不旁路发起列表请求。
+                if (task.priority !== 'prefetch' && this.rateLimitedUntil <= GalleryMetaTransport.now()) {
+                    const meta = await PageMetaResolver.resolve(id);
+                    if (isCompleteMeta(meta, id)) {
+                        RuntimeMetrics.cacheHit++;
+                        cache.set(id, meta);
+                        return meta;
+                    }
+                }
+            } finally {
+                this.lookups.delete(id);
+            }
+
+            RuntimeMetrics.cacheMiss++;
+            return new Promise(resolve => {
+                task.resolve = resolve;
+                this.queuedMap.set(id, task);
+                if (task.priority === 'interactive') this.queue.unshift(task);
+                else this.queue.push(task);
+                this.trimQueue();
+                this.process();
+            });
         },
 
         prioritize(id) {
+            const lookup = this.lookups.get(id);
+            if (lookup) lookup.priority = 'interactive';
             GalleryMetaQueuePolicy.prioritizeBatch(
                 this.queue,
                 id,
@@ -205,13 +226,6 @@
             this.processing = true;
 
             while (this.queue.length > 0) {
-                const headId = this.queue[0].id;
-                if (!this.storeMisses.has(headId)) {
-                    // 命中或未命中都重新取队首：等待期间队列可能被 prioritize 重排。
-                    await this.resolveFromStore(headId);
-                    continue;
-                }
-
                 let now = GalleryMetaTransport.now();
                 if (this.rateLimitedUntil > now) {
                     await GalleryMetaTransport.sleep(this.rateLimitedUntil - now);
@@ -225,15 +239,14 @@
                 await this.waitForWindowSlot();
 
                 const { id } = this.queue.shift();
-                if (!this.storeMisses.has(id)) {
-                    // 限流等待期间队首换成了尚未查过持久缓存的任务，放回去先查库。
-                    this.queue.unshift({ id });
-                    continue;
-                }
-                this.storeMisses.delete(id);
                 const queued = this.queuedMap.get(id);
                 if (!queued) continue;
                 this.queuedMap.delete(id);
+                const cached = cache.get(id);
+                if (cached) {
+                    queued.resolve(cached);
+                    continue;
+                }
 
                 this.pruneRecentRequests();
                 this.recentRequests.push(GalleryMetaTransport.now());
@@ -280,25 +293,5 @@
     };
 
     function getCompleteMeta(id, { priority = 'normal' } = {}) {
-        const cached = cache.get(id);
-        if (cached) {
-            RuntimeMetrics.cacheHit++;
-            return Promise.resolve(cached);
-        }
-
-        const storeGeneration = GalleryMetaStore.generation;
-        return PageMetaResolver.resolve(id).then(meta => {
-            if (isCompleteMeta(meta, id)) {
-                RuntimeMetrics.cacheHit++;
-                cache.set(id, meta);
-                return meta;
-            }
-            RuntimeMetrics.cacheMiss++;
-            const request = RequestQueue.enqueue(id, storeGeneration);
-            // 调用方入口处的 prioritize 只对已排队的 id 生效；新入队的交互请求在这里提到队首。
-            if (priority === 'interactive') {
-                RequestQueue.prioritize(id);
-            }
-            return request;
-        });
+        return RequestQueue.enqueue(id, { priority });
     }

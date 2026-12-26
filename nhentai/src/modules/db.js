@@ -92,6 +92,10 @@
         cnToItem: Object.create(null),
         cnByNs: Object.create(null),
         indexReady: false,
+        workerListeners: new Set(),
+        notifyWorkerState() {
+            this.workerListeners.forEach(listener => listener(this.indexReady));
+        },
         worker: null,
         workerUrl: null,
         // 搜索索引只在用户第一次聚焦搜索框后才构建；之前只需要 data / cnToItem。
@@ -280,6 +284,10 @@
                 console.error(e);
                 // 远端失败时继续使用本地已有词库，避免版本升级/完整性检查失败后汉化与联想整体失效。
                 const canUseLocal = this.hasRequiredNamespaces(currentData);
+                if (!canUseLocal) {
+                    this.workerFailed = true;
+                    this.notifyWorkerState();
+                }
                 if (canUseLocal && this.data !== currentData) {
                     this.data = currentData;
                     this.rebuildCnIndex();
@@ -558,6 +566,7 @@
             this.indexReady = false;
             this.pendingSearches.forEach(resolve => resolve([]));
             this.pendingSearches.clear();
+            this.notifyWorkerState();
         },
         // 搜索框首次聚焦时调用：标记需要索引，并在词库就绪时启动 Worker。
         ensureWorker() {
@@ -580,8 +589,6 @@
         initWorker() {
             if (this.worker) this.terminateWorker();
             const workerScript = `
-            let index = { all: [] };
-            let sortedIndex = { all: [] };
             const NS_PLURAL_MAP = {
                 'tag': 'tags',
                 'artist': 'artists',
@@ -590,6 +597,24 @@
                 'character': 'characters',
                 'language': 'languages'
             };
+            const QUERY_CACHE_SIZE = 32;
+            const PREFIX_WINDOW = 256;
+            const TOP_K = 20;
+            const queryCache = new Map();
+            let index;
+            ${hasCjkText}
+
+            function bucket() {
+                return { han: [], other: [] };
+            }
+
+            function addTerm(item) {
+                const han = hasCjkText(item.term);
+                // 混合译名仍可通过其中的英文或数字检索。
+                if (han) index.all.han.push(item);
+                if (!han || /[^\u3400-\u9fff\uf900-\ufaff]/.test(item.term)) index.all.other.push(item);
+            }
+
             const TOKEN_REGEX = ${TOKEN_REGEX};
             ${parseSearchTokens}
             ${normalizeSearchNamespace}
@@ -598,12 +623,12 @@
                 const msg = e.data;
                 if (msg.type === 'init') {
                     const rawData = msg.data;
-                    index = { all: [] };
-                    sortedIndex = { all: [] };
+                    index = { all: bucket() };
+                    queryCache.clear();
                     const nsDisplayMap = { 'tag': 'TAG', 'artist': 'ARTIST', 'group': 'GROUP', 'parody': 'PARODY', 'character': 'CHAR', 'language': 'LANG' };
 
                     for (const ns of Object.keys(rawData)) {
-                        index[ns] = []; // Init namespace bucket
+                        index[ns] = bucket();
                         const map = rawData[ns];
                         const nsBadge = nsDisplayMap[ns] || ns.toUpperCase();
 
@@ -611,24 +636,28 @@
                             if (ns === 'tag' && ['chinese', 'english', 'japanese'].includes(en)) continue;
                             const cn = map[en];
                             // 展示用 HTML 不在建索引时生成（8 万多条），只在返回结果时为命中项生成。
-                            const item = { term: en, value: en, namespace: ns, badge: nsBadge, cn: cn, isCnInput: false };
-                            index.all.push(item);
-                            index[ns].push(item);
-
-                            if (cn) {
-                                const cnItem = { term: cn.toLowerCase(), value: en, namespace: ns, badge: nsBadge, cn: cn, isCnInput: true };
-                                index.all.push(cnItem);
-                                index[ns].push(cnItem);
+                            const item = { term: en.toLowerCase(), value: en, namespace: ns, badge: nsBadge, cn, isCnInput: false };
+                            addTerm(item);
+                            if (cn && cn.toLowerCase() !== item.term) {
+                                addTerm({ ...item, term: cn.toLowerCase(), isCnInput: true });
                             }
                         }
-
-                        sortedIndex[ns] = index[ns].slice().sort(compareIndexItems);
                     }
-                    sortedIndex.all = index.all.slice().sort(compareIndexItems);
+                    // 全局索引只排一次序，各分类线性分发并保留相同顺序。
+                    for (const [key, items] of Object.entries(index.all)) {
+                        items.sort(compareIndexItems);
+                        for (const item of items) index[item.namespace][key].push(item);
+                    }
                     self.postMessage({ type: 'initReady' });
                 } else if (msg.type === 'search') {
                     const { id, query } = msg;
-                    const results = getSuggestions(query);
+                    // 范围和负号与原始输入绑定，不能用规整后的词作为缓存键。
+                    const results = queryCache.get(query) ?? getSuggestions(query);
+                    if (query.length <= 512) {
+                        queryCache.delete(query);
+                        queryCache.set(query, results);
+                        if (queryCache.size > QUERY_CACHE_SIZE) queryCache.delete(queryCache.keys().next().value);
+                    }
                     self.postMessage({ type: 'searchResult', id, results });
                 }
             };
@@ -671,45 +700,43 @@
                 return left;
             }
 
-            function scoreMatch(itemTerm, cleanTerm, lookBackSize, matchType) {
-                let score = matchType === 'exact' ? 100 : matchType === 'prefix' ? 80 : 50;
-                score -= (itemTerm.length - cleanTerm.length) * 0.5;
-                if (lookBackSize > 1) score += 20 * lookBackSize;
-                score += cleanTerm.length * 2;
-                return score;
+            function compareMatches(a, b) {
+                return a.rank - b.rank || b.lookBackSize - a.lookBackSize
+                    || a.item.term.length - b.item.term.length || compareIndexItems(a.item, b.item);
             }
 
-            function collectPrefixMatches(targetIndex, cleanTerm, lookBackSize, originalMatch, prefix, limit) {
-                const results = [];
-                const start = lowerBound(targetIndex, cleanTerm);
-                for (let i = start; i < targetIndex.length; i += 1) {
-                    const item = targetIndex[i];
-                    if (!item.term.startsWith(cleanTerm)) break;
-                    results.push({
-                        item,
-                        score: scoreMatch(item.term, cleanTerm, lookBackSize, item.term === cleanTerm ? 'exact' : 'prefix'),
-                        originalMatch,
-                        nsPrefix: prefix
-                    });
-                    if (results.length >= limit) break;
+            function matchSlice(items, term, lookBackSize, originalMatch, nsPrefix) {
+                const best = [];
+                function offer(item, rank) {
+                    const hit = { item, rank, lookBackSize, originalMatch, nsPrefix };
+                    if (best.length === TOP_K && compareMatches(hit, best.at(-1)) >= 0) return;
+                    const duplicate = best.findIndex(m => m.item.namespace === item.namespace && m.item.value === item.value);
+                    if (duplicate !== -1) {
+                        if (compareMatches(hit, best[duplicate]) >= 0) return;
+                        best.splice(duplicate, 1);
+                    }
+                    const pos = best.findIndex(m => compareMatches(hit, m) < 0);
+                    best.splice(pos === -1 ? best.length : pos, 0, hit);
+                    if (best.length > TOP_K) best.pop();
                 }
-                return results;
-            }
 
-            function collectContainsMatches(targetIndex, cleanTerm, lookBackSize, originalMatch, prefix, limit) {
-                const results = [];
-                for (let i = 0; i < targetIndex.length; i += 1) {
-                    const item = targetIndex[i];
-                    if (item.term.startsWith(cleanTerm) || !item.term.includes(cleanTerm)) continue;
-                    results.push({
-                        item,
-                        score: scoreMatch(item.term, cleanTerm, lookBackSize, 'contains'),
-                        originalMatch,
-                        nsPrefix: prefix
-                    });
-                    if (results.length >= limit) break;
+                const start = lowerBound(items, term);
+                const end = Math.min(items.length, start + PREFIX_WINDOW);
+                for (let i = start; i < end && items[i].term.startsWith(term); i++) {
+                    offer(items[i], items[i].term === term ? 0 : 1);
                 }
-                return results;
+                // 前缀已占满时，不会有更优的非前缀。否则扫描整个对应语言桶，边评分边保留前 K。
+                if (best.length < TOP_K) {
+                    for (const item of items) {
+                        let pos = item.term.indexOf(term);
+                        if (pos <= 0) continue;
+                        while (pos > 0 && /[\\p{L}\\p{N}]/u.test(item.term[pos - 1])) {
+                            pos = item.term.indexOf(term, pos + 1);
+                        }
+                        offer(item, pos > 0 ? 2 : 3);
+                    }
+                }
+                return best;
             }
 
             function getSuggestions(inputStr) {
@@ -723,24 +750,10 @@
                     if (first.namespace && !searchNs) return;
                     const cleanTerm = term.toLowerCase();
                     if (!cleanTerm) return;
-                    const slice = inputStr.slice(first.start);
-                    const prefix = first.prefix;
-                    let targetIndex = index.all;
-                    let targetSortedIndex = sortedIndex.all;
-                    if (searchNs && Object.hasOwn(NS_PLURAL_MAP, searchNs) && Object.hasOwn(index, searchNs)) {
-                        targetIndex = index[searchNs];
-                        targetSortedIndex = sortedIndex[searchNs] || index[searchNs];
-                    } else if (searchNs) {
-                        return;
-                    }
-
-                    const tempResults = collectPrefixMatches(targetSortedIndex, cleanTerm, lookBackSize, slice, prefix, 24);
-                    if (tempResults.length < 12) {
-                        const containsResults = collectContainsMatches(targetIndex, cleanTerm, lookBackSize, slice, prefix, 12 - tempResults.length);
-                        tempResults.push(...containsResults);
-                    }
-                    tempResults.sort((a, b) => b.score - a.score);
-                    matches.push(...tempResults.slice(0, 20));
+                    const source = index[searchNs || 'all'];
+                    if (!source) return;
+                    const items = hasCjkText(cleanTerm) ? source.han : source.other;
+                    matches.push(...matchSlice(items, cleanTerm, lookBackSize, inputStr.slice(first.start), first.prefix));
                 };
 
                 // 只规整检索词的空白，回填范围保留用户输入的空格与负号。
@@ -760,7 +773,7 @@
                 }
 
                 const uniqueMap = new Map();
-                matches.sort((a, b) => b.score - a.score);
+                matches.sort(compareMatches);
                 matches.forEach(m => {
                     const uniqueKey = m.item.namespace + ':' + m.item.value;
                     if (!uniqueMap.has(uniqueKey)) {
@@ -807,6 +820,7 @@
                     URL.revokeObjectURL(this.workerUrl);
                     this.workerUrl = null;
                     this.indexReady = true;
+                    this.notifyWorkerState();
                 } else if (msg.type === 'searchResult') {
                     const { id, results } = msg;
                     if (this.pendingSearches.has(id)) {

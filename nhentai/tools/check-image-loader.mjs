@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 // 用可手动完成的 Image 和定时器精确控制请求次序，所有地址只作为标识符。
 const images = [];
 const timers = new Set();
+const trims = new Set();
 let mobile = false;
 class FakeImage {
     set src(value) {
@@ -42,11 +43,15 @@ const context = vm.createContext({
     getUIText: key => key, queryAll: () => [],
     IntersectionObserver: class { disconnect() {} },
     setTimeout(callback, ms) {
+        if (ms === 250) {
+            trims.add(callback);
+            return callback;
+        }
         assert.equal(ms, 25000);
         timers.add(callback);
         return callback;
     },
-    clearTimeout: timer => timers.delete(timer)
+    clearTimeout: timer => timers.delete(timer) || trims.delete(timer)
 });
 for (const name of ['image-loader', 'reader-policy', 'reader-images', 'reader-view', 'reading-mode']) {
     const filename = `src/modules/${name}.js`;
@@ -189,6 +194,218 @@ for (mobile of [false,true]) {
     assert.equal(loader.snapshot().subscribers, 0);
     assert.equal(timers.size, 0);
     console.log('[PASS] 连续跳页撤销过期排队任务、保留在途请求、可见页可再次加载');
+}
+
+// 用真实订阅和 DOM 两阶段加载。这里的 src 持有数独立于内部回收集合。
+{
+    const original = { ...context };
+    let preload = null;
+    function node(tag) {
+        return Object.assign(element(), {
+            tag, naturalWidth: 700, naturalHeight: 950,
+            addEventListener() {},
+            appendChild(child) { this.children.push(child); child.parent = this; },
+            remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); },
+            closest: function () { return this.parent; },
+            matches() { return tag === 'img'; },
+            hasAttribute(name) { return Object.hasOwn(this, name); },
+            removeAttribute(name) { delete this[name]; },
+            querySelector(selector) {
+                return this.children.find(child => child.tag === selector || child.className?.includes(selector.slice(1)));
+            }
+        });
+    }
+    Object.assign(context, {
+        AbortController, document: { createElement: node },
+        Config: { get: key => key === 'readingModePreloadAhead' ? preload : 'zh' },
+        queryOne: (root, selector) => root.querySelector(selector),
+        queryAll: root => root.children.map(figure => figure.querySelector('img')),
+        IntersectionObserver: class {
+            observed = new Set();
+            constructor(callback) { this.callback = callback; }
+            observe(img) { this.observed.add(img); }
+            unobserve(img) { this.observed.delete(img); }
+            disconnect() { this.observed.clear(); }
+            enter(img) { this.callback([{ target: img, isIntersecting: true, intersectionRatio: 1 }], this); }
+        }
+    });
+    function open(size) {
+        images.length = 0;
+        const view = Object.assign(Object.create(ReaderView.prototype), {
+            pagesRoot: node('div'), scrollContainer: { clientHeight: 90, scrollTop: 0 },
+            scrollbarItems: new Map(), pageStates: new Map(), totalPages: size, scrollbarTrack: element(),
+            updateFailures(failures, retrying) { this.status = [failures.size, retrying]; }
+        });
+        const pages = Array.from({ length: size }, (_, i) => ({
+            path: 'p' + (i + 1), width: i ? 800 : 0, height: i ? 1000 : 0
+        }));
+        const session = new ReaderImages({ pages }, view);
+        const figures = view.pagesRoot.children;
+        figures.forEach((figure, i) => Object.assign(figure, { offsetTop: i * 100, offsetHeight: 100 }));
+        const img = n => figures[n - 1].querySelector('img');
+        const jump = n => {
+            view.scrollContainer.scrollTop = (n - 1) * 100;
+            session.primeNearbyImages(n - 1);
+        };
+        view.syncScrollbarItems();
+        session.setupLazyObserver();
+        const finish = async (n, ok = true, mount = true) => {
+            const active = url => images.find(image => image.onload && image.url === url);
+            const attempt = active('p' + n + '/0');
+            assert.ok(attempt, 'active page ' + n);
+            if (ok) attempt.onload();
+            else {
+                attempt.onerror();
+                active('p' + n + '/1').onerror();
+            }
+            await Promise.resolve();
+            if (ok && mount) session.handleImageLoad({ target: img(n) });
+        };
+        const drain = async () => {
+            while (session.pending.size) {
+                const next = images.find(image => image.onload);
+                assert.ok(next);
+                await finish(Number(next.url.slice(1, -2)));
+            }
+        };
+        return { view, session, figures, img, jump, finish, drain };
+    }
+    for (mobile of [false, true]) {
+        preload = null;
+        const { view, session, figures, img, jump, finish, drain } = open(500);
+        const held = () => figures.filter(figure => figure.querySelector('img').hasAttribute('src')).length;
+        let peak = 0;
+        for (let page = 1; page <= 500; page++) {
+            jump(page);
+            await drain();
+            peak = Math.max(peak, held());
+            assert.equal(img(page).dataset.loadState, 'loaded');
+            assert.ok(img(page).src);
+        }
+        assert.equal(images.length, 500);
+        assert.ok(peak <= (mobile ? 10 : 20));
+        assert.equal(held(), mobile ? 6 : 11);
+        assert.equal(held(), session.retention.resident.size);
+        assert.equal(figures[0].style.aspectRatio, '700/950');
+        assert.equal(figures[1].style.aspectRatio, '800/1000');
+        assert.equal(img(1).style.aspectRatio, figures[0].style.aspectRatio);
+        assert.equal(img(1).src, undefined);
+        assert.equal(view.pageStates.get(1), 'evicted');
+        if (!mobile) assert.equal(view.segmentFor(1).dataset.state, 'evicted');
+        assert.ok(session.lazyObserver.observed.has(img(1)));
+        session.handleImageError({ target: img(1) });
+        assert.equal(figures[0].dataset.loadState, 'evicted');
+        const observer = session.lazyObserver;
+        session.setPaused(true);
+        jump(1);
+        observer.enter(img(1));
+        assert.equal(observer.observed.size, 0);
+        assert.ok(img(500).src && !session.pending.size);
+        session.setPaused(false);
+        assert.ok(session.lazyObserver.observed.has(img(1)));
+        session.lazyObserver.enter(img(1));
+        session.handleImageError({ target: img(1) }); // 旧事件不能污染新订阅
+        assert.equal(img(1).dataset.loadState, 'loading');
+        await finish(1);
+        assert.equal(trims.size, 1);
+        jump(1);
+        await drain();
+        assert.equal(trims.size, 0);
+        assert.equal(img(1).src, 'p1/0');
+        assert.equal(view.pageStates.get(1), 'loaded');
+        assert.equal(session.failures.size, 0);
+        assert.equal(img(500).dataset.loadState, 'evicted');
+        preload = 15;
+        jump(250);
+        await drain();
+        for (let page = 249; page <= 265; page++) assert.ok(img(page).src);
+        jump(248);
+        await drain();
+        assert.ok(img(265).src, '保留预取末端两页缓冲');
+        preload = 0;
+        session.updatePreload(247);
+        assert.equal(img(265).dataset.loadState, 'evicted');
+        session.loadImage(img(1));
+        await finish(1);
+        assert.equal(trims.size, 1);
+        [...trims][0]();
+        assert.equal(img(1).dataset.loadState, 'evicted');
+        for (let page = 2; page <= 32; page++) {
+            session.loadImage(img(page));
+            await finish(page);
+            assert.ok(held() <= (mobile ? 10 : 20), '远处快速完成的请求不无限积累');
+        }
+        assert.equal(trims.size, 1);
+        const lastObserver = session.lazyObserver;
+        session.dispose();
+        lastObserver.enter(img(1));
+        assert.equal(lastObserver.observed.size + timers.size + trims.size + loader.snapshot().subscribers, 0);
+        console.log('[PASS] 500 页顺读、反向重载、比例占位、预取缓冲和关闭清理', mobile ? 'mobile' : 'desktop', { peak });
+    }
+
+    mobile = false;
+    preload = 0;
+    loader.setReaderLimit(2);
+    const { session, figures, img, view, jump, finish } = open(10);
+    for (const n of [1, 2, 3, 4, 5]) {
+        jump(n);
+        await finish(n, false);
+    }
+    assert.deepEqual(view.status, [5, false]);
+    const button = figures[4].querySelector('.nh-reading-retry');
+    assert.equal(button.type, 'button');
+    assert.match(button.textContent, /第 5 页/);
+    session.retryAll();
+    session.retryAll();
+    assert.deepEqual(images.slice(-2).map(image => image.url), ['p5/0', 'p1/0']);
+    assert.deepEqual(view.status, [5, true]);
+    assert.equal(loader.snapshot().readerActive, 2);
+    assert.equal(loader.snapshot().queued, 0);
+    await finish(1, true, false);
+    assert.equal(session.pending.size, 1, '等待 DOM 图片完成才补位');
+    session.handleImageError({ target: img(1) });
+    assert.equal(images.at(-1).url, 'p2/0');
+    loader.setReaderLimit(1);
+    await finish(5);
+    assert.equal(session.pending.size, 1);
+    assert.equal(view.status[0], 4);
+    jump(2);
+    session.setPaused(true);
+    await finish(2, false);
+    assert.equal(loader.snapshot().readerActive, 0, '拖动中不补发下一张');
+    assert.ok(session.batch);
+    session.setPaused(false);
+    jump(4);
+    assert.equal(images.at(-1).url, 'p4/0', '换页后优先补发新视口的失败页');
+    await finish(4, false);
+    await finish(3, false);
+    assert.deepEqual(view.status, [4, false]);
+    assert.equal(session.batch, null);
+    assert.equal(loader.snapshot().subscribers, 0);
+    assert.equal(images.filter(image => image.url === 'p3/0').length, 2);
+    session.retryFigure(figures[2]);
+    await finish(3);
+    assert.ok(!figures[2].querySelector('.nh-reading-retry'));
+    assert.deepEqual(view.status, [3, false]);
+    loader.setReaderLimit(2);
+    jump(2);
+    session.retryAll();
+    await finish(2, true, false);
+    const active = images.at(-1);
+    session.cancelRetries();
+    await Promise.resolve();
+    assert.ok(active.cancelled);
+    session.handleImageLoad({ target: img(2) });
+    assert.equal(figures[1].dataset.loadState, 'error');
+    assert.deepEqual(view.status, [3, false]);
+    assert.equal(loader.snapshot().subscribers + timers.size, 0);
+    session.retryAll();
+    session.dispose();
+    await Promise.resolve();
+    assert.equal(loader.snapshot().subscribers + timers.size, 0);
+    assert.equal(session.failures.size, 0);
+    Object.assign(context, original);
+    console.log('[PASS] 失败快照、可见优先、按当前并发补位、单页重试、取消与连续失败收敛');
 }
 
 // 明确从移动端开始，避免依赖上一个用例的设备状态。
@@ -371,7 +588,7 @@ console.log('[PASS] 图片并发、调度、订阅、超时回退与重试、滚
 const effects = [];
 const integration = vm.createContext({
     window: { ...context.window, scrollX: 0, scrollY: 321, scrollTo({top}) { this.scrollY = top; } },
-    AbortController, requestAnimationFrame: queueMicrotask,
+    AbortController, requestAnimationFrame: queueMicrotask, setTimeout, clearTimeout,
     PreviewModal: { sessionId: 'preview', isSessionCurrent(id) { return id === this.sessionId; } },
     crypto: { randomUUID }, History, history: new History(),
     location: { href: 'local/list' }, document: {
@@ -395,7 +612,7 @@ const scroller = { clientWidth: 800, clientHeight: 600, scrollTop: 125 };
 const page = { offsetTop: 100, offsetHeight: 100 };
 api.buildOverlay = () => {
     api.view = { overlay: element(), scrollContainer: scroller, pagesRoot: { children: { 6: page } }, syncScrollbarItems() {} };
-    api.images = { setupLazyObserver() {}, dispose() {}, updatePreload() {} };
+    api.images = { setupLazyObserver() {}, dispose() {}, updatePreload() {}, setPaused(value) { this.paused = value; } };
 };
 const syncCurrentPage = api.syncCurrentPage;
 for (const name of ['syncCurrentPage', 'bindKeydown', 'unbindKeydown', 'stopAutoScroll',
@@ -425,7 +642,9 @@ page.offsetTop = 200;
 scroller.clientWidth = 600;
 api.resizeObserver.callback([{ target: scroller }]);
 assert.equal(scroller.scrollTop, 250);
+assert.ok(api.images.paused && api.dragPrimeTimer);
 api.close();
+assert.equal(api.dragPrimeTimer, null);
 assert.deepEqual(effects, [['42', 7], 'focus', ['badge', '42']]);
 assert.ok(!lock.isLocked() && !api.sessionId);
 assert.ok(!integration.history.pushed && !integration.history.replaced && !integration.history.wentBack);
@@ -434,8 +653,6 @@ console.log('[PASS] 列表预览转阅读、指定页、重排比例、焦点和
 const saved = { page: 23, total: 40, updatedAt: 12 };
 integration.ReadingModeStorage.get = () => saved;
 integration.ReadingModeStorage.set = (_, record) => Object.assign(saved, record);
-integration.setTimeout = setTimeout;
-integration.clearTimeout = clearTimeout;
 api.scrollToPage = reader.scrollToPage;
 vm.runInContext(fs.readFileSync('src/modules/reader-policy.js', 'utf8'), integration);
 api.syncCurrentPage = syncCurrentPage;

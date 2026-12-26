@@ -52,7 +52,10 @@
         pruneDelayMs: 8000,
         dbPromise: null,
         unavailable: false,
-        pruneScheduled: false,
+        pruneTimer: null,
+        pruneEvery: 100,
+        writesSincePrune: 0,
+        hasPruned: false,
         generation: 0,
 
         isEnabled() {
@@ -132,40 +135,42 @@
             const db = await this.open();
             if (!db || generation !== this.generation || !this.isEnabled()) return;
             try {
-                db.transaction(this.storeName, 'readwrite').objectStore(this.storeName).put({
+                const transaction = db.transaction(this.storeName, 'readwrite');
+                transaction.objectStore(this.storeName).put({
                     id: String(id),
                     savedAt: Date.now(),
                     meta
                 });
-                this.schedulePrune();
+                transaction.oncomplete = () => {
+                    if (generation === this.generation) this.schedulePrune();
+                };
             } catch (error) {
                 this.markUnavailable(error);
             }
         },
 
-        // 每次会话清理一次：先删过期，再按写入时间删到上限以内。
+        // 首次写入和之后每 100 次成功写入触发一次，延迟期间的写入由同一轮清理覆盖。
         schedulePrune() {
-            if (this.pruneScheduled) return;
-            this.pruneScheduled = true;
-            setTimeout(() => void this.prune(), this.pruneDelayMs);
+            if (this.pruneTimer !== null) return;
+            if (this.hasPruned && ++this.writesSincePrune < this.pruneEvery) return;
+            this.pruneTimer = setTimeout(() => {
+                this.pruneTimer = null;
+                this.writesSincePrune = 0;
+                this.hasPruned = true;
+                void this.prune();
+            }, this.pruneDelayMs);
         },
 
         async prune() {
             if (!this.isEnabled()) return;
+            const generation = this.generation;
             const db = await this.open();
-            if (!db) return;
+            if (!db || generation !== this.generation || !this.isEnabled()) return;
             try {
                 const store = db.transaction(this.storeName, 'readwrite').objectStore(this.storeName);
                 const index = store.index('savedAt');
-                index.openCursor(IDBKeyRange.upperBound(Date.now() - this.ttlMs)).onsuccess = (event) => {
-                    const cursor = event.target.result;
-                    if (!cursor) return;
-                    cursor.delete();
-                    cursor.continue();
-                };
-                const countRequest = store.count();
-                countRequest.onsuccess = () => {
-                    let overflow = countRequest.result - this.maxEntries;
+                const trimOverflow = event => {
+                    let overflow = event.target.result - this.maxEntries;
                     if (overflow <= 0) return;
                     index.openCursor().onsuccess = (event) => {
                         const cursor = event.target.result;
@@ -175,6 +180,16 @@
                         cursor.continue();
                     };
                 };
+                index.openCursor(IDBKeyRange.upperBound(Date.now() - this.ttlMs)).onsuccess = event => {
+                    const cursor = event.target.result;
+                    if (cursor) {
+                        cursor.delete();
+                        cursor.continue();
+                    } else {
+                        // 必须等过期游标走完再计数，否则会把已删除的记录再次计入溢出量。
+                        store.count().onsuccess = trimOverflow;
+                    }
+                };
             } catch (error) {
                 this.markUnavailable(error);
             }
@@ -183,6 +198,10 @@
         // 关闭持久缓存时删除整个数据库，不留下浏览记录相关的数据。
         async clear() {
             this.generation++;
+            if (this.pruneTimer !== null) clearTimeout(this.pruneTimer);
+            this.pruneTimer = null;
+            this.hasPruned = false;
+            this.writesSincePrune = 0;
             const db = this.dbPromise ? await this.dbPromise : null;
             db?.close();
             this.dbPromise = null;

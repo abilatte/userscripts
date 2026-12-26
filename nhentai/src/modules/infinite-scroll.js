@@ -91,7 +91,7 @@
         isListPage() {
             if (!Config.get('enableInfiniteScroll')) return false;
             if (/^\/g\/\d+/.test(location.pathname)) return false;
-            return getGalleryNodes(document).length > 0;
+            return Boolean(document.querySelector(GALLERY_SELECTORS.gallery));
         },
 
         getContentRoot() {
@@ -557,7 +557,14 @@
             }
         },
 
-        cleanup({ keepLoadedUrls = false } = {}) {
+        cleanup(options) {
+            this.userscriptPaginationUnsubscribe?.();
+            this.userscriptPaginationUnsubscribe = null;
+            this.cleanupList(options);
+        },
+
+        // 分页订阅跨列表复用，切页只释放本次列表的资源。
+        cleanupList({ keepLoadedUrls = false } = {}) {
             const contentRoot = this.getContentRoot();
             this.nextGeneration();
             this.disconnectObserver();
@@ -581,10 +588,6 @@
             if (this.middleClickHandler) {
                 window.removeEventListener('mousedown', this.middleClickHandler);
                 this.middleClickHandler = null;
-            }
-            if (this.userscriptPaginationUnsubscribe) {
-                this.userscriptPaginationUnsubscribe();
-                this.userscriptPaginationUnsubscribe = null;
             }
             if (this.sentinel?.isConnected) {
                 this.sentinel.remove();
@@ -904,7 +907,7 @@
         },
 
         resetForList(contentRoot, listKey, nextUrl) {
-            this.cleanup();
+            this.cleanupList();
             this.currentListKey = listKey;
             this.basePageNumber = this.getPageNumberFromUrl(location.href);
             this.originRouteUrl = this.getCurrentRouteUrl();

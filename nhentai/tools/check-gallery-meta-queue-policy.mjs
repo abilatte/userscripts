@@ -144,6 +144,25 @@ assert(policy && typeof policy.decideEnqueue === 'function', '成功加载 Galle
   assert(policy.trimOverflow(queue, 10).length === 0, '未溢出时不裁剪');
 }
 
+{
+  const queue = [
+    { id: 'near', priority: 'prefetch' },
+    { id: 'normal', priority: 'normal' },
+    { id: 'click', priority: 'prefetch' },
+    { id: 'far', priority: 'prefetch' }
+  ];
+  policy.prioritizeBatch(queue, 'click');
+  const visible = new Set(['near']);
+  assert(policy.trimOverflow(queue, 3, visible).join() === 'far', '先淘汰远离视口的预取');
+  assert(policy.trimOverflow(queue, 2, visible).join() === 'near', '预取先于普通请求淘汰');
+  assert(queue[0].id === 'click', '批量前移的交互请求在溢出后仍在队首');
+  policy.prioritizeBatch(queue, 'normal');
+  assert(policy.trimOverflow(queue, 1).join() === 'click', '全为交互时保留最近前移的目标');
+  queue.push({ id: 'later' });
+  policy.prioritizeBatch(queue, 'normal');
+  assert(policy.trimOverflow(queue, 1).join() === 'later', '已在队首也能标为交互优先');
+}
+
 // --- 批量优先 ---
 {
   const queue = Array.from({ length: 12 }, (_, i) => ({ id: String(i + 1) }));

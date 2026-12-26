@@ -89,9 +89,14 @@
     }
 
     function runPageNumberDisplay(context = document) {
-        if (!Config.get('showPageNumbers')) return;
-
+        // GalleryMeta.refresh 总会传入本批上下文。记录增量，等本轮筛选完成后再判定可见性。
+        const showNumbers = Config.get('showPageNumbers');
+        const appended = context?.dataset?.nhInfiniteAppended === '1';
+        if (!appended) PrefetchManager.needsFullSync = true;
+        if (!showNumbers && !appended) return;
         const galleries = getGalleryNodes(context);
+        if (appended) galleries.forEach(gallery => PrefetchManager.pendingAppends.add(gallery));
+        if (!showNumbers) return;
         galleries.forEach(gallery => {
             cleanupLegacyPageBadges(gallery);
             const cover = gallery.querySelector('.cover');
@@ -110,8 +115,10 @@
         pauseQueueThreshold: 80,
         pending: new Set(),
         activeGalleries: new Set(),
-        observedGallerySet: new Set(),
+        observedIndexes: new Map(),
         observedGalleries: [],
+        pendingAppends: new Set(),
+        needsFullSync: true,
         initialized: false,
         scanTimer: null,
         resizeHandler: null,
@@ -123,7 +130,7 @@
             this.initialized = true;
             this.observer = new IntersectionObserver((entries) => {
                 entries.forEach(entry => {
-                    if (entry.isIntersecting) {
+                    if (entry.isIntersecting && this.observedIndexes.has(entry.target)) {
                         this.activeGalleries.add(entry.target);
                     } else {
                         this.activeGalleries.delete(entry.target);
@@ -154,8 +161,11 @@
             }
             this.pending.clear();
             this.activeGalleries.clear();
-            this.observedGallerySet.clear();
+            this.observedIndexes.clear();
             this.observedGalleries = [];
+            this.pendingAppends.clear();
+            this.needsFullSync = true;
+            this.needsSync = false;
             this.initialized = false;
         },
 
@@ -186,36 +196,48 @@
                     && Config.get('enableFullBlacklistHide'));
         },
 
-        getEligibleGalleries() {
-            return getGalleryNodes(document).filter(gallery =>
-                this.isVisibleGallery(gallery) && gallery.querySelector(GALLERY_SELECTORS.coverLink)
-            );
+        isEligible(gallery) {
+            return this.isVisibleGallery(gallery) && gallery.querySelector(GALLERY_SELECTORS.coverLink);
         },
 
         syncObservedGalleries() {
             if (!this.observer) return;
-            const galleries = this.getEligibleGalleries();
-            const nextSet = new Set(galleries);
+            if (!this.needsFullSync && this.pendingAppends.size) {
+                for (const gallery of this.pendingAppends) {
+                    if (this.observedIndexes.has(gallery) || !this.isEligible(gallery)) continue;
+                    this.observedIndexes.set(gallery, this.observedGalleries.length);
+                    this.observedGalleries.push(gallery);
+                    this.observer.observe(gallery);
+                }
+                this.pendingAppends.clear();
+                return;
+            }
 
-            this.observedGallerySet.forEach(gallery => {
-                if (nextSet.has(gallery)) return;
+            // 路由替换、重排或全量刷新时才重建顺序并解除失效节点。
+            this.needsFullSync = false;
+            this.pendingAppends.clear();
+            const galleries = getGalleryNodes(document).filter(gallery => this.isEligible(gallery));
+            const indexes = new Map();
+            galleries.forEach((gallery, index) => {
+                indexes.set(gallery, index);
+                if (!this.observedIndexes.has(gallery)) this.observer.observe(gallery);
+            });
+            this.observedIndexes.forEach((_, gallery) => {
+                if (indexes.has(gallery)) return;
                 this.observer.unobserve(gallery);
                 this.activeGalleries.delete(gallery);
             });
-
-            galleries.forEach(gallery => {
-                if (this.observedGallerySet.has(gallery)) return;
-                this.observer.observe(gallery);
-            });
-
-            this.observedGallerySet = nextSet;
+            this.observedIndexes = indexes;
             this.observedGalleries = galleries;
         },
 
-        getAnchorIndex(galleries) {
-            if (!galleries.length) return -1;
-            const firstActiveIndex = galleries.findIndex(gallery => this.activeGalleries.has(gallery) && this.isVisibleGallery(gallery));
-            return firstActiveIndex;
+        getAnchorIndex() {
+            let first = -1;
+            for (const gallery of this.activeGalleries) {
+                const index = this.observedIndexes.get(gallery);
+                if (index !== undefined && (first < 0 || index < first) && this.isVisibleGallery(gallery)) first = index;
+            }
+            return first;
         },
 
         async dispatchPrefetch() {
@@ -231,7 +253,7 @@
                 const galleries = this.observedGalleries;
                 if (!galleries.length) return;
 
-                const anchor = this.getAnchorIndex(galleries);
+                const anchor = this.getAnchorIndex();
                 if (anchor < 0) return;
 
                 const start = Math.max(0, anchor - this.before);

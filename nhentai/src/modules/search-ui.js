@@ -40,6 +40,66 @@
         return tokens;
     }
 
+    // 保存和正常提交走相同的分词及命名空间转换，不依赖 Worker 的启动状态。
+    function normalizeSearchQuery(raw) {
+        if (!DB.data?.tag) return raw.trim();
+        return parseSearchTokens(raw).map(({ value, prefix, namespace, term }) => {
+            const ns = normalizeSearchNamespace(namespace);
+            if (namespace && !ns) return value;
+            const item = DB.lookupCnItem(term, ns, !!ns);
+            if (!item) return value;
+            return prefix + (NS_PLURAL_MAP[item.namespace] || item.namespace) + ':"' + item.value + '"';
+        }).join(' ');
+    }
+
+    const SavedSearches = {
+        key: 'nh_saved_searches_v1',
+        limit: 30,
+        watching: false,
+        watch() {
+            if (this.watching) return;
+            this.watching = true;
+            GMCompat.watchValues([this.key], () => searchBinding?.renderSaved?.());
+        },
+        parse(raw) {
+            const items = typeof raw === 'string' ? JSON.parse(raw) : raw ?? [];
+            if (!Array.isArray(items) || !items.every(item => item &&
+                ['name', 'raw', 'query'].every(key => typeof item[key] === 'string' && item[key].trim()))) {
+                throw new Error('Invalid saved searches');
+            }
+            return items;
+        },
+        read() {
+            const raw = GMCompat.getValue(this.key);
+            if (GMCompat.hasReadError(this.key)) throw new Error('Saved searches unavailable');
+            return this.parse(raw);
+        },
+        async change(transform) {
+            // GMCompat 在实际写入时重读，避免用面板打开时的快照覆盖其他页。
+            let error = '';
+            const saved = await GMCompat.updateValue(this.key, raw => {
+                const items = transform(this.parse(raw));
+                if (items.length > this.limit) {
+                    error = 'saved_search_full';
+                    return undefined;
+                }
+                return JSON.stringify(items);
+            });
+            await GMCompat.flush();
+            return saved ? error : 'storage_write_failed';
+        },
+        save(raw, name) {
+            const query = normalizeSearchQuery(raw);
+            if (!query) return 'saved_search_no_query';
+            const entry = { name: name.trim() || raw.trim(), raw, query };
+            return this.change(items => [entry, ...items.filter(item => item.query !== query)]);
+        },
+        remove(entry) {
+            return this.change(items => items.filter(item =>
+                item.query !== entry.query || item.name !== entry.name || item.raw !== entry.raw));
+        }
+    };
+
     function clearSearchSuggestionBox() {
         document.querySelectorAll('.nh-helper-suggestion-box').forEach(box => box.remove());
         // 只清理本脚本设置的 aria-activedescendant，不动官方联想自己的属性。
@@ -75,11 +135,11 @@
         return /[\u3400-\u9fff\uf900-\ufaff]/.test(String(text));
     }
 
-    function resolveHelperSuggestions(form, suggestions) {
+    function resolveHelperSuggestions(form, suggestions, exclude = false) {
         if (!Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') {
             return { items: [], suppressOfficial: false };
         }
-        if (getSearchSuggestionMode() === 'helper') {
+        if (exclude || getSearchSuggestionMode() === 'helper') {
             return { items: suggestions, suppressOfficial: suggestions.length > 0 };
         }
         if (!isOfficialSearchAutocompleteVisible(form)) {
@@ -105,13 +165,21 @@
     // 搜索框在窄屏导航中未必居中。以宿主实际坐标约束菜单两侧的留白。
     function fitSearchMenu(node) {
         if (!node?.parentElement) return;
-        const compact = window.innerWidth <= 520;
+        const viewport = window.visualViewport;
+        const viewWidth = viewport?.width ?? window.innerWidth;
+        const viewLeft = viewport?.offsetLeft ?? 0;
         const host = node.parentElement.getBoundingClientRect();
-        const width = Math.min(window.innerWidth - 16, Math.max(280, host.width));
-        const left = Math.max(8, Math.min(host.left, window.innerWidth - width - 8));
+        const compact = viewWidth <= 520 || host.width < 280;
+        const width = Math.max(0, Math.min(viewWidth - 16, Math.max(280, host.width)));
+        const left = Math.max(viewLeft + 8, Math.min(host.left, viewLeft + viewWidth - width - 8));
         node.style.width = compact ? width + 'px' : '';
         node.style.left = compact ? (left - host.left) + 'px' : '';
         node.style.right = compact ? 'auto' : '';
+        const bottom = (viewport?.offsetTop ?? 0) + (viewport?.height ?? window.innerHeight);
+        const panel = node.querySelector('.nh-saved-panel');
+        if (panel?.hidden) return;
+        const top = (panel || node).getBoundingClientRect().top;
+        (panel || node).style.maxHeight = Math.max(0, Math.min(panel ? 380 : 300, bottom - top - 8)) + 'px';
     }
 
     function setupSearchUI() {
@@ -133,7 +201,10 @@
         let lastSuggestions = [];
         let suggestionSnapshot = null;
         let activeSearchToken = 0;
-        let loadingCheckInterval = null;
+        let composing = false;
+        let excludeNext = false;
+        let excludeButton, savedButton, savedPanel, renderSaved;
+        let submittingSaved = false;
         let loadingBox = null;
 
         if (!searchUiGlobalListenersBound) {
@@ -160,8 +231,7 @@
                 }
                 if (!activeForm || !activeForm.contains(e.target)) {
                     clearSearchSuggestionBox();
-                    const quickTags = activeQuickTags || document.getElementById('nh-helper-quick-tags');
-                    if (quickTags) quickTags.style.display = 'none';
+                    searchBinding?.hideQuickTags();
                 }
             });
         }
@@ -175,18 +245,165 @@
             input.dispatchEvent(event);
         }
 
-        const createQuickTags = () => {
-            if (!Config.get('enableQuickTags')) return null;
-            const existing = document.getElementById('nh-helper-quick-tags');
-            if (existing) {
-                if (existing.parentElement !== form) {
-                    existing.remove();
-                } else {
-                    return existing;
+        function setExclude(active) {
+            excludeNext = active;
+            excludeButton?.setAttribute('aria-pressed', String(active));
+            form.classList.toggle('nh-exclude-next', active);
+        }
+
+        function consumeExclude(value, shiftKey) {
+            const exclude = excludeNext || shiftKey;
+            if (excludeNext) setExclude(false);
+            return exclude && !/^(?:-|pages:)/i.test(value) ? '-' + value : value;
+        }
+
+        function toggleSaved(open) {
+            if (!savedPanel || savedPanel.hidden === !open) return;
+            savedPanel.hidden = !open;
+            savedButton.setAttribute('aria-expanded', String(open));
+            form.classList.toggle('nh-saved-open', open);
+            if (!open) return;
+            invalidateSuggestions();
+            fitSearchMenu(qtContainer);
+            renderSaved();
+            void GMCompat.refreshValues([SavedSearches.key]);
+        }
+
+        function hideQuickTags() {
+            toggleSaved(false);
+            setExclude(false);
+            form.classList.remove('nh-quick-open');
+        }
+
+        function createSavedPanel(container) {
+            SavedSearches.watch();
+            const panel = document.createElement('section');
+            panel.id = 'nh-helper-saved-panel';
+            panel.className = 'nh-saved-panel';
+            panel.hidden = true;
+            panel.setAttribute('aria-label', getUIText('saved_searches'));
+            const editor = document.createElement('div');
+            editor.className = 'nh-saved-editor';
+            const name = document.createElement('input');
+            name.type = 'text';
+            // 避免原站只有一个搜索框且没有提交按钮时，新增文本框阻止 Enter 隐式提交。
+            name.setAttribute('form', '');
+            name.maxLength = 80;
+            name.autocomplete = 'off';
+            name.placeholder = getUIText('saved_search_name');
+            name.setAttribute('aria-label', name.placeholder);
+            const add = document.createElement('button');
+            add.type = 'button';
+            add.textContent = getUIText('saved_search_add');
+            const list = document.createElement('div');
+            list.className = 'nh-saved-list';
+            list.setAttribute('aria-live', 'polite');
+            editor.append(name, add);
+            panel.append(editor, list);
+            container.appendChild(panel);
+
+            async function change(button, operation) {
+                button.disabled = true;
+                try {
+                    const error = await operation();
+                    if (error) showToast(getUIText(error), { type: 'error' });
+                    else if (button === add) name.value = '';
+                } finally {
+                    button.disabled = false;
                 }
             }
+            add.onclick = () => change(add, () => SavedSearches.save(input.value, name.value));
+            panel.addEventListener('keydown', e => {
+                e.stopPropagation();
+                if (e.isComposing || e.keyCode === 229) return;
+                if (e.key === 'Escape') {
+                    e.preventDefault();
+                    toggleSaved(false);
+                    savedButton.focus();
+                } else if (e.target === name && e.key === 'Enter') {
+                    e.preventDefault();
+                    add.click();
+                }
+            });
+            name.addEventListener('input', e => e.stopPropagation());
+            renderSaved = () => {
+                if (panel.hidden || signal.aborted) return;
+                let items;
+                try {
+                    items = SavedSearches.read();
+                } catch {
+                    list.textContent = getUIText('saved_search_read_failed');
+                    add.disabled = true;
+                    return;
+                }
+                add.disabled = false;
+                list.textContent = items.length ? '' : getUIText('saved_search_empty');
+                for (const entry of items) {
+                    const row = document.createElement('div');
+                    row.className = 'nh-saved-row';
+                    const run = document.createElement('button');
+                    run.type = 'button';
+                    run.textContent = entry.name;
+                    run.title = entry.query;
+                    if (entry.name !== entry.raw) {
+                        const raw = document.createElement('small');
+                        raw.textContent = entry.raw;
+                        run.appendChild(raw);
+                    }
+                    run.onclick = () => {
+                        toggleSaved(false);
+                        fillSearchInput(entry.query, entry.query.length);
+                        hideQuickTags();
+                        submittingSaved = true;
+                        try { form.requestSubmit(); } finally { submittingSaved = false; }
+                    };
+                    const remove = document.createElement('button');
+                    remove.type = 'button';
+                    remove.textContent = '×';
+                    remove.title = getUIText('saved_search_delete').replace('{name}', () => entry.name);
+                    remove.setAttribute('aria-label', remove.title);
+                    remove.onclick = () => change(remove, () => SavedSearches.remove(entry));
+                    row.append(run, remove);
+                    list.appendChild(row);
+                }
+            };
+            return panel;
+        }
+
+        const createQuickTags = () => {
+            if (!Config.get('enableQuickTags')) return null;
+            document.getElementById('nh-helper-quick-tags')?.remove();
             const container = document.createElement('div');
             container.id = 'nh-helper-quick-tags';
+            // 同步 GM 删除时点击目标会在冒泡前离开 DOM，不能让外部点击处理器误关面板。
+            container.addEventListener('click', e => e.stopPropagation());
+            const action = key => {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'nh-helper-tag-btn';
+                button.dataset.noExclude = '1';
+                button.textContent = getUIText(key);
+                button.addEventListener('pointerdown', e => e.preventDefault());
+                container.appendChild(button);
+                return button;
+            };
+            excludeButton = action('qt_exclude');
+            excludeButton.title = getUIText('qt_exclude_hint');
+            excludeButton.setAttribute('aria-pressed', 'false');
+            excludeButton.onclick = () => {
+                toggleSaved(false);
+                setExclude(!excludeNext);
+                if (document.activeElement !== input) input.focus();
+                else if (!lastSuggestions.length || !excludeNext) handleInput();
+            };
+            savedButton = action('qt_saved');
+            savedPanel = createSavedPanel(container);
+            savedButton.setAttribute('aria-controls', savedPanel.id);
+            savedButton.setAttribute('aria-expanded', 'false');
+            savedButton.onclick = () => toggleSaved(savedPanel.hidden);
+            const scroll = document.createElement('div');
+            scroll.className = 'nh-quick-scroll';
+            container.appendChild(scroll);
             const qtSettings = Config.get('quickTagsSettings');
             const uiLang = getSettingsLanguage();
             const tags = [{
@@ -222,15 +439,17 @@
                 btn.onclick = (e) => {
                     e.preventDefault();
                     e.stopPropagation();
+                    toggleSaved(false);
                     const val = input.value.trim();
                     const suffix = t.suffix || ':""';
-                    const prefix = e.shiftKey && !btn.dataset.noExclude ? '-' : '';
-                    const append = prefix + t.ns + suffix;
-                    const value = val ? val + ' ' + append : append;
+                    const trailingMinus = /(?:^|\s)-$/.test(val);
+                    const head = trailingMinus ? val.slice(0, -1).trimEnd() : val;
+                    const append = consumeExclude(t.ns + suffix, e.shiftKey || trailingMinus);
+                    const value = head ? head + ' ' + append : append;
                     const pad = suffix.endsWith('""') ? 1 : 0;
                     fillSearchInput(value, value.length - pad);
                 };
-                container.appendChild(btn);
+                scroll.appendChild(btn);
             });
             form.appendChild(container);
             return container;
@@ -239,20 +458,8 @@
         searchUiActiveQuickTags = qtContainer;
         searchUiActiveSuggestionHost = input.parentNode;
         input.dataset.nhSearchEnhanced = '1';
-        form.addEventListener('submit', (e) => {
-            // 中文转英文语法只依赖 cnToItem，不需要等搜索索引（Worker）就绪。
-            if (!DB.data?.tag) return;
-            const tokens = parseSearchTokens(input.value);
-            if (!tokens.length) return;
-            const processed = tokens.map(({ value, prefix, namespace, term }) => {
-                const ns = normalizeSearchNamespace(namespace);
-                if (namespace && !ns) return value;
-                const item = DB.lookupCnItem(term, ns, !!ns);
-                if (!item) return value;
-                const pluralNs = NS_PLURAL_MAP[item.namespace] || item.namespace;
-                return `${prefix}${pluralNs}:"${item.value}"`;
-            });
-            input.value = processed.join(' ');
+        form.addEventListener('submit', () => {
+            if (!submittingSaved) input.value = normalizeSearchQuery(input.value);
         }, { signal });
         function invalidateSuggestions() {
             activeSearchToken++;
@@ -266,14 +473,15 @@
         }
         const handleInput = (event) => {
             invalidateSuggestions();
-            if (event?.[internalInput]) {
-                clearLoadingWatcher();
-                return;
-            }
+            if (composing || event?.isComposing || event?.[internalInput] || document.activeElement !== input) return;
+            toggleSaved(false);
+            if (qtContainer) form.classList.add('nh-quick-open');
+            if (!Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') return;
+            DB.workerListeners.add(onWorkerState);
             scheduleSearch(activeSearchToken);
         };
         const scheduleSearch = debounce(async searchToken => {
-            if (signal.aborted || searchToken !== activeSearchToken || document.activeElement !== input) return;
+            if (signal.aborted || composing || searchToken !== activeSearchToken || document.activeElement !== input) return;
             if (!DB.indexReady || !Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') {
                 clearSearchSuggestionBox();
                 lastSuggestions = [];
@@ -288,7 +496,7 @@
             const suggestions = await DB.search(query);
             if (signal.aborted || searchToken !== activeSearchToken || !matchesSnapshot(snapshot)
                 || !input.isConnected || document.activeElement !== input) return;
-            const helperState = resolveHelperSuggestions(form, suggestions);
+            const helperState = resolveHelperSuggestions(form, suggestions, excludeNext);
             lastSuggestions = helperState.items;
             clearSearchSuggestionBox();
             if (!lastSuggestions.length) return;
@@ -337,27 +545,50 @@
                 tail = tail.slice(1);
             }
             tail = tail.replace(/^\s+/, '');
-            let finalValue = suggestionItem.finalValue;
-            if (event && event.shiftKey && !finalValue.startsWith('-')) finalValue = '-' + finalValue;
+            const finalValue = consumeExclude(suggestionItem.finalValue, event?.shiftKey);
             const nextHead = raw.slice(0, start) + finalValue + ' ';
             fillSearchInput(nextHead + tail, nextHead.length);
         }
         input.addEventListener('input', handleInput, { signal });
+        input.addEventListener('compositionstart', () => {
+            composing = true;
+            invalidateSuggestions();
+        }, { signal });
+        input.addEventListener('compositionend', () => {
+            composing = false;
+            if (document.activeElement === input) handleInput();
+        }, { signal });
+
+        const refit = () => {
+            if (qtContainer && form.classList.contains('nh-quick-open')) fitSearchMenu(qtContainer);
+            fitSearchMenu(input.parentNode.querySelector('.nh-helper-suggestion-box'));
+        };
+        window.addEventListener('resize', refit, { signal });
+        window.visualViewport?.addEventListener('resize', refit, { signal });
+        window.visualViewport?.addEventListener('scroll', refit, { signal });
+        // 同步 GM 管理器没有变更监听时，在标签页重新激活后按需读取当前值。
+        window.addEventListener('focus', () => {
+            if (GMCompat.capabilities.storage === 'sync') renderSaved?.();
+        }, { signal });
+
+        const onWorkerState = ready => {
+            if (!input.isConnected) return searchBinding?.dispose();
+            loadingBox?.remove();
+            loadingBox = null;
+            if (ready && document.activeElement === input && (!savedPanel || savedPanel.hidden)) handleInput();
+            else invalidateSuggestions();
+        };
         const clearLoadingWatcher = () => {
-            if (loadingCheckInterval) {
-                clearInterval(loadingCheckInterval);
-                loadingCheckInterval = null;
-            }
-            if (loadingBox && loadingBox.isConnected) {
-                loadingBox.remove();
-            }
+            DB.workerListeners.delete(onWorkerState);
+            loadingBox?.remove();
             loadingBox = null;
         };
         searchBinding = {
-            form, input, signature,
+            form, input, signature, renderSaved, hideQuickTags,
             dispose() {
                 controller.abort();
                 clearLoadingWatcher();
+                hideQuickTags();
                 invalidateSuggestions();
                 qtContainer?.remove();
                 delete input.dataset.nhSearchEnhanced;
@@ -369,51 +600,43 @@
             searchUiActiveInput = input;
             searchUiActiveQuickTags = qtContainer;
             searchUiActiveSuggestionHost = input.parentNode;
+            toggleSaved(false);
+            if (qtContainer) {
+                form.classList.add('nh-quick-open');
+                fitSearchMenu(qtContainer);
+            }
             if (!Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') {
-                clearSearchSuggestionBox();
-                lastSuggestions = [];
-                if (searchUiActiveQuickTags) searchUiActiveQuickTags.style.display = 'flex';
+                invalidateSuggestions();
                 return;
             }
-            // 搜索索引懒加载：第一次聚焦搜索框时才启动 Worker 建索引。
-            fitSearchMenu(qtContainer);
+            // 已就绪（包括同步完成）直接搜索，未就绪由 Worker 消息唤醒。
             DB.ensureWorker();
-            if (!DB.indexReady) {
-                if (shouldShowSuggestionLoading(form) && (!loadingBox || !loadingBox.isConnected)) {
-                    loadingBox = document.createElement('div');
-                    loadingBox.className = 'nh-helper-suggestion-box';
-                    loadingBox.innerHTML = `<div class="nh-helper-loading">${getUIText('loading_index')}</div>`;
-                    input.parentNode.appendChild(loadingBox);
-                }
-                if (!loadingCheckInterval) {
-                    loadingCheckInterval = setInterval(() => {
-                        if (!input.isConnected) return searchBinding?.dispose();
-                        if (DB.workerFailed || DB.initialized && !DB.data?.tag) return clearLoadingWatcher();
-                        if (DB.indexReady) {
-                            clearLoadingWatcher();
-                            if (document.activeElement === input) {
-                                handleInput();
-                            }
-                        }
-                    }, 500);
-                }
-            } else handleInput();
-            if (searchUiActiveQuickTags) searchUiActiveQuickTags.style.display = 'flex';
+            DB.workerListeners.add(onWorkerState);
+            if (DB.indexReady) return handleInput();
+            if (DB.workerFailed || DB.initialized && !DB.data?.tag) return;
+            if (shouldShowSuggestionLoading(form) && !loadingBox?.isConnected) {
+                loadingBox = document.createElement('div');
+                loadingBox.className = 'nh-helper-suggestion-box';
+                loadingBox.innerHTML = `<div class="nh-helper-loading">${getUIText('loading_index')}</div>`;
+                input.parentNode.appendChild(loadingBox);
+                fitSearchMenu(loadingBox);
+            }
         };
         input.addEventListener('focus', onFocus, { signal });
         if (document.activeElement === input) onFocus();
         input.addEventListener('blur', () => {
+            composing = false;
             clearLoadingWatcher();
             invalidateSuggestions();
         }, { signal });
         input.addEventListener('keydown', (e) => {
             // 输入法组字中的 Enter/方向键属于输入法，不能当作选择联想项。
-            if (e.isComposing || e.keyCode === 229) return;
+            if (composing || e.isComposing || e.keyCode === 229) return;
             const box = document.querySelector('.nh-helper-suggestion-box');
             if (e.key === 'Escape') {
                 clearLoadingWatcher();
                 invalidateSuggestions();
-                if (searchUiActiveQuickTags) searchUiActiveQuickTags.style.display = 'none';
+                hideQuickTags();
                 return;
             }
             if (!box) return;

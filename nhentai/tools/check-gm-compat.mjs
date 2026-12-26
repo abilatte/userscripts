@@ -11,6 +11,7 @@ const testKey = 'nh_api_credentials_test_v1';
 const clearedKey = 'nh_api_credentials_cleared_v1';
 const layout = 'nh_reading_mode_layout_preset_v2';
 const progress = 'nh_reading_mode_progress_v1';
+const libraryKey = 'nh_reading_library_v1';
 const grants = fs.readFileSync('src/entry/header.js', 'utf8').matchAll(/^\/\/ @grant (\S+)/gm);
 assert.deepEqual([...grants].map(match => match[1]).sort(), [
     'GM_getValue', 'GM_setValue', 'GM_deleteValue', 'GM_xmlhttpRequest', 'GM_registerMenuCommand',
@@ -24,6 +25,21 @@ for (const gm4 of [false,true]) {
 }
 
 let localAccess = 0;
+// 浏览器允许同一事件注册多个监听器（例如凭据与阅读进度都监听 focus）。
+function eventHub() {
+    const listeners = new Map();
+    return {
+        on(name, callback) {
+            if (!listeners.has(name)) listeners.set(name, []);
+            listeners.get(name).push(callback);
+        },
+        emit(name, ...args) {
+            assert.ok(listeners.has(name), '缺少监听器 ' + name);
+            return Promise.all(listeners.get(name).map(fn => fn(...args)));
+        }
+    };
+}
+
 function sandbox(globals = {}) {
     const nav = { insertBefore(node) { this.button = node; } };
     const document = {
@@ -41,11 +57,12 @@ function sandbox(globals = {}) {
         get() { localAccess++; throw Error('unexpected localStorage access'); }
     });
     document.cookie = '';
-    for (const module of ['gm-compat', 'reader-policy', 'config-foundation', 'db', 'settings-navbar', 'reader-progress', 'detail-blacklist']) {
+    for (const module of ['gm-compat', 'reader-policy', 'config-foundation', 'db', 'settings-navbar', 'reader-progress', 'reading-mode', 'detail-blacklist']) {
         const filename = 'src/modules/' + module + '.js';
         vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename });
     }
     const api = vm.runInContext(`({ gm: GMCompat, Config, DB, idb: IDB_Helper, reader: ReadingModeStorage,
+        mode: ReadingMode, library: ReadingLibrary,
         setupSettingsUI, updatePageSettingsButton, buildNhentaiApiHeaders, fetchNhentaiJson })`, context);
     return { ...api, nav };
 }
@@ -302,6 +319,190 @@ for (const sync of [true, false]) {
     assert.equal(b.reader.get('101').page, 23);
 }
 
+// 两个独立的 GM4 页面。读取事件只更新存储视图，不应改变当前阅读位置。
+for (const trigger of ['listener', 'focus', 'visibilitychange', 'no-refresh']) {
+    const store = new Map([[progress, '{"101":{"page":4,"total":40,"updatedAt":2}}']]);
+    const events = eventHub();
+    const document = { addEventListener: events.on, hidden: false };
+    const GM = {
+        getValue: async key => store.get(key),
+        setValue: async (key, value) => store.set(key, value)
+    };
+    const a = sandbox({ GM: { ...GM, addValueChangeListener: trigger === 'listener' ? events.on : undefined },
+        addEventListener: events.on, document });
+    const b = sandbox({ GM });
+    await Promise.all([a.gm.init(), b.gm.init()]);
+    const save = async (tab, page) => {
+        if (page) tab.mode.setCurrentPage(page);
+        tab.mode.persistProgress();
+        assert.ok(await tab.gm.flush());
+    };
+    for (const [tab, sessionId] of [[a,'old'], [b,'new']]) {
+        const initialPage = tab.reader.get('101').page;
+        Object.assign(tab.mode, { sessionId, source: 'detail', currentGalleryId: '101',
+            initialPage, currentPage: initialPage, totalPages: 40 });
+    }
+    await save(b, 23);
+    const remote = store.get(progress);
+    if (trigger === 'listener') await events.emit(progress, progress, null, remote, true);
+    if (trigger === 'focus') await events.emit('focus');
+    if (trigger === 'visibilitychange') {
+        document.hidden = true;
+        await events.emit(trigger);
+        await delay(0);
+        assert.equal(a.reader.get('101').page, 4);
+        document.hidden = false;
+        await events.emit(trigger);
+        await delay(0);
+    }
+    assert.equal(a.reader.get('101').page, trigger === 'no-refresh' ? 4 : 23);
+    assert.equal(a.mode.currentPage, 4);
+    await save(a);
+    assert.equal(store.get(progress), remote, '旧标签无翻页退出不能更新时间或页码');
+    assert.equal(a.reader.get('101').page, 23);
+    await save(a, 7);
+    assert.equal(JSON.parse(store.get(progress))[101].page, 7, '允许主动回读');
+    await save(b, 30);
+    const newer = store.get(progress);
+    await save(a);
+    assert.equal(store.get(progress), newer, '之前翻过页的会话关闭时不能重复覆盖远端');
+    await save(a, 4);
+    assert.equal(JSON.parse(store.get(progress))[101].page, 4, '允许翻回最初的页码');
+    console.log('[PASS] GM4 双标签页进度保护和主动回读 / ' + trigger);
+}
+
+{
+    // 没有 Web Locks 或值变化事件。旧页退出时读到空快照，在这次读取返回前另一个标签已翻页。
+    const store = new Map();
+    const started = Promise.withResolvers(), resume = Promise.withResolvers();
+    let pause = false;
+    const writes = [];
+    const a = sandbox({ GM: {
+        async getValue(key) {
+            const snapshot = store.get(key);
+            if (key === progress && pause) {
+                pause = false;
+                started.resolve();
+                await resume.promise;
+            }
+            return snapshot;
+        },
+        async setValue(key, value) { writes.push(key); store.set(key, value); }
+    } });
+    const b = sandbox({ GM: { getValue: async key => store.get(key), setValue: async (k,v) => store.set(k,v) } });
+    await Promise.all([a.gm.init(), b.gm.init()]);
+    Object.assign(a.mode, { sessionId: 'stale', source: 'detail', currentGalleryId: '101', totalPages: 40, currentPage: 1 });
+    pause = true;
+    a.mode.persistProgress();
+    await started.promise;
+    b.reader.set('101', { page: 18, total: 40 });
+    assert.ok(await b.gm.flush());
+    resume.resolve();
+    assert.ok(await a.gm.flush());
+    assert.deepEqual(writes, []);
+    assert.equal(a.reader.get('101').page, 18);
+    assert.equal(JSON.parse(store.get(progress))[101].page, 18);
+    console.log('[PASS] 无锁 GM4 旧页退出读取途中收到新进度，重读避免覆盖');
+}
+
+{
+    const future = Date.now() + 2 * 86400000;
+    const store = new Map([[progress, JSON.stringify({
+        1: { page: 3, total: 8, updatedAt: 1 },
+        2: { page: 8, total: 5, updatedAt: 2 },
+        3: { page: 5, total: 10, updatedAt: future },
+        4: { page: '2' }
+    })]]);
+    const { reader } = sandbox({ GM_getValue: k => store.get(k), GM_setValue: (k,v) => store.set(k,v) });
+    assert.equal(reader.get('2'), null);
+    assert.equal(reader.get('3'), null);
+    assert.deepEqual({ ...reader.get('4') }, { page: 2, total: 0, updatedAt: 0 });
+    assert.equal(reader.merge({ 1: { page: 4, total: 8, updatedAt: future } }), 0);
+    assert.equal(reader.merge({ 1: { page: 9, total: 8, updatedAt: 100 } }), 0);
+    assert.equal(reader.merge({ 1: { page: [6], total: 8 }, 2: { page: true } }), 0);
+    assert.equal(reader.get('1').page, 3);
+    assert.equal(reader.merge({ 3: { page: 2, total: 10, updatedAt: 4 } }), 1);
+    assert.equal(reader.get('3').page, 2);
+    assert.deepEqual(Object.keys(JSON.parse(store.get(progress))), ['1','3','4']);
+    console.log('[PASS] 页码越界及异常未来时间拒绝，旧版缺省字段兼容，坏记录不会压制新进度');
+}
+
+for (const sync of [true, false]) {
+    const original = '{"15":{"page":1,"total":2,"updatedAt":7}}';
+    const store = new Map([[progress, original]]);
+    const get = key => store.get(key);
+    const set = (key, value) => store.set(key, value);
+    const tab = () => sandbox(sync ? { GM_getValue: get, GM_setValue: set } : {
+        GM: { getValue: async k => get(k), setValue: async (k, v) => set(k, v) }
+    });
+    const a = tab(), b = tab();
+    await Promise.all([a.gm.init(), b.gm.init()]);
+    const library = a.library;
+    const item = { galleryId: '15', title: 'Book', thumbnail: '15/cover.jpg', total: 2,
+        languageIds: ['29963', 29963, '6346', -1], lastOpenedAt: 100, pages: ['do not persist'] };
+    assert.equal(await library.isPaused(), false);
+    assert.equal((await library.upsert(item)).title, 'Book');
+    const fresh = await b.library.get(15);
+    assert.deepEqual(Array.from(fresh.languageIds), ['29963','6346']);
+    assert.equal(fresh.thumbnail, item.thumbnail);
+    assert.ok(!Object.hasOwn(fresh, 'pages'));
+    assert.equal(await b.library.toggleReadLater(15), true);
+    const marked = await b.library.getAll();
+    assert.equal(await library.isReadLater('15'), true);
+    assert.equal(await library.merge([{ ...item, lastOpenedAt: 99, title: 'stale' }]), 0);
+    assert.equal(await library.merge([{ ...item, lastOpenedAt: 101, title: 'new' }]), 1);
+    assert.equal((await library.getReadLater())[0].title, 'new');
+    assert.equal(await library.toggleReadLater('15'), false);
+    assert.equal(await library.merge(marked), 0);
+    assert.equal(await library.isReadLater(15), false);
+    const cancellation = await library.get(15);
+    assert.equal(await library.merge([{ ...marked[0], readLaterAt: cancellation.readLaterAt + 1 }]), 1);
+    assert.equal((await library.getReadLater())[0].title, 'new', '较新的标记不会带回旧摘要');
+    assert.equal(await library.toggleReadLater(15), false);
+    assert.equal(await library.setPaused(true), true);
+    assert.equal(await b.library.isPaused(), true);
+    assert.equal(await b.library.upsert({ galleryId: 16, title: 'paused' }), null);
+    assert.equal(await library.get('16'), null);
+    assert.equal(await library.toggleReadLater('17', { title: 'Later' }), true);
+    assert.equal((await library.get('17')).lastOpenedAt, 0);
+    const snapshot = await library.getAll();
+    assert.equal(await library.clear(), true);
+    assert.equal(await library.isPaused(), true);
+    assert.equal((await library.getAll()).length, 0);
+    assert.equal(await library.merge(snapshot), 2);
+    assert.equal((await library.getReadLater())[0].title, 'Later');
+    assert.equal(await library.remove(17), true);
+    assert.equal(await library.isReadLater(17), false);
+    assert.equal(await library.setPaused(false), false);
+    assert.equal(await library.upsert({ galleryId: '__proto__' }), null);
+    assert.equal(await library.upsert({ galleryId: '1', lastOpenedAt: Date.now() + 2 * 86400000 }), null);
+    await library.clear();
+    await library.merge(Array.from({length:205}, (_, i) => ({ galleryId: i + 1, lastOpenedAt: i + 1 })));
+    assert.equal((await library.getAll()).length, 200);
+    assert.equal(Object.keys(JSON.parse(store.get(libraryKey)).entries).length, 200);
+    assert.equal(await library.get(5), null);
+    assert.equal((await library.get(6)).lastOpenedAt, 6);
+    assert.equal(store.get(progress), original);
+    console.log('[PASS] 阅读库独立读写、跨页稍后阅读合并与取消、暂停、清空及 200 条上限 / ' + (sync ? '同步' : 'GM4'));
+}
+
+{
+    const original = '{"paused":false,"entries":{}}';
+    const store = new Map([[libraryKey, original]]);
+    const { library, gm } = sandbox({ GM: {
+        getValue: async key => store.get(key),
+        setValue: async () => false
+    } });
+    await gm.init();
+    await assert.rejects(library.toggleReadLater(19), /write failed/);
+    assert.equal(await gm.flush(), false);
+    assert.equal(await library.isReadLater(19), false);
+    assert.equal(store.get(libraryKey), original);
+    const broken = sandbox({ GM_getValue() { throw Error('unavailable'); } });
+    await assert.rejects(broken.library.getAll(), /read failed/);
+    console.log('[PASS] 阅读库读取失败和 GM4 拒写可见，不假报成功或空库');
+}
+
 // 无 Web Locks。A 在各个读写边界暂停，B 执行显式操作后才放行。首次预读不计入迁移读。
 for (const action of ['clear','save','clear-save'])
 for (const pause of ['first-read','second-read','before-write']) {
@@ -378,21 +579,21 @@ for (const pause of ['first-read','second-read','before-write']) {
 }
 
 {
-    const events = {};
+    const events = eventHub();
     const store = new Map([[layout,true],[legacyKey,'{"apiKey":"old"}']]);
     const tab = sandbox({
-        addEventListener: (name,fn) => { events[name] = fn; },
-        GM_addValueChangeListener: (key,fn) => { events[key] = fn; },
+        addEventListener: events.on,
+        GM_addValueChangeListener: events.on,
         GM: { getValue: async key => store.get(key) }
     });
     await tab.gm.init();
     tab.Config.load();
     assert.equal(tab.Config.get('apiKey'),'old');
     store.set(legacyKey,'{"apiKey":"migrated"}');
-    events[legacyKey](legacyKey,null,store.get(legacyKey),true);
+    await events.emit(legacyKey,legacyKey,null,store.get(legacyKey),true);
     assert.equal(tab.Config.get('apiKey'),'migrated');
     store.set(legacyKey,'{"apiKey":"focused"}');
-    await events.focus();
+    await events.emit('focus');
     assert.equal(tab.Config.get('apiKey'),'focused');
     store.set(credentials,'{"apiKey":"expired","updatedAt":0}');
     await tab.Config.refreshCredentials();
@@ -401,9 +602,9 @@ for (const pause of ['first-read','second-read','before-write']) {
 }
 
 for (const trigger of ['listener','focus','visibilitychange','request']) {
-    const events = {};
+    const events = eventHub();
     const store = new Map([[layout,true],[credentials,'{"apiKey":"previous","updatedAt":10}']]);
-    const on = (event, fn) => { events[event] = fn; };
+    const on = events.on;
     let sent;
     const tab = sandbox({
         document: {cookie:'', addEventListener:on}, addEventListener:on,
@@ -416,12 +617,12 @@ for (const trigger of ['listener','focus','visibilitychange','request']) {
     assert.equal(tab.Config.settings.apiKey, 'previous');
     const marker=JSON.stringify({clearedAt:10});
     store.set(clearedKey,marker);
-    if (trigger === 'listener') events[clearedKey](clearedKey,null,marker,true);
+    if (trigger === 'listener') await events.emit(clearedKey,clearedKey,null,marker,true);
     else if (trigger === 'request') {
         await tab.fetchNhentaiJson('/api/v2/blacklist/ids');
         assert.equal(sent.Authorization,undefined);
     } else {
-        events[trigger]();
+        await events.emit(trigger);
         await delay(0);
     }
     assert.equal(tab.Config.get('apiKey'),'',trigger);
@@ -433,12 +634,12 @@ for (const trigger of ['listener','focus','visibilitychange','request']) {
     assert.equal(tab.Config.get('apiKey'),'fresh');
     const cleared = JSON.stringify({apiKey:'', updatedAt:Date.now()+5000});
     store.set(credentials,cleared);
-    if (trigger === 'listener') events[credentials](credentials,null,cleared,true);
+    if (trigger === 'listener') await events.emit(credentials,credentials,null,cleared,true);
     else if (trigger === 'request') {
         await tab.fetchNhentaiJson('/api/v2/blacklist/ids');
         assert.equal(sent.Authorization,undefined);
     } else {
-        events[trigger]();
+        await events.emit(trigger);
         await delay(0);
     }
     assert.equal(tab.Config.settings.apiKey,'',trigger);

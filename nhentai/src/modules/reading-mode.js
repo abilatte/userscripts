@@ -154,6 +154,7 @@
             this.overlay.style.setProperty('--nh-cinema', ReaderSettings.backgrounds[background]);
             this.view.corner.hidden = !corner;
             ImageLoader.setReaderLimit(concurrency);
+            this.images.pumpRetries();
             const choices = { panel: this.view.panel, background, concurrency };
             queryAll(this.view.adjustmentsNode, '[data-panel]').forEach(node => {
                 node.hidden = node.dataset.panel !== this.view.panel;
@@ -179,6 +180,7 @@
         },
 
         setAdjustmentsVisible(visible) {
+            if (visible) this.view.setFailuresVisible(false);
             this.view.adjustmentsNode.parentElement.classList.toggle('is-adjusting', visible);
             this.view.adjustmentsNode.hidden = !visible;
             this.view.adjustButtonNode.setAttribute('aria-expanded', String(visible));
@@ -197,7 +199,10 @@
             this.overlay.classList.toggle('is-tools-visible', isVisible);
             this.view.toolRoot.setAttribute('aria-hidden', isVisible ? 'false' : 'true');
             this.view.toolRoot.inert = !isVisible;
-            if (!isVisible) this.setAdjustmentsVisible(false);
+            if (!isVisible) {
+                this.setAdjustmentsVisible(false);
+                this.view.setFailuresVisible(false);
+            }
         },
 
         scheduleToolsAutoHide(delay = 3500) {
@@ -215,7 +220,7 @@
 
         hideTools(options = {}) {
             const force = options.force === true;
-            if (!force && !this.view.adjustmentsNode?.hidden) return;
+            if (!force && (!this.view.adjustmentsNode?.hidden || this.view.failurePanel?.hidden === false)) return;
             if (!force && (this.isDraggingScrollbar || this.view.toolRoot?.matches(':active'))) {
                 this.scheduleToolsAutoHide();
                 return;
@@ -247,9 +252,7 @@
                 this.view.fitButtonNode.setAttribute('aria-label', label);
             }
             this.updateToolValues();
-            requestAnimationFrame(() => {
-                this.updateScrollbarThumb();
-            });
+            this.scheduleScrollbarThumbUpdate();
         },
 
         // 拖动时没有空闲计时器，停在中途也不会启动加载。滚轮缩放则在布局稳定后恢复。
@@ -326,10 +329,12 @@
         },
 
         toggleFitMode() {
+            this.pauseImages();
             Config.set('readingModeFitMode', this.getFitMode() === 'height' ? 'width' : 'height');
             this.applyOverlayPreferences();
             this.scrollToPage(this.currentPage);
             this.scrollContainer.scrollLeft = (this.scrollContainer.scrollWidth - this.scrollContainer.clientWidth) / 2;
+            this.resumeImages(140);
         },
 
         setAutoScrollSpeed(value) {
@@ -343,6 +348,10 @@
             this.view.autoScrollButtonNode?.setAttribute('aria-pressed', this.autoScrolling ? 'true' : 'false');
         },
 
+        readingHeight() {
+            return this.pagesRoot.offsetHeight || this.scrollContainer.scrollHeight;
+        },
+
         startAutoScroll() {
             if (this.autoScrolling || !this.scrollContainer) return;
             this.autoScrolling = true;
@@ -353,16 +362,24 @@
             const step = (timestamp) => {
                 const scroller = this.scrollContainer;
                 if (!this.autoScrolling || !scroller) return;
+                const state = this.pagesRoot.children[this.currentPage - 1]?.dataset.loadState;
+                if (state === 'loading' || state === 'wait' || state === 'evicted' || this.images.paused) {
+                    // 等待期间不积累位移。失败页仍可手动重试，不把自动滚动永久卡住。
+                    lastTimestamp = timestamp;
+                    this.autoScrollFrame = requestAnimationFrame(step);
+                    return;
+                }
                 if (lastTimestamp) {
                     // 标签页切到后台再回来时 dt 会很大，限制单帧位移。
                     const elapsed = Math.min(100, timestamp - lastTimestamp);
                     this.autoScrollCarry += (this.getAutoScrollSpeed() * elapsed) / 1000;
                     const distance = Math.trunc(this.autoScrollCarry);
-                    if (distance > 0) {
+                    const end = this.readingHeight() - scroller.clientHeight;
+                    if (distance > 0 && scroller.scrollTop < end) {
                         this.autoScrollCarry -= distance;
-                        scroller.scrollTop += distance;
+                        scroller.scrollTop = Math.min(end, scroller.scrollTop + distance);
                     }
-                    if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1) {
+                    if (scroller.scrollTop >= end - 1) {
                         this.stopAutoScroll();
                         return;
                     }
@@ -454,6 +471,11 @@
         },
 
         requestClose() {
+            if (this.view.failurePanel?.hidden === false) {
+                this.view.setFailuresVisible(false);
+                this.scheduleToolsAutoHide();
+                return;
+            }
             if (this.view.adjustmentsNode.hidden) {
                 this.close();
                 return;
@@ -563,13 +585,12 @@
                 this.stopAutoScroll();
                 return;
             }
-            if (this.pinchState || event.target.closest('.nh-reading-page.is-error')) return;
+            if (this.pinchState || event.target.closest('.nh-reading-page.is-error, .nh-reading-end button')) return;
             if (start.wasScrolling || Date.now() - start.downAt > 320
                 || Math.abs(this.scrollContainer.scrollTop - start.scrollTop) > 2
                 || Date.now() - this.lastReaderScrollAt < 180) return;
-            if (!this.view.adjustmentsNode.hidden) {
-                this.setAdjustmentsVisible(false);
-                this.scheduleToolsAutoHide();
+            if (!this.view.adjustmentsNode.hidden || this.view.failurePanel?.hidden === false) {
+                this.requestClose();
                 return;
             }
             if (this.overlay.classList.contains('is-tools-visible')) this.hideTools({ force: true });
@@ -698,7 +719,7 @@
             const y = view.pointerY == null ? -1 : view.pointerY - view.scrollbarTrack.getBoundingClientRect().top;
             const hit = y >= top && y <= top + height;
             view.scrollbarRoot.classList.toggle('is-hovering', hit);
-            if (hit || this.isDraggingScrollbar) {
+            if (hit) {
                 const label = this.pageLabel();
                 if (view.scrollbarPopper.textContent !== label) view.scrollbarPopper.textContent = label;
                 this.positionScrollbarPopper(top + height / 2);
@@ -811,7 +832,7 @@
         syncCurrentPage() {
             const scroller = this.scrollContainer;
             if (!scroller || this.viewportChanged() || scroller.scrollTop === this.layoutScrollTop) return;
-            const page = findReadingPage(this.pagesRoot.children, scroller.scrollTop, scroller.clientHeight, scroller.scrollHeight);
+            const page = findReadingPage(this.pagesRoot.children, scroller.scrollTop, scroller.clientHeight, this.readingHeight());
             this.updateCurrentPageByFigure(this.pagesRoot.children[page - 1]);
         },
 
@@ -852,12 +873,21 @@
 
             if (event.key === 'Tab') {
                 this.showTools();
-                const controls = queryAll(this.view.toolRoot, 'button:enabled, input:enabled').filter(node => node.getClientRects().length);
-                const index = controls.indexOf(document.activeElement);
-                if (index < 0 || (event.shiftKey ? index === 0 : index === controls.length - 1)) {
-                    consume();
-                    controls[event.shiftKey ? controls.length - 1 : 0]?.focus();
+                const panel = this.view.failurePanel;
+                const controls = queryAll(panel.hidden ? this.view.toolRoot : panel, 'button:enabled, input:enabled')
+                    .filter(node => node.getClientRects().length);
+                // 页内重试和收尾操作仅在当前视口参与 Tab，避免从开头跳到几百页后。
+                if (panel.hidden) {
+                    const { top, bottom } = this.scrollContainer.getBoundingClientRect();
+                    for (const button of queryAll(this.scrollContainer, 'button:enabled')) {
+                        const rect = button.getBoundingClientRect();
+                        if (rect.height && rect.bottom > top && rect.top < bottom) controls.push(button);
+                    }
                 }
+                const index = controls.indexOf(document.activeElement);
+                consume();
+                const next = event.shiftKey ? (index <= 0 ? controls.length - 1 : index - 1) : (index + 1) % controls.length;
+                controls[next]?.focus();
                 return;
             }
             if (event.key === ' ' && event.target.closest?.('button')) return;
@@ -967,6 +997,42 @@
             updateLayout();
         },
 
+        handleReaderAction(event) {
+            const button = event.target.closest('[data-reader-action]');
+            if (!button) return;
+            const action = button.dataset.readerAction;
+            const page = Number(button.closest('[data-page]')?.dataset.page);
+            this.stopAutoScroll();
+            if (action === 'failures') {
+                this.setAdjustmentsVisible(false);
+                this.view.setFailuresVisible(this.view.failurePanel.hidden);
+            } else if (action === 'dismiss') {
+                this.requestClose();
+            } else if (action === 'retry-all') {
+                if (this.images.batch) this.images.cancelRetries();
+                else this.images.retryAll();
+            } else if (action === 'retry') {
+                this.images.retryFigure(this.images.failures.get(page));
+            } else if (action === 'locate' || action === 'restart') {
+                this.hideTools({ force: true });
+                this.scrollToPage(action === 'restart' ? 1 : page);
+                const target = action === 'locate' && this.images.failures.get(page)?.querySelector('.nh-reading-retry');
+                (target || this.overlay).focus({ preventScroll: true });
+            } else if (action === 'list' || action === 'detail' || action === 'exit') {
+                let url;
+                if (action === 'detail' && getCurrentGalleryIdFromLocation() !== this.currentGalleryId) {
+                    url = `/g/${this.currentGalleryId}/`;
+                } else if (action === 'list' && isGalleryDetailRoute()) {
+                    // 直达详情时没有可靠的站内列表历史，不盲目 history.back()。
+                    const previous = document.referrer ? new URL(document.referrer) : null;
+                    const list = /^\/(?:search|user\/favorites|(?:tag|artist|group|parody|character|language|category)\/[^/]+)?\/?$/;
+                    url = previous?.origin === location.origin && list.test(previous.pathname) ? previous.href : '/';
+                }
+                this.close({ fromNavigation: !!url });
+                if (url) location.assign(url);
+            }
+        },
+
         buildOverlay(meta) {
             this.view = new ReaderView(this.totalPages);
             const overlay = this.overlay;
@@ -990,7 +1056,11 @@
             this.updateAutoScrollButton();
 
             this.view.toolRoot?.addEventListener('pointerdown', (event) => this.handleToolPanelActivity(event));
-            this.view.toolRoot.addEventListener('click', event => event.stopPropagation());
+            this.view.toolRoot.addEventListener('click', event => {
+                event.stopPropagation();
+                this.handleReaderAction(event);
+            });
+            this.view.endNode.addEventListener('click', event => this.handleReaderAction(event));
             this.view.toolRoot.addEventListener('focusin', event => {
                 this.handleToolPanelActivity(event);
                 if (event.target.matches('input[type=number]')) event.target.select();
@@ -1119,8 +1189,14 @@
                 this.images.setupLazyObserver();
                 // 横竖屏或全屏切换后，适应高度以滚动区的实际高度为准。
                 this.viewport = { width: this.scrollContainer.clientWidth, height: this.scrollContainer.clientHeight };
+                const view = this.view;
                 this.resizeObserver = new ResizeObserver(entries => {
-                    if (!this.view) return;
+                    if (this.view !== view) return;
+                    if (entries.some(entry => entry.target === this.pagesRoot)) {
+                        view.measureScrollbarItems();
+                        this.updateScrollbarThumb();
+                    }
+                    if (entries.some(entry => entry.target === view.endNode)) this.updateScrollbarThumb();
                     // 轨道独立于工具栏，仅在视口变化或切换紧凑布局时重新测量。
                     if (entries.some(entry => entry.target === this.view.scrollbarTrack)) {
                         if (!this.view.scrollbarTrack.clientHeight) {
@@ -1133,16 +1209,20 @@
                     const { clientWidth, clientHeight } = this.scrollContainer;
                     this.view.syncScrollbarItems();
                     if (this.viewportChanged()) {
+                        this.pauseImages();
                         const anchor = this.resizeAnchor;
                         if (anchor?.page.offsetHeight) {
                             this.scrollContainer.scrollTop = anchor.page.offsetTop + anchor.ratio * anchor.page.offsetHeight;
                             this.layoutScrollTop = this.scrollContainer.scrollTop;
                         }
+                        this.resumeImages(140);
                     }
                     this.viewport = { width: clientWidth, height: clientHeight };
                     this.updateScrollbarThumb();
                 });
                 this.resizeObserver.observe(this.scrollContainer);
+                this.resizeObserver.observe(this.pagesRoot);
+                this.resizeObserver.observe(this.view.endNode);
                 this.resizeObserver.observe(this.view.scrollbarTrack);
                 this.bindKeydown();
                 this.bindPopstate();

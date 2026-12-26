@@ -288,6 +288,11 @@
         });
         qtHtml += '</div>';
 
+        const autoLabel = name => {
+            if (typeof ImageLoader === 'undefined') return t('reading_mode_auto');
+            const count = name === 'preload' ? readingPreloadCount(ImageLoader.mobile(), null) : ImageLoader.snapshot().limit;
+            return t('reading_auto_' + name).replace('{count}', count);
+        };
         const readingRow = (name, control) => `
             <div class="nh-setting-item">
                 <div class="nh-setting-content">
@@ -300,14 +305,14 @@
             <div class="nh-setting-control nh-setting-control-select">
                 <select class="nh-select" id="cfg-reading-mode-${name}">
                     ${values.map(value => `<option value="${value}" ${pick(key) === value ? 'selected' : ''}>${
-                        typeof value === 'number' && value ? value : t('reading_mode_' + (value || 'auto'))}</option>`).join('')}
+                        typeof value === 'number' ? value || autoLabel(name) : t('reading_mode_' + value)}</option>`).join('')}
                 </select>
             </div>`);
         const readingNumber = (name, key, unit) => {
             const { min, max, step = 1 } = ReaderSettings[name];
             return readingRow(name, `<div class="nh-setting-control">
                 <input type="number" id="cfg-reading-mode-${name}" class="nh-number-input" min="${min}" max="${max}" step="${step}"
-                    value="${pick(key) ?? ''}" placeholder="${t('reading_mode_auto')}">
+                    value="${pick(key) ?? ''}" placeholder="${name === 'preload' ? autoLabel(name) : ''}">
                 <span class="nh-setting-unit">${unit}</span>
             </div>`);
         };
@@ -326,6 +331,7 @@
 
             <div class="nh-tabs" role="tablist">
                 <button type="button" class="nh-tab-btn active" data-tab="browse" role="tab" aria-selected="true">${t('tab_browse')}</button>
+                <button type="button" class="nh-tab-btn" data-tab="reading" role="tab" aria-selected="false">${t('tab_reading')}</button>
                 <button type="button" class="nh-tab-btn" data-tab="translate" role="tab" aria-selected="false">${t('tab_translate')}</button>
                 <button type="button" class="nh-tab-btn" data-tab="search" role="tab" aria-selected="false">${t('tab_search')}</button>
                 <button type="button" class="nh-tab-btn" data-tab="blacklist" role="tab" aria-selected="false">${t('tab_blacklist')}</button>
@@ -388,6 +394,18 @@
                     </div>
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
+                            <span class="nh-setting-label">${t('lbl_infinite')}</span>
+                            <div class="nh-info-text">${t('desc_infinite')}</div>
+                        </div>
+                        <label class="nh-switch"><input type="checkbox" id="cfg-infinite-scroll" ${config.infinite ? 'checked' : ''}><span class="nh-slider"></span></label>
+                    </div>
+                </div>
+
+                <!-- Tab: Reading -->
+                <div id="tab-reading" class="nh-tab-content">
+                    <div class="nh-setting-group-title">${t('grp_reading')}</div>
+                    <div class="nh-setting-item">
+                        <div class="nh-setting-content">
                             <span class="nh-setting-label">${t('lbl_reading_mode')}</span>
                             <div class="nh-info-text">${t('desc_reading_mode')}</div>
                         </div>
@@ -439,13 +457,6 @@
                             <input type="number" id="cfg-reading-mode-autoscroll-speed" class="nh-number-input" min="${ReaderSettings.speed.min}" max="${ReaderSettings.speed.max}" step="1" value="${config.readingModeAutoScrollSpeed}">
                             <span class="nh-setting-unit">px/s</span>
                         </div>
-                    </div>
-                    <div class="nh-setting-item">
-                        <div class="nh-setting-content">
-                            <span class="nh-setting-label">${t('lbl_infinite')}</span>
-                            <div class="nh-info-text">${t('desc_infinite')}</div>
-                        </div>
-                        <label class="nh-switch"><input type="checkbox" id="cfg-infinite-scroll" ${config.infinite ? 'checked' : ''}><span class="nh-slider"></span></label>
                     </div>
                 </div>
 
@@ -651,6 +662,16 @@
         }
         bindDependentControls('cfg-reading-mode', '[id^="cfg-reading-mode-"]');
         bindDependentControls('cfg-suggestions', '#cfg-suggestion-mode');
+        bindDependentControls('cfg-trans', '#cfg-trans-mode');
+        const syncDeviceDefaults = () => {
+            const preload = document.getElementById('cfg-reading-mode-preload');
+            const concurrency = document.getElementById('cfg-reading-mode-concurrency');
+            preload.placeholder = autoLabel('preload');
+            concurrency.options[0].textContent = autoLabel('concurrency');
+            // 通过现有实例的 value setter 同步自定义按钮，不触发设置变更。
+            if (concurrency.value === '0') concurrency.value = '0';
+        };
+        window.addEventListener('resize', syncDeviceDefaults);
         let isSaving = false;
         const handleModalKeydown = (event) => {
             if (isSaving && event.key === 'Escape') return;
@@ -673,6 +694,7 @@
             if (isSaving) return;
             if (!rebuilding) Config.rollbackDraft(session.draftValues);
             selects.destroy();
+            window.removeEventListener?.('resize', syncDeviceDefaults);
             document.removeEventListener('keydown', handleModalKeydown);
             confirmTimers.forEach(clearTimeout);
             overlay.remove();
@@ -685,10 +707,18 @@
         // Tab Switching Logic
         const tabs = overlay.querySelectorAll('.nh-tab-btn');
         const contents = overlay.querySelectorAll('.nh-tab-content');
+        const body = overlay.querySelector('.nh-modal-body');
+        session.scrollPositions ??= new Map();
+        let currentTabName;
+        const rememberScroll = () => {
+            if (currentTabName) session.scrollPositions.set(currentTabName, body.scrollTop);
+        };
         const activateTab = (name) => {
             selects.close();
             const target = Array.from(tabs).find(tab => tab.dataset.tab === name);
             if (!target) return;
+            rememberScroll();
+            currentTabName = name;
             tabs.forEach(btn => {
                 btn.tabIndex = -1;
                 btn.classList.remove('active');
@@ -697,10 +727,11 @@
             contents.forEach(c => c.classList.remove('active'));
 
             target.tabIndex = 0;
-            overlay.querySelector('.nh-modal-body').scrollTop = 0;
             target.classList.add('active');
             target.setAttribute('aria-selected', 'true');
             document.getElementById(`tab-${name}`).classList.add('active');
+            body.scrollTop = session.scrollPositions.get(name) ?? 0;
+            target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
         };
 
         tabs.forEach(tab => {
@@ -936,6 +967,7 @@
         const langSwitch = document.getElementById('nh-lang-switch');
         langSwitch.onclick = () => {
             if (isSaving) return;
+            rememberScroll();
             const nextOptions = {
                 session,
                 draft: { ...readSettingsForm(), settingsLanguage: lang === 'zh' ? 'en' : 'zh' },
@@ -950,13 +982,19 @@
         settingsCancel.onclick = () => closeModal();
         overlay.onclick = (e) => { if (e.target === overlay) closeModal(); };
 
-        const RELOAD_REQUIRED_KEYS = new Set([
-            'settingsLanguage',
-            'enableTranslation',
-            'enableInfiniteScroll'
-        ]);
-
+        // 保留弹窗首次打开时的生效值，保存失败或清缓存重试时也使用同一判断。
+        session.reloadBaseline ??= {
+            settingsLanguage: Config.get('settingsLanguage'),
+            enableTranslation: Config.get('enableTranslation'),
+            enableInfiniteScroll: Config.get('enableInfiniteScroll')
+        };
+        const requiresReload = patch => Object.entries(session.reloadBaseline).some(([key, value]) => patch[key] !== value);
         const settingsSave = document.getElementById('nh-settings-save');
+        const syncSaveLabel = () => {
+            settingsSave.textContent = t(requiresReload(readSettingsForm()) ? 'btn_save_reload' : 'btn_save');
+        };
+        overlay.addEventListener('change', syncSaveLabel);
+        syncSaveLabel();
         settingsSave.onclick = async () => {
             if (isSaving) return;
             const patch = readSettingsForm();
@@ -981,7 +1019,7 @@
             }
             const changedKeys = [...session.pendingKeys];
             closeModal();
-            if (changedKeys.some(key => RELOAD_REQUIRED_KEYS.has(key))) {
+            if (requiresReload(patch)) {
                 location.reload();
                 return;
             }

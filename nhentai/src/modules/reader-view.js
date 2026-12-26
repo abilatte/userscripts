@@ -1,3 +1,12 @@
+    function readerText(key, zh, en) {
+        const value = getUIText(key);
+        return value && value !== key ? value : Config.get('settingsLanguage') === 'en' ? en : zh;
+    }
+
+    function readerPageLabel(page) {
+        return readerText('reading_mode_page_number', '第 {page} 页', 'Page {page}').replace('{page}', page);
+    }
+
     class ReaderView {
         constructor(totalPages) {
             const overlay = document.createElement('div');
@@ -44,6 +53,19 @@
             overlay.innerHTML = `
                 <div class="nh-reading-scroller" tabindex="-1">
                     <div class="nh-reading-pages"></div>
+                    <div class="nh-reading-end">
+                        <strong>${readerText('reading_mode_finished', '已读完', 'End of gallery')}</strong>
+                        <div class="nh-reading-end-failures" hidden>
+                            <span></span>
+                            <button type="button" class="nh-reading-action" data-reader-action="retry-all"></button>
+                        </div>
+                        <div class="nh-reading-end-actions">
+                            <button type="button" class="nh-reading-action" data-reader-action="list">${readerText('reading_mode_back_list', '返回列表', 'Back to list')}</button>
+                            <button type="button" class="nh-reading-action" data-reader-action="detail">${readerText('reading_mode_detail', '作品详情', 'Gallery details')}</button>
+                            <button type="button" class="nh-reading-action" data-reader-action="restart">${readerText('reading_mode_restart', '从头再读', 'Read again')}</button>
+                            <button type="button" class="nh-reading-action" data-reader-action="exit">${readerText('reading_mode_close', '退出阅读', 'Exit reader')}</button>
+                        </div>
+                    </div>
                 </div>
                 <div class="nh-reading-corner" hidden></div>
                 <div class="nh-reading-scrollbar">
@@ -53,6 +75,15 @@
                     </div>
                 </div>
                 <div class="nh-reading-tools">
+                    <button type="button" class="nh-reading-action nh-reading-failure-count" hidden
+                        aria-expanded="false" aria-controls="nh-reading-failures" data-reader-action="failures"></button>
+                    <div id="nh-reading-failures" class="nh-reading-failures" hidden>
+                        <div class="nh-reading-failure-header">
+                            <button type="button" class="nh-reading-action" data-reader-action="retry-all"></button>
+                            <button type="button" class="nh-reading-action" data-reader-action="dismiss">${readerText('reading_mode_dismiss', '关闭', 'Close')}</button>
+                        </div>
+                        <div class="nh-reading-failure-list"></div>
+                    </div>
                     <div class="nh-reading-topbar">
                         ${action('close', 'reading_mode_close', 'reading_mode_close', 'reading_mode_short_close')}
                         <div class="nh-reading-title"></div>
@@ -102,6 +133,13 @@
             this.panel = 'display';
             this.scrollContainer = queryOne(overlay, '.nh-reading-scroller');
             this.pagesRoot = queryOne(overlay, '.nh-reading-pages');
+            this.endNode = queryOne(overlay, '.nh-reading-end');
+            this.endFailures = queryOne(overlay, '.nh-reading-end-failures');
+            this.failureButton = queryOne(overlay, '.nh-reading-failure-count');
+            this.failurePanel = queryOne(overlay, '.nh-reading-failures');
+            this.failureList = queryOne(overlay, '.nh-reading-failure-list');
+            this.retryButtons = queryAll(overlay, '[data-reader-action="retry-all"]');
+            this.failureRows = new Map();
             this.seekNode = queryOne(overlay, '.nh-reading-seek');
             this.adjustButtonNode = queryOne(overlay, '.nh-reading-adjust');
             this.adjustmentsNode = queryOne(overlay, '.nh-reading-adjustments');
@@ -123,6 +161,48 @@
             this.scrollbarItems = new Map();
             this.pageStates = new Map();
             this.syncScrollbarItems();
+        }
+
+        setFailuresVisible(visible) {
+            this.failurePanel.hidden = !visible;
+            this.failureButton.setAttribute('aria-expanded', String(visible));
+            if (visible) queryOne(this.failurePanel, '[data-reader-action="dismiss"]').focus({ preventScroll: true });
+            else if (this.failurePanel.contains(document.activeElement)) {
+                (this.failureButton.hidden ? this.overlay : this.failureButton).focus({ preventScroll: true });
+            }
+        }
+
+        updateFailures(failures, retrying, figure) {
+            const label = readerText('reading_mode_failed_count', '{count} 页失败', '{count} failed').replace('{count}', failures.size);
+            this.failureButton.textContent = queryOne(this.endFailures, 'span').textContent = label;
+            this.failureButton.hidden = this.endFailures.hidden = !failures.size;
+            if (!failures.size) this.setFailuresVisible(false);
+            const action = retrying ? readerText('reading_mode_cancel_retry', '取消重试', 'Cancel retries')
+                : readerText('reading_mode_retry_all', '全部重试', 'Retry all');
+            for (const button of this.retryButtons) button.textContent = action;
+            if (!figure) return;
+
+            // 只更新发生变化的行，保留长列表滚动位置及其他按钮的焦点。
+            const page = Number(figure.dataset.pageNumber);
+            let row = this.failureRows.get(page);
+            if (!failures.has(page)) {
+                row?.remove();
+                this.failureRows.delete(page);
+                return;
+            }
+            if (!row) {
+                row = document.createElement('div');
+                row.className = 'nh-reading-failure-row';
+                row.dataset.page = String(page);
+                row.innerHTML = `<span>${readerPageLabel(page)}</span>
+                    <button type="button" class="nh-reading-action" data-reader-action="locate">${readerText('reading_mode_locate', '定位', 'Go to')}</button>
+                    <button type="button" class="nh-reading-action" data-reader-action="retry">${readerText('reading_mode_retry_page', '重试', 'Retry')}</button>`;
+                this.failureRows.set(page, row);
+                let next = this.failureList.lastElementChild;
+                while (next && Number(next.dataset.page) > page) next = next.previousElementSibling;
+                this.failureList.insertBefore(row, next ? next.nextElementSibling : this.failureList.firstElementChild);
+            }
+            queryOne(row, '[data-reader-action="retry"]').disabled = figure.dataset.loadState === 'loading';
         }
 
         // 移动原节点，确保焦点顺序、快捷键与点击监听在横竖屏间保持一致。
@@ -151,11 +231,24 @@
                 const last = Math.floor((i + 1) * this.totalPages / count);
                 const item = this.createScrollbarItem(first);
                 item.dataset.lastPage = String(last);
-                item.style.flexGrow = String(last - first + 1);
                 this.scrollbarTrack.appendChild(item);
                 this.paintSegment(item);
             }
             this.updateActiveScrollbarItem(this.activePage);
+            this.measureScrollbarItems();
+        }
+
+        // 轨道建立或页面重新排版时才读高度。没有布局时整条轨道统一按页数计权。
+        measureScrollbarItems() {
+            if (!this.scrollbarItems.size) return;
+            const heights = Array.from(this.pagesRoot?.children || [], figure => figure.offsetHeight);
+            const measured = heights.length === this.totalPages && heights.every(height => height > 0);
+            for (const [first, item] of this.scrollbarItems) {
+                const last = Number(item.dataset.lastPage);
+                let weight = 0;
+                for (let i = first; i <= last; i++) weight += measured ? heights[i - 1] : 1;
+                item.style.flexGrow = String(weight);
+            }
         }
 
         segmentFor(page) {
@@ -175,17 +268,19 @@
             const first = Number(item.dataset.pageNumber);
             const last = Number(item.dataset.lastPage);
             let loaded = 0;
+            let evicted = 0;
             let loading = false;
             let error = false;
             for (let i = first; i <= last; i++) {
                 const state = this.pageStates.get(i);
-                if (state === 'loaded') loaded++;
+                if (state === 'loaded' || state === 'evicted') loaded++;
+                if (state === 'evicted') evicted++;
                 if (state === 'loading') loading = true;
                 if (state === 'error') error = true;
             }
             // 部分加载、没有在途请求时按比例着色，避免一直显示加载中。
             const size = last - first + 1;
-            item.dataset.state = error ? 'error' : loading ? 'loading' : loaded === size ? 'loaded' : 'wait';
+            item.dataset.state = error ? 'error' : loading ? 'loading' : evicted === size ? 'evicted' : loaded === size ? 'loaded' : 'wait';
             item.style.backgroundSize = loaded && loaded < size ? '100% ' + (loaded / size * 100) + '%' : '';
         }
 

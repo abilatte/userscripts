@@ -14,6 +14,7 @@
     }
 
     function normalizeTagUrlPath(url = '') {
+        if (!url) return '';
         try {
             const parsed = new URL(url, window.location.origin);
             return parsed.pathname.replace(/\/+$/, '') || parsed.pathname;
@@ -230,7 +231,28 @@
         return payload;
     }
 
-    async function handleQuickBlacklistToggle(event) {
+    function showQuickBlacklistUndo(tagId, name, blocked) {
+        const id = 'nh-blacklist-undo-' + tagId;
+        document.getElementById(id)?.remove();
+        const message = getUIText(blocked ? 'quick_blacklist_added' : 'quick_blacklist_removed');
+        const toast = showToast(message.replace('{tag}', () => name), { duration: 5000 });
+        if (!toast) return;
+        toast.id = id;
+        const undo = document.createElement('button');
+        undo.type = 'button';
+        undo.className = 'nh-blacklist-undo';
+        undo.textContent = getUIText('quick_blacklist_undo');
+        undo.onclick = () => {
+            if (!toast.isConnected || DetailQuickBlacklistState.pendingTagIds.has(tagId)) return;
+            toast.remove();
+            // 只反转这一项，不覆盖其余标签，也不反转之后已经被其他操作修改的状态。
+            if (SiteBlacklist.tagSet.has(tagId) !== blocked || !isUserLoggedIn()) return;
+            return performQuickBlacklistChange(tagId, !blocked);
+        };
+        toast.appendChild(undo);
+    }
+
+    function handleQuickBlacklistToggle(event) {
         event.preventDefault();
         event.stopPropagation();
 
@@ -238,12 +260,16 @@
         const tagId = Number(button?.dataset?.tagId || 0);
         if (!tagId || DetailQuickBlacklistState.pendingTagIds.has(tagId)) return;
 
-        const shouldBlacklist = button.dataset.blacklisted !== 'true';
+        return performQuickBlacklistChange(tagId, button.dataset.blacklisted !== 'true', button.dataset.tagName || String(tagId));
+    }
+
+    async function performQuickBlacklistChange(tagId, shouldBlacklist, name) {
         DetailQuickBlacklistState.pendingTagIds.add(tagId);
         refreshRenderedQuickBlacklistButtons(document);
 
         try {
             await updateQuickBlacklist(tagId, shouldBlacklist);
+            if (name) showQuickBlacklistUndo(tagId, name, shouldBlacklist);
         } catch (error) {
             console.error('[nHentai Pro] Failed to update quick blacklist:', error);
             showToast(getApiFailureText('quick_blacklist', error.status), { type: 'error' });
@@ -265,51 +291,35 @@
         }
         button.dataset.tagId = String(tag.id);
         button.dataset.tagType = tag.type || '';
+        button.dataset.tagName = tag.name || link.textContent?.trim() || String(tag.id);
         renderQuickBlacklistButton(button, tag.id);
+        return button;
     }
 
     async function refreshDetailQuickBlacklistButtons(context = document) {
-        if (!isGalleryDetailRoute()) return;
-
-        const containers = queryAll(context, '#tags .tag-container');
-        if (!containers.length) return;
-
-        if (!Config.get('enableDetailQuickBlacklist')) {
-            containers.forEach(container => {
-                queryAll(container, '.nh-tag-blacklist-btn').forEach(button => button.remove());
-            });
-            return;
-        }
-
-        if (!isUserLoggedIn()) {
-            containers.forEach(container => {
-                queryAll(container, '.nh-tag-blacklist-btn').forEach(button => button.remove());
-            });
-            return;
-        }
-
         const galleryId = getCurrentGalleryIdFromLocation();
+        if (!galleryId || !Config.get('enableDetailQuickBlacklist') || !isUserLoggedIn()
+            || !queryAll(context, '#tags .tag-container').length) return clearDetailQuickBlacklistButtons(context);
         await SiteBlacklist.sync();
         if (galleryId !== getCurrentGalleryIdFromLocation()) return;
         const meta = await getDetailBlacklistMeta(galleryId);
-        if (!meta?.tags?.length || galleryId !== getCurrentGalleryIdFromLocation()
-            || !Config.get('enableDetailQuickBlacklist') || !isUserLoggedIn()) return;
+        if (galleryId !== getCurrentGalleryIdFromLocation()) return;
+        if (!meta?.tags?.length || !Config.get('enableDetailQuickBlacklist') || !isUserLoggedIn()) {
+            return clearDetailQuickBlacklistButtons(context);
+        }
         const tagMap = createDetailBlacklistTagMap(meta);
-
-        containers.forEach(container => {
-            if (!container.isConnected) return;
-            if (shouldSkipQuickBlacklistContainer(container)) {
-                queryAll(container, '.nh-tag-blacklist-btn').forEach(button => button.remove());
-                return;
-            }
-
+        // 异步等待期间原站可能替换了链接，按当前 DOM 复用匹配项并清除其余按钮。
+        const stale = new Set(queryAll(context, '.nh-tag-blacklist-btn'));
+        queryAll(context, '#tags .tag-container').forEach(container => {
+            if (!container.isConnected || shouldSkipQuickBlacklistContainer(container)) return;
             const links = queryAll(container, 'a.tag, a.tagchip');
             links.forEach(link => {
                 const tag = tagMap.get(normalizeTagUrlPath(link.getAttribute('href') || link.href || ''));
-                if (!tag || !['tag', 'artist', 'character', 'parody', 'group', 'language', 'category'].includes(tag.type)) return;
-                ensureQuickBlacklistButton(link, tag);
+                if (!(Number(tag?.id) > 0) || !['tag', 'artist', 'character', 'parody', 'group', 'language', 'category'].includes(tag.type)) return;
+                stale.delete(ensureQuickBlacklistButton(link, tag));
             });
         });
+        stale.forEach(button => button.remove());
     }
 
     function clearDetailQuickBlacklistButtons(context = document) {

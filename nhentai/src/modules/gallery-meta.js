@@ -5,18 +5,15 @@
             const targetId = String(id || '').trim();
             if (!/^\d+$/.test(targetId)) return Promise.resolve(null);
 
-            if (priority === 'interactive') {
-                RequestQueue.prioritize(targetId);
-            }
             return getCompleteMeta(targetId, { priority });
         },
 
         refresh(context = document, data = NhentaiUserscriptBridge.getData()) {
-            if (Array.isArray(data?.galleries) && data.galleries.length) {
+            const pageContext = PageMetaResolver.getContext();
+            const seeded = PageMetaResolver.seedFromUserscriptContext(pageContext, data);
+            if (!seeded && Array.isArray(data?.galleries) && data.galleries.length) {
                 PageMetaResolver.storeInlineEntries(data.galleries);
             }
-            const pageContext = PageMetaResolver.getContext();
-            PageMetaResolver.seedFromUserscriptContext(pageContext, data);
             PageMetaResolver.rememberUserscriptCurrentGallery(data);
             PrefetchManager.init();
             runPageNumberDisplay(context);
