@@ -126,6 +126,7 @@ const requiredFiles = [
   'build-userscript.mjs',
   'src/entry/header.js',
   'src/modules/gm-compat.js',
+  'src/modules/tag-aliases.js',
   'src/modules/settings-navbar.js',
   'src/modules/settings-modal.js',
   'src/modules/detail-blacklist.js',
@@ -140,17 +141,20 @@ const requiredFiles = [
   'src/modules/reader-thumbnails.js',
   'src/modules/reading-library-ui.js',
   'src/modules/reading-mode.js',
+  'src/modules/shortcuts-help.js',
   'src/modules/image-loader.js',
   'tools/check-config-migration.mjs',
   'tools/check-gm-compat.mjs',
   'tools/check-image-loader.mjs',
   'tools/check-search-behavior.mjs',
+  'tools/check-tag-aliases-and-shortcuts.mjs',
   'tools/check-reading-library-ui.mjs',
   'tools/check-gallery-blocklist-filters.mjs',
   'tools/check-reader-thumbnails.mjs',
   'tools/check-favorite-and-explore.mjs',
   'src/modules/reader-policy.js',
   'src/modules/reader-progress.js',
+  'src/modules/page-bookmarks.js',
   'src/modules/reader-view.js',
   'src/modules/reader-images.js',
   'src/modules/preview-session.js',
@@ -248,6 +252,7 @@ await runNodeScriptCheck('tools/check-gm-compat.mjs', 'GM 同步与异步兼容�
 await runNodeScriptCheck('tools/check-config-migration.mjs', '配置与 DOM 兼容性检查', failures);
 await runNodeScriptCheck('tools/check-image-loader.mjs', '图片调度与阅读器检查', failures);
 await runNodeScriptCheck('tools/check-search-behavior.mjs', '搜索表单与联想行为检查', failures);
+await runNodeScriptCheck('tools/check-tag-aliases-and-shortcuts.mjs', '个人标签别名与快捷键总览检查', failures);
 await runNodeScriptCheck('tools/check-reading-library-ui.mjs', '阅读中心与续读检查', failures);
 await runNodeScriptCheck('tools/check-gallery-blocklist-filters.mjs', '单本拉黑与列表筛选检查', failures);
 await runNodeScriptCheck('tools/check-reader-thumbnails.mjs', '阅读器缩略图与跳页返回检查', failures);

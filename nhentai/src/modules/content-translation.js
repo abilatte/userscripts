@@ -1,4 +1,6 @@
     const TAG_NAME_SELECTOR = '.tag .name, a.tagchip .name';
+    const tagTranslationSources = new WeakMap();
+    let watchingTagAliases = false;
 
     function getTagElementHref(element) {
         const link = element?.closest?.('a');
@@ -10,8 +12,17 @@
         return deriveTagNameFromHref(getTagElementHref(element)) || element.textContent.trim();
     }
 
+    // 站点分类在 EhTag 中归入 tag，但用户可以为 category 单独设置别名。
+    function tagAliasNamespace(dbNs, href) {
+        return /\/categor(?:y|ies)\//i.test(href) ? 'category' : dbNs;
+    }
+
     // 先按名称精确匹配；href 推导的名称会把连字符变成空格（x-ray → "x ray"），再按 slug 反查词库原名。
     function lookupTagTranslation(rawName, dbNs, href = '') {
+        const aliases = typeof TagAliases !== 'undefined' ? TagAliases : null;
+        const namespace = tagAliasNamespace(dbNs, href);
+        const alias = aliases?.lookup(rawName, namespace);
+        if (alias) return { cnName: alias, rawName };
         const enName = rawName.toLowerCase();
         if (DB.data[dbNs]?.[enName]) return { cnName: DB.data[dbNs][enName], rawName };
         if (DB.data.tag?.[enName]) return { cnName: DB.data.tag[enName], rawName };
@@ -20,7 +31,7 @@
         const slug = getTagSlugFromHref(href);
         for (const ns of [dbNs, 'tag']) {
             const key = DB.findKeyBySlug(ns, slug);
-            if (key) return { cnName: DB.data[ns][key], rawName: key };
+            if (key) return { cnName: aliases?.lookup(key, namespace) || DB.data[ns][key], rawName: key };
         }
         return null;
     }
@@ -28,12 +39,20 @@
     function translateTagElement(element, dbNs, rawNameOverride = '') {
         if (!element || element.dataset.nhTranslated) return;
         const href = getTagElementHref(element);
-        const rawNameInput = String(rawNameOverride || getTagElementRawName(element)).trim();
+        const text = element.textContent;
+        let rawNameInput = String(rawNameOverride || getTagElementRawName(element)).trim();
         if (!rawNameInput) return;
+        if (typeof TagAliases !== 'undefined' && TagAliases.size !== 0 && href && text.trim() !== rawNameInput
+            && TagAliases.lookup(text, tagAliasNamespace(dbNs, href)) && slugifyTagName(text) === getTagSlugFromHref(href)) {
+            rawNameInput = text.trim();
+        }
         const match = lookupTagTranslation(rawNameInput, dbNs, href);
         if (!match) return;
 
         const { cnName, rawName } = match;
+        if (typeof TagAliases !== 'undefined') {
+            tagTranslationSources.set(element, { text, rawName, rawNameInput, namespace: tagAliasNamespace(dbNs, href) });
+        }
         element.dataset.nhTranslated = "true";
         element.dataset.nhRawHref = href;
         const mode = Config.get('translationMode');
@@ -128,7 +147,7 @@
 
         const heading = getIndexPageHeading(namespace);
         queryAll(context, '#content > h1').forEach(header => {
-            if (heading) {
+            if (heading && header.textContent !== heading) {
                 header.textContent = heading;
             }
         });
@@ -173,10 +192,17 @@
         saved.nhBlacklistRendered = label;
     }
 
-    function resetTagTranslationState(context = document) {
-        queryAll(context, '.bl-row .tagchip').forEach(chip => translateBlacklistChip(chip, true));
-        queryAll(context, `:is(${TAG_NAME_SELECTOR}, a.tag-name)[data-nh-translated]`).forEach(element => {
-            const original = element.getAttribute('title');
+    function resetTagTranslationState(context = document, changed = null) {
+        // 别名更新时黑名单直接用保存的原文重算，避免先还原再写入相同文本。
+        if (!changed) queryAll(context, '.bl-row .tagchip').forEach(chip => translateBlacklistChip(chip, true));
+        queryAll(context, `:is(${TAG_NAME_SELECTOR}, a.tag-name, span.name)[data-nh-translated]`).forEach(element => {
+            const source = tagTranslationSources.get(element);
+            if (changed && source && ![source.rawName, source.rawNameInput, source.text].some(text => {
+                const name = text.trim().toLowerCase();
+                return changed.has(name) || changed.has(source.namespace + ':' + name);
+            })) return;
+            const original = source && isTagTranslationCurrent(element) ? source.text : element.getAttribute('title');
+            tagTranslationSources.delete(element);
             if (original) {
                 element.textContent = original;
             }
@@ -187,9 +213,52 @@
         });
     }
 
+    function refreshTagAliases(changed) {
+        if (Config.get('enableTranslation')) {
+            resetTagTranslationState(document, changed);
+            runContentTranslation(document, true);
+        }
 
-    function runContentTranslation(context = document) {
-        if (!Config.get('enableTranslation') || !DB.data.tag) return;
+        // 只刷新含改动标签的预览，复用已有数据，不翻页或重载图片。
+        const affected = tags => !changed || tags?.some(tag => {
+            const name = String(tag.name || '').trim().toLowerCase();
+            return changed.has(name) || changed.has(tagAliasNamespace(tag.type, tag.url) + ':' + name);
+        });
+        if (typeof previewStates !== 'undefined') {
+            const stale = new Set();
+            for (const state of previewStates.values()) {
+                if (!state.tagsHtml || !affected(state.meta?.tags)) continue;
+                state.tagsHtml = '';
+                stale.add(state);
+            }
+            const selector = '.inline-preview-ui[data-nh-owned="1"] .tag-popup.is-loaded, .nh-preview-popup .tag-popup.is-loaded';
+            for (const popup of stale.size ? queryAll(document, selector) : []) {
+                const gallery = popup === previewPopupState.tagPopup ? previewPopupState.activeGallery : popup.closest('.gallery');
+                const state = previewStates.get(gallery?.dataset.gid);
+                if (stale.has(state)) ensurePreviewTagsLoaded(popup, state.meta, state);
+            }
+        }
+        const lightbox = queryOne(document, '#nh-preview-modal[open]');
+        const drawer = queryOne(lightbox, '#nh-light-drawer');
+        // 仍在加载中的灯箱会自行按最新别名渲染。已渲染的抽屉通过公开接口复用画廊元数据。
+        if (!drawer?.childElementCount || typeof PreviewModal === 'undefined') return;
+        const session = PreviewModal.sessionId;
+        const id = queryOne(lightbox, '.nh-light-detail')?.pathname?.match(/^\/g\/(\d+)\/?$/)?.[1];
+        if (!id || !PreviewModal.isSessionCurrent(session)) return;
+        void GalleryMeta.get(id).then(meta => {
+            if (PreviewModal.isSessionCurrent(session) && drawer.isConnected && meta?.tags && affected(meta.tags)) {
+                drawer.innerHTML = buildTagList(meta.tags);
+            }
+        }).catch(error => console.warn('[nHentai Pro] Preview tag refresh failed', error));
+    }
+
+    function runContentTranslation(context = document, aliasesChanged = false) {
+        const aliases = typeof TagAliases !== 'undefined' ? TagAliases : null;
+        if (!watchingTagAliases && aliases?.subscribe) {
+            aliases.subscribe(refreshTagAliases);
+            watchingTagAliases = true;
+        }
+        if (!Config.get('enableTranslation') || (!DB.data.tag && (!aliases || aliases.size === 0) && !aliasesChanged)) return;
 
         const globalNs = getIndexPageNamespace();
         if (globalNs) {
@@ -199,14 +268,15 @@
         const processContainer = (container) => {
             const headerText = typeof getTagContainerHeader === 'function' ? getTagContainerHeader(container) : '';
             const mappedNs = mapTagHeaders[headerText];
-            const ns = (mappedNs && mappedNs !== 'pages') ? mappedNs : detectTagNamespaceFromText(headerText || container.textContent);
+            const ns = /^(categories|分类)$/i.test(headerText) ? 'category'
+                : (mappedNs && mappedNs !== 'pages') ? mappedNs : detectTagNamespaceFromText(headerText || container.textContent);
             container.querySelectorAll(`.tags ${TAG_NAME_SELECTOR}`).forEach(el => translateTagElement(el, ns));
         };
         if (context.classList && context.classList.contains('tag-container')) processContainer(context);
         else queryAll(context, '.tag-container').forEach(processContainer);
 
         const processTag = (el) => {
-            if (el.closest('.bl-row')) return;
+            if (el.dataset.nhTranslated || el.closest('.bl-row')) return;
             const link = el.closest('a');
             const href = link ? (link.getAttribute('href') || '') : '';
             const ns = detectTagNamespaceFromHref(href, globalNs);
@@ -226,7 +296,11 @@
         }
 
         const titleSpan = queryOne(context, 'span.name');
-        if (titleSpan && !titleSpan.closest('.bl-row') && !titleSpan.dataset.nhTranslated && DB.data.tag[titleSpan.textContent.toLowerCase()]) {
-            translateTagElement(titleSpan, 'tag');
+        if (titleSpan && !titleSpan.closest('.bl-row') && !titleSpan.dataset.nhTranslated) {
+            const href = getTagElementHref(titleSpan) || window.location.pathname;
+            const ns = tagAliasNamespace(detectTagNamespaceFromHref(href, globalNs), href);
+            if (DB.data.tag?.[titleSpan.textContent.toLowerCase()] || aliases?.lookup(titleSpan.textContent, ns)) {
+                translateTagElement(titleSpan, ns);
+            }
         }
     }

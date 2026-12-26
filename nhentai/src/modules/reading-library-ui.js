@@ -175,6 +175,26 @@
             return cover;
         }
 
+        function syncBookmarks(meta, galleryId) {
+            if (typeof PageBookmarks === 'undefined') return;
+            const count = PageBookmarks.count(galleryId);
+            let badge = meta.querySelector('.nh-library-bookmarks');
+            if (!count) {
+                badge?.remove();
+                return;
+            }
+            if (!badge) {
+                badge = element('span', 'bookmarks');
+                badge.setAttribute('role', 'img');
+                meta.append(badge);
+            }
+            const label = t('bookmarks').replace('{count}', count);
+            if (badge.title === label) return;
+            badge.textContent = '★ ' + count;
+            badge.title = label;
+            badge.setAttribute('aria-label', label);
+        }
+
         function card(s, row, covers) {
             const { galleryId, page, total } = row;
             const item = element('article', 'card');
@@ -194,6 +214,7 @@
                 time.title = new Date(row.time).toLocaleString(getSettingsLanguage());
             }
             meta.append(element('span', 'pages', progress), time);
+            syncBookmarks(meta, galleryId);
             const bar = element('div', 'track');
             bar.setAttribute('aria-hidden', 'true');
             const fill = element('div', 'fill');
@@ -483,6 +504,7 @@
             active = null;
             window.removeEventListener('focus', s.onFocus);
             try {
+                s.unsubscribeBookmarks?.();
                 if (s.launching && ReadingMode.pendingOpen?.source === 'library') ReadingMode.cancelOpen();
                 if (s.root.open) s.root.close?.();
                 s.root.remove();
@@ -514,6 +536,16 @@
                 choose(s, tab);
                 OverlayScrollLock.ensurePosition();
                 window.addEventListener('focus', s.onFocus);
+                if (typeof PageBookmarks !== 'undefined') {
+                    // 只更新已有卡片的角标，包含被搜索或页签暂时隐藏的卡片。保留焦点和封面。
+                    s.unsubscribeBookmarks = PageBookmarks.subscribe(() => {
+                        if (active !== s || !s.cards) return;
+                        for (const [row, item] of s.cards) {
+                            syncBookmarks(item.querySelector('.nh-library-meta'), row.galleryId);
+                        }
+                    });
+                    void PageBookmarks.refresh().catch(error => console.warn('[nHentai Pro] Bookmark refresh failed', error));
+                }
                 await refresh(s);
             } catch (error) {
                 cleanup(s);

@@ -16,6 +16,7 @@
                 fit: 'M3 4v16M21 4v16M6 12h12M9 9l-3 3 3 3M15 9l3 3-3 3',
                 autoscroll: 'M6 4l12 8-12 8Z',
                 fullscreen: 'M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5',
+                bookmark: 'M6 5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16l-6-4-6 4Z',
                 thumbnails: 'M3 3h7v7H3ZM14 3h7v7h-7ZM3 14h7v7H3ZM14 14h7v7h-7Z',
                 prev: 'M6 15l6-6 6 6',
                 next: 'M6 9l6 6 6-6',
@@ -41,6 +42,7 @@
                     </div>`;
             };
             const label = key => getUIText('reading_mode_' + key);
+            const bookmarkLabel = readerText('reading_mode_bookmark', '当前页书签（B）', 'Bookmark this page (B)');
             const thumbnailsLabel = readerText('reading_mode_thumbnails', '缩略图', 'Thumbnails');
             const button = (group, value, content) => `<button type="button" class="nh-reading-choice"
                 data-choice="${group}" data-value="${value}" aria-pressed="false">${content}</button>`;
@@ -127,6 +129,10 @@
                             </label>
                             ${action('next', 'reading_mode_next')}
                             <input class="nh-reading-range nh-reading-seek" type="range" min="1" max="${totalPages}" value="1" aria-label="${getUIText('reading_mode_tool_page_label')}">
+                            <button type="button" class="nh-reading-action nh-reading-bookmark" hidden
+                                title="${bookmarkLabel}" aria-label="${bookmarkLabel}" aria-keyshortcuts="B" aria-pressed="false">
+                                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="${icons.bookmark}"/></svg>
+                            </button>
                             <button type="button" class="nh-reading-action nh-reading-thumbnails" hidden
                                 title="${thumbnailsLabel}" aria-label="${thumbnailsLabel}" aria-haspopup="dialog"
                                 aria-controls="nh-reading-thumbnails" aria-expanded="false">
@@ -156,6 +162,8 @@
             this.retryButtons = queryAll(overlay, '[data-reader-action="retry-all"]');
             this.failureRows = new Map();
             this.seekNode = queryOne(overlay, '.nh-reading-seek');
+            this.bookmarkButton = queryOne(overlay, '.nh-reading-bookmark');
+            this.bookmarks = new Set();
             this.thumbnailsButton = queryOne(overlay, '.nh-reading-thumbnails');
             this.jumpBack = queryOne(overlay, '.nh-reading-jump-back');
             this.returnButton = queryOne(overlay, '.nh-reading-return');
@@ -183,6 +191,23 @@
             this.scrollbarItems = new Map();
             this.pageStates = new Map();
             this.syncScrollbarItems();
+        }
+
+        setBookmarks(pages) {
+            const visible = pages.filter(page => page <= this.totalPages);
+            if (visible.length === this.bookmarks.size && visible.every(page => this.bookmarks.has(page))) return;
+            this.bookmarks = new Set(visible);
+            this.bookmarkButton.setAttribute('aria-pressed', String(this.bookmarks.has(this.activePage)));
+            this.paintBookmarkTicks();
+            this.thumbnails?.updateBookmarks();
+        }
+
+        paintBookmarkTicks() {
+            if (!this.scrollbarItems.size) return;
+            // 复用轨道分段映射，不重新测量正文，也不改变各段的加载状态。
+            const marked = new Set();
+            for (const page of this.bookmarks) marked.add(this.segmentFor(page));
+            for (const item of this.scrollbarItems.values()) item.classList.toggle('is-bookmarked', marked.has(item));
         }
 
         showJumpBack(page) {
@@ -267,6 +292,7 @@
                 this.scrollbarTrack.appendChild(item);
                 this.paintSegment(item);
             }
+            if (this.bookmarks?.size) this.paintBookmarkTicks();
             this.updateActiveScrollbarItem(this.activePage);
             this.measureScrollbarItems();
         }
@@ -314,6 +340,7 @@
             }
             // 部分加载、没有在途请求时按比例着色，避免一直显示加载中。
             const size = last - first + 1;
+            item.classList.toggle('is-error', error);
             item.dataset.state = error ? 'error' : loading ? 'loading' : evicted === size ? 'evicted' : loaded === size ? 'loaded' : 'wait';
             item.style.backgroundSize = loaded && loaded < size ? '100% ' + (loaded / size * 100) + '%' : '';
         }
@@ -322,6 +349,7 @@
             this.segmentFor(this.activePage)?.classList.remove('is-active');
             this.activePage = pageNumber;
             this.segmentFor(pageNumber)?.classList.add('is-active');
+            this.bookmarkButton?.setAttribute('aria-pressed', String(this.bookmarks.has(pageNumber)));
         }
 
         createScrollbarItem(pageNumber) {

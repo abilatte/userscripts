@@ -242,14 +242,18 @@
             await GMCompat.refreshValues(keys);
             // 仅规整本次导出的持久化副本，不能用 Config.load() 重置当前窗口的草稿和保存基线。
             const settings = Config.normalizeSettings(GMCompat.getValue('user_settings', '{}'));
-            const [entries, paused, blockedGalleries] = await Promise.all([
-                ReadingLibrary.getAll(), ReadingLibrary.isPaused(), GalleryBlocklist.exportData()
+            const [entries, paused, blockedGalleries, bookmarksReady, aliasesReady] = await Promise.all([
+                ReadingLibrary.getAll(), ReadingLibrary.isPaused(), GalleryBlocklist.exportData(),
+                PageBookmarks.refresh(), TagAliases.refresh()
             ]);
+            if (!bookmarksReady || !aliasesReady) throw new Error('Backup read failed');
             const backup = {
                 app, version: '__NH_VERSION__', exportedAt: new Date().toISOString(),
                 settings: exportableSettings(settings),
                 readingProgress: ReadingModeStorage.parse(GMCompat.getValue(READING_MODE_PROGRESS_KEY)),
                 readingLibrary: { entries, paused },
+                pageBookmarks: PageBookmarks.exportSnapshot(),
+                tagAliases: TagAliases.exportSnapshot(),
                 blockedGalleries,
                 preferredTags: [...new Set(tags(GMCompat.getValue(tagsKey)))],
                 savedSearches: searches(GMCompat.getValue(SavedSearches.key)),
@@ -270,6 +274,11 @@
             for (const key of ['readingLibrary', 'blockedGalleries']) {
                 if (key in data && !isObject(data[key])) throw new Error('Invalid ' + key);
             }
+            for (const key of ['pageBookmarks', 'tagAliases']) {
+                if (key in data && (!isObject(data[key]) || Array.isArray(data[key]))) throw new Error('Invalid ' + key);
+            }
+            if (data.pageBookmarks) PageBookmarks.validateSnapshot(data.pageBookmarks);
+            if (data.tagAliases) TagAliases.validateSnapshot(data.tagAliases);
             for (const key of ['preferredTags', 'savedSearches']) {
                 if (key in data && !Array.isArray(data[key])) throw new Error('Invalid ' + key);
             }
@@ -293,6 +302,8 @@
                 if (typeof library.paused === 'boolean') await ReadingLibrary.setPaused(library.paused);
             }
             if (data.blockedGalleries) await GalleryBlocklist.merge(data.blockedGalleries);
+            if (data.pageBookmarks && !(await PageBookmarks.importSnapshot(data.pageBookmarks)).ok) return false;
+            if (data.tagAliases && !(await TagAliases.importSnapshot(data.tagAliases)).ok) return false;
             if (data.preferredTags?.length) {
                 const incoming = tags(data.preferredTags);
                 if (!await GMCompat.updateValue(tagsKey, raw =>
@@ -321,9 +332,10 @@
         if (typeof PreviewModal !== 'undefined') PreviewModal.close?.();
         if (typeof ReadingLibraryUI !== 'undefined') ReadingLibraryUI.close?.();
         if (typeof GalleryBlocklist !== 'undefined') GalleryBlocklist.closeManager?.();
+        if (typeof ShortcutsHelp !== 'undefined') ShortcutsHelp.close();
         // 仅兜底关闭脚本自己的残留窗口，保留阅读器及站点对话框。
         for (const dialog of document.querySelectorAll?.(
-            'dialog[open]:is(#nh-preview-modal, #nh-library-overlay, #nh-block-manager)'
+            'dialog[open]:is(#nh-preview-modal, #nh-library-overlay, #nh-block-manager, #nh-shortcuts-modal)'
         ) || []) dialog.close?.();
     }
 
@@ -338,7 +350,10 @@
     }
 
     function showSettingsModal({ session, ...options } = {}) {
-        if (!session && document.getElementById('nh-settings-overlay')) return;
+        if (!session && document.getElementById('nh-settings-overlay')) {
+            if (typeof ShortcutsHelp !== 'undefined') ShortcutsHelp.close();
+            return;
+        }
         try {
             if (session) {
                 session.closeModal({ rebuilding: true });
@@ -631,6 +646,17 @@
                             </select>
                         </div>
                     </div>
+                    <div class="nh-setting-group-title"><label for="nh-tag-aliases">${t('tag_alias_title')}</label></div>
+                    <div class="nh-api-key-card">
+                        <div id="nh-tag-alias-hint" class="nh-info-text">${t('tag_alias_hint')}</div>
+                        <textarea id="nh-tag-aliases" rows="4" tabindex="0" spellcheck="false" autocomplete="off"
+                            aria-describedby="nh-tag-alias-hint nh-tag-alias-message"
+                            placeholder="artist:hanput = 汉普特&#10;sole female = 单女主"></textarea>
+                        <div class="nh-api-key-actions">
+                            <button type="button" class="nh-btn nh-btn-secondary" id="nh-tag-alias-save">${t('tag_alias_save')}</button>
+                            <span id="nh-tag-alias-message" class="nh-api-key-message" role="status"></span>
+                        </div>
+                    </div>
                 </div>
 
                 <!-- Tab: Search -->
@@ -768,6 +794,8 @@
             </div>
 
             <div class="nh-settings-actions">
+                <button type="button" class="nh-btn nh-btn-secondary" id="nh-settings-shortcuts"
+                    title="${t('shortcuts_title')} (?)" aria-label="${t('shortcuts_title')}" aria-haspopup="dialog">?<span> ${t('shortcuts_title')}</span></button>
                 <button class="nh-btn nh-btn-secondary" id="nh-settings-cancel">${t('btn_cancel')}</button>
                 <button class="nh-btn nh-btn-primary" id="nh-settings-save">${t('btn_save')}</button>
             </div>
@@ -818,10 +846,14 @@
         }
         window.addEventListener('resize', syncDeviceDefaults);
         function handleModalKeydown(event) {
-            if (event.key === 'Escape' && !event.isComposing) {
+            if (typeof ShortcutsHelp !== 'undefined' && ShortcutsHelp.isOpen()) return;
+            if (event.key === 'Escape') {
+                if (!isPlainEscape(event)) return;
                 event.preventDefault();
                 event.stopImmediatePropagation?.();
                 if (isSaving || event.repeat) return;
+                if (!selects.keydown(event)) closeModal();
+                return;
             }
             if (selects.keydown(event)) return;
             trapModalTab(event, overlay);
@@ -834,13 +866,12 @@
                 next.focus();
                 return;
             }
-            if (event.key !== 'Escape' || event.isComposing) return;
-            closeModal();
         }
         function closeModal({ rebuilding = false } = {}) {
             if (isSaving || session.closeModal !== closeModal) return;
             session.closeModal = null;
             try {
+                if (typeof ShortcutsHelp !== 'undefined' && ShortcutsHelp.isOpen()) ShortcutsHelp.close();
                 selects?.destroy();
                 window.removeEventListener?.('resize', syncDeviceDefaults);
                 document.removeEventListener('fullscreenchange', leaveFullscreen);
@@ -959,6 +990,60 @@
         };
 
         // Actions
+        document.getElementById('nh-settings-shortcuts').onclick = () => {
+            if (isSaving || session.closeModal !== closeModal) return;
+            selects.close();
+            ShortcutsHelp.open({ settings: overlay, lang });
+        };
+
+        // 别名单独提交。草稿只属于当前设置会话，不进入 Config 或备份。
+        const aliasInput = document.getElementById('nh-tag-aliases');
+        const aliasSave = document.getElementById('nh-tag-alias-save');
+        const aliasMessage = document.getElementById('nh-tag-alias-message');
+        const aliasStatus = (message, state = 'failure') => {
+            aliasMessage.textContent = message;
+            aliasMessage.dataset.state = state;
+        };
+        function loadAliases() {
+            session.aliasBase = TagAliases.getAll();
+            aliasInput.value = TagAliases.formatLines(session.aliasBase);
+        }
+        if (session.aliasDraft == null) loadAliases();
+        else aliasInput.value = session.aliasDraft;
+        aliasInput.readOnly = false;
+        aliasInput.oninput = () => {
+            session.aliasDraft = aliasInput.value;
+            aliasStatus('', '');
+        };
+        aliasSave.disabled = true;
+        // GM4 可能还在回读。只回填未编辑的表单，不覆盖输入或重建后的新面板。
+        void TagAliases.refresh().catch(() => false).then(ok => {
+            if (session.closeModal !== closeModal) return;
+            if (!ok) {
+                aliasInput.readOnly = true;
+                return aliasStatus(t('tag_alias_read_failed'));
+            }
+            if (session.aliasDraft == null) loadAliases();
+            aliasSave.disabled = false;
+        });
+        aliasSave.onclick = async () => {
+            if (isSaving || aliasSave.disabled || session.closeModal !== closeModal) return;
+            const { entries, invalidLines, truncated } = TagAliases.parseLines(aliasInput.value);
+            if (invalidLines.length) return aliasStatus(t('tag_alias_invalid').replace('{lines}', invalidLines.join(', ')));
+            if (truncated) return aliasStatus(t('tag_alias_limit'));
+            isSaving = aliasSave.disabled = aliasInput.readOnly = true;
+            try {
+                const { ok, count, full } = await TagAliases.setAll(entries, session.aliasBase);
+                if (full) return aliasStatus(t('tag_alias_limit'));
+                if (!ok) return aliasStatus(t('storage_write_failed'));
+                delete session.aliasDraft;
+                loadAliases();
+                aliasStatus(t('tag_alias_saved').replace('{count}', count), 'success');
+            } finally {
+                isSaving = aliasSave.disabled = aliasInput.readOnly = false;
+            }
+        };
+
         const dataMessage = document.getElementById('nh-data-message');
         const setDataMessage = (message, state = '') => {
             dataMessage.textContent = message || '';

@@ -7,7 +7,7 @@ import vm from 'node:vm';
 const read = file => fs.readFileSync(new URL('../src/' + file, import.meta.url), 'utf8');
 const css = read('styles/library.css');
 const modules = ['gm-compat', 'reader-policy', 'config-foundation', 'dom-utils', 'settings-navbar',
-    'reader-progress', 'preview-modal', 'reading-mode', 'reading-library-ui'];
+    'reader-progress', 'page-bookmarks', 'preview-modal', 'reading-mode', 'reading-library-ui'];
 const source = modules.map(name => read('modules/' + name + '.js')).join('\n');
 const progressKey = 'nh_reading_mode_progress_v1';
 const hideKey = 'nh_library_hide_covers_v1';
@@ -95,7 +95,7 @@ function sandbox(asyncGM, store = new Map()) {
             : { GM_getValue: get, GM_setValue: set }
     });
     const api = vm.runInContext(source + '\n({ReadingLibraryUI, ReadingLibrary, ReadingModeStorage, ' +
-        'ReadingMode, OverlayScrollLock, GMCompat, Config, SettingsUIDict})', context);
+        'ReadingMode, PageBookmarks, OverlayScrollLock, GMCompat, Config, SettingsUIDict})', context);
     return { ...api, document, window, location, store, requests, warnings, reject: key => { rejectKey = key; } };
 }
 
@@ -141,11 +141,33 @@ for (const asyncGM of [false, true]) {
         assert.equal(document.activeElement, trigger);
     };
 
+    const bookmarks = env.PageBookmarks;
+    store.set('nh_page_bookmarks_v1', JSON.stringify({101:{pages:[3,7], updatedAt:1}}));
+    await bookmarks.init();
     await ui.open(undefined, trigger);
     assert(ui.isOpen() && lock.isLocked());
     assert.equal(id('style').textContent, css);
     assert.deepEqual(counts(), [2, 2, 1]);
     assert.deepEqual(ids(), ['101', '103']);
+    const card = $('card'), readButton = $('read');
+    assert.equal($('bookmarks').textContent, '★ 2');
+    assert.equal($('bookmarks').attrs['aria-label'], dict.library_bookmarks.replace('{count}', 2));
+    readButton.focus();
+    assert.ok((await bookmarks.toggle(101, 7, 432)).ok);
+    assert.equal($('bookmarks').textContent, '★ 1');
+    assert.equal(document.activeElement, readButton);
+    search('#103');
+    assert(!$('bookmarks'));
+    assert.ok((await bookmarks.toggle(101, 3, 432)).ok);
+    search('');
+    assert.equal($('card'), card);
+    assert(!$('bookmarks'));
+    ui.close();
+    assert.ok((await bookmarks.toggle(101, 9, 432)).ok);
+    assert(!card.querySelector('.nh-library-bookmarks'), '关闭后旧卡片不再更新');
+    await ui.open(undefined, trigger);
+    assert.equal($('bookmarks').textContent, '★ 1');
+    console.log('[PASS] 阅读中心书签数量、隐藏卡片更新、焦点保留、关闭后退订和重开 / ' + (asyncGM ? 'GM4' : '同步 GM'));
     for (const tab of ['later', 'readLater']) {
         await ui.open(tab);
         assert.deepEqual(ids().sort(), ['102', '104']);

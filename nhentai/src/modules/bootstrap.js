@@ -2,7 +2,7 @@
     const managedObserverSelector = [
         '#nh-reading-overlay', '#nh-settings-overlay', '#nh-preview-modal', '.nh-preview-popup',
         '#nh-dev-panel', '#nh-toast-root', '.nh-tag-blacklist-btn', '#nh-infinite-sentinel', '.nh-scroll-page-marker',
-        '#nh-library-overlay', '#nh-block-manager', '#nh-gallery-filters', '#nh-block-detail',
+        '#nh-library-overlay', '#nh-block-manager', '#nh-shortcuts-modal', '#nh-gallery-filters', '#nh-block-detail',
         '.nh-explore-bar', '.nh-related-actions', '.nh-related-badge', '.inline-preview-ui[data-nh-owned="1"]'
     ].join(', ');
     const isManagedMutation = node => Boolean(node?.closest?.(managedObserverSelector));
@@ -159,8 +159,17 @@
         Styles.inject();
         bindSiteBlacklist();
         SiteBlacklist.init();
-        // 同步存储立即可用，GM4 回读完成后只更新受影响的卡片。
-        if (typeof GalleryBlocklist !== 'undefined') void GalleryBlocklist.init?.();
+        // 同步存储立即可用。各模块独立回读 GM4，单项失败不能中断其他界面和监听器的挂载。
+        async function initStore(name, store) {
+            try {
+                await store.init();
+            } catch (error) {
+                console.warn('[nHentai Pro] Failed to initialize ' + name, error);
+            }
+        }
+        if (typeof GalleryBlocklist !== 'undefined') void initStore('GalleryBlocklist', GalleryBlocklist);
+        if (typeof TagAliases !== 'undefined') void initStore('TagAliases', TagAliases);
+        if (typeof PageBookmarks !== 'undefined') void initStore('PageBookmarks', PageBookmarks);
         Diagnostics.sync();
         setupSettingsUI();
         updatePageSettingsButton();
@@ -329,6 +338,7 @@
     }
 
     function bindGlobalInteractions() {
+        if (typeof ShortcutsHelp !== 'undefined') ShortcutsHelp.init();
         const refresh = debounce(refreshPreviewLayout, 40);
         previewWide.addEventListener('change', refresh);
         previewPointer.addEventListener('change', refresh);

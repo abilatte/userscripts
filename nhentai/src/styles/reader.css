@@ -49,6 +49,7 @@
     --nh-reading-edge: clamp(10px, 2vw, 24px);
     --nh-reading-bottom: max(12px, env(safe-area-inset-bottom));
     --nh-reading-top: max(10px, env(safe-area-inset-top));
+    --nh-reading-gold: #f5b942;
 }
 #nh-reading-overlay *,
 #nh-reading-overlay *::before,
@@ -592,6 +593,7 @@
 .nh-reading-scrollbar-item[data-state="loading"] { background: rgba(56,189,248,.78); }
 .nh-reading-scrollbar-item[data-state="loaded"],
 .nh-reading-scrollbar-item[data-state="evicted"] { background: rgba(255,255,255,.36); }
+.nh-reading-scrollbar-item.is-bookmarked:not(.is-error) { box-shadow: inset 3px 0 var(--nh-reading-gold); }
 .nh-reading-scrollbar-track .nh-reading-scrollbar-item[data-state="error"] { background: #ef4444; }
 
 @media (max-width: 720px), (max-height: 460px) {
@@ -613,12 +615,39 @@
     .nh-reading-actions { gap: 0; padding: 0 3px 0 11px; }
 }
 
-/* 在滑块末尾留出方形点击区，横屏保持原来的 44px 控件和 52px 底栏。 */
+/* 书签和缩略图共用导航行，横屏保持原来的 44px 控件和 52px 底栏。 */
+.nh-reading-navigation .nh-reading-bookmark,
 .nh-reading-navigation .nh-reading-thumbnails { padding: 0; }
+.nh-reading-navigation .nh-reading-bookmark[aria-pressed="true"] {
+    color: var(--nh-reading-gold);
+    background: #f5b9421c;
+}
+.nh-reading-bookmark[aria-pressed="true"] svg { fill: currentColor; }
+.nh-reading-bookmark-toast {
+    position: absolute;
+    z-index: 7;
+    inset-inline: 0;
+    margin-inline: auto;
+    top: calc(var(--nh-reading-top) + 60px);
+    width: max-content;
+    max-width: calc(100% - 32px);
+    font-size: 13px;
+    pointer-events: none;
+}
+@media (min-width: 961px) and (height > 460px) {
+    .nh-reading-actions .nh-reading-action { padding-inline: 9px; }
+}
 @media (max-width: 359px), (max-height: 460px) and (max-width: 600px) {
+    .nh-reading-dock { width: calc(100% - 12px - env(safe-area-inset-left) - env(safe-area-inset-right)); }
     .nh-reading-navigation .nh-reading-counter { padding-inline: 2px 5px; gap: 2px; }
     #nh-reading-overlay .nh-reading-counter input.nh-reading-tool-input { width: 3.3ch; }
     #nh-reading-overlay input[type="range"].nh-reading-seek { margin-inline: 3px; }
+}
+@media (max-width: 359px) and (height > 460px) {
+    .nh-reading-navigation .nh-reading-action { min-width: 40px; }
+}
+@media (max-height: 460px) and (max-width: 600px) {
+    .nh-reading-navigation { padding-inline: 1px; }
 }
 
 .nh-reading-jump-back {
@@ -688,10 +717,58 @@
 }
 .nh-reading-thumb-header strong { font-size: 16px; }
 .nh-reading-thumb-header span { margin-right: auto; color: #bfc0ca; font-size: 13px; }
+.nh-reading-thumb-filters {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+}
+#nh-reading-overlay .nh-reading-thumb-filter {
+    appearance: none;
+    margin: 0;
+    padding: 0 11px;
+    min-height: 34px;
+    border: 1px solid #ffffff18;
+    border-radius: 999px;
+    background: #101114;
+    color: #ceced5;
+    font: 500 13px/1.2 var(--nh-font-family);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+#nh-reading-overlay .nh-reading-thumb-filter[aria-pressed="true"] { background: #40424a; color: #fff; }
+#nh-reading-overlay .nh-reading-thumb-filter[data-filter="bookmarked"][aria-pressed="true"] {
+    color: var(--nh-reading-gold);
+    border-color: #f5b94255;
+    background: #f5b9421c;
+}
+#nh-reading-overlay .nh-reading-thumb-filter[data-filter="failed"][aria-pressed="true"] {
+    color: #ffb1bf;
+    border-color: #ff779755;
+    background: #46232e;
+}
+#nh-reading-overlay .nh-reading-thumb-filter:focus-visible { outline: 2px solid #ff7797; outline-offset: 1px; }
+@media (hover: hover) {
+    #nh-reading-overlay .nh-reading-thumb-filter:hover { border-color: #ffffff66; }
+}
+@media (max-width: 599px) {
+    .nh-reading-thumb-header { flex-wrap: wrap; row-gap: 4px; padding: 4px 2px 10px; }
+    .nh-reading-thumb-header strong { margin-left: 6px; }
+    .nh-reading-thumb-filters { order: 1; flex: 1 0 100%; }
+    #nh-reading-overlay .nh-reading-thumb-filter { flex: 1 0 auto; padding-inline: 6px; font-size: 12px; }
+}
+.nh-reading-thumb-empty {
+    display: grid;
+    place-items: center;
+    height: 100%;
+    color: #bfc0ca;
+}
 .nh-reading-thumb-scroll {
     overflow: auto;
     overscroll-behavior: contain;
     overflow-anchor: none;
+    height: var(--nh-reading-thumb-height);
     max-height: min(70vh, 624px);
     padding: 0 5px;
     scrollbar-width: thin;
@@ -736,6 +813,20 @@
 }
 #nh-reading-overlay .nh-reading-thumb-card[aria-current] { border-color: #ff7797; }
 #nh-reading-overlay .nh-reading-thumb-card[aria-current] span { background: #bb1643; color: #fff; }
+#nh-reading-overlay .nh-reading-thumb-card.is-bookmarked::before {
+    content: '★';
+    position: absolute;
+    z-index: 1;
+    top: 5px;
+    left: 5px;
+    width: 21px;
+    border-radius: 6px;
+    color: var(--nh-reading-gold);
+    background: #07080bea;
+    font: 14px/21px var(--nh-font-family);
+    text-align: center;
+    pointer-events: none;
+}
 #nh-reading-overlay .nh-reading-thumb-card.is-error::after {
     content: '';
     position: absolute;
@@ -764,7 +855,7 @@
     .nh-reading-jump-back .nh-reading-action { min-width: 44px; height: 44px; }
 }
 @media (max-width: 720px) and (min-width: 500px), (max-height: 460px) {
-    .nh-reading-thumb-scroll { max-height: min(62dvh, 284px); }
+    .nh-reading-thumb-scroll { max-height: min(62dvh, 284px, calc(100dvh - 106px - var(--nh-reading-bottom))); }
 }
 @keyframes nh-reading-sheet-in { from { transform: translateY(12%); opacity: .6; } }
 @media (prefers-reduced-motion: reduce) {

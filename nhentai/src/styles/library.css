@@ -103,7 +103,11 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
     display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; margin: 8px 0 6px;
     font-size: 13px; font-variant-numeric: tabular-nums; color: var(--nh-color-text-soft); overflow-wrap: anywhere;
 }
-.nh-library-time { color: var(--nh-color-text-muted); }
+.nh-library-time { color: var(--nh-color-text-muted); margin-left: auto; }
+.nh-library-bookmarks {
+    align-self: center; padding: 1px 7px; border-radius: 999px;
+    color: #f2cd78; background: #f2cd781a; font-size: 12px; line-height: 1.4; white-space: nowrap;
+}
 .nh-library-track { height: 4px; background: #ffffff1c; border-radius: 4px; overflow: hidden; }
 .nh-library-fill { height: 100%; background: var(--nh-color-accent); }
 .nh-library-actions { display: flex; align-items: center; gap: 4px; margin-left: 14px; }

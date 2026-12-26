@@ -478,6 +478,18 @@
             }
         },
 
+        async toggleBookmark() {
+            if (!this.isOpen() || this.view.bookmarkButton.hidden) return;
+            this.syncCurrentPage();
+            const { view, currentGalleryId, currentPage, totalPages } = this;
+            const { ok, bookmarked } = await PageBookmarks.toggle(currentGalleryId, currentPage, totalPages);
+            if (!ok || this.view !== view) return;
+            const message = bookmarked
+                ? readerText('reading_mode_bookmark_added', '已收藏第 {page} 页', 'Bookmarked page {page}')
+                : readerText('reading_mode_bookmark_removed', '已取消第 {page} 页书签', 'Removed bookmark for page {page}');
+            showBookmarkToast(message.replace('{page}', currentPage), { duration: 1500 });
+        },
+
         openThumbnails() {
             const panel = this.view?.thumbnails;
             if (!panel || panel.isOpen || this.isDraggingScrollbar) return;
@@ -517,20 +529,12 @@
         },
 
         hasBlockingModalAboveReader(sourceDialog = null) {
-            const aboveReader = dialog => dialog !== sourceDialog && !this.overlay?.contains(dialog);
-            // 宿主的非模态 dialog 也有 open 属性，只有 :modal 能说明它占用了顶层。
-            let modals = [];
-            try {
-                modals = queryAll(document, 'dialog:modal');
-            } catch {
-                // 旧浏览器不支持 :modal 时，仍检查脚本自己的弹窗。
-            }
-            if (modals.some(aboveReader)) return true;
+            // 全屏时设置面板也挂在阅读器内，仍应优先接收按键。
             const settings = document.getElementById('nh-settings-modal');
             if (document.getElementById('nh-settings-overlay')
                 || (settings && !settings.hidden && settings.getClientRects?.().length)) return true;
-            return queryAll(document, '#nh-settings-modal[open], #nh-preview-modal[open], '
-                + '#nh-reading-library[open], #nh-library-overlay[open], #nh-block-manager[open]').some(aboveReader);
+            // 仅放行交接来源和阅读器自有的两个 ARIA 节点，全屏容器内也可能挂载其他弹窗。
+            return hasVisibleModal(node => node === sourceDialog || node === this.overlay || node === this.view?.thumbnails?.panel);
         },
 
         bindCloseWatcher() {
@@ -824,20 +828,20 @@
             return { page, ratioWithinPage: (this.scrollContainer.scrollTop - figure.offsetTop) / figure.offsetHeight };
         },
 
-        rememberJump(origin) {
-            if (!origin || Math.abs(this.currentPage - origin.page) < 2) return;
+        rememberJump(origin, includeAdjacent = false) {
+            if (!origin || Math.abs(this.currentPage - origin.page) < (includeAdjacent ? 1 : 2)) return;
             this.jumpStack.push(origin);
             if (this.jumpStack.length > 10) this.jumpStack.shift();
             this.jumpDestination = this.currentPage;
             this.view.showJumpBack(origin.page);
         },
 
-        jumpToPage(page) {
+        jumpToPage(page, includeAdjacent = false) {
             this.stopAutoScroll();
             this.syncCurrentPage();
             const origin = this.capturePosition();
             this.scrollToPage(page);
-            this.rememberJump(origin);
+            this.rememberJump(origin, includeAdjacent);
         },
 
         returnFromJump() {
@@ -974,7 +978,7 @@
         handleKeydown(event) {
             if (!this.isOpen() || !this.scrollContainer || this.hasBlockingModalAboveReader()) return;
 
-            if (event.isComposing || event.keyCode === 229) return;
+            if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
             const consume = () => {
                 event.preventDefault();
                 event.stopImmediatePropagation?.();
@@ -984,6 +988,8 @@
                 if (!event.repeat) this.requestClose();
                 return;
             }
+            // 抽屉打开时底栏页码仍可获得焦点。除焦点循环外，编辑按键均交给控件。
+            if (event.key !== 'Tab' && isEditingKeyEvent(event)) return;
             if (this.view.thumbnails?.isOpen) {
                 event.stopImmediatePropagation?.();
                 this.view.thumbnails.handleKeydown(event);
@@ -1013,22 +1019,21 @@
                 controls[next]?.focus();
                 return;
             }
+            const key = String(event.key || '').toLowerCase();
             if (panel) {
                 const activate = [' ', 'Space', 'Spacebar', 'Enter'].includes(event.key);
-                if (panel.contains(event.target) && (isEditableKeyTarget(event.target)
-                    || (activate && event.target.closest?.('button')))) return;
+                if (activate && panel.contains(event.target) && event.target.closest?.('button')) return;
                 if (activate && panel === this.view.adjustmentsNode && event.target === this.view.adjustButtonNode) return;
                 const navigate = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End'];
-                const shortcut = !event.ctrlKey && !event.metaKey && !event.altKey && /^[af]$/i.test(event.key);
+                const shortcut = !event.ctrlKey && !event.metaKey && !event.altKey
+                    && (['a', 'f', '+'].includes(key) || (!event.shiftKey && ['b', 'g', 'j', 'k', 'r', 'backspace', '-', '0'].includes(key)));
                 if (activate || navigate.includes(event.key) || shortcut) consume();
                 return;
             }
             if (event.key === ' ' && event.target.closest?.('button')) return;
 
-            // 工具栏输入框里的方向键、Home/End 用于编辑数值，不能拿来滚动阅读器。
-            if (isEditableKeyTarget(event.target) || event.target.closest?.('input')) return;
             if (event.ctrlKey || event.metaKey || event.altKey) return;
-            if (event.shiftKey && event.key !== ' ' && !/^[af]$/i.test(event.key)) return;
+            if (event.shiftKey && ![' ', 'a', 'f', '+'].includes(key)) return;
             if (this.getFitMode() === 'height'
                 && ['ArrowLeft', 'ArrowRight'].includes(event.key)) {
                 consume();
@@ -1039,7 +1044,7 @@
             const step = Math.round(this.scrollContainer.clientHeight * Config.get('readingModeScrollStepPercent') / 100);
             const isSpace = event.key === ' ';
             const behavior = window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
-            if ((isSpace && !event.shiftKey) || event.key === 'PageDown' || event.key === 'ArrowDown') {
+            if ((isSpace && !event.shiftKey) || event.key === 'PageDown' || event.key === 'ArrowDown' || key === 'j') {
                 consume();
                 ReadingMode.hideTools({ force: true });
                 if (ReadingMode.getFitMode() === 'height') {
@@ -1050,7 +1055,7 @@
                 return;
             }
 
-            if ((isSpace && event.shiftKey) || event.key === 'PageUp' || event.key === 'ArrowUp') {
+            if ((isSpace && event.shiftKey) || event.key === 'PageUp' || event.key === 'ArrowUp' || key === 'k') {
                 consume();
                 ReadingMode.hideTools({ force: true });
                 if (ReadingMode.getFitMode() === 'height') {
@@ -1075,11 +1080,29 @@
                 return;
             }
 
-            const key = String(event.key || '').toLowerCase();
-            if (key === 'a') {
+            if (key === 'g' && this.view.thumbnails) {
+                consume();
+                if (!event.repeat) this.openThumbnails();
+            } else if (key === 'backspace' && this.jumpStack.length) {
+                consume();
+                if (!event.repeat) this.returnFromJump();
+            } else if (key === '+' || key === '-' || key === '0') {
+                consume();
+                this.setImageScalePercent(key === '0' ? ReaderSettings.scale.initial
+                    : this.getImageScalePercent() + (key === '+' ? 5 : -5));
+                this.showTools();
+            } else if (key === 'r' && this.images.failures.size) {
+                consume();
+                if (event.repeat || this.images.batch) return;
+                this.stopAutoScroll();
+                this.images.retryAll();
+            } else if (key === 'a') {
                 consume();
                 if (event.repeat) return;
                 ReadingMode.toggleAutoScroll();
+            } else if (key === 'b' && this.view.bookmarkButton?.hidden === false) {
+                consume();
+                if (!event.repeat) void this.toggleBookmark();
             } else if (key === 'f' && !this.view.fullscreenButtonNode.hidden) {
                 consume();
                 if (event.repeat) return;
@@ -1177,15 +1200,24 @@
             this.view.titleNode.title = this.view.titleText.textContent;
             if (typeof ReaderThumbnails === 'function') {
                 this.view.thumbnails = new ReaderThumbnails(meta, this.view, {
-                    select: page => {
+                    select: (page, filter) => {
                         this.view.thumbnails.close();
                         this.hideTools({ force: true });
                         this.overlay.focus({ preventScroll: true });
-                        this.jumpToPage(page);
+                        this.jumpToPage(page, filter !== 'all');
                     },
                     dismiss: () => this.closeThumbnails()
                 });
                 this.view.thumbnailsButton.addEventListener('click', () => this.openThumbnails());
+            }
+            if (typeof PageBookmarks !== 'undefined') {
+                const { view, currentGalleryId } = this;
+                const sync = () => view.setBookmarks(PageBookmarks.getPages(currentGalleryId));
+                void PageBookmarks.refresh().catch(error => console.warn('[nHentai Pro] Bookmark refresh failed', error));
+                sync();
+                view.unsubscribeBookmarks = PageBookmarks.subscribe(sync);
+                view.bookmarkButton.hidden = false;
+                view.bookmarkButton.addEventListener('click', () => void this.toggleBookmark());
             }
             this.view.returnButton.addEventListener('click', () => this.returnFromJump());
             this.view.dismissReturnButton.addEventListener('click', () => {
@@ -1416,6 +1448,7 @@
             this.cancelOpen();
             if (!this.view) return;
             this.view.favoriteButton?.dispose();
+            this.view.unsubscribeBookmarks?.();
             this.view.thumbnails?.close();
             this.jumpStack.length = 0;
             this.jumpDestination = null;

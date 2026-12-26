@@ -53,7 +53,7 @@ const context = vm.createContext({
     },
     clearTimeout: timer => timers.delete(timer) || trims.delete(timer)
 });
-for (const name of ['image-loader', 'reader-policy', 'reader-images', 'reader-view', 'reading-mode']) {
+for (const name of ['dom-utils', 'image-loader', 'reader-policy', 'reader-images', 'reader-view', 'reading-mode']) {
     const filename = `src/modules/${name}.js`;
     vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename });
 }

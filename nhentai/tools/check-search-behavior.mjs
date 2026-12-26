@@ -299,7 +299,7 @@ if (process.argv[2] === '--dom') {
                     : { GM_getValue: get, GM_setValue: set }
             });
             const scope = dom.getInternalVMContext();
-            for (const name of ['gm-compat', 'reader-policy', 'config-foundation', 'dom-utils', 'db', 'settings-navbar',
+            for (const name of ['gm-compat', 'reader-policy', 'config-foundation', 'dom-utils', 'db', 'tag-aliases', 'settings-navbar',
                 'settings-modal', 'detail-blacklist', 'search-ui', 'gallery-runtime-bridge', 'image-loader', 'preview-modal']) {
                 const filename = 'src/modules/' + name + '.js';
                 vm.runInContext(fs.readFileSync(filename, 'utf8'), scope, { filename });

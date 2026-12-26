@@ -11,7 +11,7 @@ const context = vm.createContext({
     GM_getValue: (key, fallback) => store.get(key) ?? fallback,
     GM_setValue: (key, value) => store.set(key, value)
 });
-for (const module of ['gm-compat', 'reader-policy', 'config-foundation', 'reader-progress', 'settings-modal']) {
+for (const module of ['gm-compat', 'reader-policy', 'config-foundation', 'reader-progress', 'settings-modal', 'dom-utils']) {
     const file = `src/modules/${module}.js`;
     vm.runInContext(fs.readFileSync(file, 'utf8'), context, { filename: file });
 }
@@ -110,7 +110,6 @@ function queryDialogs(dialogs, selector, supportsModal = true) {
         document: Object.assign(new EventTarget(), { body: root, documentElement: root, getElementById: () => null }),
         getCurrentGalleryIdFromLocation: () => '42', queryAll: () => [], getGalleryNodes: () => [],
         Styles: { ensureFeatureStyles() {} }, CDN: { ensure() {} }, GalleryMeta: { get: () => ({ pages: children }) },
-        OverlayScrollLock: { acquire() {}, ensurePosition() {}, release() {} },
         ResizeObserver: class { observe() {} disconnect() {} },
         setTimeout(callback, ms) {
             assert.equal(ms, 120);
@@ -120,6 +119,7 @@ function queryDialogs(dialogs, selector, supportsModal = true) {
         clearTimeout(id) { if (timer === id) timer = null; },
         console, getUIText: key => key, showToast: assert.fail
     });
+    Object.assign(vm.runInContext('OverlayScrollLock', context), { acquire() {}, ensurePosition() {}, release() {} });
     const mode = vm.runInContext(fs.readFileSync('src/modules/reading-mode.js', 'utf8') + '\nReadingMode', context);
     Object.assign(mode, {
         buildOverlay() {
@@ -185,7 +185,6 @@ function queryDialogs(dialogs, selector, supportsModal = true) {
     let dialogs = [host];
     context.queryAll = (_, selector) => queryDialogs(dialogs, selector);
     context.document.getElementById = id => dialogs.find(dialog => dialog.id === id);
-    context.isEditableKeyTarget = () => false;
     mode.getFitMode = () => 'height';
     const keydown = key => {
         const event = Object.assign(new Event('keydown', { cancelable: true }), { key });
@@ -452,6 +451,7 @@ const readerContext=vm.createContext({
     queryAll: () => [],
     setTimeout:(_,delay)=>{events.push(delay);return 1;}, clearTimeout(){}
 });
+vm.runInContext(fs.readFileSync('src/modules/dom-utils.js','utf8'), readerContext);
 const reader=vm.runInContext(fs.readFileSync('src/modules/reading-mode.js','utf8')+'\nReadingMode',readerContext);
 reader.view={
     overlay:{classList:{contains:()=>false}},scrollContainer:{scrollTop:0},
@@ -487,7 +487,6 @@ assert.equal(events.at(-1),'close');
 
 readerContext.window.matchMedia = () => ({matches:true});
 readerContext.Config = { get: () => 90 };
-readerContext.isEditableKeyTarget = () => false;
 reader.view.fullscreenButtonNode = {hidden:false};
 reader.toggleFullscreen = () => events.push('fullscreen');
 reader.toggleAutoScroll = () => events.push('auto');
@@ -516,11 +515,13 @@ readerContext.queryAll = (root, selector) => {
 for (const key of ['Escape', 'ArrowDown', 'PageUp', 'A', 'F', 'Tab']) press(key, {}, false);
 assert.deepEqual(events, []);
 readerContext.queryAll = () => [internalDialog];
-assert.equal(reader.hasBlockingModalAboveReader(), false);
+assert.equal(reader.hasBlockingModalAboveReader(), true, '阅读器内嵌的原生模态框也应阻止阅读按键');
+reader.view.thumbnails = { panel: internalDialog, isOpen: false };
+assert.equal(reader.hasBlockingModalAboveReader(), false, '仅放行阅读器自己的缩略图面板');
 {
     let dialog;
     readerContext.queryAll = (_, selector) => queryDialogs([dialog], selector, false);
-    for (const id of ['nh-settings-modal', 'nh-preview-modal', 'nh-reading-library', 'nh-library-overlay', 'nh-block-manager']) {
+    for (const id of ['nh-settings-modal', 'nh-preview-modal', 'nh-reading-library', 'nh-library-overlay', 'nh-block-manager', 'nh-shortcuts-modal']) {
         dialog = { id, open: true };
         press('Escape', {}, false);
         press('ArrowRight', {}, false);
@@ -544,17 +545,17 @@ assert.equal(reader.hasBlockingModalAboveReader(), false);
 readerContext.queryAll = () => [];
 console.log('[PASS] 不支持 :modal 时自有弹窗和可见设置面板优先处理 Esc，宿主非模态 dialog 不拦截');
 {
-    const input = { closest: s => s === 'input' };
+    const input = { closest: s => s.includes('input') };
     const button = { closest: s => s === 'button', getClientRects: () => [1], focus() { this.focused = true; } };
     const controls = [button, input];
-    readerContext.isEditableKeyTarget = node => node === input;
     reader.view.failurePanel = { hidden: true };
     for (const panel of [reader.view.failurePanel, reader.view.adjustmentsNode]) {
         panel.hidden = false;
         panel.contains = node => controls.includes(node);
-        for (const key of ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','PageUp','PageDown','Home','End','a','A','F','f',' ']) {
+        for (const key of ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','PageUp','PageDown','Home','End','a','A','F','f',' ',
+            'j','k','b','g','Backspace','+','-','0','r']) {
             press(key, {}, true);
-            press(key, { target: { closest: () => true } }, true);
+            press(key, { target: { closest: s => s === 'button' } }, true);
         }
         press(' ', { shiftKey: true }, true);
         press('Space', {}, true);
@@ -562,6 +563,19 @@ console.log('[PASS] 不支持 :modal 时自有弹窗和可见设置面板优先�
         press('Enter', { target: button }, false);
         press(' ', { target: button }, false);
         for (const key of ['ArrowDown', 'End', 'a']) press(key, { target: input }, false);
+        const dock = { closest: selector => selector.includes('input') };
+        reader.view.toolPageInputNode = dock;
+        assert.ok(!panel.contains(dock));
+        for (const editor of [dock, { closest: selector => selector.includes('textarea') },
+            { isContentEditable: true }, { closest: selector => selector.includes('plaintext-only') }]) {
+            for (const key of ['0', 'Backspace', 'b', 'g', 'r', 'a', 'f', '+', '-', 'ArrowDown', 'Home', 'Enter']) {
+                press(key, { target: editor }, false);
+                press(key, { target: button, composedPath: () => [editor, button] }, false);
+                readerContext.document.activeElement = editor;
+                press(key, { target: button }, false);
+                readerContext.document.activeElement = null;
+            }
+        }
         assert.deepEqual(events, []);
         readerContext.queryAll = (root, selector) => {
             if (root === readerContext.document) return [];
@@ -575,7 +589,7 @@ console.log('[PASS] 不支持 :modal 时自有弹窗和可见设置面板优先�
         readerContext.queryAll = () => [];
         panel.hidden = true;
     }
-    readerContext.isEditableKeyTarget = () => false;
+    console.log('[PASS] 两种抽屉打开时底栏页码、文本框及可编辑区域保留输入、退格和快捷键字符');
     console.log('[PASS] 失败浮层和调整抽屉隔离阅读键、保留内部编辑、按钮空格和 Tab 循环');
 }
 press('Escape', {isComposing:true}, false);
@@ -591,6 +605,81 @@ assert.deepEqual(events, []);
 for (const key of ['a','F','ArrowRight','Home','Escape']) press(key,{},true);
 assert.deepEqual(events.filter(v=>typeof v==='string'),['auto','fullscreen','turn','jump','close']);
 console.log('[PASS] 阅读快捷键避让输入法和修饰键、长按过滤、仅消费时阻断传播');
+{
+    const actions = [];
+    readerContext.ReaderSettings = vm.runInContext('ReaderSettings', context);
+    reader.currentPage = 10;
+    reader.scrollContainer.clientHeight = 500;
+    reader.scrollContainer.scrollBy = ({ top }) => actions.push(top);
+    reader.scrollToPage = page => actions.push(page);
+    for (const fit of ['height', 'width']) {
+        reader.getFitMode = () => fit;
+        for (const key of ['ArrowUp', 'ArrowDown', 'j', 'k', ' ']) press(key, {}, true);
+        assert.deepEqual(actions.splice(0), fit === 'height' ? [9, 11, 11, 9, 11] : [-450, 450, 450, -450, 450]);
+    }
+    reader.view.bookmarkButton = { hidden: false };
+    reader.openThumbnails = () => actions.push('grid');
+    reader.toggleBookmark = () => actions.push('bookmark');
+    reader.returnFromJump = () => actions.push('return');
+    reader.getImageScalePercent = () => 120;
+    reader.setImageScalePercent = scale => actions.push(scale);
+    reader.showTools = () => {};
+    reader.stopAutoScroll = () => {};
+    reader.images = { failures: new Map(), retryAll: () => actions.push('retry') };
+    press('Backspace', {}, false);
+    press('r', {}, false);
+    reader.jumpStack.push({page:1});
+    reader.images.failures.set(3, {});
+    const modal = { style: {} }, button = { parentElement: modal };
+    readerContext.window.getComputedStyle = node => node.style;
+    readerContext.document.activeElement = button;
+    reader.overlay.contains = node => node.parentElement === reader.overlay || node === internalDialog;
+    for (const supported of [true, false]) {
+        readerContext.queryAll = (_, selector) => {
+            if (selector === 'dialog:modal' && !supported) throw new SyntaxError('unsupported :modal');
+            return selector.includes('[aria-modal="true"]') ? [reader.overlay, modal] : [];
+        };
+        for (const [host, id] of [[null, 'external'], [reader.overlay, 'external'],
+            [reader.overlay, 'nh-settings-modal'], [reader.overlay, 'nh-shortcuts-modal']]) {
+            readerContext.document.fullscreenElement = host;
+            modal.parentElement = host;
+            modal.id = id;
+            for (const key of ['b','r','g','Backspace','a','f','+','0','ArrowDown','Escape']) {
+                press(key, { target: button }, false);
+            }
+        }
+        for (const style of [{ display: 'none' }, { visibility: 'hidden' }, { opacity: '0' }]) {
+            modal.style = style;
+            assert.equal(reader.hasBlockingModalAboveReader(), false);
+        }
+        modal.style = {};
+    }
+    modal.hidden = true;
+    assert.equal(reader.hasBlockingModalAboveReader(), false);
+    delete readerContext.document.fullscreenElement;
+    readerContext.document.activeElement = null;
+    readerContext.queryAll = () => [];
+    assert.deepEqual(actions, []);
+    console.log('[PASS] 全屏阅读器内嵌 ARIA 弹窗聚焦按钮时，B/R/G/Backspace 和 Esc 均交给弹窗');
+    console.log('[PASS] 非原生模态框的按钮聚焦时隔离阅读键，隐藏后恢复，兼容不支持 :modal 的环境');
+    for (const key of ['g','b','Backspace','r','j','k','+','-','0']) {
+        for (const modifier of ['ctrlKey','metaKey','altKey','isComposing','defaultPrevented']) {
+            press(key, {[modifier]:true}, false);
+        }
+        press(key, {target:{isContentEditable:true}}, false);
+    }
+    for (const key of ['g','b','Backspace','r']) {
+        press(key, {repeat:true}, true);
+        press(key, {}, true);
+    }
+    reader.images.batch = {};
+    press('r', {}, true);
+    press('+', {shiftKey:true}, true);
+    press('-', {}, true);
+    press('0', {}, true);
+    assert.deepEqual(actions, ['grid','bookmark','return','retry',125,115,100]);
+    console.log('[PASS] 总览中的阅读按键逐项触发对应动作，适高翻页、适宽滚动、缩放重置和批量重试防重复');
+}
 const bindings=new Map();
 const target=()=>({
     addEventListener(name,handler){bindings.set(name,handler);},

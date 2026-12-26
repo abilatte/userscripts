@@ -20,7 +20,40 @@
 
     // 快捷键不能劫持输入框里的按键（光标移动、数值步进等）。
     function isEditableKeyTarget(target) {
-        return Boolean(target?.closest?.('input, textarea, select, [contenteditable=""], [contenteditable="true"]'));
+        return Boolean(target?.isContentEditable || target?.closest?.(
+            'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]'));
+    }
+
+    function isEditingKeyEvent(event) {
+        return isEditableKeyTarget(event.composedPath?.()[0] || event.target)
+            || isEditableKeyTarget(document.activeElement);
+    }
+
+    function isPlainEscape(event) {
+        return event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229
+            && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+    }
+
+    // 普通 dialog[open] 不独占键盘。兼容不支持 :modal 的浏览器、脚本弹窗及站点自定义遮罩。
+    function hasVisibleModal(ignore = () => false) {
+        let native = [];
+        try {
+            native = queryAll(document, 'dialog:modal');
+        } catch {
+            // 旧浏览器仍可检查下方的 ARIA 属性和脚本弹窗。
+        }
+        if (native.some(node => !ignore(node))) return true;
+        return queryAll(document, '[aria-modal="true"], #nh-settings-modal[open], #nh-preview-modal[open], '
+            + '#nh-reading-library[open], #nh-library-overlay[open], #nh-block-manager[open], #nh-shortcuts-modal[open]')
+            .some(node => {
+                if (ignore(node) || node.hidden || node.closest?.('[hidden], [aria-hidden="true"]')) return false;
+                if (node.checkVisibility) return node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+                for (let el = node; el; el = el.parentElement) {
+                    const style = window.getComputedStyle?.(el);
+                    if (style?.display === 'none' || style?.visibility === 'hidden' || style?.opacity === '0') return false;
+                }
+                return true;
+            });
     }
 
     // 页面内轻提示：替代 alert()，不阻塞操作，到时自动消失；duration 为 0 时常驻，由调用方移除。

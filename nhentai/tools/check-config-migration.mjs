@@ -26,7 +26,7 @@ const context = vm.createContext({
         return { status: 429, ok: false, headers: new Headers({'Retry-After':'4'}), json: async () => ({ detail: 'slow down' }) };
     }
 });
-for (const name of ['gm-compat', 'reader-policy', 'config-foundation', 'settings-modal', 'dom-utils', 'detail-blacklist',
+for (const name of ['gm-compat', 'reader-policy', 'config-foundation', 'tag-aliases', 'settings-modal', 'dom-utils', 'detail-blacklist',
     'user-settings-blacklist', 'content-translation', 'gallery-meta-queue-policy', 'gallery-meta', 'infinite-scroll']) {
     const filename = `src/modules/${name}.js`;
     vm.runInContext(fs.readFileSync(filename, 'utf8'), context, { filename });
@@ -284,7 +284,7 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
                 }
             }
         });
-        for (const name of ['gm-compat','reader-policy','config-foundation','settings-modal','settings-navbar','dom-utils','preview-modal']) {
+        for (const name of ['gm-compat','reader-policy','config-foundation','tag-aliases','settings-modal','settings-navbar','dom-utils','preview-modal']) {
             vm.runInContext(fs.readFileSync('src/modules/'+name+'.js','utf8'), scope);
         }
         const {GMCompat, Config: config} = vm.runInContext('({GMCompat,Config})',scope);
@@ -341,6 +341,12 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         context.document.addEventListener = (type, fn) => { if (type === 'keydown') keydown = fn; };
         openSettings();
         assert.equal(pending.size, 0);
+        for (const props of [{ ctrlKey: true }, { altKey: true }, { metaKey: true }, { shiftKey: true },
+            { defaultPrevented: true }, { isComposing: true }, { keyCode: 229 }]) {
+            keydown({ key: 'Escape', target: panel, preventDefault: assert.fail, stopImmediatePropagation: assert.fail, ...props });
+            assert.equal(closed, beforeClose);
+        }
+        console.log('[PASS] 设置面板忽略带修饰键、输入法和已被处理的 Esc');
         let prevented = false;
         keydown({key:'Escape', target:panel, preventDefault() { prevented = true; }});
         assert.ok(prevented && lock.isLocked());
@@ -367,12 +373,12 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         };
         for (const [owner, module, method] of [
             ['preview','PreviewModal','close'], ['library','ReadingLibraryUI','close'],
-            ['blocklist','GalleryBlocklist','closeManager']
+            ['blocklist','GalleryBlocklist','closeManager'], ['shortcuts','ShortcutsHelp','close']
         ]) {
             transitions.length = 0;
             lock.acquire(owner);
             let closed = false;
-            context[module] = { [method]() {
+            context[module] = { isOpen: () => !closed, [method]() {
                 lock.release(owner);
                 closed = true;
                 assert.ok(lock.isLocked() && classes.has('nh-scroll-locked'), owner);
@@ -389,7 +395,7 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         assert.throws(() => openSettings(), /close failed/);
         assert.ok(!lock.isLocked() && !classes.has('nh-scroll-locked'));
         delete context.PreviewModal;
-        console.log('[PASS] 单独从灯箱、阅读中心或黑名单接管时滚动锁连续，关闭异常不泄漏设置锁');
+        console.log('[PASS] 从灯箱、阅读中心、快捷键总览或黑名单接管时滚动锁连续，关闭异常不泄漏设置锁');
 
         transitions.length = 0;
         openSettings();
@@ -420,11 +426,64 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         html.classList = previous;
         console.log('[PASS] 设置单独打开、中英文往返重建、关闭全程只锁定和解锁各一次，重建异常释放锁');
     }
+    {
+        const key = 'nh_tag_aliases_v1';
+        const disk = new Map([[key, '{"first":"已存在"}']]);
+        const initialRead = Promise.withResolvers();
+        const page = vm.createContext({
+            window: context.window, document: context.document, location, setTimeout, clearTimeout,
+            AbortController, requestAnimationFrame: queueMicrotask,
+            GM: {
+                async getValue(name) {
+                    if (name === key) await initialRead.promise;
+                    return disk.get(name);
+                },
+                async setValue(name, value) { disk.set(name, value); }
+            }
+        });
+        for (const name of ['gm-compat','reader-policy','config-foundation','dom-utils','settings-navbar','tag-aliases','settings-modal']) {
+            vm.runInContext(fs.readFileSync('src/modules/' + name + '.js','utf8'), page);
+        }
+        const editor = node('nh-tag-aliases'), submit = node('nh-tag-alias-save');
+        const edit = text => { editor.value = text; editor.oninput(); };
+        await vm.runInContext('GMCompat.init()', page);
+        vm.runInContext('Config.load()', page);
+        const loading = vm.runInContext('TagAliases.init()', page);
+        openSettings(page);
+        assert.equal(editor.value, '');
+        assert.ok(submit.disabled);
+        edit('new = 草稿');
+        initialRead.resolve();
+        await loading;
+        await new Promise(setImmediate);
+        assert.ok(!submit.disabled);
+        assert.equal(editor.value, 'new = 草稿');
+        await submit.onclick();
+        assert.deepEqual(JSON.parse(disk.get(key)), { first: '已存在', new: '草稿' });
+        assert.equal(editor.value, 'first = 已存在\nnew = 草稿');
+        // 第二次编辑以第一次合并回填的内容为基线，切换语言也不能换掉基线。
+        edit('new = 已修改');
+        disk.set(key, '{"first":"已存在","new":"草稿","remote":"另一页"}');
+        node('nh-lang-switch').onclick();
+        await new Promise(setImmediate);
+        assert.equal(editor.value, 'new = 已修改');
+        await submit.onclick();
+        assert.deepEqual(JSON.parse(disk.get(key)), { new: '已修改', remote: '另一页' });
+        assert.equal(editor.value, 'new = 已修改\nremote = 另一页');
+        node('nh-settings-cancel').onclick();
+        disk.set(key, '{"another":"重新打开"}');
+        openSettings(page);
+        await new Promise(setImmediate);
+        assert.equal(editor.value, 'another = 重新打开');
+        node('nh-settings-cancel').onclick();
+        console.log('[PASS] GM4 首读前编辑、合并回填、语言重建保留别名基线，重新打开刷新未编辑表单');
+    }
     for (const sync of [true, false]) {
         // 走真实的导出按钮、下载 Blob 和文件导入事件。GM4 首次预读不含扩展数据。
         const progress = 'nh_reading_mode_progress_v1', library = 'nh_reading_library_v1';
         const blocks = 'nh_blocked_galleries_v1', tags = 'nh_preferred_tags_v1';
         const searches = 'nh_saved_searches_v1', covers = 'nh_library_hide_covers_v1';
+        const bookmarks = 'nh_page_bookmarks_v1', aliases = 'nh_tag_aliases_v1';
         const secret = 'fixture-key-only', key = 'nh_api_credentials_v1';
         const credentials = JSON.stringify({apiKey:secret, updatedAt:10});
         const entry = query => ({name:query, raw:query, query});
@@ -432,6 +491,8 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
             [key, credentials], ['user_settings', JSON.stringify({legacy:{apiKey:secret}})],
             ['nh_reading_mode_layout_preset_v2',true], [covers,true],
             [progress, JSON.stringify({1:{page:4, updatedAt:4}, 2:{page:3, updatedAt:8}})],
+            [bookmarks, JSON.stringify({1:{pages:[3,5], updatedAt:9}, 2:{deletedAt:8}, 3:{pages:[7], updatedAt:4}})],
+            [aliases, JSON.stringify({'artist:hanput':'汉普特', 'sole female':'单女主'})],
             [library, JSON.stringify({paused:true, entries:{
                 1:{galleryId:'1', title:'old', lastOpenedAt:5, readLater:true, readLaterAt:12, apiKey:secret}
             }})],
@@ -452,7 +513,7 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
                 : {GM:{getValue:async k=>getValue(k), setValue:async (k,v)=>setValue(k,v)}})
         });
         for (const name of ['gm-compat','reader-policy','config-foundation','dom-utils','settings-navbar',
-            'settings-modal','search-ui','gallery-runtime-bridge','reader-progress','gallery-blocklist']) {
+            'tag-aliases','settings-modal','search-ui','gallery-runtime-bridge','reader-progress','page-bookmarks','gallery-blocklist']) {
             vm.runInContext(fs.readFileSync('src/modules/' + name + '.js','utf8'), page);
         }
         page.showToast = text => errors.push(text);
@@ -493,6 +554,8 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         assert.equal(backup.blockedGalleries['2'].blockedAt, 2);
         assert.deepEqual(backup.preferredTags,['blue','night']);
         assert.deepEqual(backup.savedSearches,['a','b','c'].map(entry));
+        assert.deepEqual(backup.pageBookmarks, {1:{pages:[3,5], updatedAt:9}, 3:{pages:[7], updatedAt:4}});
+        assert.deepEqual(backup.tagAliases, {'artist:hanput':'汉普特', 'sole female':'单女主'});
         assert.equal(backup.libraryHideCovers,true);
         const upload = async data => {
             file.files = [{text:async () => JSON.stringify(data)}];
@@ -500,6 +563,8 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         };
         const read = k => JSON.parse(disk.get(k));
         disk.set(progress, JSON.stringify({1:{page:8,updatedAt:5}}));
+        disk.set(bookmarks, JSON.stringify({1:{pages:[2,3],updatedAt:8}, 3:{deletedAt:6}}));
+        disk.set(aliases, JSON.stringify({'artist:hanput':'本地', sky:'天空'}));
         disk.set(library, JSON.stringify({entries:{1:{galleryId:'1',title:'new',lastOpenedAt:8,readLaterAt:9}}}));
         disk.set(blocks, JSON.stringify({1:{id:'1',title:'new',blockedAt:7}}));
         disk.set(tags, JSON.stringify(['local','BLUE']));
@@ -511,6 +576,8 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         assert.equal(reloadCount,1);
         assert.equal(read(progress)[1].page,8);
         assert.equal(read(progress)[2].page,3);
+        assert.deepEqual(read(bookmarks), {1:{pages:[2,3,5],updatedAt:9}, 3:{deletedAt:6}});
+        assert.deepEqual(read(aliases), {'artist:hanput':'本地', sky:'天空', 'sole female':'单女主'});
         assert.equal(read(library).entries[1].title,'new');
         assert.ok(read(library).entries[1].readLater && read(library).paused);
         assert.equal(read(blocks)[1].title,'new');
@@ -519,7 +586,7 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         assert.deepEqual(read(searches),[...local,entry('b')]);
         assert.equal(disk.get(covers),true);
         assert.equal(disk.get(key),credentials);
-        const extra = [library,blocks,tags,searches,covers];
+        const extra = [library,blocks,tags,searches,covers,bookmarks,aliases];
         const values = extra.map(k=>disk.get(k));
         const legacy = {app:'nhentai-pro',settings:{enableHoverPreview:true},readingProgress:{3:{page:'2'}}};
         await upload(legacy);
@@ -527,6 +594,13 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         assert.equal(read(progress)[3].page,2);
         assert.equal(config.get('previewMode'),'inline');
         assert.deepEqual(extra.map(k=>disk.get(k)),values);
+        for (const invalid of [{pageBookmarks:[]}, {pageBookmarks:{1:{pages:[0]}}}, {tagAliases:null}, {tagAliases:{sky:3}}]) {
+            await upload({app:legacy.app,settings:{previewMode:'off'}, ...invalid});
+            assert.equal(node('nh-data-message').dataset.state,'failure');
+            assert.equal(config.get('previewMode'),'inline');
+            assert.equal(reloadCount,2);
+            assert.deepEqual(extra.map(k=>disk.get(k)),values);
+        }
         await upload({...legacy,savedSearches:[{query:'missing fields'}]});
         assert.equal(node('nh-data-message').dataset.state,'failure');
         denied = covers;
@@ -539,13 +613,38 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         await upload({...legacy,libraryHideCovers:false});
         assert.equal(disk.get(covers),false);
         assert.equal(reloadCount,3);
-        for (unavailable of [tags, 'user_settings']) {
+        for (const [field, storeKey, snapshot] of [
+            ['pageBookmarks', bookmarks, {4:{pages:[2], updatedAt:12}}],
+            ['tagAliases', aliases, {cloud:'云'}]
+        ]) {
+            const before = disk.get(storeKey);
+            denied = storeKey;
+            await upload({...legacy, [field]:snapshot});
+            assert.equal(reloadCount,3);
+            assert.match(node('nh-data-message').textContent,/部分数据未能导入/);
+            assert.equal(disk.get(storeKey),before);
+        }
+        denied = undefined;
+        for (unavailable of [tags, 'user_settings', bookmarks, aliases]) {
             exported = null;
             await download.onclick();
             assert.equal(exported,null);
             assert.equal(node('nh-data-message').dataset.state,'failure');
         }
         unavailable = undefined;
+        for (const k of [bookmarks, aliases]) {
+            const saved = disk.get(k);
+            disk.set(k,'{');
+            await download.onclick();
+            assert.equal(exported,null);
+            disk.set(k,saved);
+        }
+        const originalBookmarks = disk.get(bookmarks);
+        disk.set(bookmarks, JSON.stringify({ 1: { pages: 'broken', updatedAt: 1 } }));
+        await download.onclick();
+        assert.equal(exported, null);
+        assert.equal(node('nh-data-message').dataset.state, 'failure');
+        disk.set(bookmarks, originalBookmarks);
         disk.set('user_settings', '{');
         await download.onclick();
         assert.equal(exported, null);
@@ -555,7 +654,7 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         assert.equal(normalized.previewMode, 'inline');
         assert.equal(normalized.readingModePreloadAhead, 15);
         node('nh-settings-cancel').onclick();
-        console.log('[PASS] 全量备份排除凭据，按时间合并、搜索去重限额、旧格式兼容，读写失败不下载或刷新 / ' + (sync ? '同步 GM' : 'GM4'));
+        console.log('[PASS] 全量备份排除凭据，合并书签、别名和搜索，兼容旧格式，读写失败不下载或刷新 / ' + (sync ? '同步 GM' : 'GM4'));
     }
     delete context.GalleryMetaStore;
     storage.set('user_settings',before);

@@ -135,6 +135,63 @@
         return /[\u3400-\u9fff\uf900-\ufaff]/.test(String(text));
     }
 
+    function getAliasSuggestions(query) {
+        if (typeof TagAliases === 'undefined' || TagAliases.size === 0) return [];
+        const tokens = parseSearchTokens(query);
+        const last = tokens.at(-1);
+        if (!last || (last.quoted && last.end < query.length)) return [];
+
+        // 与 Worker 共用分词和原始替换范围。未加引号的尾部词组最多回看四词，
+        // 遇到分类、负号或前一个带引号的词时停止。
+        let start = tokens.length - 1;
+        while (start > 0 && !tokens[start].quoted && !tokens[start].namespace
+            && !tokens[start].prefix && !tokens[start - 1].quoted) start--;
+        const scoped = tokens[start].namespace;
+        const scope = /^categor(?:y|ies)$/i.test(scoped) ? 'category' : normalizeSearchNamespace(scoped);
+        if (scoped && !scope) return [];
+
+        const matches = new Map();
+        const first = scoped ? start : Math.max(start, tokens.length - 4);
+        for (let i = first; i < tokens.length; i++) {
+            const token = tokens[i];
+            const term = tokens.slice(i).map(part => part.term).join(' ');
+            for (const { name, namespace, alias } of TagAliases.search(term, 12, scope)) {
+                const ns = namespace || scope || 'tag';
+                // 分类别名单独展示，回填仍沿用站点与 Worker 的 category → tags 映射。
+                const plural = NS_PLURAL_MAP[normalizeSearchNamespace(ns)];
+                const id = plural + ':' + name;
+                if (matches.has(id)) continue;
+                const cn = !namespace && name.includes(term.toLowerCase()) ? TagAliases.lookup(name, ns) : alias;
+                matches.set(id, {
+                    isAlias: true, namespace: ns, value: name, cn,
+                    originalMatch: query.slice(token.start), start: token.start, end: query.length,
+                    finalValue: token.prefix + plural + ':"' + name + '"'
+                });
+                if (matches.size === 12) break;
+            }
+            if (scoped || matches.size === 12) break;
+        }
+        return [...matches.values()];
+    }
+
+    function renderAliasSuggestion(row, item) {
+        const uiText = (key, fallback) => {
+            const value = getUIText(key);
+            return value && value !== key ? value : fallback;
+        };
+        const badge = document.createElement('span');
+        badge.className = 'type-badge nh-alias-badge';
+        badge.textContent = uiText('tag_alias_badge', getSettingsLanguage() === 'en' ? 'Alias' : '别名');
+        const content = document.createElement('span');
+        content.className = 'content-wrapper';
+        content.textContent = item.cn;
+        const meta = document.createElement('span');
+        meta.className = 'meta';
+        meta.textContent = item.namespace + ':' + item.value;
+        content.appendChild(meta);
+        row.append(badge, content);
+    }
+
     function resolveHelperSuggestions(form, suggestions, exclude = false) {
         if (!Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') {
             return { items: [], suppressOfficial: false };
@@ -146,8 +203,7 @@
             return { items: suggestions, suppressOfficial: false };
         }
         const cnSuggestions = suggestions.filter(item =>
-            item.isCnInput === true &&
-            hasCjkText(item.originalMatch)
+            item.isAlias || (item.isCnInput === true && hasCjkText(item.originalMatch))
         );
         return {
             items: cnSuggestions,
@@ -211,6 +267,14 @@
             searchUiGlobalListenersBound = true;
             document.addEventListener('keydown', (e) => {
                 if (e.key === 'Shift') document.body.classList.add('nh-shift-pressed');
+                if (e.key !== '/' || e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229
+                    || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || OverlayScrollLock.isLocked()) return;
+                if (isEditingKeyEvent(e) || hasVisibleModal()) return;
+                // 路由切换后表单可能被整体替换。隐藏、禁用或在模态框背后的输入框不抢按键。
+                const target = searchUiActiveInput;
+                if (!target?.isConnected || target.disabled || target.readOnly) return;
+                target.focus();
+                if (document.activeElement === target) e.preventDefault();
             });
             document.addEventListener('keyup', (e) => {
                 if (e.key === 'Shift') document.body.classList.remove('nh-shift-pressed');
@@ -461,15 +525,27 @@
         form.addEventListener('submit', () => {
             if (!submittingSaved) input.value = normalizeSearchQuery(input.value);
         }, { signal });
-        function invalidateSuggestions() {
-            activeSearchToken++;
+        function clearSuggestions() {
             lastSuggestions = [];
             suggestionSnapshot = null;
             clearSearchSuggestionBox();
         }
-        function matchesSnapshot(snapshot) {
-            return snapshot && snapshot.value === input.value && snapshot.caret === getInputCaret()
-                && snapshot.start === input.selectionStart && snapshot.revision === DB.revision;
+        function invalidateSuggestions() {
+            activeSearchToken++;
+            clearSuggestions();
+        }
+        function captureSnapshot(token) {
+            const value = input.value, caret = getInputCaret();
+            return { value, caret, start: input.selectionStart, revision: DB.revision, token,
+                query: value.slice(0, caret) };
+        }
+        function matchesSnapshot(snapshot, current = captureSnapshot(activeSearchToken)) {
+            return snapshot && snapshot.token === current.token && snapshot.value === current.value
+                && snapshot.caret === current.caret && snapshot.start === current.start && snapshot.revision === current.revision;
+        }
+        function renderAliases(snapshot) {
+            const aliases = getAliasSuggestions(snapshot.query);
+            if (aliases.length) renderSuggestions(snapshot, aliases);
         }
         const handleInput = (event) => {
             invalidateSuggestions();
@@ -478,42 +554,51 @@
             if (qtContainer) form.classList.add('nh-quick-open');
             if (!Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') return;
             DB.workerListeners.add(onWorkerState);
+            renderAliases(captureSnapshot(activeSearchToken));
             scheduleSearch(activeSearchToken);
         };
         const scheduleSearch = debounce(async searchToken => {
-            if (signal.aborted || composing || searchToken !== activeSearchToken || document.activeElement !== input) return;
-            if (!DB.indexReady || !Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') {
-                clearSearchSuggestionBox();
-                lastSuggestions = [];
-                return;
+            if (signal.aborted || composing || searchToken !== activeSearchToken || document.activeElement !== input
+                || !Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') return;
+            // 移动选区和更新词库都可能不触发 input。防抖结束时重新读取光标前的查询。
+            let snapshot = captureSnapshot(searchToken);
+            if (matchesSnapshot(suggestionSnapshot, snapshot)) {
+                // 保留选中节点及点击处理器绑定的快照。
+                snapshot = suggestionSnapshot;
+            } else {
+                if (suggestionSnapshot) clearSuggestions();
+                renderAliases(snapshot);
             }
-            form.classList.remove('nh-helper-cn-suggestion-active');
-            const snapshot = {
-                value: input.value, caret: getInputCaret(), start: input.selectionStart, revision: DB.revision
-            };
-            // 只对光标之前的内容做联想，在已有查询中间编辑时也能命中正在输入的词。
-            const query = snapshot.value.slice(0, snapshot.caret);
-            const suggestions = await DB.search(query);
-            if (signal.aborted || searchToken !== activeSearchToken || !matchesSnapshot(snapshot)
+            if (!DB.indexReady) return;
+            const suggestions = await DB.search(snapshot.query);
+            if (signal.aborted || !matchesSnapshot(snapshot)
                 || !input.isConnected || document.activeElement !== input) return;
-            const helperState = resolveHelperSuggestions(form, suggestions, excludeNext);
-            lastSuggestions = helperState.items;
-            clearSearchSuggestionBox();
-            if (!lastSuggestions.length) return;
+            const id = item => item.finalValue.replace(/^-/, '').toLowerCase();
+            const seen = new Set(lastSuggestions.map(id));
+            renderSuggestions(snapshot, suggestions.filter(item => {
+                const key = id(item);
+                if (seen.has(key)) return false;
+                seen.add(key);
+                return true;
+            }));
+        }, 200);
+
+        function renderSuggestions(snapshot, suggestions) {
+            const { items, suppressOfficial } = resolveHelperSuggestions(form, suggestions, excludeNext);
+            if (!items.length) return;
             suggestionSnapshot = snapshot;
-            form.classList.toggle('nh-helper-cn-suggestion-active', helperState.suppressOfficial);
-            const box = document.createElement('div');
-            box.className = 'nh-helper-suggestion-box';
-            box.setAttribute('role', 'listbox');
+            if (suppressOfficial) form.classList.add('nh-helper-cn-suggestion-active');
+            const box = snapshot.box ??= document.createElement('div');
             const excludeHint = getSettingsLanguage() === 'en' ? ' (Exclude)' : ' (排除)';
             // 默认不预选：Enter 直接搜索，方向键选中后 Enter 才填入。
-            lastSuggestions.forEach((item, index) => {
+            items.forEach((item, index) => {
                 const div = document.createElement('div');
                 div.className = 'nh-helper-suggestion-item';
-                div.id = `${SEARCH_SUGGESTION_ITEM_ID_PREFIX}${index}`;
+                div.id = `${SEARCH_SUGGESTION_ITEM_ID_PREFIX}${lastSuggestions.length + index}`;
                 div.setAttribute('role', 'option');
                 div.setAttribute('aria-selected', 'false');
-                div.innerHTML = item.display;
+                if (item.isAlias) renderAliasSuggestion(div, item);
+                else div.innerHTML = item.display;
                 div.dataset.excludeHint = excludeHint;
                 div.addEventListener('pointerdown', e => e.preventDefault());
                 div.onclick = (e) => {
@@ -521,11 +606,16 @@
                 };
                 box.appendChild(div);
             });
-            input.parentNode.style.position = 'relative';
-            input.parentNode.appendChild(box);
+            if (!lastSuggestions.length) {
+                box.className = 'nh-helper-suggestion-box';
+                box.setAttribute('role', 'listbox');
+                input.parentNode.style.position = 'relative';
+                input.parentNode.appendChild(box);
+            }
+            lastSuggestions.push(...items);
             fitSearchMenu(box);
             searchUiActiveSuggestionHost = input.parentNode;
-        }, 200);
+        }
 
         // 光标位置；有选区时取选区末尾。部分输入类型不支持 selection，退回到末尾。
         function getInputCaret() {
@@ -575,9 +665,18 @@
             if (!input.isConnected) return searchBinding?.dispose();
             loadingBox?.remove();
             loadingBox = null;
-            if (ready && document.activeElement === input && (!savedPanel || savedPanel.hidden)) handleInput();
+            if (document.activeElement !== input || (savedPanel && !savedPanel.hidden)) return invalidateSuggestions();
+            if (matchesSnapshot(suggestionSnapshot) && lastSuggestions.every(item => item.isAlias)) {
+                if (ready) scheduleSearch(activeSearchToken);
+                return;
+            }
+            if (ready || lastSuggestions[0]?.isAlias) handleInput();
             else invalidateSuggestions();
         };
+        const unsubscribeAliases = typeof TagAliases !== 'undefined' && TagAliases.subscribe?.(() => {
+            if (DB.workerListeners.has(onWorkerState) && document.activeElement === input
+                && (!savedPanel || savedPanel.hidden)) handleInput();
+        });
         const clearLoadingWatcher = () => {
             DB.workerListeners.delete(onWorkerState);
             loadingBox?.remove();
@@ -587,6 +686,7 @@
             form, input, signature, renderSaved, hideQuickTags,
             dispose() {
                 controller.abort();
+                if (unsubscribeAliases) unsubscribeAliases();
                 clearLoadingWatcher();
                 hideQuickTags();
                 invalidateSuggestions();
@@ -612,7 +712,7 @@
             // 已就绪（包括同步完成）直接搜索，未就绪由 Worker 消息唤醒。
             DB.ensureWorker();
             DB.workerListeners.add(onWorkerState);
-            if (DB.indexReady) return handleInput();
+            if (DB.indexReady || (input.value && typeof TagAliases !== 'undefined' && TagAliases.size !== 0)) return handleInput();
             if (DB.workerFailed || DB.initialized && !DB.data?.tag) return;
             if (shouldShowSuggestionLoading(form) && !loadingBox?.isConnected) {
                 loadingBox = document.createElement('div');
@@ -643,7 +743,8 @@
             const items = box.querySelectorAll('.nh-helper-suggestion-item');
             if (!items.length) return;
             if (!matchesSnapshot(suggestionSnapshot)) {
-                invalidateSuggestions();
+                // 移动光标不会触发 input，保留待执行的防抖搜索以读取新选区。
+                clearSuggestions();
                 return;
             }
             let activeIdx = Array.from(items).findIndex(el => el.classList.contains('active'));
