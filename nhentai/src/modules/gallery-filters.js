@@ -1,0 +1,368 @@
+    const GalleryFilters = (() => {
+        const t = galleryUIText;
+        const preferred = createGalleryStore('nh_preferred_tags_v1', keywords, () => {
+            if (!preferred.get().length) state.onlyPreferred = false;
+            runLanguageFilter();
+        });
+        const defaults = { reading: 'all', minPages: 0, later: false, onlyPreferred: false };
+        const state = { ...defaults };
+        let bar, observer, laterIds, lastLibrary, libraryRevision = 0;
+        let quickBlock = false;
+
+        function keywords(input) {
+            const parts = typeof input === 'string' ? input.split(/[,，、;\n；]/) : Array.isArray(input) ? input : [];
+            return [...new Set(parts.filter(word => typeof word === 'string')
+                .map(word => word.trim().toLowerCase()).filter(Boolean))];
+        }
+
+        function setPreferredTags(input) {
+            const words = keywords(input);
+            return preferred.update(() => words);
+        }
+
+        function matchPreferred(gallery, meta) {
+            const words = preferred.get();
+            if (!words.length) return null;
+            const names = [];
+            for (const tag of meta?.tags || []) {
+                const name = typeof tag === 'string' ? tag : tag?.name;
+                if (typeof name !== 'string' || !name) continue;
+                names.push(name);
+                if (typeof lookupTagTranslation === 'function') {
+                    const translation = lookupTagTranslation(name, tag.type, tag.url);
+                    if (translation?.cnName) names.push(translation.cnName);
+                }
+            }
+            for (const item of gallery.querySelectorAll('.tag, .tagchip, .tag-pill, [data-tag-name]')) {
+                names.push(item.dataset.tagName || item.textContent, item.title);
+            }
+            const raw = gallery.dataset.tags || '';
+            if (/[^\d,\s]/.test(raw)) names.push(raw);
+            const text = [...names, gallery.querySelector('.caption')?.textContent,
+                gallery.querySelector('a.cover img')?.alt, meta?.title, meta?.englishTitle, meta?.japaneseTitle]
+                .filter(Boolean).join('\n').toLowerCase();
+            if (words.some(word => text.includes(word))) return true;
+            // 只有数字 ID 或标题，无法断言标签未命中。
+            return names.some(Boolean) ? false : null;
+        }
+
+        function progress() {
+            return (state.reading !== 'all' || state.minPages) ? ReadingModeStorage.readAll() : {};
+        }
+
+        function apply(gallery, id, meta, records) {
+            const match = matchPreferred(gallery, meta);
+            let badge = gallery.querySelector('.nh-preferred-badge');
+            if (match && !badge) {
+                badge = document.createElement('span');
+                badge.className = 'nh-preferred-badge';
+                badge.textContent = '★';
+                badge.title = t('gallery_preferred', '偏好标签', 'Preferred tags');
+                badge.setAttribute('aria-label', badge.title);
+                gallery.appendChild(badge);
+            } else if (!match) badge?.remove();
+
+            if (!bar?.root.isConnected || !id) return false;
+            if (state.onlyPreferred && match === false) return true;
+            if (state.later && laterIds && !laterIds.has(id)) return true;
+            if (state.reading === 'all' && !state.minPages) return false;
+            const record = records[id];
+            const total = Number(meta?.total)
+                || parseInt(gallery.querySelector('.nh-page-number')?.textContent, 10)
+                || Number(record?.total);
+            if (state.minPages && total > 0 && total < state.minPages) return true;
+            // 与阅读器的续读入口一致，停在第一页仍视为未读。
+            const reading = !record || record.page <= 1 ? 'unread'
+                : total > 0 && record.page >= total ? 'finished' : 'reading';
+            return state.reading !== 'all' && state.reading !== reading;
+        }
+
+        async function refreshLater() {
+            const revision = ++libraryRevision;
+            if (!state.later) return;
+            try {
+                const records = await ReadingLibrary.getReadLater();
+                if (revision !== libraryRevision) return;
+                laterIds = new Set(records.map(item => String(item.galleryId)));
+            } catch {
+                if (revision !== libraryRevision) return;
+                laterIds = null;
+                state.later = false;
+                showToast(t('gallery_later_error', '无法读取稍后阅读列表', 'Could not load Read later'), { type: 'error' });
+            }
+            runLanguageFilter();
+        }
+
+        function change(patch) {
+            const reload = patch.later === true && !state.later;
+            Object.assign(state, patch);
+            if (!preferred.get().length) state.onlyPreferred = false;
+            if (!state.later) {
+                libraryRevision++;
+                laterIds = null;
+            }
+            runLanguageFilter();
+            if (reload) void refreshLater();
+        }
+
+        function observe() {
+            const pending = new Map();
+            observeGalleryListEntries(entries => {
+                const scheduled = pending.size > 0;
+                for (const entry of entries) {
+                    const cards = cardsById.get(String(entry.galleryId));
+                    if (cards) for (const card of cards) pending.set(card, counted.get(card));
+                }
+                if (scheduled || !pending.size) return;
+                // 同一轮列表增强已同步处理的卡片无需重复刷新。
+                queueMicrotask(() => {
+                    const changed = [];
+                    for (const [card, record] of pending) {
+                        if (card.isConnected && counted.get(card) === record) changed.push(card);
+                    }
+                    try {
+                        if (changed.length) applyGalleryVisibility(changed);
+                    } finally {
+                        pending.clear();
+                    }
+                });
+            });
+            // ReadingModeStorage 已有自己的监听器，复用其角标变化，不覆盖该 GM 监听器。
+            const dataNodes = '.nh-page-number, .nh-read-progress, .tag-pill, .tag, .tagchip, .caption, [data-tag-name]';
+            observer = new MutationObserver(mutations => {
+                const changed = new Set();
+                const removed = new Set();
+                for (const mutation of mutations) {
+                    const target = mutation.target;
+                    if (target.closest?.('#nh-block-manager, #nh-gallery-filters, #nh-toast-root, #nh-reading-overlay')) continue;
+                    if (mutation.type === 'attributes') {
+                        if (target.getAttribute(mutation.attributeName) === mutation.oldValue) continue;
+                    } else {
+                        for (const node of mutation.removedNodes) {
+                            if (!node.isConnected && node.querySelectorAll) {
+                                getGalleryNodes(node).forEach(card => removed.add(card));
+                            }
+                        }
+                        const relevant = node => node.matches?.(dataNodes);
+                        if (!relevant(target) && !Array.from(mutation.addedNodes).some(relevant)
+                            && !Array.from(mutation.removedNodes).some(relevant)) continue;
+                    }
+                    const gallery = target.closest?.('.gallery');
+                    if (gallery?.isConnected) changed.add(gallery);
+                }
+                if (removed.size) updateCounts(removed);
+                if (changed.size) applyGalleryVisibility([...changed]);
+            });
+            observer.observe(document.body, {
+                subtree: true, childList: true, attributes: true, attributeOldValue: true,
+                attributeFilter: ['data-tags', 'data-nh-tag-ids', 'data-tag-name']
+            });
+            GMCompat.watchValues([READING_LIBRARY_KEY], () => {
+                // getReadLater 本身也会刷新 GM4 缓存，仅在内容变化时重读。
+                const raw = GMCompat.getValue(READING_LIBRARY_KEY);
+                if (raw === lastLibrary) return;
+                lastLibrary = raw;
+                void refreshLater();
+            });
+            window.addEventListener('focus', () => {
+                if (state.later && GMCompat.capabilities.storage === 'sync') void refreshLater();
+                if (state.reading !== 'all') runLanguageFilter();
+            });
+        }
+
+        // 视口角标与追加页只结算本批卡片。节点断开后从汇总中减去上一次状态。
+        let counted = new WeakMap();
+        const cardsById = new Map();
+        let total = 0, shown = 0, blocked = 0;
+        function updateCounts(galleries) {
+            if (!bar?.root.isConnected) return;
+            const hideSite = Config.get('enableFullBlacklistHide');
+            for (const gallery of galleries) {
+                const previous = counted.get(gallery);
+                const id = gallery.isConnected && getGalleryNodeId(gallery);
+                if (previous) {
+                    total--;
+                    blocked -= previous.blocked;
+                    shown -= previous.shown;
+                    if (previous.id && previous.id !== id) {
+                        const cards = cardsById.get(previous.id);
+                        cards.delete(gallery);
+                        if (!cards.size) cardsById.delete(previous.id);
+                    }
+                }
+                if (!gallery.isConnected) {
+                    counted.delete(gallery);
+                    continue;
+                }
+                const classes = gallery.classList;
+                const isBlocked = classes.contains('nh-gallery-blocked');
+                const visible = !classes.contains(GALLERY_STATE_CLASSES.hidden) && !classes.contains(GALLERY_STATE_CLASSES.blacklisted)
+                    && !(hideSite && classes.contains('blacklisted') && gallery.dataset.nhUnblacklisted !== '1');
+                if (id && previous?.id !== id) {
+                    if (!cardsById.has(id)) cardsById.set(id, new Set());
+                    cardsById.get(id).add(gallery);
+                }
+                counted.set(gallery, { id, blocked: isBlocked, shown: visible });
+                total++;
+                if (isBlocked) blocked++;
+                if (visible) shown++;
+            }
+            const label = t('gallery_filter_count', '已加载 {total} 本 · 显示 {shown} 本（已拉黑 {blocked} 本）',
+                '{total} loaded · {shown} shown ({blocked} blocked)')
+                .replace('{total}', total).replace('{shown}', shown).replace('{blocked}', blocked);
+            if (bar.count.textContent !== label) bar.count.textContent = label;
+        }
+
+        function field(parent, name, control) {
+            const label = document.createElement('label');
+            if (control.type === 'checkbox') label.append(control, name);
+            else label.append(name, control);
+            parent.appendChild(label);
+            return control;
+        }
+
+        function choose(panel, name, options, onChange) {
+            const select = field(panel, name, document.createElement('select'));
+            for (const [key, text] of Object.entries(options)) select.add(new Option(text, key));
+            select.onchange = () => onChange(select.value);
+            return select;
+        }
+
+        function check(panel, name, onChange) {
+            const input = document.createElement('input');
+            input.type = 'checkbox';
+            input.onchange = () => onChange(input.checked);
+            return field(panel, name, input);
+        }
+
+        function createBar() {
+            const root = document.createElement('section');
+            root.id = 'nh-gallery-filters';
+            const row = document.createElement('div');
+            row.className = 'nh-filters-row';
+            const chips = document.createElement('div');
+            chips.className = 'nh-filter-chips';
+            const count = document.createElement('span');
+            count.className = 'nh-filter-count';
+            const panel = document.createElement('div');
+            panel.id = 'nh-filter-panel';
+            panel.hidden = true;
+            const toggle = galleryButton('nh-filter-toggle', t('gallery_filter', '筛选', 'Filters'), () => {
+                panel.hidden = !panel.hidden;
+                toggle.setAttribute('aria-expanded', String(!panel.hidden));
+            });
+            toggle.setAttribute('aria-controls', panel.id);
+            toggle.setAttribute('aria-expanded', 'false');
+            const reveal = galleryButton('nh-filter-reveal', '', () => GalleryBlocklist.setReveal(!GalleryBlocklist.revealBlocked));
+            const manage = galleryButton('nh-filter-manage', t('gallery_block_manage', '管理拉黑', 'Manage blocks'), GalleryBlocklist.openManager);
+            const clear = galleryButton('nh-filter-clear', t('gallery_filter_clear', '清除', 'Clear'), () => {
+                custom.hidden = true;
+                change(defaults);
+            });
+            row.append(toggle, chips, count, reveal, manage, clear);
+            root.append(row, panel);
+
+            const statuses = {
+                all: getUIText('blacklist_filter_all'),
+                unread: t('gallery_unread', '未读', 'Unread'),
+                reading: t('gallery_reading', '阅读中', 'Reading'),
+                finished: getUIText('reading_progress_finished')
+            };
+            const reading = choose(panel, t('gallery_status', '阅读状态', 'Reading status'), statuses, reading => change({ reading }));
+            const pages = choose(panel, t('gallery_pages', '页数下限', 'Min. pages'), {
+                0: t('gallery_any', '不限', 'Any'), 20: '20+', 40: '40+', 100: '100+',
+                custom: t('gallery_custom', '自定义', 'Custom')
+            }, value => {
+                custom.hidden = value !== 'custom';
+                change({ minPages: custom.hidden ? Number(value) : Number(custom.value) || 0 });
+                if (!custom.hidden) custom.focus();
+            });
+            const custom = document.createElement('input');
+            custom.type = 'number';
+            custom.min = '1';
+            custom.hidden = true;
+            custom.setAttribute('aria-label', pages.parentElement.firstChild.textContent);
+            custom.oninput = () => change({ minPages: custom.validity.valid ? Number(custom.value) : 0 });
+            pages.parentElement.appendChild(custom);
+
+            const laterText = t('gallery_later', '稍后阅读', 'Read later');
+            const later = check(panel, laterText, later => change({ later }));
+            const quick = check(panel, t('gallery_quick_block', '快速拉黑模式', 'Quick block mode'), value => {
+                quickBlock = value;
+                document.documentElement.classList.toggle('nh-quick-block', quickBlock);
+            });
+            const tags = field(panel, t('gallery_preferred', '偏好标签', 'Preferred tags'), document.createElement('input'));
+            tags.parentElement.className = 'nh-preference-field';
+            tags.type = 'text';
+            tags.placeholder = t('gallery_keywords', '用逗号分隔关键词', 'Comma-separated keywords');
+            tags.onchange = () => void setPreferredTags(tags.value);
+            tags.onkeydown = event => {
+                if (event.key === 'Enter' && !event.isComposing) {
+                    event.preventDefault();
+                    tags.blur();
+                }
+            };
+            const onlyText = t('gallery_only_preferred', '仅看命中', 'Matches only');
+            const only = check(panel, onlyText, onlyPreferred => change({ onlyPreferred }));
+            const note = document.createElement('small');
+            note.textContent = t('gallery_local_note', '仅筛选已加载的数据，页数或标签未知时保留显示。',
+                'Uses loaded data only. Unknown page counts or tags stay visible.');
+            panel.appendChild(note);
+
+            let fingerprint;
+            function sync() {
+                const active = GalleryBlocklist.revealBlocked;
+                const next = JSON.stringify([state, preferred.get(), active, quickBlock]);
+                if (next === fingerprint) return;
+                fingerprint = next;
+                reveal.textContent = active ? t('gallery_hide_again', '恢复隐藏', 'Hide again')
+                    : t('gallery_reveal', '临时显示', 'Reveal blocked');
+                reveal.setAttribute('aria-pressed', String(active));
+                quick.checked = quickBlock;
+                reading.value = state.reading;
+                if (![0, 20, 40, 100].includes(state.minPages)) custom.hidden = false;
+                pages.value = custom.hidden ? String(state.minPages) : 'custom';
+                if (document.activeElement !== custom) custom.value = custom.hidden ? '' : String(state.minPages || '');
+                later.checked = state.later;
+                only.disabled = !preferred.get().length;
+                only.checked = state.onlyPreferred;
+                if (document.activeElement !== tags) tags.value = preferred.get().join(', ');
+                chips.replaceChildren();
+                function chip(key, label) {
+                    chips.appendChild(galleryButton('nh-filter-chip', label + ' ×', () => {
+                        if (key === 'minPages') custom.hidden = true;
+                        change({ [key]: defaults[key] });
+                    }));
+                }
+                if (state.reading !== 'all') chip('reading', statuses[state.reading]);
+                if (state.minPages) chip('minPages', state.minPages + 'P+');
+                if (state.later) chip('later', laterText);
+                if (state.onlyPreferred) chip('onlyPreferred', onlyText);
+                clear.disabled = !chips.childElementCount;
+            }
+            return { root, count, sync };
+        }
+
+        function mount() {
+            const detail = /^\/g\/\d+/.test(location.pathname);
+            const first = !detail && document.querySelector(GALLERY_SELECTORS.listContainer);
+            if (!first) {
+                bar?.root.remove();
+                cardsById.clear();
+                GalleryBlocklist.closeManager();
+                return;
+            }
+            preferred.init();
+            if (!observer) observe();
+            bar ??= createBar();
+            if (!bar.root.isConnected || bar.root.parentElement !== first.parentElement) {
+                counted = new WeakMap();
+                cardsById.clear();
+                total = shown = blocked = 0;
+                first.before(bar.root);
+            }
+            bar.sync();
+        }
+
+        return { mount, apply, progress, updateCounts, setPreferredTags, change, getState: () => ({ ...state }) };
+    })();

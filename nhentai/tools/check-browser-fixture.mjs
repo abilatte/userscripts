@@ -357,7 +357,7 @@ export async function exercise() {
     await shot('settings');
     const bounds=$('#nh-settings-modal').getBoundingClientRect();
     check(bounds.width<=(mobile?390:761) && bounds.bottom<=innerHeight+1 && bounds.top>=0,'settings bounds');
-    check($('#nh-settings-modal .version').textContent==='v3.0.4','version');
+    check($('#nh-settings-modal .version').textContent==='v3.1.0','version');
     const originalLanguage=JSON.parse(lab.gm.user_settings).settingsLanguage;
     for(const cancel of ['button','escape']){
         click('#nh-lang-switch');
@@ -780,8 +780,9 @@ export async function exercise() {
         await wait(()=>innerWidth===width && innerHeight===height,'reader viewport');
         await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
     };
-    check(all('.nh-reading-close').length===1 && readerTitle.title===readerTitle.textContent
-        && !!readerTitle.title && ['prev','counter','next','seek'].every(k=>nav.querySelector('.nh-reading-'+k))
+    check(all('.nh-reading-close').length===1 && readerTitle.title===readerTitle.querySelector('.nh-reading-title-text').textContent
+        && all('.nh-reading-favorite > .nh-favorite-btn').length===1
+        && !!readerTitle.title && ['prev','counter','next','seek','thumbnails'].every(k=>nav.querySelector('.nh-reading-'+k))
         && ['fit','autoscroll','fullscreen','adjust'].every(k=>actionRow.querySelector('.nh-reading-'+k)),
         'one reader control set');
     if(mobile){

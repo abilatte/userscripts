@@ -3,7 +3,7 @@
 // @name:en nhentai Pro
 // @namespace https://github.com/abilatte
 // @homepageURL https://github.com/abilatte/userscripts
-// @version 3.0.4
+// @version 3.1.0
 // @description 中文搜索标签、全站标签汉化、封面悬停预览、卷轴阅读、无限滚动与语言筛选
 // @description:en Chinese tag search, site-wide tag translation, cover hover preview, scroll reader, infinite scroll and language filter.
 // @author abilatte
@@ -2741,11 +2741,22 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     backdrop-filter: blur(16px);
 }
 .nh-reading-title {
+    display: flex;
+    align-items: center;
     flex: 1;
     min-width: 0;
-    margin: 0 14px 0 4px;
+    margin-left: 4px;
     font-size: 14px;
     font-weight: 600;
+}
+.nh-reading-extra-actions { display: flex; align-items: center; gap: 4px; }
+.nh-reading-favorite:empty { display: none; }
+.nh-reading-favorite .nh-favorite-btn { padding: 0; font-size: 24px; }
+.nh-reading-favorite .nh-favorite-btn[aria-pressed="true"] { color: #ff88a3; background: #ed25532b; }
+.nh-reading-title-text {
+    flex: 1;
+    min-width: 0;
+    margin-right: 14px;
     white-space: nowrap;
     text-overflow: ellipsis;
     overflow: hidden;
@@ -2833,7 +2844,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     gap: 2px;
 }
 .nh-reading-topbar .nh-reading-close { height: 38px; min-width: 38px; }
-.nh-reading-topbar span, .nh-reading-short { display: none; }
+.nh-reading-topbar .nh-reading-close span, .nh-reading-short { display: none; }
 @media (max-width: 960px) {
     .nh-reading-actions .nh-reading-long { display: none; }
     .nh-reading-actions .nh-reading-action { padding: 0; }
@@ -2997,13 +3008,14 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     .nh-reading-adjustments {
         max-height: calc(100dvh - 70px - var(--nh-reading-top) - var(--nh-reading-bottom) - var(--nh-reading-kb-offset, 0px));
     }
-    .nh-reading-adjustments .nh-reading-title {
+    .nh-reading-adjustments .nh-reading-title { margin: 0 2px 8px; }
+    .nh-reading-adjustments .nh-reading-title-text {
         display: -webkit-box;
         -webkit-box-orient: vertical;
         -webkit-line-clamp: 2;
         white-space: normal;
         overflow-wrap: anywhere;
-        margin: 0 2px 8px;
+        margin-right: 0;
         line-height: 1.4;
     }
     .nh-reading-action { min-width: 44px; height: 44px; padding: 0; }
@@ -3215,6 +3227,165 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     #nh-reading-overlay input[type="range"].nh-reading-seek { min-width: 56px; }
     .nh-reading-actions { gap: 0; padding: 0 3px 0 11px; }
 }
+
+/* 在滑块末尾留出方形点击区，横屏保持原来的 44px 控件和 52px 底栏。 */
+.nh-reading-navigation .nh-reading-thumbnails { padding: 0; }
+@media (max-width: 359px), (max-height: 460px) and (max-width: 600px) {
+    .nh-reading-navigation .nh-reading-counter { padding-inline: 2px 5px; gap: 2px; }
+    #nh-reading-overlay .nh-reading-counter input.nh-reading-tool-input { width: 3.3ch; }
+    #nh-reading-overlay input[type="range"].nh-reading-seek { margin-inline: 3px; }
+}
+
+.nh-reading-jump-back {
+    position: absolute;
+    z-index: 4;
+    left: 50%;
+    transform: translateX(-50%);
+    bottom: calc(var(--nh-reading-bottom) + var(--nh-reading-kb-offset, 0px) + 4px);
+    display: flex;
+    align-items: center;
+    border: 1px solid #ffffff30;
+    border-radius: 999px;
+    overflow: hidden;
+    background: #16171cca;
+    box-shadow: 0 3px 16px #0004;
+    backdrop-filter: blur(12px);
+    opacity: 0;
+    visibility: hidden;
+    transition: opacity .2s, visibility .2s, bottom .18s;
+}
+.nh-reading-jump-back.is-visible { opacity: 1; visibility: visible; }
+.is-tools-visible .nh-reading-jump-back {
+    bottom: calc(var(--nh-reading-bottom) + var(--nh-reading-kb-offset, 0px) + 68px);
+}
+.nh-reading-jump-back .nh-reading-action { height: 38px; border-radius: 0; }
+.nh-reading-jump-back .nh-reading-action:focus-visible { outline-offset: -3px; }
+.nh-reading-jump-back .nh-reading-return { padding: 0 12px 0 16px; font-size: 13px; }
+.nh-reading-jump-back .nh-reading-return-dismiss {
+    min-width: 38px;
+    padding: 0;
+    font-size: 19px;
+    color: #ceced5;
+    border-left: 1px solid #ffffff24;
+}
+#nh-reading-overlay:has(.is-adjusting, .nh-reading-failures:not([hidden])) .nh-reading-jump-back {
+    visibility: hidden;
+    opacity: 0;
+}
+@media (max-width: 720px) and (height > 460px) {
+    .is-tools-visible .nh-reading-jump-back {
+        bottom: calc(var(--nh-reading-bottom) + var(--nh-reading-kb-offset, 0px) + 124px);
+    }
+}
+
+#nh-reading-thumbnails {
+    position: absolute;
+    inset: 0;
+    z-index: 8;
+    display: grid;
+    place-items: center;
+    background: #05060ab3;
+    overscroll-behavior: contain;
+}
+.nh-reading-thumb-sheet {
+    width: min(660px, 94vw);
+    padding: 0 10px 4px;
+    border: 1px solid #ffffff24;
+    border-radius: 18px;
+    background: #1c1d21;
+    box-shadow: 0 12px 38px #0006;
+}
+.nh-reading-thumb-header {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 4px 5px 9px;
+}
+.nh-reading-thumb-header strong { font-size: 16px; }
+.nh-reading-thumb-header span { margin-right: auto; color: #bfc0ca; font-size: 13px; }
+.nh-reading-thumb-scroll {
+    overflow: auto;
+    overscroll-behavior: contain;
+    overflow-anchor: none;
+    max-height: min(70vh, 624px);
+    padding: 0 5px;
+    scrollbar-width: thin;
+    scrollbar-color: #ffffff40 transparent;
+    outline: none;
+}
+.nh-reading-thumb-grid { display: grid; align-content: start; gap: 10px; }
+#nh-reading-overlay .nh-reading-thumb-card {
+    position: relative;
+    display: grid;
+    place-items: center;
+    min-width: 0;
+    padding: 0;
+    margin: 0;
+    border: 2px solid transparent;
+    border-radius: 10px;
+    overflow: hidden;
+    background: #101114;
+    color: #e4e4eb;
+    font: 600 17px/1.3 var(--nh-font-family);
+    font-variant-numeric: tabular-nums;
+    appearance: none;
+    cursor: pointer;
+}
+.nh-reading-thumb-card img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+}
+.nh-reading-thumb-card.has-image span {
+    position: absolute;
+    left: 4px;
+    bottom: 4px;
+    z-index: 1;
+    border-radius: 6px;
+    padding: 2px 6px;
+    background: #07080bea;
+    color: white;
+    font-size: 12px;
+}
+#nh-reading-overlay .nh-reading-thumb-card[aria-current] { border-color: #ff7797; }
+#nh-reading-overlay .nh-reading-thumb-card[aria-current] span { background: #bb1643; color: #fff; }
+#nh-reading-overlay .nh-reading-thumb-card.is-error::after {
+    content: '';
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    width: 12px;
+    height: 12px;
+    border: 2px solid #200308;
+    border-radius: 50%;
+    background: #ff4040;
+    box-shadow: 0 0 0 1px #fff9;
+}
+#nh-reading-overlay .nh-reading-thumb-card:is(:focus-visible, :hover) {
+    outline: 2px solid #fff;
+    outline-offset: -4px;
+}
+@media (max-width: 720px), (max-height: 460px) {
+    #nh-reading-thumbnails { place-items: end center; }
+    .nh-reading-thumb-sheet {
+        width: min(100%, 640px);
+        padding: 0 max(8px, env(safe-area-inset-right)) var(--nh-reading-bottom) max(8px, env(safe-area-inset-left));
+        border-radius: 20px 20px 0 0;
+        animation: nh-reading-sheet-in .16s ease-out;
+    }
+    .nh-reading-thumb-scroll { max-height: min(62dvh, 426px); }
+    .nh-reading-jump-back .nh-reading-action { min-width: 44px; height: 44px; }
+}
+@media (max-width: 720px) and (min-width: 500px), (max-height: 460px) {
+    .nh-reading-thumb-scroll { max-height: min(62dvh, 284px); }
+}
+@keyframes nh-reading-sheet-in { from { transform: translateY(12%); opacity: .6; } }
+@media (prefers-reduced-motion: reduce) {
+    .nh-reading-thumb-sheet { animation: none; }
+    .nh-reading-jump-back { transition: none; }
+}
 `;
     const previewCss = `
 /* Preview Feature Styles */
@@ -3401,6 +3572,17 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 }
 .nh-light-top { padding-top: max(6px,env(safe-area-inset-top)); }
 .nh-light-actions { display: flex; gap: 6px; }
+.nh-light-quick { display: flex; gap: 4px; }
+#nh-preview-modal .nh-light-quick button { padding: 0; width: 36px; }
+#nh-preview-modal .nh-light-favorite { font: 24px/1 var(--nh-font-family); }
+#nh-preview-modal .nh-light-favorite[aria-pressed=true] { color: #ff7092; background: #ed25532b; }
+#nh-preview-modal .nh-light-later[aria-pressed=true] { color: #ffcf80; background: #ffc0611f; }
+#nh-preview-modal .nh-light-later[aria-pressed=true] svg { fill: currentColor; }
+#nh-preview-modal .nh-light-block:hover { color: #ff98ab; }
+#nh-preview-modal > .nh-toast {
+    position: absolute; z-index: 2; top: 50%; left: 50%; transform: translate(-50%,-50%);
+    box-sizing: border-box; width: max-content; max-width: calc(100% - 32px); pointer-events: none;
+}
 #nh-preview-title { flex: 1; margin: 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 15px; }
 #nh-preview-modal .nh-light-close { font-size: 25px; padding: 0; font-weight: 400; }
 .nh-light-stage { display: grid; place-items: center; min-height: 0; grid-template: 100% / 100%; touch-action: pan-y pinch-zoom; }
@@ -3494,6 +3676,13 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         grid-column: 1 / -1; justify-self: stretch; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
     }
     .nh-light-bottom:has(.nh-light-resume) { grid-template-columns: auto 1fr auto; }
+    .nh-light-bottom:has(.nh-light-quick) { grid-template-columns: auto minmax(0,1fr) auto auto; }
+    .nh-light-bottom:has(.nh-light-quick) output { min-width: 0; font-size: 13px; }
+    .nh-light-bottom:has(.nh-light-quick) .nh-light-actions {
+        grid-column: 1 / -1; justify-self: stretch; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0,1fr);
+    }
+    #nh-preview-modal .nh-light-bottom .nh-light-quick button { width: 40px; }
+    #nh-preview-modal .nh-light-actions button { line-height: 1.25; padding-block: 4px; }
     .nh-light-top, .nh-light-bottom { padding-left: max(8px,env(safe-area-inset-left)); padding-right: max(8px,env(safe-area-inset-right)); }
 }
 `;
@@ -3511,6 +3700,434 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 #nh-dev-panel .gsb .v { color: var(--nh-color-text); text-align: right; max-width: 132px; word-break: break-all; }
 #nh-dev-panel .gb .k { color: var(--nh-color-text-muted); }
 #nh-dev-panel .gb .v { color: var(--nh-color-text); text-align: right; max-width: 132px; word-break: break-all; }
+`;
+    const libraryCss = `
+/* 只控制注入的菜单项，折叠、滚动和抽屉开关由站点管理。 */
+ul.menu.left > li.nh-library-nav {
+    display: inline-flex; align-items: center; height: 100%; vertical-align: middle; flex: 0 0 auto;
+}
+#nh-library-nav-btn {
+    appearance: none; display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    box-sizing: border-box; height: 100%; min-height: 40px; padding: 0 10px; margin: 0;
+    background: transparent; border: 0; color: inherit; font: inherit; font-weight: 500;
+    white-space: nowrap; cursor: pointer;
+}
+#nh-library-nav-btn:hover { background: #80808026; }
+ul.menu.left[data-nh-nav-layout="drawer"] > li.nh-library-nav {
+    display: block; float: none; width: 100%; height: auto; margin: 0; padding: 0;
+}
+ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min-height: 44px; padding: 0 14px; }
+@media (max-width: 1199px) {
+    ul.menu.left[data-nh-nav-layout="inline"] #nh-library-nav-btn span { display: none; }
+}
+
+#nh-library-overlay {
+    position: fixed; inset: 0; z-index: 10100; width: 100%; height: 100dvh; max-width: none; max-height: none;
+    margin: 0; padding: 0; border: 0; background: #050507aa; overflow: hidden; color-scheme: dark;
+    color: var(--nh-color-text); text-align: left; font: 14px/1.45 var(--nh-font-family);
+}
+#nh-library-overlay[open] { display: grid; place-items: center; }
+#nh-library-overlay::backdrop { background: transparent; }
+#nh-library-overlay, #nh-library-overlay * { box-sizing: border-box; }
+#nh-library-overlay [hidden] { display: none; }
+.nh-library-panel {
+    --nh-library-pad: 24px;
+    --nh-library-line: 1px solid #ffffff16;
+    display: flex; flex-direction: column; width: min(92vw, 860px); height: min(88dvh, 740px);
+    border: var(--nh-library-line); border-radius: 16px; box-shadow: 0 18px 70px #0007;
+    background: #141417; overflow: auto; overscroll-behavior: contain;
+}
+.nh-library-panel > * { flex: none; }
+#nh-library-overlay :is(input, select, button) {
+    margin: 0; padding: 0 10px; min-height: 36px; border: 1px solid transparent; border-radius: var(--nh-radius-md);
+    font: inherit; font-size: 13px; color: var(--nh-color-text-soft); background: transparent;
+    cursor: pointer; box-shadow: none; text-shadow: none;
+}
+#nh-library-overlay button {
+    appearance: none; display: inline-flex; gap: 6px; justify-content: center; align-items: center; white-space: nowrap;
+}
+#nh-library-overlay button:hover:enabled { background: var(--nh-color-bg-elevated); color: white; }
+#nh-library-overlay button:disabled { opacity: .48; cursor: default; }
+#nh-library-overlay :is(button, a, input, select):focus-visible, #nh-library-nav-btn:focus-visible {
+    outline: 2px solid #ff91aa; outline-offset: -2px;
+}
+.nh-library-header, .nh-library-tools, .nh-library-tabs, .nh-library-confirm {
+    display: flex; align-items: center; padding-inline: var(--nh-library-pad);
+}
+.nh-library-header { padding-block: 14px 10px; justify-content: space-between; }
+#nh-library-overlay .nh-library-heading { font-size: 20px; font-weight: 650; line-height: 1.4; margin: 0; padding: 0; color: #fafafa; }
+.nh-library-tools { gap: 4px; }
+#nh-library-overlay :is(.nh-library-search, .nh-library-scope) {
+    min-width: 0; height: 38px; background: var(--nh-color-bg); border: 1px solid var(--nh-color-border-strong);
+    color: var(--nh-color-text);
+}
+#nh-library-overlay .nh-library-search { flex: 1; width: auto; margin-right: 8px; cursor: text; font-size: 14px; }
+#nh-library-overlay .nh-library-search::placeholder { color: var(--nh-color-text-muted); }
+.nh-library-note { color: #ffc2ce; margin: 10px var(--nh-library-pad) 0; font-size: 13px; }
+.nh-library-confirm {
+    margin-top: 10px; padding-block: 10px; background: var(--nh-color-accent-soft);
+    gap: 8px; font-size: 13px; flex-wrap: wrap;
+}
+.nh-library-question { flex: 1 1 200px; }
+#nh-library-overlay .nh-library-accept { background: var(--nh-color-accent-hover); color: #fff; }
+#nh-library-overlay .nh-library-accept:hover:enabled { background: var(--nh-color-accent); }
+.nh-library-tabs { gap: 20px; border-bottom: var(--nh-library-line); margin-top: 10px; }
+#nh-library-overlay .nh-library-tab { height: 46px; padding: 0 4px; font-size: 14px; border: 0; border-radius: 0; }
+#nh-library-overlay .nh-library-tab[aria-selected="true"] {
+    box-shadow: inset 0 -3px var(--nh-color-accent); color: white; font-weight: 600;
+}
+.nh-library-count {
+    min-width: 21px; padding: 1px 5px; background: #ffffff12; color: #c2c2ca;
+    font-size: 12px; font-variant-numeric: tabular-nums; border-radius: 6px;
+}
+.nh-library-tab[aria-selected="true"] .nh-library-count { color: #ff9fb4; background: #ed255328; }
+.nh-library-panel > .nh-library-list {
+    flex: 1 1 auto; min-height: 120px; overflow: auto; overscroll-behavior: contain;
+    padding-inline: var(--nh-library-pad); scrollbar-width: thin; background: var(--nh-color-bg);
+}
+.nh-library-empty { margin: 0; padding: 60px 0; text-align: center; color: var(--nh-color-text-muted); }
+.nh-library-card { display: flex; gap: 16px; align-items: center; padding-block: 16px; }
+.nh-library-card + .nh-library-card { border-top: var(--nh-library-line); }
+.nh-library-cover {
+    position: relative; display: grid; place-items: center; width: 68px; aspect-ratio: 5/7;
+    border-radius: 5px; background: #2a2a31; overflow: hidden; flex: none;
+}
+.nh-library-cover::before {
+    content: ""; width: 30%; height: 32%; border: 2px solid #696972;
+    border-radius: 3px; box-shadow: inset 4px 0 #696972;
+}
+.nh-library-cover :is(img, canvas) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.nh-library-info { min-width: 0; flex: 1; }
+#nh-library-overlay a.nh-library-title {
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+    font-size: 15px; font-weight: 600; color: #fafafa; overflow-wrap: anywhere; text-decoration: none;
+}
+#nh-library-overlay a.nh-library-title:hover { color: #ff91aa; }
+.nh-library-meta {
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; margin: 8px 0 6px;
+    font-size: 13px; font-variant-numeric: tabular-nums; color: var(--nh-color-text-soft); overflow-wrap: anywhere;
+}
+.nh-library-time { color: var(--nh-color-text-muted); }
+.nh-library-track { height: 4px; background: #ffffff1c; border-radius: 4px; overflow: hidden; }
+.nh-library-fill { height: 100%; background: var(--nh-color-accent); }
+.nh-library-actions { display: flex; align-items: center; gap: 4px; margin-left: 14px; }
+#nh-library-overlay .nh-library-read {
+    color: #ffafc0; background: var(--nh-color-accent-soft); border-color: #ed255349;
+    font-weight: 600; margin-right: 4px; padding: 0 14px;
+}
+#nh-library-overlay .nh-library-read:hover:enabled { background: var(--nh-color-accent-hover); color: white; }
+#nh-library-overlay :is(.nh-library-close, .nh-library-mark, .nh-library-remove) { width: 36px; padding: 0; }
+#nh-library-overlay .nh-library-mark[aria-pressed="true"],
+#nh-library-overlay .nh-library-remove:hover:enabled, #nh-library-overlay .nh-library-clear:hover:enabled { color: #ff91aa; }
+.nh-library-mark[aria-pressed="true"] svg { fill: currentColor; }
+dialog[open] .nh-library-toast {
+    position: fixed; bottom: max(24px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%);
+    width: max-content; max-width: calc(100vw - 32px); z-index: 1; pointer-events: none;
+}
+
+@media (max-width: 700px) {
+    .nh-library-panel {
+        --nh-library-pad: 14px;
+        width: 100%; height: 100dvh; border: 0; border-radius: 0;
+        padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);
+    }
+    .nh-library-header { padding-block: 6px; }
+    .nh-library-tools { flex-wrap: wrap; justify-content: space-between; gap: 2px; }
+    #nh-library-overlay .nh-library-search { flex: 1 0 100%; margin: 0 0 3px; font-size: 16px; }
+    #nh-library-overlay button { min-height: 42px; padding-inline: 6px; }
+    #nh-library-overlay :is(.nh-library-close, .nh-library-mark, .nh-library-remove) { width: 42px; }
+    .nh-library-confirm { margin-top: 0; justify-content: end; }
+    .nh-library-question { flex-basis: 100%; }
+    #nh-library-overlay .nh-library-scope { width: 100%; }
+    .nh-library-tabs { justify-content: space-between; gap: 0; margin-top: 0; }
+    #nh-library-overlay .nh-library-tab { gap: 4px; padding: 0 2px; font-size: 13px; }
+    .nh-library-list { padding-bottom: env(safe-area-inset-bottom); }
+    .nh-library-card { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px; padding-block: 14px; }
+    .nh-library-cover { grid-row: 1 / 3; width: 80px; align-self: start; }
+    .nh-library-info, .nh-library-actions { grid-column: 2; }
+    .nh-library-info:first-child, .nh-library-info:first-child + .nh-library-actions { grid-column: 1 / 3; }
+    .nh-library-actions { margin: 0; }
+    #nh-library-overlay .nh-library-read { margin-right: auto; }
+}
+@media (max-width: 370px) {
+    .nh-library-panel { --nh-library-pad: 10px; }
+    .nh-library-cover { width: 64px; }
+    #nh-library-overlay .nh-library-tools button { padding-inline: 3px; font-size: 12px; }
+    #nh-library-overlay .nh-library-tab { flex-direction: column; gap: 1px; height: 50px; flex: 1; }
+}
+@media (max-height: 460px) {
+    .nh-library-panel > .nh-library-list { flex: none; overflow: visible; }
+}
+`;
+    const filtersCss = `
+/* 列表工具条保持在网格外，隐藏卡片交给 base.css 的 .nh-helper-hidden。 */
+#nh-gallery-filters, #nh-block-manager {
+    box-sizing: border-box;
+    color-scheme: dark;
+    background: var(--nh-color-bg, #1c1c21);
+    color: var(--nh-color-text-soft, #ccc);
+    border: 1px solid var(--nh-color-border, #333);
+    border-radius: 6px;
+    font: 13px/1.45 var(--nh-font-family, sans-serif);
+    text-align: left;
+}
+#nh-gallery-filters {
+    margin: 10px auto 14px;
+    width: min(100%, 1180px);
+    padding: 5px 8px;
+}
+.nh-filters-row, .nh-filter-chips, #nh-filter-panel, #nh-block-manager :is(header, footer, .nh-block-tools, .nh-block-item) {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+:is(#nh-gallery-filters, #nh-block-manager) [hidden], .nh-filter-chips:empty { display: none; }
+:is(#nh-gallery-filters, #nh-block-manager) :is(button, input, select), #nh-block-detail {
+    box-sizing: border-box;
+    color: inherit;
+    font: inherit;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background: transparent;
+    padding: 5px 9px;
+    min-height: 31px;
+    width: auto;
+    margin: 0;
+    cursor: pointer;
+}
+:is(#nh-gallery-filters, #nh-block-manager) :is(input:not([type=checkbox]), select) {
+    background: #121215;
+    color: #eee;
+    border-color: var(--nh-color-border-strong, #3e3e3e);
+    min-width: 0;
+}
+:is(#nh-gallery-filters, #nh-block-manager) input:not([type=checkbox]) { cursor: text; }
+:is(#nh-gallery-filters, #nh-block-manager) input[type=checkbox] {
+    width: 16px;
+    height: 16px;
+    min-height: 0;
+    padding: 0;
+    accent-color: var(--nh-color-accent, #ed2553);
+}
+:is(#nh-gallery-filters, #nh-block-manager) button:disabled { opacity: .48; cursor: default; }
+:is(#nh-gallery-filters, #nh-block-manager) button:enabled:hover, #nh-block-detail:hover {
+    color: white;
+    background: var(--nh-color-bg-elevated, #303036);
+}
+:is(#nh-gallery-filters, #nh-block-manager) :focus-visible, #nh-block-detail:focus-visible,
+.gallery > .nh-block-gallery-btn:focus-visible { outline: 2px solid #ff7291; outline-offset: 1px; }
+#nh-gallery-filters .nh-filter-toggle {
+    font-weight: 600;
+    background: var(--nh-color-bg-elevated, #303036);
+    color: #fff;
+}
+.nh-filter-toggle::after {
+    content: "";
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border: solid #ff7795;
+    border-width: 0 1.5px 1.5px 0;
+    transform: translateY(-2px) rotate(45deg);
+    margin-left: 10px;
+}
+.nh-filter-toggle[aria-expanded=true]::after { transform: translateY(1px) rotate(225deg); }
+#nh-gallery-filters :is(.nh-filter-chip, [aria-pressed=true]), #nh-block-detail[aria-pressed=true] {
+    background: var(--nh-color-accent-soft, #411e2b);
+    color: #ff92ab;
+    border-color: #783047;
+}
+#nh-gallery-filters .nh-filter-chip { border-radius: 20px; padding: 2px 10px; min-height: 26px; }
+.nh-filter-count {
+    flex: 1 1 auto;
+    color: #bbb;
+    text-align: center;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+#nh-filter-panel {
+    padding: 12px 4px 6px;
+    margin-top: 5px;
+    border-top: 1px solid var(--nh-color-border, #333);
+    gap: 12px 20px;
+}
+#nh-filter-panel label, .nh-block-item label {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin: 0;
+    font: inherit;
+    cursor: pointer;
+    max-width: 100%;
+}
+#nh-filter-panel input[type=number] { width: 76px; }
+#nh-filter-panel .nh-preference-field { flex: 1 1 292px; }
+#nh-filter-panel input[type=text] { flex: 1; width: 100px; }
+#nh-filter-panel small { color: #aaa; font-size: 12px; }
+
+/* 按钮是封面链接的兄弟节点。页数/进度在右上，预览与移除键分占下方两角。 */
+.gallery:has(> .nh-block-gallery-btn) { position: relative; }
+.gallery > .nh-block-gallery-btn {
+    position: absolute;
+    top: 6px;
+    left: 6px;
+    z-index: 13;
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 30px;
+    margin: 0;
+    padding: 0;
+    cursor: pointer;
+    background: #111116dc;
+    color: #f5f5f5;
+    border: 1px solid #ffffff42;
+    border-radius: 5px;
+    opacity: 0;
+    pointer-events: none;
+}
+.gallery:not(.nh-block-revealed) > .nh-block-gallery-btn::before {
+    content: "";
+    width: 13px;
+    height: 13px;
+    border: 1.6px solid currentColor;
+    border-radius: 50%;
+    background: linear-gradient(45deg, transparent 45%, currentColor 46% 54%, transparent 55%);
+}
+@media (hover: hover) and (pointer: fine) {
+    .gallery:is(:hover, :focus-within) > .nh-block-gallery-btn { opacity: 1; pointer-events: auto; }
+}
+.nh-quick-block .gallery > .nh-block-gallery-btn,
+.gallery > .nh-block-gallery-btn:focus-visible,
+.gallery.nh-block-revealed > .nh-block-gallery-btn { opacity: 1; pointer-events: auto; }
+.gallery > .nh-block-gallery-btn:hover { background: var(--nh-color-accent, #ed2553); color: #fff; }
+.gallery:has(> .nh-block-gallery-btn) .inline-preview-ui .tag-trigger { top: 41px; }
+.gallery:has(> .nh-block-gallery-btn) .inline-preview-ui .tag-popup { top: 61px; }
+.gallery.nh-block-revealed { outline: 1px dashed #ef849e; outline-offset: -1px; }
+.gallery.nh-block-revealed > .cover { opacity: .4; }
+.gallery.nh-block-revealed > .nh-block-gallery-btn {
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    width: max-content;
+    max-width: calc(100% - 8px);
+    height: auto;
+    min-height: 34px;
+    padding: 5px 8px;
+    font: 600 12px/1.4 var(--nh-font-family, sans-serif);
+    color: #ffb1c4;
+    border-color: #be5772;
+    white-space: normal;
+}
+.gallery > .nh-preferred-badge {
+    position: absolute;
+    top: 40px;
+    left: 6px;
+    z-index: 11;
+    background: var(--nh-color-accent, #ed2553);
+    color: #fff;
+    width: 22px;
+    border-radius: 4px;
+    text-align: center;
+    font: bold 14px/22px sans-serif;
+    pointer-events: none;
+}
+.gallery:has(.inline-preview-ui) > .nh-preferred-badge { top: 68px; }
+.buttons:has(> #nh-block-detail) { flex-wrap: wrap; }
+#nh-block-detail {
+    font-size: 14px;
+    line-height: 20px;
+    min-height: 38px;
+    padding: 8px 12px;
+    background: #28282e;
+    color: #ddd;
+    border-color: #444;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+
+#nh-block-manager {
+    width: min(580px, calc(100vw - 24px));
+    max-height: 84vh;
+    max-height: 84dvh;
+    margin: auto;
+    padding: 16px;
+    box-shadow: 0 20px 72px #0009;
+}
+#nh-block-manager[open] { display: flex; flex-direction: column; gap: 12px; }
+#nh-block-manager::backdrop { background: #000b; }
+#nh-block-manager header { justify-content: space-between; color: white; font-size: 16px; }
+#nh-block-manager .nh-block-close { font-size: 22px; line-height: 1; }
+#nh-block-manager .nh-block-tools { flex-wrap: nowrap; }
+#nh-block-manager input[type=search] { flex: 1; width: 90px; }
+.nh-block-list { min-height: 44px; overflow: auto; overscroll-behavior: contain; }
+.nh-block-item { padding: 5px 0; border-top: 1px solid #343439; }
+.nh-block-item label { flex: 1; min-width: 0; }
+.nh-block-item input { flex: none; }
+.nh-block-item span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#nh-block-manager [role=status]:empty { display: none; }
+#nh-block-manager .nh-block-single, #nh-block-manager .nh-block-clear { color: #ff94ab; }
+#nh-block-manager .nh-block-bulk { background: #bd2046; color: #fff; margin-left: auto; }
+@media (pointer: coarse) {
+    .nh-quick-block .gallery:not(.nh-block-revealed) > .nh-block-gallery-btn { width: 36px; height: 36px; }
+    .nh-quick-block .gallery:has(> .nh-block-gallery-btn) .inline-preview-ui .tag-trigger { top: 45px; }
+    .nh-quick-block .gallery:not(:has(.inline-preview-ui)) > .nh-preferred-badge { top: 46px; }
+}
+@media (max-width: 720px) {
+    #nh-gallery-filters { padding: 4px; }
+    .nh-filters-row { gap: 2px; justify-content: space-between; }
+    .nh-filter-count, .nh-filter-chips { order: 1; flex-basis: 100%; justify-content: center; padding: 3px; }
+    :is(#nh-gallery-filters, #nh-block-manager) button { padding: 6px; min-height: 36px; }
+    #nh-filter-panel { gap: 10px 14px; }
+    #nh-filter-panel label { min-height: 34px; }
+    #nh-block-manager { padding: 12px; }
+    :is(#nh-gallery-filters, #nh-block-manager) :is(input:not([type=checkbox]), select) { font-size: 16px; }
+}
+`;
+    const exploreCss = `
+/* 详情页组合搜索及本页推荐开关 */
+.nh-explore-bar, .nh-related-actions {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+    font: 13px/1.4 var(--nh-font-family); color: #dddde4; font-variant-numeric: tabular-nums;
+}
+.nh-explore-bar { margin: 4px 0 10px; }
+.nh-explore-bar:has(.nh-explore-start[hidden]) {
+    position: sticky; top: 6px; z-index: 15; padding: 6px 8px; border-radius: 9px;
+    background: #202025f5; box-shadow: 0 2px 9px #0003;
+}
+.nh-explore-bar [hidden] { display: none !important; }
+.nh-explore-bar span { margin-right: 4px; }
+#tags .nh-explore-bar button, #related-container .nh-related-actions button {
+    appearance: none; min-height: 32px; padding: 4px 10px; border-radius: 7px;
+    background: #ffffff0d; border: 1px solid #ffffff24; color: #e6e6eb;
+    cursor: pointer; font: inherit; font-weight: 600;
+}
+#tags .nh-explore-bar .nh-explore-start, #related-container .nh-related-actions [aria-pressed=true] {
+    background: #ed25531c; border-color: #ed255375; color: #ff91ab;
+}
+#tags .nh-explore-bar .nh-explore-search:enabled { background: var(--nh-color-accent); color: white; }
+#tags .nh-explore-bar button:disabled { opacity: .5; cursor: default; }
+#tags .nh-explore-bar button:enabled:hover, #related-container .nh-related-actions button:hover { border-color: #ff91ab; }
+:is(.nh-explore-bar, .nh-related-actions) button:focus-visible { outline: 2px solid white; outline-offset: 1px; }
+#tags a[data-nh-pick] { background: var(--nh-color-accent); color: white; }
+#tags a[data-nh-pick]::before { content: '✓'; font-weight: bold; margin-right: .3em; }
+#tags a[data-nh-pick=exclude] { background: #593629; color: #ffd29b; box-shadow: inset 0 0 0 1px #ffc07180; }
+#tags a[data-nh-pick=exclude]::before { content: '⊖'; }
+#tags a[data-nh-pick=exclude] .name, #tags a[data-nh-pick=exclude]:not(:has(.name)) { text-decoration: line-through; }
+#tags a[data-nh-pick] .name { color: inherit; background: transparent; }
+#related-container :is(h2,h3):has(+ .nh-related-actions) { display: inline-block; vertical-align: middle; }
+.nh-related-actions { display: inline-flex; vertical-align: middle; margin: 6px 10px; }
+#related-container .gallery.nh-explore-read { display: none !important; }
+#related-container .gallery:has(> .nh-related-badge) { position: relative; }
+.nh-related-badge {
+    position: absolute; top: 6px; left: 6px; z-index: 9; pointer-events: none;
+    padding: 2px 6px; border-radius: 4px; font: 600 11px/1.5 var(--nh-font-family);
+    color: #ffb5c7; background: #360f1aeb; border: 1px solid #ff91ab80;
+}
+@media (pointer: coarse) {
+    #tags .nh-explore-bar button, #related-container .nh-related-actions button { min-height: 40px; }
+}
 `;
     // ===== 3.6 标签命名空间辅助与样式注入 =====
     function detectTagNamespaceFromText(text = '') {
@@ -4607,6 +5224,96 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             "saved_search_read_failed": "无法读取常用组合，请检查脚本管理器存储",
             "lang_all": "全部语言",
             "btn_settings": "设置",
+            "library_nav": "阅读记录",
+            "library_title": "阅读中心",
+            "library_continue": "继续阅读",
+            "library_later": "稍后阅读",
+            "library_finished": "已读完",
+            "library_search": "搜索标题或作品 ID",
+            "library_pause": "暂停记录",
+            "library_resume": "恢复记录",
+            "library_paused": "已暂停保存阅读摘要，阅读器仍会保存页码。",
+            "library_hide": "隐藏封面",
+            "library_show": "显示封面",
+            "library_clear": "清空记录",
+            "library_current": "当前页签 · {tab}（{count}）",
+            "library_all": "全部记录",
+            "library_confirm_progress": "清空此页签的所有阅读进度？稍后阅读标记会保留。",
+            "library_confirm_later": "移除全部稍后阅读标记？阅读进度会保留。",
+            "library_confirm_all": "永久删除所有阅读进度、摘要和稍后阅读标记？",
+            "library_confirm": "确认清空",
+            "library_remove": "删除此作品的进度和记录",
+            "library_unmark": "移出稍后阅读",
+            "library_added": "已加入稍后阅读",
+            "library_removed": "已移出稍后阅读",
+            "library_empty": "此页签还没有记录",
+            "library_no_match": "此页签没有匹配的作品",
+            "library_not_started": "未开始",
+            "library_no_time": "时间未知",
+            "library_read_failed": "读取记录失败，请检查脚本存储后重试。",
+            "gallery_block_added": "已拉黑 #{id}",
+            "gallery_block": "拉黑本子",
+            "gallery_block_restore": "已拉黑 · 恢复",
+            "gallery_unblock": "已拉黑（取消）",
+            "gallery_block_search": "搜索标题或 ID",
+            "gallery_block_sort": "排序",
+            "gallery_block_time": "最近拉黑",
+            "gallery_block_title": "按标题",
+            "gallery_block_clear": "清空",
+            "gallery_block_confirm": "确定清空单本黑名单？",
+            "gallery_block_export": "导出",
+            "gallery_block_import": "合并导入",
+            "gallery_block_merged": "已合并 {n} 本",
+            "gallery_block_import_error": "导入失败，请检查文件和存储。",
+            "gallery_block_bulk": "恢复所选 ({n})",
+            "gallery_block_list": "单本黑名单",
+            "gallery_restore": "恢复",
+            "gallery_block_more": "显示更多",
+            "gallery_block_empty": "没有符合条件的作品",
+            "gallery_preferred": "偏好标签",
+            "gallery_later_error": "无法读取稍后阅读列表",
+            "gallery_filter_count": "已加载 {total} 本 · 显示 {shown} 本（已拉黑 {blocked} 本）",
+            "gallery_filter": "筛选",
+            "gallery_block_manage": "管理拉黑",
+            "gallery_filter_clear": "清除",
+            "gallery_unread": "未读",
+            "gallery_reading": "阅读中",
+            "gallery_status": "阅读状态",
+            "gallery_pages": "页数下限",
+            "gallery_any": "不限",
+            "gallery_custom": "自定义",
+            "gallery_later": "稍后阅读",
+            "gallery_quick_block": "快速拉黑模式",
+            "gallery_keywords": "用逗号分隔关键词",
+            "gallery_only_preferred": "仅看命中",
+            "gallery_local_note": "仅筛选已加载的数据，页数或标签未知时保留显示。",
+            "gallery_hide_again": "恢复隐藏",
+            "gallery_reveal": "临时显示",
+            "reading_mode_thumbnails": "缩略图",
+            "reading_mode_jump_back": "返回第 {page} 页",
+            "reading_mode_thumbnail_error": "第 {page} 页原图加载失败",
+            "favorite_auth": "登录已失效，请重新登录或检查 API Key",
+            "favorite_forbidden": "没有收藏权限，请检查账号或 API Key 权限",
+            "favorite_limited": "收藏请求过于频繁，请稍后重试",
+            "favorite_timeout": "收藏请求超时，请重新查询状态",
+            "favorite_error": "无法确认收藏状态，请检查网络后重新查询",
+            "favorite_remove": "取消收藏",
+            "favorite_add": "收藏",
+            "favorite_login": "登录后可收藏",
+            "favorite_pending": "正在更新收藏状态",
+            "favorite_unknown": "收藏状态未知，点击查询",
+            "explore_search": "组合搜索",
+            "explore_clear": "清空",
+            "explore_exit": "退出",
+            "explore_count": "已选 {include} 项 · 排除 {exclude} 项",
+            "explore_hide_read": "隐藏已读",
+            "explore_highlight_artist": "高亮同作者",
+            "explore_same_artist": "同作者",
+            "preview_later_remove": "移出稍后阅读",
+            "preview_later_add": "稍后阅读",
+            "preview_later_error": "无法更新稍后阅读，请重试",
+            "preview_block": "屏蔽这本作品",
+            "preview_block_error": "屏蔽失败，请重试",
             "lbl_all_lang": "全部语言",
             "lang_cn": "中文",
             "lang_en": "英文",
@@ -4872,6 +5579,96 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             "saved_search_read_failed": "Could not load saved searches. Check your userscript manager’s storage.",
             "lang_all": "All",
             "btn_settings": "Settings",
+            "library_nav": "Reading",
+            "library_title": "Reading library",
+            "library_continue": "Continue",
+            "library_later": "Read later",
+            "library_finished": "Finished",
+            "library_search": "Search by title or gallery ID",
+            "library_pause": "Pause history",
+            "library_resume": "Resume history",
+            "library_paused": "Gallery summaries are paused. The reader still saves page numbers.",
+            "library_hide": "Hide covers",
+            "library_show": "Show covers",
+            "library_clear": "Clear history",
+            "library_current": "Current tab · {tab} ({count})",
+            "library_all": "All records",
+            "library_confirm_progress": "Clear all progress in this tab? Read later marks will stay.",
+            "library_confirm_later": "Remove all Read later marks? Reading progress will stay.",
+            "library_confirm_all": "Permanently delete all progress, summaries and Read later marks?",
+            "library_confirm": "Confirm clear",
+            "library_remove": "Delete this gallery’s progress and record",
+            "library_unmark": "Remove from Read later",
+            "library_added": "Added to Read later",
+            "library_removed": "Removed from Read later",
+            "library_empty": "No records in this tab yet",
+            "library_no_match": "No matches in this tab",
+            "library_not_started": "Not started",
+            "library_no_time": "Time unknown",
+            "library_read_failed": "Could not load records. Check userscript storage and try again.",
+            "gallery_block_added": "Blocked #{id}",
+            "gallery_block": "Block gallery",
+            "gallery_block_restore": "Blocked · Restore",
+            "gallery_unblock": "Blocked (unblock)",
+            "gallery_block_search": "Search by title or ID",
+            "gallery_block_sort": "Sort by",
+            "gallery_block_time": "Recently blocked",
+            "gallery_block_title": "Title",
+            "gallery_block_clear": "Clear all",
+            "gallery_block_confirm": "Clear all blocked galleries?",
+            "gallery_block_export": "Export",
+            "gallery_block_import": "Merge import",
+            "gallery_block_merged": "Merged {n} galleries",
+            "gallery_block_import_error": "Import failed. Check the file and storage.",
+            "gallery_block_bulk": "Restore selected ({n})",
+            "gallery_block_list": "Blocked galleries",
+            "gallery_restore": "Restore",
+            "gallery_block_more": "Show more",
+            "gallery_block_empty": "No matching galleries",
+            "gallery_preferred": "Preferred tags",
+            "gallery_later_error": "Could not load Read later",
+            "gallery_filter_count": "{total} loaded · {shown} shown ({blocked} blocked)",
+            "gallery_filter": "Filters",
+            "gallery_block_manage": "Manage blocks",
+            "gallery_filter_clear": "Clear",
+            "gallery_unread": "Unread",
+            "gallery_reading": "Reading",
+            "gallery_status": "Reading status",
+            "gallery_pages": "Min. pages",
+            "gallery_any": "Any",
+            "gallery_custom": "Custom",
+            "gallery_later": "Read later",
+            "gallery_quick_block": "Quick block mode",
+            "gallery_keywords": "Comma-separated keywords",
+            "gallery_only_preferred": "Matches only",
+            "gallery_local_note": "Uses loaded data only. Unknown page counts or tags stay visible.",
+            "gallery_hide_again": "Hide again",
+            "gallery_reveal": "Reveal blocked",
+            "reading_mode_thumbnails": "Thumbnails",
+            "reading_mode_jump_back": "Back to page {page}",
+            "reading_mode_thumbnail_error": "Page {page} failed to load",
+            "favorite_auth": "Session expired. Sign in again or check your API key.",
+            "favorite_forbidden": "Favorites access denied. Check your account or API key permissions.",
+            "favorite_limited": "Too many favorite requests. Try again later.",
+            "favorite_timeout": "Favorite request timed out. Check the status again.",
+            "favorite_error": "Could not confirm favorite status. Check your connection and try again.",
+            "favorite_remove": "Unfavorite",
+            "favorite_add": "Favorite",
+            "favorite_login": "Sign in to use favorites",
+            "favorite_pending": "Updating favorite status",
+            "favorite_unknown": "Favorite status unknown. Click to check.",
+            "explore_search": "Multi-Tag Search",
+            "explore_clear": "Clear",
+            "explore_exit": "Exit",
+            "explore_count": "{include} included · {exclude} excluded",
+            "explore_hide_read": "Hide finished",
+            "explore_highlight_artist": "Highlight same artist",
+            "explore_same_artist": "Same artist",
+            "preview_later_remove": "Remove from Read Later",
+            "preview_later_add": "Read Later",
+            "preview_later_error": "Could not update Read Later. Try again.",
+            "preview_block": "Block this gallery",
+            "preview_block_error": "Could not block this gallery. Try again.",
             "lbl_all_lang": "All Languages",
             "lang_cn": "Chinese",
             "lang_en": "English",
@@ -4977,7 +5774,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             // 只测量原站项，避免自己的宽度和排列反过来决定布局。
             let first;
             for (const item of menuLeft.children) {
-                if (!item.matches('li:not(#nh-web-settings-btn, #nh-lang-filter)')) continue;
+                if (!item.matches('li:not(.nh-nav-item)')) continue;
                 const second = visibleRect(item);
                 if (!second) continue;
                 if (!first) {
@@ -5033,6 +5830,24 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             if (existingBtn) {
                 existingBtn.remove();
             }
+        }
+        if (navLeft && typeof ReadingLibraryUI !== 'undefined' && !document.getElementById('nh-library-nav-btn')) {
+            ensureReadingLibraryStyles();
+            const li = document.createElement('li');
+            li.className = 'nh-nav-item nh-library-nav';
+            const button = document.createElement('button');
+            button.id = 'nh-library-nav-btn';
+            button.type = 'button';
+            button.title = getUIText('library_nav');
+            button.setAttribute('aria-label', button.title);
+            button.setAttribute('aria-haspopup', 'dialog');
+            button.innerHTML = `<svg aria-hidden="true" viewBox="0 0 24 24" width="17" height="17" fill="none"
+                stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+                <path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></svg><span>${button.title}</span>`;
+            button.onclick = () => ReadingLibraryUI.open('continue', button);
+            li.appendChild(button);
+            const settings = navLeft.querySelector('#nh-web-settings-btn');
+            navLeft.insertBefore(li, settings ? settings.nextSibling : navLeft.firstChild);
         }
         syncNavbarLayout();
     }
@@ -5533,7 +6348,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 </div>
                 <div class="nh-modal-tools">
                     <button type="button" id="nh-lang-switch" class="nh-btn nh-btn-secondary nh-lang-switch-btn">${lang === 'zh' ? 'English' : '中文'}</button>
-                    <span class="version">v3.0.4</span>
+                    <span class="version">v3.1.0</span>
                 </div>
             </div>
 
@@ -6059,7 +6874,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             const settings = exportableSettings();
             const payload = {
                 app: SETTINGS_BACKUP_APP_ID,
-                version: '3.0.4',
+                version: '3.1.0',
                 exportedAt: new Date().toISOString(),
                 settings,
                 readingProgress: ReadingModeStorage.readAll()
@@ -8531,6 +9346,70 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         if (gallery.classList.contains(name) !== enabled) gallery.classList.toggle(name, enabled);
     }
 
+    function galleryUIText(key, zh, en) {
+        const translated = getUIText(key);
+        return translated && translated !== key ? translated : getSettingsLanguage() === 'en' ? en : zh;
+    }
+
+    function galleryButton(className, label, action) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = className;
+        button.textContent = label;
+        button.onclick = event => {
+            event.preventDefault();
+            event.stopPropagation();
+            action();
+        };
+        return button;
+    }
+
+    // 这两个独立键不在启动预读列表内。GM4 首次读取也走带版本保护的 refreshValues，
+    // 点击时先更新本页，再由 GMCompat 在写入队列内基于最新数据重复执行纯更新。
+    function createGalleryStore(key, parse, onChange) {
+        let value = parse(undefined);
+        let lastRaw, ready;
+        function read(notify = true) {
+            const raw = GMCompat.getValue(key);
+            if (raw === lastRaw || GMCompat.hasReadError(key)) return;
+            const previous = value;
+            try {
+                value = parse(typeof raw === 'string' ? JSON.parse(raw) : raw);
+            } catch {
+                console.warn('[nHentai Pro] Invalid gallery data', key);
+                return;
+            }
+            lastRaw = raw;
+            if (notify) onChange(previous);
+        }
+        function init() {
+            if (ready) return ready;
+            GMCompat.watchValues([key], read);
+            read(false);
+            // watchValues 的 focus 兜底仅刷新 GM4，同步管理器需主动读。
+            window.addEventListener('focus', () => {
+                if (GMCompat.capabilities.storage === 'sync') read();
+            });
+            ready = GMCompat.refreshValues([key]);
+            return ready;
+        }
+        async function update(edit) {
+            init();
+            const ok = await GMCompat.updateValue(key, raw => {
+                const current = parse(typeof raw === 'string' ? JSON.parse(raw) : raw);
+                const next = edit(current);
+                return next === undefined ? undefined : JSON.stringify(next);
+            }, { optimistic: true });
+            if (!ok) {
+                await GMCompat.refreshValues([key]);
+                read();
+                showToast(getUIText('storage_write_failed'), { type: 'error' });
+            }
+            return ok;
+        }
+        return { init, update, get: () => value };
+    }
+
     const SiteBlacklist = {
         tagSet: new Set(),
         invalidatedBlacklistIds: new WeakMap(),
@@ -8628,7 +9507,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.hasSyncedOnce = true;
             this.tagSet = nextSet;
             syncBlacklistAppOptions(nextSet);
-            if (removed.length) this.apply(document, true);
+            if (added.length || removed.length) this.apply(document, removed.length > 0);
         },
 
         patchBlacklistArray(arrayRef) {
@@ -8700,7 +9579,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 
         applyToGallery(gallery, invalidateBlacklist = false) {
             if (!gallery) return;
-            syncGalleryNodeMetaState(gallery);
+            const meta = syncGalleryNodeMetaState(gallery);
             let tags;
             // 列表缓存刷新时也可能写回旧标记。同一卡片以最新标签集合为准，节点复用后重新采信元数据。
             if (invalidateBlacklist || this.invalidatedBlacklistIds.has(gallery)) {
@@ -8719,6 +9598,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 delete gallery.dataset.nhUnblacklisted;
             }
             setGalleryClass(gallery, GALLERY_STATE_CLASSES.blacklisted, blocked);
+            return meta;
         },
 
         syncHideClass() {
@@ -8728,7 +9608,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 
         apply(context = document, invalidateBlacklist = false) {
             this.syncHideClass();
-            getGalleryNodes(context).forEach(gallery => this.applyToGallery(gallery, invalidateBlacklist));
+            applyGalleryVisibility(getGalleryNodes(context), Config.get('langFilter'), invalidateBlacklist);
         },
 
         sync() {
@@ -8770,21 +9650,53 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         }
     };
 
-    function applyGalleryVisibility(galleries, langIds = Config.get('langFilter')) {
-        if (!galleries.length) return;
-        const showAllLangs = langIds.length === 0 || langIds.length === 3;
+    // 关闭页数角标后，已有的列表预取可能只更新本地缓存，不产生 DOM 变更。
+    // 在列表归一化入口旁听这一批结果，保留原返回值，不触发请求或预取。
+    function observeGalleryListEntries(onEntries) {
+        const remember = rememberGalleryListEntries;
+        rememberGalleryListEntries = entries => {
+            const normalized = remember(entries);
+            onEntries(normalized);
+            return normalized;
+        };
+    }
 
+    function mountGalleryControls() {
+        // 启动、路由和增量刷新共用此入口，离开详情页时也要解绑旧节点。
+        if (typeof DetailExplore !== 'undefined') DetailExplore.refresh?.(document);
+        if (typeof GalleryBlocklist === 'undefined' && typeof GalleryFilters === 'undefined') return;
+        const active = document.querySelector(GALLERY_SELECTORS.listContainer)
+            || document.querySelector(GALLERY_SELECTORS.gallery) || isGalleryDetailRoute();
+        if (active && typeof filtersCss !== 'undefined' && !document.getElementById('nh-filters-style')) {
+            const style = document.createElement('style');
+            style.id = 'nh-filters-style';
+            style.textContent = filtersCss;
+            document.head.appendChild(style);
+        }
+        if (typeof GalleryBlocklist !== 'undefined') GalleryBlocklist.mountDetail?.();
+        if (typeof GalleryFilters !== 'undefined') GalleryFilters.mount();
+    }
+
+    function applyGalleryVisibility(galleries, langIds = Config.get('langFilter'), invalidateBlacklist = false) {
+        const showAllLangs = !langIds?.length || langIds.length === 3;
+        const blocks = typeof GalleryBlocklist !== 'undefined' && GalleryBlocklist;
+        const filters = typeof GalleryFilters !== 'undefined' && GalleryFilters;
+        const progress = filters && filters.progress();
         galleries.forEach(gallery => {
-            SiteBlacklist.applyToGallery(gallery);
-            const hidden = !showAllLangs && !resolveGalleryLanguageMatch(gallery, langIds);
-            setGalleryClass(gallery, GALLERY_STATE_CLASSES.hidden, hidden);
+            const meta = SiteBlacklist.applyToGallery(gallery, invalidateBlacklist);
+            const id = getGalleryNodeId(gallery);
+            const blocked = blocks && blocks.apply(gallery, id, meta);
+            const filtered = filters && filters.apply(gallery, id, meta, progress);
+            const language = !showAllLangs && !resolveGalleryLanguageMatch(gallery, langIds);
+            // 账号屏蔽独立保留。其余原因只写一次，预取和空页判断共享最终结果。
+            setGalleryClass(gallery, GALLERY_STATE_CLASSES.hidden, blocked || filtered || language);
         });
+        if (filters) filters.updateCounts(galleries);
     }
 
     function runLanguageFilter(context = document, langIds = Config.get('langFilter')) {
-        const galleries = getGalleryNodes(context);
-        if (galleries.length === 0) return;
-        applyGalleryVisibility(galleries, langIds);
+        mountGalleryControls();
+        applyGalleryVisibility(getGalleryNodes(context), langIds);
     }
 
     function refreshGalleryEnhancements(
@@ -8792,6 +9704,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         { translate = false, metaData = NhentaiUserscriptBridge.getData() } = {}
     ) {
         GalleryMeta.refresh(context, metaData);
+        mountGalleryControls();
         const galleries = getGalleryNodes(context);
         if (!galleries.length) {
             if (translate) runContentTranslation(context);
@@ -8807,11 +9720,9 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         if (!gallery) return;
 
         disposeGalleryPreview(gallery);
-        gallery.classList.remove(
-            GALLERY_STATE_CLASSES.hidden,
-            GALLERY_STATE_CLASSES.blacklisted,
-            GALLERY_STATE_CLASSES.previewing
-        );
+        // 重用节点时保留已有隐藏状态，避免观察器下一批刷新前闪现被屏蔽作品。
+        delete gallery.dataset.nhUnblacklisted;
+        gallery.classList.remove(GALLERY_STATE_CLASSES.previewing);
         delete gallery.dataset.init;
         delete gallery.dataset.gid;
         delete gallery.dataset.tagsLoaded;
@@ -9777,7 +10688,8 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         },
 
         hasReadingOverlay() {
-            return !!document.getElementById('nh-preview-modal')
+            return OverlayScrollLock.isLocked()
+                || !!document.getElementById('nh-preview-modal')
                 || !!document.getElementById('nh-settings-overlay') || ReadingMode.isOpen();
         },
 
@@ -11881,6 +12793,1689 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         });
     }
 
+    // 本地单本屏蔽与账号标签黑名单分别存储，临时显示只影响本页会话。
+    const GalleryBlocklist = (() => {
+        const key = 'nh_blocked_galleries_v1';
+        const t = galleryUIText;
+        const store = createGalleryStore(key, normalize, changed);
+        let revealBlocked = false;
+        let manager, undoToast;
+        const has = id => Object.hasOwn(store.get(), id);
+        const validId = id => /^[1-9]\d*$/.test(id);
+        const titleOf = text => typeof text === 'string' ? text.trim().slice(0, 512) : '';
+
+        function normalize(raw) {
+            const records = {};
+            for (const [index, item] of Object.entries(raw ?? {})) {
+                if (!item || typeof item !== 'object') continue;
+                const inputId = item.id ?? (Array.isArray(raw) ? '' : index);
+                if (typeof inputId !== 'string' && !Number.isSafeInteger(inputId)) continue;
+                const id = String(inputId);
+                if (!validId(id) || (!Array.isArray(raw) && id !== index)) continue;
+                const blockedAt = item.blockedAt;
+                if (!Number.isSafeInteger(blockedAt) || blockedAt < 0) continue;
+                if (!records[id] || blockedAt > records[id].blockedAt) {
+                    records[id] = { id, title: titleOf(item.title), blockedAt };
+                }
+            }
+            return records;
+        }
+
+        function changed(previous) {
+            if (undoToast && !has(undoToast.dataset.id)) undoToast.remove();
+            // 同一本可能在热门、最新和追加页重复出现。只重算拉黑状态变化的卡片。
+            const affected = getGalleryNodes().filter(gallery => {
+                const id = getGalleryNodeId(gallery);
+                return Object.hasOwn(previous, id) !== has(id);
+            });
+            mountDetail();
+            if (affected.length) applyGalleryVisibility(affected);
+            manager?.render();
+        }
+
+        function restore(ids) {
+            const targets = Array.isArray(ids) ? ids : [ids];
+            return store.update(records => {
+                for (const id of targets) delete records[id];
+                return records;
+            });
+        }
+
+        function block(id, title = '') {
+            id = String(id);
+            if (!validId(id) || has(id)) return Promise.resolve(false);
+            const item = { id, title: titleOf(title), blockedAt: Date.now() };
+            const save = store.update(records => {
+                records[id] = item;
+                return records;
+            });
+            undoToast?.remove();
+            const toast = showToast(t('gallery_block_added', '已拉黑 #{id}', 'Blocked #{id}').replace('{id}', id),
+                { duration: 6000 });
+            if (toast) {
+                undoToast = toast;
+                toast.dataset.id = id;
+                toast.appendChild(galleryButton('nh-blacklist-undo', getUIText('quick_blacklist_undo'), () => {
+                    toast.remove();
+                    void restore(id);
+                }));
+                save.then(ok => { if (!ok) toast.remove(); });
+            }
+            return save;
+        }
+
+        async function exportData() {
+            await store.init();
+            return normalize(store.get());
+        }
+
+        async function merge(input) {
+            const incoming = normalize(typeof input === 'string' ? JSON.parse(input) : input);
+            if (!Object.keys(incoming).length) return 0;
+            let count;
+            const ok = await store.update(records => {
+                count = 0;
+                for (const item of Object.values(incoming)) {
+                    if (records[item.id]?.blockedAt >= item.blockedAt) continue;
+                    records[item.id] = item;
+                    count++;
+                }
+                return count ? records : undefined;
+            });
+            if (!ok) throw new Error('Gallery blocklist write failed');
+            return count;
+        }
+
+        function blockLabel() {
+            return t('gallery_block', '拉黑本子', 'Block gallery');
+        }
+
+        function apply(gallery, id, meta) {
+            const blocked = has(id);
+            const revealed = blocked && revealBlocked;
+            setGalleryClass(gallery, 'nh-gallery-blocked', blocked);
+            setGalleryClass(gallery, 'nh-block-revealed', revealed);
+            let button = gallery.querySelector('.nh-block-gallery-btn');
+            if (!validId(id)) {
+                button?.remove();
+                return false;
+            }
+            if (!button) {
+                button = galleryButton('nh-block-gallery-btn', '', () => {
+                    // Svelte 可复用卡片。点击时再次核对链接，防止操作上一部作品。
+                    const currentId = getGalleryNodeId(gallery);
+                    if (!currentId || currentId !== button.dataset.id) return;
+                    if (has(currentId)) void restore(currentId);
+                    else void block(currentId, gallery.querySelector('.caption')?.textContent || button.dataset.title);
+                });
+                gallery.appendChild(button);
+            }
+            if (button.dataset.id !== id) {
+                button.dataset.id = id;
+                button.dataset.title = '';
+            }
+            if (meta?.title && button.dataset.title !== meta.title) button.dataset.title = meta.title;
+            const label = revealed ? t('gallery_block_restore', '已拉黑 · 恢复', 'Blocked · Restore') : blockLabel();
+            if (button.title !== label) {
+                button.title = label;
+                button.setAttribute('aria-label', label);
+                button.textContent = revealed ? label : '';
+            }
+            return blocked && !revealed;
+        }
+
+        function mountDetail() {
+            const id = getCurrentGalleryIdFromLocation();
+            const group = id && (document.querySelector('#bigcontainer .buttons.btn-group')
+                || document.querySelector('#bigcontainer .buttons') || document.querySelector('#info .buttons'));
+            let button = document.getElementById('nh-block-detail');
+            if (!group) {
+                button?.remove();
+                return;
+            }
+            if (!button) {
+                // 不使用 .secondary，避免被阅读器误认为原站主题按钮。
+                button = galleryButton('nh-block-detail', '', () => {
+                    const currentId = getCurrentGalleryIdFromLocation();
+                    if (currentId !== button.dataset.id) return;
+                    if (has(currentId)) void restore(currentId);
+                    else void block(currentId, document.querySelector('#info h1')?.textContent || document.title);
+                });
+                button.id = 'nh-block-detail';
+            }
+            if (button.parentElement !== group) group.appendChild(button);
+            const blocked = has(id);
+            if (button.dataset.id !== id) button.dataset.id = id;
+            const label = blocked ? t('gallery_unblock', '已拉黑（取消）', 'Blocked (unblock)') : blockLabel();
+            if (button.textContent !== label) {
+                button.textContent = label;
+                button.setAttribute('aria-pressed', String(blocked));
+            }
+        }
+
+        function setReveal(enabled) {
+            if (revealBlocked === Boolean(enabled)) return;
+            revealBlocked = Boolean(enabled);
+            runLanguageFilter();
+        }
+
+        function openManager() {
+            if (manager) return;
+            store.init();
+            const dialog = document.createElement('dialog');
+            dialog.id = 'nh-block-manager';
+            dialog.setAttribute('aria-labelledby', 'nh-block-heading');
+            const selected = new Set();
+            const pageSize = 100;
+            let limit = pageSize;
+
+            const header = document.createElement('header');
+            const heading = document.createElement('strong');
+            heading.id = 'nh-block-heading';
+            const close = galleryButton('nh-block-close', '×', () => dialog.close());
+            close.setAttribute('aria-label', getUIText('reading_mode_dismiss'));
+            header.append(heading, close);
+
+            const tools = document.createElement('div');
+            tools.className = 'nh-block-tools';
+            const search = document.createElement('input');
+            search.type = 'search';
+            search.placeholder = t('gallery_block_search', '搜索标题或 ID', 'Search by title or ID');
+            search.setAttribute('aria-label', search.placeholder);
+            const sort = document.createElement('select');
+            sort.setAttribute('aria-label', t('gallery_block_sort', '排序', 'Sort by'));
+            sort.add(new Option(t('gallery_block_time', '最近拉黑', 'Recently blocked'), 'time'));
+            sort.add(new Option(t('gallery_block_title', '按标题', 'Title'), 'title'));
+            tools.append(search, sort);
+            const list = document.createElement('div');
+            list.className = 'nh-block-list';
+            const footer = document.createElement('footer');
+            const status = document.createElement('div');
+            status.setAttribute('role', 'status');
+            const bulk = galleryButton('nh-block-bulk', '', () => void restore([...selected]));
+            const clear = galleryButton('nh-block-clear', t('gallery_block_clear', '清空', 'Clear all'), () => {
+                if (window.confirm(t('gallery_block_confirm', '确定清空单本黑名单？', 'Clear all blocked galleries?'))) {
+                    void restore(Object.keys(store.get()));
+                }
+            });
+            const download = galleryButton('nh-block-export', t('gallery_block_export', '导出', 'Export'), async () => {
+                const file = new Blob([JSON.stringify(await exportData(), null, 2)], { type: 'application/json' });
+                const link = document.createElement('a');
+                link.download = 'nh-blocked-galleries.json';
+                link.href = URL.createObjectURL(file);
+                link.click();
+                setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+            });
+            const file = document.createElement('input');
+            file.type = 'file';
+            file.accept = '.json,application/json';
+            file.hidden = true;
+            const upload = galleryButton('nh-block-import', t('gallery_block_import', '合并导入', 'Merge import'), () => file.click());
+            file.onchange = async () => {
+                if (!file.files[0]) return;
+                try {
+                    const data = JSON.parse(await file.files[0].text());
+                    if (!Object.keys(normalize(data)).length) throw new Error('No records');
+                    const count = await merge(data);
+                    status.textContent = t('gallery_block_merged', '已合并 {n} 本', 'Merged {n} galleries').replace('{n}', count);
+                } catch {
+                    status.textContent = t('gallery_block_import_error', '导入失败，请检查文件和存储。', 'Import failed. Check the file and storage.');
+                } finally {
+                    file.value = '';
+                }
+            };
+            footer.append(download, upload, file, clear, bulk);
+            dialog.append(header, tools, list, status, footer);
+
+            function updateSelection() {
+                bulk.disabled = !selected.size;
+                bulk.textContent = t('gallery_block_bulk', '恢复所选 ({n})', 'Restore selected ({n})').replace('{n}', selected.size);
+            }
+
+            function render() {
+                for (const id of selected) if (!has(id)) selected.delete(id);
+                const entries = Object.values(store.get());
+                heading.textContent = t('gallery_block_list', '单本黑名单', 'Blocked galleries') + ' · ' + entries.length;
+                clear.disabled = download.disabled = !entries.length;
+                const query = search.value.trim().toLowerCase().replace(/^#/, '');
+                const matched = entries.filter(item => item.id.includes(query) || item.title.toLowerCase().includes(query));
+                matched.sort(sort.value === 'title'
+                    ? (a, b) => a.title.localeCompare(b.title)
+                    : (a, b) => b.blockedAt - a.blockedAt);
+                const rows = document.createDocumentFragment();
+                for (const item of matched.slice(0, limit)) {
+                    const row = document.createElement('div');
+                    row.className = 'nh-block-item';
+                    const label = document.createElement('label');
+                    const checkbox = document.createElement('input');
+                    checkbox.type = 'checkbox';
+                    checkbox.checked = selected.has(item.id);
+                    checkbox.onchange = () => {
+                        if (checkbox.checked) selected.add(item.id);
+                        else selected.delete(item.id);
+                        updateSelection();
+                    };
+                    const text = document.createElement('span');
+                    text.textContent = '#' + item.id + '  ' + item.title;
+                    text.title = text.textContent;
+                    label.append(checkbox, text);
+                    row.append(label, galleryButton('nh-block-single', t('gallery_restore', '恢复', 'Restore'), () => void restore(item.id)));
+                    rows.appendChild(row);
+                }
+                if (matched.length > limit) {
+                    rows.appendChild(galleryButton('nh-block-more', t('gallery_block_more', '显示更多', 'Show more'), () => {
+                        limit += pageSize;
+                        render();
+                    }));
+                }
+                if (!matched.length) rows.append(t('gallery_block_empty', '没有符合条件的作品', 'No matching galleries'));
+                list.replaceChildren(rows);
+                updateSelection();
+            }
+
+            search.oninput = sort.onchange = () => {
+                limit = pageSize;
+                selected.clear();
+                list.scrollTop = 0;
+                render();
+            };
+            dialog.addEventListener('close', () => {
+                manager = null;
+                dialog.remove();
+                OverlayScrollLock.release('blocklist');
+            }, { once: true });
+            dialog.onclick = event => {
+                if (event.target !== dialog) return;
+                const r = dialog.getBoundingClientRect();
+                if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) dialog.close();
+            };
+            render();
+            document.body.appendChild(dialog);
+            OverlayScrollLock.acquire('blocklist');
+            try {
+                dialog.showModal();
+            } catch (error) {
+                dialog.remove();
+                OverlayScrollLock.release('blocklist');
+                throw error;
+            }
+            manager = { render, close: () => dialog.close() };
+            search.focus({ preventScroll: true });
+        }
+
+        return {
+            init: store.init, has, block, restore, exportData, merge, apply, mountDetail, openManager,
+            closeManager: () => manager?.close(),
+            get revealBlocked() { return revealBlocked; },
+            setReveal
+        };
+    })();
+
+    const GalleryFilters = (() => {
+        const t = galleryUIText;
+        const preferred = createGalleryStore('nh_preferred_tags_v1', keywords, () => {
+            if (!preferred.get().length) state.onlyPreferred = false;
+            runLanguageFilter();
+        });
+        const defaults = { reading: 'all', minPages: 0, later: false, onlyPreferred: false };
+        const state = { ...defaults };
+        let bar, observer, laterIds, lastLibrary, libraryRevision = 0;
+        let quickBlock = false;
+
+        function keywords(input) {
+            const parts = typeof input === 'string' ? input.split(/[,，、;\n；]/) : Array.isArray(input) ? input : [];
+            return [...new Set(parts.filter(word => typeof word === 'string')
+                .map(word => word.trim().toLowerCase()).filter(Boolean))];
+        }
+
+        function setPreferredTags(input) {
+            const words = keywords(input);
+            return preferred.update(() => words);
+        }
+
+        function matchPreferred(gallery, meta) {
+            const words = preferred.get();
+            if (!words.length) return null;
+            const names = [];
+            for (const tag of meta?.tags || []) {
+                const name = typeof tag === 'string' ? tag : tag?.name;
+                if (typeof name !== 'string' || !name) continue;
+                names.push(name);
+                if (typeof lookupTagTranslation === 'function') {
+                    const translation = lookupTagTranslation(name, tag.type, tag.url);
+                    if (translation?.cnName) names.push(translation.cnName);
+                }
+            }
+            for (const item of gallery.querySelectorAll('.tag, .tagchip, .tag-pill, [data-tag-name]')) {
+                names.push(item.dataset.tagName || item.textContent, item.title);
+            }
+            const raw = gallery.dataset.tags || '';
+            if (/[^\d,\s]/.test(raw)) names.push(raw);
+            const text = [...names, gallery.querySelector('.caption')?.textContent,
+                gallery.querySelector('a.cover img')?.alt, meta?.title, meta?.englishTitle, meta?.japaneseTitle]
+                .filter(Boolean).join('\n').toLowerCase();
+            if (words.some(word => text.includes(word))) return true;
+            // 只有数字 ID 或标题，无法断言标签未命中。
+            return names.some(Boolean) ? false : null;
+        }
+
+        function progress() {
+            return (state.reading !== 'all' || state.minPages) ? ReadingModeStorage.readAll() : {};
+        }
+
+        function apply(gallery, id, meta, records) {
+            const match = matchPreferred(gallery, meta);
+            let badge = gallery.querySelector('.nh-preferred-badge');
+            if (match && !badge) {
+                badge = document.createElement('span');
+                badge.className = 'nh-preferred-badge';
+                badge.textContent = '★';
+                badge.title = t('gallery_preferred', '偏好标签', 'Preferred tags');
+                badge.setAttribute('aria-label', badge.title);
+                gallery.appendChild(badge);
+            } else if (!match) badge?.remove();
+
+            if (!bar?.root.isConnected || !id) return false;
+            if (state.onlyPreferred && match === false) return true;
+            if (state.later && laterIds && !laterIds.has(id)) return true;
+            if (state.reading === 'all' && !state.minPages) return false;
+            const record = records[id];
+            const total = Number(meta?.total)
+                || parseInt(gallery.querySelector('.nh-page-number')?.textContent, 10)
+                || Number(record?.total);
+            if (state.minPages && total > 0 && total < state.minPages) return true;
+            // 与阅读器的续读入口一致，停在第一页仍视为未读。
+            const reading = !record || record.page <= 1 ? 'unread'
+                : total > 0 && record.page >= total ? 'finished' : 'reading';
+            return state.reading !== 'all' && state.reading !== reading;
+        }
+
+        async function refreshLater() {
+            const revision = ++libraryRevision;
+            if (!state.later) return;
+            try {
+                const records = await ReadingLibrary.getReadLater();
+                if (revision !== libraryRevision) return;
+                laterIds = new Set(records.map(item => String(item.galleryId)));
+            } catch {
+                if (revision !== libraryRevision) return;
+                laterIds = null;
+                state.later = false;
+                showToast(t('gallery_later_error', '无法读取稍后阅读列表', 'Could not load Read later'), { type: 'error' });
+            }
+            runLanguageFilter();
+        }
+
+        function change(patch) {
+            const reload = patch.later === true && !state.later;
+            Object.assign(state, patch);
+            if (!preferred.get().length) state.onlyPreferred = false;
+            if (!state.later) {
+                libraryRevision++;
+                laterIds = null;
+            }
+            runLanguageFilter();
+            if (reload) void refreshLater();
+        }
+
+        function observe() {
+            const pending = new Map();
+            observeGalleryListEntries(entries => {
+                const scheduled = pending.size > 0;
+                for (const entry of entries) {
+                    const cards = cardsById.get(String(entry.galleryId));
+                    if (cards) for (const card of cards) pending.set(card, counted.get(card));
+                }
+                if (scheduled || !pending.size) return;
+                // 同一轮列表增强已同步处理的卡片无需重复刷新。
+                queueMicrotask(() => {
+                    const changed = [];
+                    for (const [card, record] of pending) {
+                        if (card.isConnected && counted.get(card) === record) changed.push(card);
+                    }
+                    try {
+                        if (changed.length) applyGalleryVisibility(changed);
+                    } finally {
+                        pending.clear();
+                    }
+                });
+            });
+            // ReadingModeStorage 已有自己的监听器，复用其角标变化，不覆盖该 GM 监听器。
+            const dataNodes = '.nh-page-number, .nh-read-progress, .tag-pill, .tag, .tagchip, .caption, [data-tag-name]';
+            observer = new MutationObserver(mutations => {
+                const changed = new Set();
+                const removed = new Set();
+                for (const mutation of mutations) {
+                    const target = mutation.target;
+                    if (target.closest?.('#nh-block-manager, #nh-gallery-filters, #nh-toast-root, #nh-reading-overlay')) continue;
+                    if (mutation.type === 'attributes') {
+                        if (target.getAttribute(mutation.attributeName) === mutation.oldValue) continue;
+                    } else {
+                        for (const node of mutation.removedNodes) {
+                            if (!node.isConnected && node.querySelectorAll) {
+                                getGalleryNodes(node).forEach(card => removed.add(card));
+                            }
+                        }
+                        const relevant = node => node.matches?.(dataNodes);
+                        if (!relevant(target) && !Array.from(mutation.addedNodes).some(relevant)
+                            && !Array.from(mutation.removedNodes).some(relevant)) continue;
+                    }
+                    const gallery = target.closest?.('.gallery');
+                    if (gallery?.isConnected) changed.add(gallery);
+                }
+                if (removed.size) updateCounts(removed);
+                if (changed.size) applyGalleryVisibility([...changed]);
+            });
+            observer.observe(document.body, {
+                subtree: true, childList: true, attributes: true, attributeOldValue: true,
+                attributeFilter: ['data-tags', 'data-nh-tag-ids', 'data-tag-name']
+            });
+            GMCompat.watchValues([READING_LIBRARY_KEY], () => {
+                // getReadLater 本身也会刷新 GM4 缓存，仅在内容变化时重读。
+                const raw = GMCompat.getValue(READING_LIBRARY_KEY);
+                if (raw === lastLibrary) return;
+                lastLibrary = raw;
+                void refreshLater();
+            });
+            window.addEventListener('focus', () => {
+                if (state.later && GMCompat.capabilities.storage === 'sync') void refreshLater();
+                if (state.reading !== 'all') runLanguageFilter();
+            });
+        }
+
+        // 视口角标与追加页只结算本批卡片。节点断开后从汇总中减去上一次状态。
+        let counted = new WeakMap();
+        const cardsById = new Map();
+        let total = 0, shown = 0, blocked = 0;
+        function updateCounts(galleries) {
+            if (!bar?.root.isConnected) return;
+            const hideSite = Config.get('enableFullBlacklistHide');
+            for (const gallery of galleries) {
+                const previous = counted.get(gallery);
+                const id = gallery.isConnected && getGalleryNodeId(gallery);
+                if (previous) {
+                    total--;
+                    blocked -= previous.blocked;
+                    shown -= previous.shown;
+                    if (previous.id && previous.id !== id) {
+                        const cards = cardsById.get(previous.id);
+                        cards.delete(gallery);
+                        if (!cards.size) cardsById.delete(previous.id);
+                    }
+                }
+                if (!gallery.isConnected) {
+                    counted.delete(gallery);
+                    continue;
+                }
+                const classes = gallery.classList;
+                const isBlocked = classes.contains('nh-gallery-blocked');
+                const visible = !classes.contains(GALLERY_STATE_CLASSES.hidden) && !classes.contains(GALLERY_STATE_CLASSES.blacklisted)
+                    && !(hideSite && classes.contains('blacklisted') && gallery.dataset.nhUnblacklisted !== '1');
+                if (id && previous?.id !== id) {
+                    if (!cardsById.has(id)) cardsById.set(id, new Set());
+                    cardsById.get(id).add(gallery);
+                }
+                counted.set(gallery, { id, blocked: isBlocked, shown: visible });
+                total++;
+                if (isBlocked) blocked++;
+                if (visible) shown++;
+            }
+            const label = t('gallery_filter_count', '已加载 {total} 本 · 显示 {shown} 本（已拉黑 {blocked} 本）',
+                '{total} loaded · {shown} shown ({blocked} blocked)')
+                .replace('{total}', total).replace('{shown}', shown).replace('{blocked}', blocked);
+            if (bar.count.textContent !== label) bar.count.textContent = label;
+        }
+
+        function field(parent, name, control) {
+            const label = document.createElement('label');
+            if (control.type === 'checkbox') label.append(control, name);
+            else label.append(name, control);
+            parent.appendChild(label);
+            return control;
+        }
+
+        function choose(panel, name, options, onChange) {
+            const select = field(panel, name, document.createElement('select'));
+            for (const [key, text] of Object.entries(options)) select.add(new Option(text, key));
+            select.onchange = () => onChange(select.value);
+            return select;
+        }
+
+        function check(panel, name, onChange) {
+            const input = document.createElement('input');
+            input.type = 'checkbox';
+            input.onchange = () => onChange(input.checked);
+            return field(panel, name, input);
+        }
+
+        function createBar() {
+            const root = document.createElement('section');
+            root.id = 'nh-gallery-filters';
+            const row = document.createElement('div');
+            row.className = 'nh-filters-row';
+            const chips = document.createElement('div');
+            chips.className = 'nh-filter-chips';
+            const count = document.createElement('span');
+            count.className = 'nh-filter-count';
+            const panel = document.createElement('div');
+            panel.id = 'nh-filter-panel';
+            panel.hidden = true;
+            const toggle = galleryButton('nh-filter-toggle', t('gallery_filter', '筛选', 'Filters'), () => {
+                panel.hidden = !panel.hidden;
+                toggle.setAttribute('aria-expanded', String(!panel.hidden));
+            });
+            toggle.setAttribute('aria-controls', panel.id);
+            toggle.setAttribute('aria-expanded', 'false');
+            const reveal = galleryButton('nh-filter-reveal', '', () => GalleryBlocklist.setReveal(!GalleryBlocklist.revealBlocked));
+            const manage = galleryButton('nh-filter-manage', t('gallery_block_manage', '管理拉黑', 'Manage blocks'), GalleryBlocklist.openManager);
+            const clear = galleryButton('nh-filter-clear', t('gallery_filter_clear', '清除', 'Clear'), () => {
+                custom.hidden = true;
+                change(defaults);
+            });
+            row.append(toggle, chips, count, reveal, manage, clear);
+            root.append(row, panel);
+
+            const statuses = {
+                all: getUIText('blacklist_filter_all'),
+                unread: t('gallery_unread', '未读', 'Unread'),
+                reading: t('gallery_reading', '阅读中', 'Reading'),
+                finished: getUIText('reading_progress_finished')
+            };
+            const reading = choose(panel, t('gallery_status', '阅读状态', 'Reading status'), statuses, reading => change({ reading }));
+            const pages = choose(panel, t('gallery_pages', '页数下限', 'Min. pages'), {
+                0: t('gallery_any', '不限', 'Any'), 20: '20+', 40: '40+', 100: '100+',
+                custom: t('gallery_custom', '自定义', 'Custom')
+            }, value => {
+                custom.hidden = value !== 'custom';
+                change({ minPages: custom.hidden ? Number(value) : Number(custom.value) || 0 });
+                if (!custom.hidden) custom.focus();
+            });
+            const custom = document.createElement('input');
+            custom.type = 'number';
+            custom.min = '1';
+            custom.hidden = true;
+            custom.setAttribute('aria-label', pages.parentElement.firstChild.textContent);
+            custom.oninput = () => change({ minPages: custom.validity.valid ? Number(custom.value) : 0 });
+            pages.parentElement.appendChild(custom);
+
+            const laterText = t('gallery_later', '稍后阅读', 'Read later');
+            const later = check(panel, laterText, later => change({ later }));
+            const quick = check(panel, t('gallery_quick_block', '快速拉黑模式', 'Quick block mode'), value => {
+                quickBlock = value;
+                document.documentElement.classList.toggle('nh-quick-block', quickBlock);
+            });
+            const tags = field(panel, t('gallery_preferred', '偏好标签', 'Preferred tags'), document.createElement('input'));
+            tags.parentElement.className = 'nh-preference-field';
+            tags.type = 'text';
+            tags.placeholder = t('gallery_keywords', '用逗号分隔关键词', 'Comma-separated keywords');
+            tags.onchange = () => void setPreferredTags(tags.value);
+            tags.onkeydown = event => {
+                if (event.key === 'Enter' && !event.isComposing) {
+                    event.preventDefault();
+                    tags.blur();
+                }
+            };
+            const onlyText = t('gallery_only_preferred', '仅看命中', 'Matches only');
+            const only = check(panel, onlyText, onlyPreferred => change({ onlyPreferred }));
+            const note = document.createElement('small');
+            note.textContent = t('gallery_local_note', '仅筛选已加载的数据，页数或标签未知时保留显示。',
+                'Uses loaded data only. Unknown page counts or tags stay visible.');
+            panel.appendChild(note);
+
+            let fingerprint;
+            function sync() {
+                const active = GalleryBlocklist.revealBlocked;
+                const next = JSON.stringify([state, preferred.get(), active, quickBlock]);
+                if (next === fingerprint) return;
+                fingerprint = next;
+                reveal.textContent = active ? t('gallery_hide_again', '恢复隐藏', 'Hide again')
+                    : t('gallery_reveal', '临时显示', 'Reveal blocked');
+                reveal.setAttribute('aria-pressed', String(active));
+                quick.checked = quickBlock;
+                reading.value = state.reading;
+                if (![0, 20, 40, 100].includes(state.minPages)) custom.hidden = false;
+                pages.value = custom.hidden ? String(state.minPages) : 'custom';
+                if (document.activeElement !== custom) custom.value = custom.hidden ? '' : String(state.minPages || '');
+                later.checked = state.later;
+                only.disabled = !preferred.get().length;
+                only.checked = state.onlyPreferred;
+                if (document.activeElement !== tags) tags.value = preferred.get().join(', ');
+                chips.replaceChildren();
+                function chip(key, label) {
+                    chips.appendChild(galleryButton('nh-filter-chip', label + ' ×', () => {
+                        if (key === 'minPages') custom.hidden = true;
+                        change({ [key]: defaults[key] });
+                    }));
+                }
+                if (state.reading !== 'all') chip('reading', statuses[state.reading]);
+                if (state.minPages) chip('minPages', state.minPages + 'P+');
+                if (state.later) chip('later', laterText);
+                if (state.onlyPreferred) chip('onlyPreferred', onlyText);
+                clear.disabled = !chips.childElementCount;
+            }
+            return { root, count, sync };
+        }
+
+        function mount() {
+            const detail = /^\/g\/\d+/.test(location.pathname);
+            const first = !detail && document.querySelector(GALLERY_SELECTORS.listContainer);
+            if (!first) {
+                bar?.root.remove();
+                cardsById.clear();
+                GalleryBlocklist.closeManager();
+                return;
+            }
+            preferred.init();
+            if (!observer) observe();
+            bar ??= createBar();
+            if (!bar.root.isConnected || bar.root.parentElement !== first.parentElement) {
+                counted = new WeakMap();
+                cardsById.clear();
+                total = shown = blocked = 0;
+                first.before(bar.root);
+            }
+            bar.sync();
+        }
+
+        return { mount, apply, progress, updateCounts, setPreferredTags, change, getState: () => ({ ...state }) };
+    })();
+
+    // 私人状态只存于当前账号的内存作用域，绝不合并到 GalleryMeta。
+    const FavoriteService = (() => {
+        const listeners = new Map();
+        const mounted = new Map();
+        const identityUrl = '/api/v2/user';
+        let account = null;
+        let observer = null;
+
+        function label(key, zh, en) {
+            const value = getUIText(key);
+            return value && value !== key ? value : getSettingsLanguage() === 'en' ? en : zh;
+        }
+
+        function failureText(error) {
+            if (error.status === 401) return label('favorite_auth', '登录已失效，请重新登录或检查 API Key', 'Session expired. Sign in again or check your API key.');
+            if (error.status === 403) return label('favorite_forbidden', '没有收藏权限，请检查账号或 API Key 权限', 'Favorites access denied. Check your account or API key permissions.');
+            if (error.status === 429) return label('favorite_limited', '收藏请求过于频繁，请稍后重试', 'Too many favorite requests. Try again later.');
+            if (/timeout|timed out/i.test(error.message) || error.name === 'AbortError') {
+                return label('favorite_timeout', '收藏请求超时，请重新查询状态', 'Favorite request timed out. Check the status again.');
+            }
+            return label('favorite_error', '无法确认收藏状态，请检查网络后重新查询', 'Could not confirm favorite status. Check your connection and try again.');
+        }
+
+        function report(error) {
+            const toast = showToast(failureText(error), { type: 'error' });
+            // 原生 dialog 在 top layer，body 中的提示会被遮住。
+            const modal = document.querySelector('#nh-preview-modal[open]');
+            if (toast && modal) {
+                toast.setAttribute('role', 'alert');
+                modal.append(toast);
+            }
+        }
+
+        function syncDetail(id, state) {
+            if (state === 'pending' || getCurrentGalleryIdFromLocation() !== id) return;
+            const button = document.getElementById('favorite')
+                || document.querySelector('#bigcontainer .buttons button .fa-heart')?.closest('button');
+            if (!button) return;
+            const directText = el => Array.from(el?.childNodes || []).find(child => child.nodeType === 3 && child.data.trim());
+            const node = directText(button.querySelector('.text')) || directText(button)
+                || directText(button.querySelector('span:not(.top):not(.nobold):not(.count)'));
+            if (state === 'unknown') {
+                if (button.dataset.nhFavoriteState) {
+                    delete button.dataset.nhFavoriteState;
+                    button.removeAttribute('aria-pressed');
+                    button.classList.remove('favorited');
+                    if (node) node.data = node.data.replace(/Unfavorite|Favorite|取消收藏|收藏/i, '?');
+                }
+                return;
+            }
+            if (hasGuestNavigation() || (account.siteId && account.userId !== account.siteId)) return;
+            const on = state === 'favorited';
+            const text = on ? label('favorite_remove', '取消收藏', 'Unfavorite')
+                : label('favorite_add', '收藏', 'Favorite');
+            button.dataset.nhFavoriteState = state;
+            button.setAttribute('aria-pressed', String(on));
+            button.classList.toggle('favorited', on);
+            // 仅替换操作文本，保留图标、事件以及 num_favorites 为 null 时的原计数。
+            if (node) node.data = node.data.replace(/Unfavorite|Favorite|取消收藏|收藏|\?/i, () => text);
+        }
+
+        function publish(id, state) {
+            syncDetail(id, state);
+            for (const callback of listeners.get(id) || []) {
+                try { callback(state); } catch (error) {
+                    console.warn('[nHentai Pro] Favorite subscriber failed', error);
+                }
+            }
+        }
+
+        function replaceAccount(identity, expired = false) {
+            const previous = account;
+            account = {
+                ...identity, expired, entries: new Map(), controller: new AbortController(),
+                userId: expired || identity.auth.startsWith('Key ') ? '' : identity.siteId
+            };
+            if (previous) {
+                previous.controller.abort();
+                const detail = getCurrentGalleryIdFromLocation();
+                if (previous.entries.has(detail) && !listeners.has(detail)) syncDetail(detail, 'unknown');
+                previous.entries.clear();
+                for (const id of listeners.keys()) publish(id, 'unknown');
+            }
+            return account;
+        }
+
+        function currentAccount() {
+            const user = window.nhentai_userscript_v1?.get?.()?.user || window.nhentai_data_v1?.user
+                || (window._n_app ?? window.n)?.user;
+            const profile = document.querySelector('nav a[href^="/users/"], .menu.right a[href^="/users/"]')?.pathname || '';
+            const siteId = Number(user?.id) > 0 ? String(user.id) : '';
+            let auth = '';
+            try {
+                auth = buildNhentaiApiHeaders(identityUrl).Authorization || '';
+            } catch (error) {
+                // 损坏的 access_token 不能导致整个灯箱打不开。
+                if (!(error instanceof URIError)) throw error;
+            }
+            const key = auth.startsWith('Key ');
+            const eligible = key || (!!auth && !hasGuestNavigation());
+            if (account && account.auth === auth && account.siteId === siteId
+                && account.profile === profile && account.eligible === eligible) return account;
+            return replaceAccount({ auth, siteId, profile, eligible });
+        }
+
+        // 无可靠页面 ID（或 API Key 拥有者可能不同）时，所有挂载共享一次身份确认。
+        async function identify(owner) {
+            if (owner.userId) return;
+            owner.identifying ??= requestNhentaiApiJson(identityUrl, {
+                method: 'GET', signal: owner.controller.signal
+            }).then(user => {
+                if (!Number.isSafeInteger(Number(user?.id)) || Number(user.id) < 1) throw new Error('Invalid user');
+                owner.userId = String(user.id);
+                owner.expired = false;
+            }).finally(() => { owner.identifying = null; });
+            await owner.identifying;
+        }
+
+        function getState(id) {
+            return currentAccount().entries.get(String(id))?.state || 'unknown';
+        }
+
+        function subscribe(id, callback) {
+            id = String(id);
+            const initial = getState(id);
+            if (!listeners.has(id)) listeners.set(id, new Set());
+            const group = listeners.get(id);
+            group.add(callback);
+            if (!observer && typeof MutationObserver === 'function') {
+                observer = new MutationObserver(records => {
+                    for (const button of mounted.keys()) {
+                        if (!button.isConnected && records.some(r => [...r.removedNodes].some(node => node.contains(button)))) {
+                            button.dispose();
+                        }
+                    }
+                    if (records.some(record => record.target.closest?.('nav, .menu.right')
+                        || [...record.addedNodes, ...record.removedNodes].some(node =>
+                            node.matches?.('nav, .menu.right') || node.querySelector?.('nav, .menu.right')))) currentAccount();
+                });
+                observer.observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['href'] });
+                window.addEventListener('focus', currentAccount);
+                window.addEventListener('nhentai:update', currentAccount);
+            }
+            callback(initial);
+            return () => {
+                if (!group.delete(callback)) return;
+                if (!group.size) listeners.delete(id);
+                if (!listeners.size && observer) {
+                    observer.disconnect();
+                    observer = null;
+                    window.removeEventListener('focus', currentAccount);
+                    window.removeEventListener('nhentai:update', currentAccount);
+                }
+            };
+        }
+
+        function run(id, change) {
+            id = String(id);
+            const owner = currentAccount();
+            if (!owner.eligible || !/^[1-9]\d*$/.test(id)) return Promise.resolve('unknown');
+            let entry = owner.entries.get(id);
+            if (entry?.flight) return entry.flight;
+            if (!entry) {
+                entry = { state: 'unknown' };
+                owner.entries.set(id, entry);
+            }
+            // 未知时点击只能重新查询。进行中的点击合并，绝不排队反向写入。
+            const method = !change || entry.state === 'unknown' ? 'GET'
+                : entry.state === 'favorited' ? 'DELETE' : 'POST';
+            entry.state = 'pending';
+            entry.flight = Promise.resolve().then(async () => {
+                let next = 'unknown';
+                try {
+                    if (owner !== currentAccount()) return next;
+                    await identify(owner);
+                    if (method !== 'GET') await Config.refreshCredentials?.();
+                    if (owner !== currentAccount()) return next;
+                    const payload = await requestNhentaiApiJson('/api/v2/galleries/' + id + '/favorite', {
+                        // 封装内部也会异步刷新凭据，避免已确认的写操作被换到另一账号。
+                        method, signal: owner.controller.signal, headers: { Authorization: owner.auth }
+                    });
+                    if ((method === 'GET' || Object.hasOwn(payload ?? {}, 'favorited'))
+                        && typeof payload?.favorited !== 'boolean') throw new Error('Invalid favorite');
+                    // 成功写入允许空响应；服务端明确返回布尔值时以它为准。
+                    const on = typeof payload?.favorited === 'boolean' ? payload.favorited : method === 'POST';
+                    next = on ? 'favorited' : 'unfavorited';
+                } catch (error) {
+                    if (owner !== currentAccount()) return 'unknown';
+                    report(error);
+                    if (error.status === 401) {
+                        const { auth, siteId, profile, eligible } = owner;
+                        replaceAccount({ auth, siteId, profile, eligible }, true);
+                        return 'unknown';
+                    }
+                }
+                if (owner !== currentAccount()) return 'unknown';
+                entry.flight = null;
+                entry.state = next;
+                publish(id, next);
+                return next;
+            });
+            publish(id, entry.state);
+            return entry.flight;
+        }
+
+        function mountButton(id, { compact = true, className = '', signal } = {}) {
+            id = String(id);
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = ('nh-favorite-btn ' + className).trim();
+            const render = state => {
+                const on = state === 'favorited', busy = state === 'pending';
+                const known = on || state === 'unfavorited';
+                const title = !account.eligible ? label('favorite_login', '登录后可收藏', 'Sign in to use favorites')
+                    : busy ? label('favorite_pending', '正在更新收藏状态', 'Updating favorite status')
+                    : !known ? label('favorite_unknown', '收藏状态未知，点击查询', 'Favorite status unknown. Click to check.')
+                    : on ? label('favorite_remove', '取消收藏', 'Unfavorite') : label('favorite_add', '收藏', 'Favorite');
+                button.dataset.state = state;
+                button.title = title;
+                button.hidden = compact && !account.eligible;
+                button.disabled = busy || !account.eligible;
+                button.setAttribute('aria-label', title);
+                button.setAttribute('aria-busy', String(busy));
+                if (known) button.setAttribute('aria-pressed', String(on));
+                else button.removeAttribute('aria-pressed');
+                button.textContent = (busy ? '…' : !known ? '?' : on ? '♥' : '♡') + (compact ? '' : ' ' + title);
+            };
+            const unsubscribe = subscribe(id, render);
+            button.onclick = () => {
+                const shown = button.dataset.state;
+                if (button.disabled || shown !== getState(id)) return;
+                return run(id, true);
+            };
+            button.dispose = () => {
+                mounted.delete(button);
+                unsubscribe();
+                button.onclick = null;
+            };
+            if (signal?.aborted) button.dispose();
+            else {
+                const alreadyOpen = [...mounted.values()].includes(id);
+                mounted.set(button, id);
+                signal?.addEventListener('abort', button.dispose, { once: true });
+                if (!alreadyOpen && account.eligible && !account.expired) void run(id, false);
+            }
+            return button;
+        }
+
+        return { getState, subscribe, mountButton, refresh: id => run(id, false), toggle: id => run(id, true) };
+    })();
+
+    // 仅增强当前详情页。选择、开关和推荐结果均随页面卸载。
+    const DetailExplore = (() => {
+        const linkSelector = 'a.tag[href], a.tagchip[href]';
+        let galleryId = '', picker = null, related = null;
+
+        function label(key, zh, en) {
+            const value = getUIText(key);
+            return value && value !== key ? value : getSettingsLanguage() === 'en' ? en : zh;
+        }
+
+        function ensureStyle() {
+            if (typeof exploreCss !== 'undefined' && !document.getElementById('nh-explore-style')) {
+                const style = document.createElement('style');
+                style.id = 'nh-explore-style';
+                style.textContent = exploreCss;
+                document.head.append(style);
+            }
+        }
+
+        function action(className, text, handler) {
+            const button = document.createElement('button');
+            button.className = className;
+            button.type = 'button';
+            button.textContent = text;
+            button.onclick = handler;
+            return button;
+        }
+
+        function tagOf(link) {
+            const path = link.pathname.split('/').filter(Boolean);
+            const ns = path.length === 2 && normalizeSearchNamespace(path[0]);
+            if (!ns || link.origin !== location.origin) return null;
+            const element = link.querySelector('.name') || link;
+            // title 保存的是汉化前的原名；未翻译时优先保留原生连字符和空格，不读数量。
+            const raw = element.dataset.nhTranslated && element.title
+                || element.querySelector('.nh-original-tag')?.textContent
+                || Array.from(element.childNodes).filter(node => node.nodeType === 3).map(node => node.data).join('');
+            const name = raw.trim() || deriveTagNameFromHref(link.href, ns);
+            return name ? { ns, name, key: ns + ':' + name } : null;
+        }
+
+        function buildQuery(chosen) {
+            return Array.from(chosen, ({ ns, name, exclude }) =>
+                (exclude ? '-' : '') + ns + ':"' + name.replace(/["\\]/g, '\\$&') + '"'
+            ).join(' ');
+        }
+
+        function mountPicker(tags) {
+            const chosen = new Map();
+            let active = false;
+            const bar = document.createElement('div');
+            bar.className = 'nh-explore-bar';
+            const searchLabel = label('explore_search', '组合搜索', 'Multi-Tag Search');
+            const start = action('nh-explore-start', searchLabel, () => setMode(true));
+            const count = document.createElement('span');
+            count.setAttribute('aria-live', 'polite');
+            const search = action('nh-explore-search', searchLabel, () => {
+                if (active && chosen.size && galleryId === getCurrentGalleryIdFromLocation()) {
+                    location.assign('/search/?q=' + encodeURIComponent(buildQuery(chosen.values())));
+                }
+            });
+            const clear = action('nh-explore-clear', label('explore_clear', '清空', 'Clear'), () => {
+                chosen.clear();
+                render();
+            });
+            const exit = action('nh-explore-exit', label('explore_exit', '退出', 'Exit'), () => setMode(false));
+            bar.append(start, count, search, clear, exit);
+            tags.prepend(bar);
+
+            function render() {
+                start.hidden = active;
+                for (const node of [count, search, clear, exit]) node.hidden = !active;
+                if (active) {
+                    // Svelte 可能在同一路由内替换标签或复用链接。只保留仍然存在的选择。
+                    const present = new Set();
+                    for (const link of tags.querySelectorAll(linkSelector)) {
+                        const key = tagOf(link)?.key;
+                        const item = chosen.get(key);
+                        if (item) {
+                            present.add(key);
+                            const mode = item.exclude ? 'exclude' : 'include';
+                            if (link.dataset.nhPick !== mode) link.dataset.nhPick = mode;
+                        } else if (link.dataset.nhPick) delete link.dataset.nhPick;
+                    }
+                    for (const key of chosen.keys()) if (!present.has(key)) chosen.delete(key);
+                    const excluded = [...chosen.values()].filter(item => item.exclude).length;
+                    const text = label('explore_count', '已选 {include} 项 · 排除 {exclude} 项', '{include} included · {exclude} excluded')
+                        .replace('{include}', chosen.size - excluded).replace('{exclude}', excluded);
+                    if (count.textContent !== text) count.textContent = text;
+                    search.disabled = clear.disabled = !chosen.size;
+                }
+            }
+
+            function pick(event) {
+                const link = event.target.closest(linkSelector);
+                if (!link || !tags.contains(link) || galleryId !== getCurrentGalleryIdFromLocation()) return;
+                const item = tagOf(link);
+                if (!item) return;
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                const previous = chosen.get(item.key);
+                if (previous?.exclude) chosen.delete(item.key);
+                else chosen.set(item.key, { ...item, exclude: !!previous || event.shiftKey });
+                render();
+            }
+
+            function setMode(enabled) {
+                active = enabled;
+                if (enabled) tags.addEventListener('click', pick, true);
+                else {
+                    tags.removeEventListener('click', pick, true);
+                    chosen.clear();
+                    for (const link of tags.querySelectorAll('[data-nh-pick]')) delete link.dataset.nhPick;
+                }
+                render();
+            }
+
+            render();
+            return { tags, bar, render, dispose() { setMode(false); bar.remove(); } };
+        }
+
+        function currentArtists() {
+            const names = new Set(), ids = new Set();
+            function add(name, id) {
+                if (name) names.add(name.trim().toLowerCase());
+                if (Number(id) > 0) ids.add(String(id));
+            }
+            for (const link of picker?.tags.querySelectorAll(linkSelector) || []) {
+                const tag = tagOf(link);
+                if (tag?.ns === 'artist') add(tag.name, link.dataset.tagId || link.className.match(/\btag-(\d+)\b/)?.[1]);
+            }
+            const gallery = NhentaiUserscriptBridge.getCurrentGallery();
+            if (String(gallery?.id) === galleryId) {
+                for (const tag of gallery.tags || []) if (tag.type === 'artist') add(tag.name, tag.id);
+            }
+            return { names, ids };
+        }
+
+        function matchesArtist(card, { names, ids }) {
+            // 只查本页 bridge 和列表内存缓存，缺少作者证据的卡片不猜测。
+            const meta = getGalleryNodeListMeta(card);
+            const tagIds = [card.dataset.tags, card.dataset.nhTagIds].join(' ').split(/\s+/);
+            if ([...tagIds, ...(meta?.tag_ids || [])].some(id => ids.has(String(id)))) return true;
+            if (meta?.tags?.some(tag => tag.type === 'artist' && names.has(tag.name?.trim().toLowerCase()))) return true;
+            return Array.from(card.querySelectorAll(linkSelector)).some(link => {
+                const tag = tagOf(link);
+                return tag?.ns === 'artist' && names.has(tag.name.toLowerCase());
+            });
+        }
+
+        function mountRelated(container, heading) {
+            let hide = false, highlight = false;
+            const bar = document.createElement('div');
+            bar.className = 'nh-related-actions';
+            const read = action('nh-related-read', label('explore_hide_read', '隐藏已读', 'Hide finished'), () => {
+                hide = !hide;
+                render();
+            });
+            const artist = action('nh-related-artist', label('explore_highlight_artist', '高亮同作者', 'Highlight same artist'), () => {
+                highlight = !highlight;
+                render();
+            });
+            bar.append(read, artist);
+            // 翻译模块会更新 h2.textContent，控件作为相邻节点保留。
+            heading.after(bar);
+
+            function render() {
+                read.setAttribute('aria-pressed', String(hide));
+                artist.setAttribute('aria-pressed', String(highlight));
+                const records = hide && ReadingModeStorage.readAll();
+                const authors = highlight && currentArtists();
+                for (const card of container.querySelectorAll('.gallery')) {
+                    const record = hide && records[getGalleryNodeId(card)];
+                    card.classList.toggle('nh-explore-read', !!record && record.total > 0 && record.page >= record.total);
+                    const badge = card.querySelector('.nh-related-badge');
+                    if (!highlight || !matchesArtist(card, authors)) {
+                        badge?.remove();
+                    } else if (!badge) {
+                        const mark = document.createElement('span');
+                        mark.className = 'nh-related-badge';
+                        mark.textContent = label('explore_same_artist', '同作者', 'Same artist');
+                        card.append(mark);
+                    }
+                }
+            }
+
+            render();
+            return { container, heading, bar, render, dispose() {
+                hide = highlight = false;
+                render();
+                bar.remove();
+            } };
+        }
+
+        function refresh(root = document) {
+            const id = getCurrentGalleryIdFromLocation();
+            const find = selector => root?.matches?.(selector) ? root
+                : root?.querySelector?.(selector) || document.querySelector(selector);
+            const tags = id && find('#tags');
+            const container = id && find('#related-container');
+            const heading = container && container.querySelector('h2, h3');
+            if (picker && (id !== galleryId || picker.tags !== tags || picker.bar.parentNode !== tags)) {
+                picker.dispose();
+                picker = null;
+            }
+            if (related && (id !== galleryId || related.container !== container || related.heading !== heading
+                || related.bar.parentNode !== heading?.parentNode)) {
+                related.dispose();
+                related = null;
+            }
+            galleryId = id;
+            if (tags || heading) ensureStyle();
+            if (picker) picker.render();
+            else if (tags) picker = mountPicker(tags);
+            if (related) related.render();
+            else if (heading) related = mountRelated(container, heading);
+        }
+
+        return { refresh };
+    })();
+
+    // 导航入口和面板共用同一份样式，任一入口都可以先挂载。
+    function ensureReadingLibraryStyles() {
+        if (typeof libraryCss === 'undefined' || document.getElementById('nh-library-style')) return;
+        const style = document.createElement('style');
+        style.id = 'nh-library-style';
+        style.textContent = libraryCss;
+        document.head.appendChild(style);
+    }
+
+    const ReadingLibraryUI = (() => {
+        const hideKey = 'nh_library_hide_covers_v1';
+        const tabs = ['continue', 'later', 'finished'];
+        const t = key => getUIText('library_' + key);
+        let active = null;
+
+        function element(tag, name, text) {
+            const node = document.createElement(tag);
+            if (name) node.className = 'nh-library-' + name;
+            if (text != null) node.textContent = text;
+            return node;
+        }
+
+        function button(name, label, action) {
+            const node = element('button', name, label);
+            node.type = 'button';
+            node.onclick = action;
+            return node;
+        }
+
+        function iconButton(name, label, path, action) {
+            const node = button(name, null, action);
+            node.title = label;
+            node.setAttribute('aria-label', label);
+            node.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" ' +
+                'stroke="currentColor" fill="none" stroke-linejoin="round" stroke-linecap="round" ' +
+                'stroke-width="1.8"><path d="' + path + '"/></svg>';
+            return node;
+        }
+
+        function notify(message, error = false) {
+            const toast = showToast(message, { type: error ? 'error' : 'info' });
+            // 原生 dialog 在顶层，body 中的提示会被遮住。
+            const dialog = document.querySelector('dialog[open]#nh-library-overlay, dialog[open]#nh-preview-modal');
+            if (dialog && toast) {
+                ensureReadingLibraryStyles();
+                toast.classList.add('nh-library-toast');
+                toast.setAttribute('role', 'status');
+                dialog.appendChild(toast);
+            }
+        }
+
+        // 只取已解码的封面。跨域图仍可绘到 canvas，但浏览器可能不允许导出。
+        function loadedCovers() {
+            const covers = new Map();
+            for (const image of document.querySelectorAll('.gallery:not(.is-previewing) a.cover img, #cover img')) {
+                if (!image.complete || !image.naturalWidth) continue;
+                const href = image.closest('#cover') ? location.pathname : image.closest('a.cover')?.getAttribute('href') || '';
+                const id = href.match(/\/g\/([1-9]\d*)\/?$/)?.[1];
+                if (id) covers.set(id, image);
+            }
+            return covers;
+        }
+
+        function drawCover(image, width) {
+            const canvas = element('canvas');
+            canvas.width = width;
+            canvas.height = Math.round(width * 1.4);
+            try {
+                const context = canvas.getContext('2d');
+                if (!context) return null;
+                context.drawImage(image, 0, 0, canvas.width, canvas.height);
+                return canvas;
+            } catch {
+                // 禁用 canvas 或页面正在切换图片时，仍显示记录和详情链接。
+                return null;
+            }
+        }
+
+        function summaryOf(meta) {
+            const galleryId = String(meta.galleryId ?? meta.id ?? '');
+            const summary = { galleryId };
+            const title = typeof meta.title === 'string' ? meta.title
+                : meta.title?.english || meta.title?.japanese || meta.englishTitle || meta.japaneseTitle;
+            if (title) summary.title = title;
+            const total = meta.total || meta.pages?.length;
+            if (total) summary.total = total;
+            const tags = meta.tagIds || meta.tag_ids;
+            if (meta.languageIds) summary.languageIds = meta.languageIds;
+            else if (Array.isArray(tags)) summary.languageIds = tags.filter(id => Object.hasOwn(LANG_LABELS, id));
+            const thumbnail = typeof meta.thumbnail === 'string' ? meta.thumbnail : meta.thumbnail?.path;
+            if (thumbnail && thumbnail.length <= 2048) summary.thumbnail = thumbnail;
+            const image = loadedCovers().get(galleryId);
+            if (image) {
+                try {
+                    // 适配 W1 的 2048 字符上限，绝不写入截断的 base64。
+                    const local = drawCover(image, 48)?.toDataURL('image/jpeg', 0.55);
+                    if (local && local.length <= 2048) summary.thumbnail = local;
+                } catch {
+                    // 不可导出的封面仅在当前页面复用。
+                }
+            }
+            return summary;
+        }
+
+        async function recordOpen(meta) {
+            if (!meta) return null;
+            try {
+                const saved = await ReadingLibrary.upsert(summaryOf(meta));
+                if (saved && active) await refresh(active);
+                return saved;
+            } catch {
+                notify(getUIText('storage_write_failed'), true);
+                return null;
+            }
+        }
+
+        async function toggleReadLater(galleryId, summary = {}) {
+            try {
+                const marked = await ReadingLibrary.toggleReadLater(galleryId, summaryOf({ ...summary, galleryId }));
+                if (marked == null) return null;
+                notify(t(marked ? 'added' : 'removed'));
+                if (active) await refresh(active);
+                return marked;
+            } catch {
+                notify(getUIText('storage_write_failed'), true);
+                return null;
+            }
+        }
+
+        function classify(entries, progress) {
+            const rows = new Map(entries.map(item => [item.galleryId, { ...item, page: 0 }]));
+            for (const [galleryId, saved] of Object.entries(progress)) {
+                if (!/^[1-9]\d*$/.test(galleryId)) continue;
+                const item = rows.get(galleryId);
+                rows.set(galleryId, { ...item, galleryId, ...saved, total: saved.total || item?.total || 0 });
+            }
+            const groups = { continue: [], later: [], finished: [] };
+            for (const row of rows.values()) {
+                row.time = Math.max(row.updatedAt || 0, row.lastOpenedAt || 0);
+                if (row.page) {
+                    const done = row.total > 0 && row.page >= row.total;
+                    groups[done ? 'finished' : 'continue'].push(row);
+                }
+                if (row.readLater === true) groups.later.push({ ...row, time: row.readLaterAt || row.time });
+            }
+            for (const group of Object.values(groups)) group.sort((a, b) => b.time - a.time);
+            return groups;
+        }
+
+        function relativeTime(time, formatter) {
+            if (!time) return t('no_time');
+            const seconds = Math.max(0, (Date.now() - time) / 1000);
+            const [unit, size] = [['year', 31536000], ['month', 2592000], ['day', 86400],
+                ['hour', 3600], ['minute', 60], ['second', 1]].find(([, size]) => seconds >= size) || ['second', 1];
+            return formatter.format(-Math.floor(seconds / size), unit);
+        }
+
+        function coverLink(row, covers) {
+            const cover = element('a', 'cover');
+            cover.href = '/g/' + row.galleryId + '/';
+            cover.tabIndex = -1;
+            cover.setAttribute('aria-label', row.title || '#' + row.galleryId);
+            // 不能把远程 thumbnail 赋给 src，即使 loading=lazy 也会请求可见行。
+            const image = covers.get(row.galleryId);
+            const canvas = image && drawCover(image, 112);
+            if (canvas) {
+                cover.append(canvas);
+            } else if (/^data:image\/(?:jpeg|png|webp|gif|avif);base64,[a-z0-9+/]+=*$/i.test(row.thumbnail)) {
+                const img = element('img');
+                img.alt = '';
+                img.onerror = () => img.remove();
+                img.src = row.thumbnail;
+                cover.append(img);
+            }
+            return cover;
+        }
+
+        function card(s, row, covers) {
+            const { galleryId, page, total } = row;
+            const item = element('article', 'card');
+            item.dataset.galleryId = galleryId;
+            if (covers) item.append(coverLink(row, covers));
+            const info = element('div', 'info');
+            const title = element('a', 'title', row.title || '#' + galleryId);
+            title.href = '/g/' + galleryId + '/';
+            title.title = title.textContent;
+            const meta = element('div', 'meta');
+            const percent = total ? Math.min(100, Math.round(page / total * 100)) : 0;
+            const progress = total ? page + ' / ' + total + ' · ' + percent + '%'
+                : page ? getUIText('reading_mode_page_number').replace('{page}', page) : t('not_started');
+            const time = element('time', 'time', relativeTime(row.time, s.formatter));
+            if (row.time) {
+                time.dateTime = new Date(row.time).toISOString();
+                time.title = new Date(row.time).toLocaleString(getSettingsLanguage());
+            }
+            meta.append(element('span', 'pages', progress), time);
+            const bar = element('div', 'track');
+            bar.setAttribute('aria-hidden', 'true');
+            const fill = element('div', 'fill');
+            fill.style.width = percent + '%';
+            bar.append(fill);
+            info.append(title, meta, bar);
+            const actions = element('div', 'actions');
+            const read = button('read', getUIText('reading_mode_continue'), () => launch(s, galleryId, read));
+            const mark = iconButton('mark', t(row.readLater ? 'unmark' : 'later'), 'M6 3h12v18l-6-4-6 4Z',
+                () => change(s, () => toggleReadLater(galleryId, row), false));
+            mark.setAttribute('aria-pressed', String(!!row.readLater));
+            const remove = iconButton('remove', t('remove'), 'M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7',
+                () => change(s, () => erase([row], 'single')));
+            actions.append(read, mark, remove);
+            item.append(info, actions);
+            return item;
+        }
+
+        function render(s) {
+            const query = s.search.value.trim().toLowerCase();
+            const id = query.replace(/^#/, '');
+            const matches = row => !query || (id && row.galleryId.includes(id))
+                || row.title?.toLowerCase().includes(query);
+            const before = document.activeElement;
+            const index = Array.from(s.list.children).indexOf(before?.closest?.('.nh-library-card'));
+            let visible;
+            for (const tab of tabs) {
+                const rows = s.groups[tab].filter(matches);
+                const selected = tab === s.tab;
+                const { control, count } = s.buttons[tab];
+                count.textContent = String(rows.length);
+                control.setAttribute('aria-selected', String(selected));
+                control.tabIndex = selected ? 0 : -1;
+                if (selected) visible = rows;
+            }
+            s.list.setAttribute('aria-labelledby', s.buttons[s.tab].control.id);
+            s.pause.textContent = t(s.paused ? 'resume' : 'pause');
+            s.note.hidden = !s.paused;
+            s.hide.textContent = t(s.hidden ? 'show' : 'hide');
+            s.hide.setAttribute('aria-pressed', String(s.hidden));
+            s.clear.disabled = !s.hasRecords;
+            s.current.disabled = !s.groups[s.tab].length;
+            s.current.textContent = t('current').replace('{tab}', t(s.tab)).replace('{count}', s.groups[s.tab].length);
+            // 同一份记录上的搜索只重排已有节点，避免逐字重新解码封面、解析图标。
+            s.list.replaceChildren(...visible.map(row => {
+                if (!s.cards.has(row)) s.cards.set(row, card(s, row, s.covers));
+                return s.cards.get(row);
+            }));
+            if (!visible.length) s.list.append(element('p', 'empty', t(query ? 'no_match' : 'empty')));
+            if (index >= 0) {
+                const next = s.list.children[Math.min(index, visible.length - 1)];
+                (next?.querySelector('.' + before.className) || s.buttons[s.tab].control).focus({ preventScroll: true });
+            }
+        }
+
+        async function refresh(s) {
+            const version = ++s.version;
+            try {
+                const [items, paused] = await Promise.all([
+                    ReadingLibrary.getAll(), ReadingLibrary.isPaused(),
+                    GMCompat.refreshValues([hideKey, READING_MODE_PROGRESS_KEY])
+                ]);
+                if (s !== active || version !== s.version) return;
+                const progress = ReadingModeStorage.readAll();
+                const hidden = GMCompat.getValue(hideKey, false);
+                if (GMCompat.hasReadError(hideKey) || GMCompat.hasReadError(READING_MODE_PROGRESS_KEY)) {
+                    throw new Error('Reading history unavailable');
+                }
+                s.groups = classify(items, progress);
+                s.hasRecords = !!(items.length || Object.keys(progress).length);
+                s.paused = paused;
+                s.hidden = hidden === true;
+                s.covers = s.hidden ? null : loadedCovers();
+                s.cards = new Map();
+                s.pause.disabled = s.hide.disabled = false;
+                render(s);
+            } catch {
+                if (s !== active || version !== s.version) return;
+                s.groups = null;
+                s.cards = s.covers = null;
+                for (const tab of tabs) s.buttons[tab].count.textContent = '–';
+                s.pause.disabled = s.hide.disabled = s.clear.disabled = true;
+                s.confirm.hidden = true;
+                s.list.replaceChildren(element('p', 'empty', t('read_failed')));
+            }
+        }
+
+        // W1 的页码仓库只有合并接口。删除时在 GM 队列内重读，保留其他标签页刚写入的作品。
+        async function erase(rows, scope) {
+            if (scope === 'later') {
+                await ReadingLibrary.merge(rows.map(row => ({
+                    ...row, readLater: false, readLaterAt: Math.max(Date.now(), row.readLaterAt + 1)
+                })));
+                return;
+            }
+            const ok = await GMCompat.updateValue(READING_MODE_PROGRESS_KEY, raw => {
+                const all = ReadingModeStorage.parse(raw);
+                if (scope === 'all') return '{}';
+                for (const row of rows) delete all[row.galleryId];
+                return JSON.stringify(all);
+            });
+            if (!ok) throw new Error('Reading progress write failed');
+            if (scope === 'all') return ReadingLibrary.clear();
+            for (const row of rows) {
+                if (scope === 'single' || (!row.readLater && row.lastOpenedAt != null)) {
+                    await ReadingLibrary.remove(row.galleryId);
+                }
+            }
+        }
+
+        async function change(s, operation, reload = true) {
+            if (s !== active || s.busy) return;
+            s.busy = true;
+            s.panel.setAttribute('aria-busy', 'true');
+            try {
+                await operation();
+            } catch {
+                notify(getUIText('storage_write_failed'), true);
+            } finally {
+                if (reload && active === s) await refresh(s);
+                s.panel.removeAttribute('aria-busy');
+                s.busy = false;
+            }
+        }
+
+        async function launch(s, galleryId, control) {
+            if (s.busy) return;
+            const detail = '/g/' + galleryId + '/';
+            if (!ReadingMode.isEnabled()) {
+                close();
+                location.assign(detail);
+                return;
+            }
+            s.busy = true;
+            s.launching = true;
+            control.textContent = getUIText('preview_loading');
+            const route = location.href;
+            try {
+                // 先交接滚动锁，再移除 dialog。returnFocus 不能指向即将移除的卡片。
+                const opened = await ReadingMode.openGallery({ galleryId, source: 'library', returnFocus: s.anchor });
+                if (active !== s) return;
+                s.launching = false;
+                close();
+                if (opened) {
+                    ReadingMode.overlay?.focus({ preventScroll: true });
+                    OverlayScrollLock.ensurePosition();
+                } else if (opened === undefined && location.href === route
+                    && typeof getCurrentGalleryIdFromLocation === 'function' && getCurrentGalleryIdFromLocation() !== galleryId) {
+                    // 兼容尚未放行 library 来源的阅读器。
+                    location.assign(detail);
+                }
+            } catch {
+                if (active !== s) return;
+                s.busy = s.launching = false;
+                control.textContent = getUIText('reading_mode_continue');
+                notify(getUIText('reading_mode_open_failed'), true);
+            }
+        }
+
+        function choose(s, tab) {
+            s.tab = tabs.includes(tab) ? tab : 'continue';
+            s.confirm.hidden = true;
+            s.list.scrollTop = 0;
+            if (s.groups) render(s);
+            s.buttons[s.tab].control.focus({ preventScroll: true });
+        }
+
+        function buildConfirmation(s) {
+            s.confirm = element('div', 'confirm');
+            s.confirm.hidden = true;
+            const scope = element('select', 'scope');
+            scope.setAttribute('aria-label', t('clear'));
+            s.current = element('option');
+            s.current.value = 'current';
+            const all = element('option', null, t('all'));
+            all.value = 'all';
+            scope.append(s.current, all);
+            const question = element('span', 'question');
+            question.id = 'nh-library-question';
+            question.setAttribute('role', 'status');
+            scope.onchange = () => {
+                question.textContent = t(scope.value === 'all' ? 'confirm_all'
+                    : s.tab === 'later' ? 'confirm_later' : 'confirm_progress');
+            };
+            const dismiss = () => {
+                s.confirm.hidden = true;
+                s.clear.focus();
+            };
+            const cancel = button('cancel', getUIText('btn_cancel'), dismiss);
+            const confirm = button('accept', t('confirm'), () => {
+                if (s.busy || !s.groups) return;
+                dismiss();
+                const target = scope.value === 'all' ? 'all' : s.tab;
+                return change(s, () => erase(s.groups[s.tab], target));
+            });
+            confirm.setAttribute('aria-describedby', question.id);
+            s.confirm.append(scope, question, cancel, confirm);
+            s.clear = button('clear', t('clear'), () => {
+                if (s.busy || !s.groups) return;
+                if (!s.confirm.hidden) return dismiss();
+                scope.value = s.current.disabled ? 'all' : 'current';
+                scope.onchange();
+                s.confirm.hidden = false;
+                scope.focus();
+            });
+        }
+
+        function build(s) {
+            s.root = element('dialog');
+            s.root.id = 'nh-library-overlay';
+            s.root.setAttribute('aria-labelledby', 'nh-library-heading');
+            s.root.setAttribute('data-sveltekit-preload-data', 'off');
+            s.root.setAttribute('data-sveltekit-preload-code', 'off');
+            s.panel = element('div', 'panel');
+            const header = element('div', 'header');
+            const heading = element('h2', 'heading', t('title'));
+            heading.id = 'nh-library-heading';
+            header.append(heading, iconButton('close', getUIText('reading_mode_dismiss'), 'M5 5l14 14M19 5 5 19', close));
+            const tools = element('div', 'tools');
+            s.search = element('input', 'search');
+            s.search.type = 'search';
+            s.search.autocomplete = 'off';
+            s.search.placeholder = t('search');
+            s.search.setAttribute('aria-label', t('search'));
+            s.search.oninput = () => {
+                s.confirm.hidden = true;
+                s.list.scrollTop = 0;
+                if (s.groups) render(s);
+            };
+            s.pause = button('pause', t('pause'), () => change(s, () => ReadingLibrary.setPaused(!s.paused)));
+            s.note = element('div', 'note', t('paused'));
+            s.note.hidden = true;
+            s.hide = button('hide', t('hide'), () => change(s, async () => {
+                const ok = await GMCompat.updateValue(hideKey, () => !s.hidden);
+                if (!ok) throw new Error('Cover preference write failed');
+            }));
+            buildConfirmation(s);
+            s.pause.disabled = s.hide.disabled = s.clear.disabled = true;
+            tools.append(s.search, s.pause, s.hide, s.clear);
+            const strip = element('div', 'tabs');
+            strip.setAttribute('role', 'tablist');
+            strip.setAttribute('aria-label', t('title'));
+            for (const tab of tabs) {
+                const control = button('tab', t(tab), () => choose(s, tab));
+                control.id = 'nh-library-tab-' + tab;
+                control.setAttribute('role', 'tab');
+                control.setAttribute('aria-controls', 'nh-library-list');
+                const count = element('span', 'count', '–');
+                control.append(count);
+                strip.append(control);
+                s.buttons[tab] = { control, count };
+            }
+            strip.onkeydown = event => {
+                const index = tabs.indexOf(s.tab);
+                const next = { ArrowLeft: (index + 2) % 3, ArrowRight: (index + 1) % 3, Home: 0, End: 2 }[event.key];
+                if (next == null) return;
+                event.preventDefault();
+                choose(s, tabs[next]);
+            };
+            s.list = element('div', 'list');
+            s.list.id = 'nh-library-list';
+            s.list.setAttribute('role', 'tabpanel');
+            s.list.append(element('p', 'empty', getUIText('preview_loading')));
+            s.panel.append(header, tools, s.note, s.confirm, strip, s.list);
+            s.root.append(s.panel);
+            s.root.onclick = event => {
+                if (event.target === s.root) return close();
+                // 站内路由可能保留 body，新标签页打开时则保留当前阅读中心。
+                if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey
+                    && event.target.closest('a[href]')) close();
+            };
+            s.root.oncancel = event => { event.preventDefault(); close(); };
+            s.root.onkeydown = event => {
+                if (event.isComposing) return;
+                if (event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    close();
+                } else if (event.key === 'Tab') trapModalTab(event, s.root);
+            };
+        }
+
+        function close() {
+            const s = active;
+            if (!s) return;
+            active = null;
+            window.removeEventListener('focus', s.onFocus);
+            try {
+                if (s.launching && ReadingMode.pendingOpen?.source === 'library') ReadingMode.cancelOpen();
+                s.root.close?.();
+                s.root.remove();
+                const trigger = s.anchor?.isConnected ? s.anchor : document.getElementById('nh-library-nav-btn');
+                trigger?.focus({ preventScroll: true });
+            } finally {
+                OverlayScrollLock.release('library');
+            }
+        }
+
+        async function open(initialTab = 'continue', trigger = document.activeElement) {
+            const tab = initialTab === 'readLater' ? 'later' : initialTab;
+            if (active) {
+                choose(active, tab);
+                return refresh(active);
+            }
+            ensureReadingLibraryStyles();
+            const anchor = trigger || document.getElementById('nh-library-nav-btn');
+            const s = { anchor, version: 0, buttons: {}, formatter: new Intl.RelativeTimeFormat(getSettingsLanguage()) };
+            build(s);
+            active = s;
+            s.onFocus = () => { if (active === s && !s.busy) void refresh(s); };
+            try {
+                OverlayScrollLock.acquire('library', { anchor });
+                document.body.appendChild(s.root);
+                if (s.root.showModal) s.root.showModal();
+                else s.root.setAttribute('open', '');
+                choose(s, tab);
+                OverlayScrollLock.ensurePosition();
+                window.addEventListener('focus', s.onFocus);
+                await refresh(s);
+            } catch (error) {
+                close();
+                throw error;
+            }
+        }
+
+        return { open, close, isOpen: () => !!active, recordOpen, toggleReadLater };
+    })();
+
     function readerText(key, zh, en) {
         const value = getUIText(key);
         return value && value !== key ? value : Config.get('settingsLanguage') === 'en' ? en : zh;
@@ -11899,6 +14494,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 fit: 'M3 4v16M21 4v16M6 12h12M9 9l-3 3 3 3M15 9l3 3-3 3',
                 autoscroll: 'M6 4l12 8-12 8Z',
                 fullscreen: 'M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5',
+                thumbnails: 'M3 3h7v7H3ZM14 3h7v7h-7ZM3 14h7v7H3ZM14 14h7v7h-7Z',
                 prev: 'M6 15l6-6 6 6',
                 next: 'M6 9l6 6 6-6',
                 adjust: 'M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0'
@@ -11923,6 +14519,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                     </div>`;
             };
             const label = key => getUIText('reading_mode_' + key);
+            const thumbnailsLabel = readerText('reading_mode_thumbnails', '缩略图', 'Thumbnails');
             const button = (group, value, content) => `<button type="button" class="nh-reading-choice"
                 data-choice="${group}" data-value="${value}" aria-pressed="false">${content}</button>`;
             const choices = (name, buttons) => `<div class="nh-reading-tool-field">
@@ -11951,6 +14548,11 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                     </div>
                 </div>
                 <div class="nh-reading-corner" hidden></div>
+                <div class="nh-reading-jump-back" inert>
+                    <button type="button" class="nh-reading-action nh-reading-return"></button>
+                    <button type="button" class="nh-reading-action nh-reading-return-dismiss"
+                        aria-label="${readerText('reading_mode_dismiss', '关闭', 'Close')}">×</button>
+                </div>
                 <div class="nh-reading-scrollbar">
                     <div class="nh-reading-scrollbar-popper"></div>
                     <div class="nh-reading-scrollbar-track">
@@ -11969,7 +14571,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                     </div>
                     <div class="nh-reading-topbar">
                         ${action('close', 'reading_mode_close', 'reading_mode_close', 'reading_mode_short_close')}
-                        <div class="nh-reading-title"></div>
+                        <div class="nh-reading-title">
+                            <div class="nh-reading-title-text"></div>
+                            <div class="nh-reading-extra-actions"><div class="nh-reading-favorite"></div></div>
+                        </div>
                     </div>
                     <div class="nh-reading-dock">
                         <div class="nh-reading-adjustments" id="nh-reading-adjustments" hidden>
@@ -12000,6 +14605,11 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                             </label>
                             ${action('next', 'reading_mode_next')}
                             <input class="nh-reading-range nh-reading-seek" type="range" min="1" max="${totalPages}" value="1" aria-label="${getUIText('reading_mode_tool_page_label')}">
+                            <button type="button" class="nh-reading-action nh-reading-thumbnails" hidden
+                                title="${thumbnailsLabel}" aria-label="${thumbnailsLabel}" aria-haspopup="dialog"
+                                aria-controls="nh-reading-thumbnails" aria-expanded="false">
+                                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="${icons.thumbnails}"/></svg>
+                            </button>
                         </div>
                         <div class="nh-reading-actions">
                             ${action('fit', 'reading_mode_fit_width', 'reading_mode_fit_tip', 'reading_mode_short_width')}
@@ -12024,9 +14634,16 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.retryButtons = queryAll(overlay, '[data-reader-action="retry-all"]');
             this.failureRows = new Map();
             this.seekNode = queryOne(overlay, '.nh-reading-seek');
+            this.thumbnailsButton = queryOne(overlay, '.nh-reading-thumbnails');
+            this.jumpBack = queryOne(overlay, '.nh-reading-jump-back');
+            this.returnButton = queryOne(overlay, '.nh-reading-return');
+            this.dismissReturnButton = queryOne(overlay, '.nh-reading-return-dismiss');
             this.adjustButtonNode = queryOne(overlay, '.nh-reading-adjust');
             this.adjustmentsNode = queryOne(overlay, '.nh-reading-adjustments');
             this.titleNode = queryOne(overlay, '.nh-reading-title');
+            this.titleText = queryOne(overlay, '.nh-reading-title-text');
+            this.extraActions = queryOne(overlay, '.nh-reading-extra-actions');
+            this.favoriteMount = queryOne(overlay, '.nh-reading-favorite');
             this.scrollbarRoot = queryOne(overlay, '.nh-reading-scrollbar');
             this.scrollbarTrack = queryOne(overlay, '.nh-reading-scrollbar-track');
             this.scrollbarThumb = queryOne(overlay, '.nh-reading-scrollbar-thumb');
@@ -12044,6 +14661,17 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.scrollbarItems = new Map();
             this.pageStates = new Map();
             this.syncScrollbarItems();
+        }
+
+        showJumpBack(page) {
+            if (page) {
+                this.returnButton.textContent = readerText('reading_mode_jump_back', '返回第 {page} 页', 'Back to page {page}')
+                    .replace('{page}', page);
+            } else if (this.jumpBack.contains(document.activeElement)) {
+                this.overlay.focus({ preventScroll: true });
+            }
+            this.jumpBack.inert = !page;
+            this.jumpBack.classList.toggle('is-visible', !!page);
         }
 
         setFailuresVisible(visible) {
@@ -12143,6 +14771,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 
         updateScrollbarItem(pageNumber, loadState) {
             this.pageStates.set(Number(pageNumber), loadState);
+            this.thumbnails?.updateState(Number(pageNumber));
             const item = this.segmentFor(Number(pageNumber));
             if (item) this.paintSegment(item);
         }
@@ -12505,6 +15134,271 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         }
     }
 
+    // 独立于正文的滚动窗口和下载队列。只有选中页码才通知阅读器跳转。
+    class ReaderThumbnails {
+        constructor(meta, view, { select, dismiss }) {
+            this.pages = meta.pages;
+            this.view = view;
+            this.cards = new Map();
+            this.running = new Set();
+            this.queue = [];
+            const panel = this.panel = document.createElement('div');
+            panel.id = 'nh-reading-thumbnails';
+            panel.hidden = true;
+            panel.setAttribute('role', 'dialog');
+            panel.setAttribute('aria-modal', 'true');
+            panel.setAttribute('aria-labelledby', 'nh-reading-thumb-heading');
+            panel.innerHTML = `
+                <div class="nh-reading-thumb-sheet">
+                    <div class="nh-reading-thumb-header">
+                        <strong id="nh-reading-thumb-heading"></strong>
+                        <span></span>
+                        <button type="button" class="nh-reading-action"></button>
+                    </div>
+                    <div class="nh-reading-thumb-scroll" tabindex="-1">
+                        <div class="nh-reading-thumb-grid"></div>
+                    </div>
+                </div>`;
+            this.scroller = queryOne(panel, '.nh-reading-thumb-scroll');
+            this.grid = queryOne(panel, '.nh-reading-thumb-grid');
+            this.closeButton = queryOne(panel, 'button');
+            this.closeButton.textContent = readerText('reading_mode_dismiss', '关闭', 'Close');
+            queryOne(panel, 'strong').textContent = view.thumbnailsButton.title;
+            panel.addEventListener('click', event => {
+                event.stopPropagation();
+                if (event.target === panel || event.target === this.closeButton) return dismiss();
+                const card = event.target.closest('.nh-reading-thumb-card');
+                if (card) select(Number(card.dataset.page));
+            });
+            this.scroller.addEventListener('scroll', () => this.render(), { passive: true });
+            this.resize = new ResizeObserver(() => this.layout());
+            view.overlay.appendChild(panel);
+            view.thumbnailsButton.hidden = false;
+        }
+
+        get isOpen() { return !this.panel.hidden; }
+
+        open(page) {
+            if (this.isOpen) return;
+            this.page = page;
+            this.panel.hidden = false;
+            this.view.thumbnailsButton.setAttribute('aria-expanded', 'true');
+            this.view.scrollContainer.inert = this.view.toolRoot.inert = true;
+            this.view.jumpBack.inert = true;
+            queryOne(this.panel, 'span').textContent = page + ' / ' + this.pages.length;
+            this.layout(page);
+            this.resize.observe(this.scroller);
+            this.cards.get(page)?.button.focus({ preventScroll: true });
+        }
+
+        close() {
+            if (!this.isOpen) return;
+            this.panel.hidden = true;
+            this.resize.disconnect();
+            this.view.thumbnailsButton.setAttribute('aria-expanded', 'false');
+            this.view.scrollContainer.inert = this.view.toolRoot.inert = false;
+            this.view.jumpBack.inert = !this.view.jumpBack.classList.contains('is-visible');
+            this.queue.length = 0;
+            for (const card of this.cards.values()) this.cancel(card);
+            this.cards.clear();
+            this.first = this.last = null;
+            this.grid.replaceChildren();
+        }
+
+        layout(center) {
+            if (!this.isOpen) return;
+            const compact = this.view.compact.matches;
+            const columns = compact ? (this.scroller.clientWidth >= 500 ? 4 : 3) : 5;
+            const stride = compact ? 142 : 156;
+            // 在修改总高度前保存中心行，避免旋转时滚动位置被新高度截断。
+            const previousCenter = this.columns && 1 + Math.floor((this.scroller.scrollTop + this.height / 2) / this.stride) * this.columns;
+            this.grid.style.height = Math.ceil(this.pages.length / columns) * stride + 'px';
+            const height = this.scroller.clientHeight;
+            const limit = compact || ImageLoader.mobile() ? 2 : 4;
+            if (!center && this.columns === columns && this.height === height && this.limit === limit) return;
+            this.columns = columns;
+            this.stride = stride;
+            this.height = height;
+            this.limit = limit;
+            while (this.running.size > limit) this.cancel(this.running.values().next().value);
+            this.grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
+            this.grid.style.gridAutoRows = (stride - 10) + 'px';
+            this.first = this.last = null;
+            this.centerOn(center || previousCenter || this.page);
+        }
+
+        centerOn(page) {
+            const row = Math.floor((page - 1) / this.columns);
+            this.scroller.scrollTop = Math.max(0, (row + 0.5) * this.stride - this.height / 2);
+            this.render();
+        }
+
+        render() {
+            if (!this.isOpen) return;
+            const scrollTop = Math.max(0, this.scroller.scrollTop);
+            const firstRow = Math.max(0, Math.floor(scrollTop / this.stride) - 1);
+            const endRow = Math.ceil((scrollTop + this.height) / this.stride) + 1;
+            const first = firstRow * this.columns + 1;
+            const last = Math.min(this.pages.length, endRow * this.columns);
+            if (first === this.first && last === this.last) return;
+            this.first = first;
+            this.last = last;
+            this.grid.style.paddingTop = firstRow * this.stride + 'px';
+            for (const [page, card] of this.cards) {
+                if (page >= first && page <= last) continue;
+                if (card.button === document.activeElement) this.scroller.focus({ preventScroll: true });
+                this.cancel(card);
+                card.button.remove();
+                this.cards.delete(page);
+            }
+
+            // 只插入新行，交集内的焦点、图片和在途请求原样保留。
+            let next = null;
+            for (let page = last; page >= first; page--) {
+                let card = this.cards.get(page);
+                if (!card) {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'nh-reading-thumb-card';
+                    button.dataset.page = String(page);
+                    if (page === this.page) button.setAttribute('aria-current', 'page');
+                    const number = document.createElement('span');
+                    number.textContent = String(page);
+                    button.appendChild(number);
+                    this.grid.insertBefore(button, next);
+                    card = { page, button };
+                    this.cards.set(page, card);
+                    this.paint(card);
+                }
+                next = card.button;
+            }
+            const middle = ((scrollTop + this.height / 2) / this.stride) * this.columns + 0.5;
+            this.queue = [...this.cards.values()].sort((a, b) => Math.abs(a.page - middle) - Math.abs(b.page - middle));
+            this.updatePriority();
+        }
+
+        paint({ page, button }) {
+            const failed = this.view.pageStates.get(page) === 'error';
+            button.classList.toggle('is-error', failed);
+            button.setAttribute('aria-label', failed
+                ? readerText('reading_mode_thumbnail_error', '第 {page} 页原图加载失败', 'Page {page} failed to load').replace('{page}', page)
+                : readerPageLabel(page));
+        }
+
+        updateState(page) {
+            if (!this.isOpen) return;
+            const card = this.cards.get(page);
+            if (card) this.paint(card);
+            this.updatePriority();
+        }
+
+        foregroundBusy() {
+            const { pageStates, pagesRoot, scrollContainer, activePage } = this.view;
+            if (pageStates.get(activePage) === 'loading') return true;
+            // 横页可能多页同屏。只检查正文可见范围，后台预读不阻塞目录。
+            const top = scrollContainer.scrollTop;
+            const bottom = top + scrollContainer.clientHeight;
+            for (const step of [-1, 1]) {
+                for (let page = activePage + step; ; page += step) {
+                    const figure = pagesRoot.children[page - 1];
+                    if (!figure || figure.offsetTop >= bottom || figure.offsetTop + figure.offsetHeight <= top) break;
+                    if (pageStates.get(page) === 'loading') return true;
+                }
+            }
+            return false;
+        }
+
+        updatePriority() {
+            if (this.foregroundBusy()) {
+                for (const card of this.running) this.cancel(card);
+                return;
+            }
+            this.pump();
+        }
+
+        thumbnailUrl(page) {
+            const data = this.pages[page - 1];
+            const path = typeof data?.thumbnail === 'string' ? data.thumbnail.trim() : '';
+            if (!path || path === data.path) return '';
+            try {
+                const url = buildThumbCandidateUrls(path)[0];
+                return url !== data.path ? url : '';
+            } catch {
+                // 页面提供的 CDN 接口可能失效。保留页码，不让它打断正文的状态更新。
+                return '';
+            }
+        }
+
+        pump() {
+            for (const card of this.queue) {
+                if (this.running.size >= this.limit) break;
+                if (card.done || card.image) continue;
+                // 缺少缩略图时只留页码，绝不走正文的 URL 解析或下载管线。
+                const url = this.thumbnailUrl(card.page);
+                if (!url) {
+                    card.done = true;
+                    continue;
+                }
+                const image = card.image = document.createElement('img');
+                image.alt = '';
+                image.hidden = true;
+                image.fetchPriority = 'low';
+                image.decoding = 'async';
+                image.referrerPolicy = 'no-referrer';
+                const finish = loaded => {
+                    if (card.image !== image || !this.running.delete(card)) return;
+                    clearTimeout(card.timer);
+                    image.onload = image.onerror = null;
+                    card.done = true;
+                    if (loaded) {
+                        image.hidden = false;
+                        card.button.classList.add('has-image');
+                    } else this.cancel(card);
+                    this.pump();
+                };
+                this.running.add(card);
+                card.button.appendChild(image);
+                image.onload = () => finish(true);
+                image.onerror = () => finish(false);
+                card.timer = setTimeout(image.onerror, 12000);
+                image.src = url;
+            }
+        }
+
+        cancel(card) {
+            const image = card.image;
+            if (!image) return;
+            this.running.delete(card);
+            clearTimeout(card.timer);
+            card.image = null;
+            image.onload = image.onerror = null;
+            image.removeAttribute('src');
+            image.remove();
+        }
+
+        handleKeydown(event) {
+            if (event.ctrlKey || event.metaKey || event.altKey) return;
+            const target = document.activeElement;
+            const center = Math.floor((this.scroller.scrollTop + this.height / 2) / this.stride) * this.columns + 1;
+            const page = Number(target?.dataset.page) || Math.min(this.pages.length, center);
+            const step = Math.max(1, Math.floor(this.height / this.stride)) * this.columns;
+            const moves = {
+                ArrowLeft: -1, ArrowRight: 1, ArrowUp: -this.columns, ArrowDown: this.columns,
+                PageUp: -step, PageDown: step, Home: 1 - page, End: this.pages.length - page
+            };
+            if (event.key === 'Tab') {
+                event.preventDefault();
+                if (target !== this.closeButton) this.closeButton.focus();
+                else this.cards.get(page)?.button.focus();
+            } else if (Object.hasOwn(moves, event.key)) {
+                event.preventDefault();
+                const next = Math.min(this.pages.length, Math.max(1, page + moves[event.key]));
+                if (!this.cards.has(next)) this.centerOn(next);
+                this.cards.get(next)?.button.focus();
+            }
+        }
+    }
+
     const ReadingMode = {
         view: null,
         images: null,
@@ -12536,6 +15430,9 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         keydownHandler: null,
         scrollbarPointerId: null,
         isDraggingScrollbar: false,
+        scrollbarOrigin: null,
+        jumpStack: [],
+        jumpDestination: null,
         currentGalleryId: '',
         currentPage: 1,
         totalPages: 0,
@@ -12607,7 +15504,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 
         persistProgress() {
             if (!this.currentGalleryId || !this.totalPages) return;
-            const preserve = this.source === 'preview' && !this.hasChangedPage;
+            const preserve = this.isExternalEntry() && !this.hasChangedPage;
             if (preserve && (this.currentPage === 1 || ReadingModeStorage.get(this.currentGalleryId))) return;
             ReadingModeStorage.set(this.currentGalleryId, {
                 page: this.currentPage,
@@ -12726,6 +15623,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         },
 
         hideTools(options = {}) {
+            if (this.view.thumbnails?.isOpen) return;
             const force = options.force === true;
             if (!force && (!this.view.adjustmentsNode?.hidden || this.view.failurePanel?.hidden === false)) return;
             if (!force && (this.isDraggingScrollbar || this.view.toolRoot?.matches(':active'))) {
@@ -12977,7 +15875,30 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             }
         },
 
+        openThumbnails() {
+            const panel = this.view?.thumbnails;
+            if (!panel || panel.isOpen || this.isDraggingScrollbar) return;
+            this.stopAutoScroll();
+            // 终止尚未结束的平滑翻页，面板滚动不会传递给正文。
+            this.scrollContainer.scrollTo({ top: this.scrollContainer.scrollTop, behavior: 'instant' });
+            this.syncCurrentPage();
+            this.clearToolAutoHideTimer();
+            panel.open(this.currentPage);
+        },
+
+        closeThumbnails() {
+            this.view.thumbnails.close();
+            this.showTools();
+            const view = this.view;
+            const target = view.compact.matches && !view.adjustmentsNode.hidden ? view.adjustButtonNode : view.thumbnailsButton;
+            target.focus({ preventScroll: true });
+        },
+
         requestClose() {
+            if (this.view.thumbnails?.isOpen) {
+                this.closeThumbnails();
+                return;
+            }
             if (this.view.failurePanel?.hidden === false) {
                 this.view.setFailuresVisible(false);
                 this.scheduleToolsAutoHide();
@@ -13040,7 +15961,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 return;
             }
             if (input === this.view.toolPageInputNode || input === this.view.seekNode) {
-                this.scrollToPage(Math.round(input.valueAsNumber));
+                this.jumpToPage(Math.round(input.valueAsNumber));
                 this.view.toolPageInputNode.value = this.currentPage;
             } else {
                 const range = queryOne(input.closest('.nh-reading-tool-field'), '[data-tool]');
@@ -13161,12 +16082,16 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             }
         },
 
+        isExternalEntry(source = this.source) {
+            return source === 'preview' || source === 'library';
+        },
+
         ensureEntryButton() {
             const existing = document.getElementById('nh-reading-mode-btn');
             if (this.pendingOpen && (this.pendingOpen.route !== location.href || !this.isEnabled())) this.cancelOpen();
             if (!isGalleryDetailRoute() || !this.isEnabled()) {
                 existing?.remove();
-                if (!this.isEnabled() || (this.view && this.source !== 'preview')) this.close();
+                if (!this.isEnabled() || (this.view && !this.isExternalEntry())) this.close();
                 return;
             }
 
@@ -13203,7 +16128,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 
         unmountGalleryDetail() {
             document.getElementById('nh-reading-mode-btn')?.remove();
-            if ((this.pendingOpen?.source || this.source) !== 'preview') this.close();
+            if (!this.isExternalEntry(this.pendingOpen?.source || this.source)) this.close();
         },
 
         scrollbarGeometry() {
@@ -13258,11 +16183,49 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 
         setCurrentPage(page) {
             this.currentPage = page;
+            if (!this.isDraggingScrollbar && this.jumpDestination != null && Math.abs(page - this.jumpDestination) >= 3) {
+                this.jumpDestination = null;
+                this.view.showJumpBack(null);
+            }
             // 只记实际页码变化。翻回起始页也仍然属于已翻页会话。
             if (page !== this.initialPage) this.hasChangedPage = true;
         },
 
-        scrollToPage(pageNumber, behavior = 'auto') {
+        capturePosition() {
+            const page = this.currentPage;
+            const figure = this.pagesRoot.children[page - 1];
+            if (!figure?.offsetHeight) return null;
+            // 当前页按视口上部判定，页首还在视口内时保留负偏移，返回时才能对齐同一屏。
+            return { page, ratioWithinPage: (this.scrollContainer.scrollTop - figure.offsetTop) / figure.offsetHeight };
+        },
+
+        rememberJump(origin) {
+            if (!origin || Math.abs(this.currentPage - origin.page) < 2) return;
+            this.jumpStack.push(origin);
+            if (this.jumpStack.length > 10) this.jumpStack.shift();
+            this.jumpDestination = this.currentPage;
+            this.view.showJumpBack(origin.page);
+        },
+
+        jumpToPage(page) {
+            this.stopAutoScroll();
+            this.syncCurrentPage();
+            const origin = this.capturePosition();
+            this.scrollToPage(page);
+            this.rememberJump(origin);
+        },
+
+        returnFromJump() {
+            const origin = this.jumpStack.pop();
+            if (!origin) return;
+            this.stopAutoScroll();
+            this.jumpDestination = null;
+            this.scrollToPage(origin.page, 'instant', origin.ratioWithinPage);
+            if (this.jumpStack.length) this.jumpDestination = this.currentPage;
+            this.view.showJumpBack(this.jumpStack.at(-1)?.page);
+        },
+
+        scrollToPage(pageNumber, behavior = 'auto', ratioWithinPage = 0) {
             const normalized = Math.max(1, Math.min(this.totalPages, Math.round(Number(pageNumber)) || 1));
             const target = this.pagesRoot.children[normalized - 1];
             if (!target) return;
@@ -13271,15 +16234,17 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.view.updateActiveScrollbarItem(normalized);
             this.scheduleSaveProgress();
             const scroller = this.scrollContainer;
-            scroller.scrollTo({ top: target.offsetTop, behavior });
+            const offset = ratioWithinPage ? ratioWithinPage * target.offsetHeight : 0;
+            scroller.scrollTo({ top: target.offsetTop + offset, behavior });
             // 跳转后再按实际视口保留可见页，避免保留上一屏的排队请求。
             if (!this.isDraggingScrollbar) this.images.primeNearbyImages(normalized - 1, 'jump');
             this.updateScrollbarThumb();
-            this.layoutScrollTop = behavior === 'auto' ? scroller.scrollTop : null;
+            this.layoutScrollTop = behavior === 'smooth' ? null : scroller.scrollTop;
             this.rememberResizeAnchor();
         },
 
         beginScrollbarDrag(pointerId) {
+            this.scrollbarOrigin = this.capturePosition();
             this.pauseImages();
             this.scrollbarPointerId = pointerId;
             this.isDraggingScrollbar = true;
@@ -13293,6 +16258,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.view.grabOffset = null;
             this.view.scrollbarRoot?.classList.remove('is-dragging');
             this.resumeImages();
+            this.scrollbarOrigin = null;
         },
 
         handleScrollbarPointerDown(event) {
@@ -13302,6 +16268,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.stopAutoScroll();
             const root = this.view.scrollbarRoot;
             root.setPointerCapture(event.pointerId);
+            this.syncCurrentPage();
             this.beginScrollbarDrag(event.pointerId);
             this.pointAtScrollbar(event.clientY, true);
         },
@@ -13317,8 +16284,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         finishScrollbarPointer(event) {
             if (this.scrollbarPointerId !== event.pointerId) return;
             event.stopPropagation();
+            const origin = this.scrollbarOrigin;
             if (event.type === 'pointerup') this.pointAtScrollbar(event.clientY, true);
             this.endScrollbarDrag(event.pointerId);
+            if (event.type === 'pointerup') this.rememberJump(origin);
             if (event.type !== 'pointerup' || event.pointerType !== 'mouse'
                 || !this.view.scrollbarRoot.matches(':hover')) this.clearScrollbarHover();
         },
@@ -13374,7 +16343,12 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             };
             if (event.key === 'Escape') {
                 consume();
-                this.requestClose();
+                if (!event.repeat) this.requestClose();
+                return;
+            }
+            if (this.view.thumbnails?.isOpen) {
+                event.stopImmediatePropagation?.();
+                this.view.thumbnails.handleKeydown(event);
                 return;
             }
 
@@ -13385,6 +16359,9 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                     .filter(node => node.getClientRects().length);
                 // 页内重试和收尾操作仅在当前视口参与 Tab，避免从开头跳到几百页后。
                 if (panel.hidden) {
+                    if (!this.view.jumpBack.inert && this.view.adjustmentsNode.hidden) {
+                        controls.push(this.view.returnButton, this.view.dismissReturnButton);
+                    }
                     const { top, bottom } = this.scrollContainer.getBoundingClientRect();
                     for (const button of queryAll(this.scrollContainer, 'button:enabled')) {
                         const rect = button.getBoundingClientRect();
@@ -13546,8 +16523,27 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.images = new ReaderImages(meta, this.view);
             this.setToolsVisible(false);
             this.applyOverlayPreferences();
-            this.view.titleNode.textContent = meta.title || this.getDetailTitle() || document.title;
-            this.view.titleNode.title = this.view.titleNode.textContent;
+            this.view.titleText.textContent = meta.title || (this.source === 'library'
+                ? '#' + this.currentGalleryId : this.getDetailTitle() || document.title);
+            this.view.titleNode.title = this.view.titleText.textContent;
+            if (typeof ReaderThumbnails === 'function') {
+                this.view.thumbnails = new ReaderThumbnails(meta, this.view, {
+                    select: page => {
+                        this.view.thumbnails.close();
+                        this.hideTools({ force: true });
+                        this.overlay.focus({ preventScroll: true });
+                        this.jumpToPage(page);
+                    },
+                    dismiss: () => this.closeThumbnails()
+                });
+                this.view.thumbnailsButton.addEventListener('click', () => this.openThumbnails());
+            }
+            this.view.returnButton.addEventListener('click', () => this.returnFromJump());
+            this.view.dismissReturnButton.addEventListener('click', () => {
+                this.jumpStack.length = 0;
+                this.jumpDestination = null;
+                this.view.showJumpBack(null);
+            });
             this.bindToolLayout();
             this.view.seekNode.disabled = this.totalPages <= 1;
             this.view.adjustButtonNode.setAttribute('aria-controls', this.view.adjustmentsNode.id);
@@ -13641,6 +16637,12 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             });
 
             document.body.appendChild(overlay);
+            if (this.view.favoriteMount && typeof FavoriteService !== 'undefined' && typeof FavoriteService?.mountButton === 'function') {
+                this.view.favoriteButton = FavoriteService.mountButton(this.currentGalleryId, {
+                    compact: true, className: 'nh-reading-action'
+                });
+                this.view.favoriteMount.appendChild(this.view.favoriteButton);
+            }
             document.documentElement.classList.add('nh-reading-open');
             document.body.classList.add('nh-reading-open');
             overlay.focus({ preventScroll: true });
@@ -13659,8 +16661,9 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         async openGallery({ galleryId, startPage, source = 'detail', returnFocus, previewSessionId }) {
             galleryId = String(galleryId || '');
             if (!/^\d+$/.test(galleryId) || this.isOpen() || !this.isEnabled()) return;
-            if (source !== 'preview' && galleryId !== getCurrentGalleryIdFromLocation()) return;
-            if (this.pendingOpen?.galleryId === galleryId && this.pendingOpen.route === location.href) return;
+            if (!this.isExternalEntry(source) && galleryId !== getCurrentGalleryIdFromLocation()) return;
+            if (this.pendingOpen?.galleryId === galleryId && this.pendingOpen.source === source
+                && this.pendingOpen.route === location.href) return;
             Styles.ensureFeatureStyles('readingMode');
 
             // 对象身份区分 A → B → A 的不同请求，旧请求也不能清掉新按钮的加载态。
@@ -13684,7 +16687,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 
                 this.source = source;
                 this.route = request.route;
-                this.returnFocus = returnFocus || (source === 'preview' ? document.activeElement : entryButton);
+                this.returnFocus = returnFocus || (this.isExternalEntry(source) ? document.activeElement : entryButton);
                 this.currentGalleryId = galleryId;
                 this.totalPages = meta.pages.length;
                 this.currentPage = 1;
@@ -13735,6 +16738,12 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
                 this.bindPopstate();
                 this.restoreProgress(startPage);
                 this.bindCloseWatcher();
+                // 阅读中心可独立装载。记录失败不应让已挂载的阅读器退出。
+                void Promise.resolve().then(() => {
+                    if (typeof ReadingLibraryUI !== 'undefined' && typeof ReadingLibraryUI?.recordOpen === 'function') {
+                        return ReadingLibraryUI.recordOpen(meta);
+                    }
+                }).catch(error => console.warn('[nHentai Pro] Failed to record reader open', error));
                 return true;
             } catch (error) {
                 if (!isCurrent()) return;
@@ -13753,6 +16762,11 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         close({ fromNavigation = false, failed = false } = {}) {
             this.cancelOpen();
             if (!this.view) return;
+            this.view.favoriteButton?.dispose();
+            this.view.thumbnails?.close();
+            this.jumpStack.length = 0;
+            this.jumpDestination = null;
+            this.scrollbarOrigin = null;
             if (!failed) {
                 this.syncCurrentPage();
                 this.persistProgress();
@@ -13782,7 +16796,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             this.overlay?.remove();
             if (!fromNavigation && this.returnFocus?.isConnected) this.returnFocus.focus?.({ preventScroll: true });
             this.returnFocus = null;
-            if (this.source === 'preview' && !failed && this.progressChanged) {
+            if (this.isExternalEntry() && !failed && this.progressChanged) {
                 applyReadingProgressBadges(getGalleryNodes(document), this.currentGalleryId);
             }
             this.sessionId = null;
@@ -14457,6 +17471,94 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             }
         }
 
+        function mountQuickActions(s, bar) {
+            const { id, root } = s;
+            const { signal } = s.controller;
+            const quick = document.createElement('div');
+            quick.className = 'nh-light-quick';
+            const current = () => !signal.aborted && isSessionCurrent(s.sessionId);
+            const error = message => {
+                if (!current()) return;
+                const toast = showToast(message, { type: 'error' });
+                if (toast) {
+                    toast.setAttribute('role', 'alert');
+                    root.append(toast);
+                }
+            };
+            function iconButton(name, path) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'nh-light-' + name;
+                button.innerHTML = '<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">' + path + '</svg>';
+                quick.append(button);
+                return button;
+            }
+            if (typeof FavoriteService !== 'undefined' && typeof FavoriteService?.mountButton === 'function') {
+                quick.append(FavoriteService.mountButton(id, { compact: true, className: 'nh-light-favorite', signal }));
+            }
+            const library = typeof ReadingLibrary !== 'undefined' ? ReadingLibrary : null;
+            const ui = typeof ReadingLibraryUI !== 'undefined' ? ReadingLibraryUI : null;
+            const writer = typeof ui?.toggleReadLater === 'function' ? ui : library;
+            if (typeof writer?.toggleReadLater === 'function') {
+                const mark = iconButton('later', '<path d="M5 3h14v18l-7-5-7 5z"/>');
+                const render = on => {
+                    mark.title = on ? previewLabel('preview_later_remove', '移出稍后阅读', 'Remove from Read Later')
+                        : previewLabel('preview_later_add', '稍后阅读', 'Read Later');
+                    mark.setAttribute('aria-label', mark.title);
+                    if (typeof on === 'boolean') mark.setAttribute('aria-pressed', String(on));
+                    else mark.removeAttribute('aria-pressed');
+                };
+                async function update(toggle) {
+                    if (!current() || mark.disabled) return;
+                    mark.disabled = true;
+                    try {
+                        let on;
+                        if (toggle) {
+                            const meta = s.meta;
+                            on = await writer.toggleReadLater(id, {
+                                title: meta?.title || root.querySelector('#nh-preview-title').textContent,
+                                thumbnail: meta?.thumbnail || '', total: meta?.total || meta?.pages?.length || 0,
+                                languageIds: (meta?.tags || []).filter(tag => tag.type === 'language').map(tag => tag.id)
+                            });
+                        }
+                        if (typeof on !== 'boolean' && typeof library?.isReadLater === 'function') {
+                            on = await library.isReadLater(id);
+                        }
+                        if (current()) render(on);
+                    } catch {
+                        error(previewLabel('preview_later_error', '无法更新稍后阅读，请重试', 'Could not update Read Later. Try again.'));
+                    } finally {
+                        mark.disabled = false;
+                    }
+                }
+                render();
+                mark.onclick = () => update(true);
+                void update(false);
+            }
+            if (typeof GalleryBlocklist !== 'undefined' && typeof GalleryBlocklist?.block === 'function') {
+                const block = iconButton('block', '<circle cx="12" cy="12" r="9"/><path d="M6 6l12 12"/>');
+                const failed = () => error(previewLabel('preview_block_error', '屏蔽失败，请重试', 'Could not block this gallery. Try again.'));
+                block.title = previewLabel('preview_block', '屏蔽这本作品', 'Block this gallery');
+                block.setAttribute('aria-label', block.title);
+                block.onclick = async () => {
+                    if (!current() || block.disabled) return;
+                    block.disabled = true;
+                    try {
+                        const title = s.meta?.title || root.querySelector('#nh-preview-title').textContent;
+                        const result = await GalleryBlocklist.block(id, title);
+                        if (active !== s) return;
+                        if (result !== false || GalleryBlocklist.has?.(id)) close();
+                        else failed();
+                    } catch {
+                        failed();
+                    } finally {
+                        block.disabled = false;
+                    }
+                };
+            }
+            if (quick.childElementCount) bar.append(quick);
+        }
+
         function initialize(s, link, failed) {
             const { root, btn, id, sessionId } = s;
             const { signal } = s.controller;
@@ -14472,10 +17574,12 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             tags.setAttribute('aria-controls', drawer.id);
             tags.setAttribute('aria-expanded', 'false');
             actions.hidden = !ReadingMode.isEnabled();
-            (supportsPopupPreview() ? $('.nh-light-top') : $('.nh-light-bottom')).append(actions);
+            const bar = supportsPopupPreview() ? $('.nh-light-top') : $('.nh-light-bottom');
             document.body.append(root);
             document.documentElement.classList.add('nh-preview-open');
             root.showModal();
+            mountQuickActions(s, bar);
+            bar.append(actions);
             OverlayScrollLock.ensurePosition();
             requestAnimationFrame(() => {
                 if (active !== s) return;
@@ -15516,7 +18620,12 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     }
 
     // ===== 7. 启动流程与动态观察器 =====
-    const managedObserverSelector = '#nh-reading-overlay, #nh-settings-overlay, #nh-preview-modal, .nh-preview-popup, #nh-dev-panel, #nh-toast-root, .nh-tag-blacklist-btn, #nh-infinite-sentinel, .nh-scroll-page-marker';
+    const managedObserverSelector = [
+        '#nh-reading-overlay', '#nh-settings-overlay', '#nh-preview-modal', '.nh-preview-popup',
+        '#nh-dev-panel', '#nh-toast-root', '.nh-tag-blacklist-btn', '#nh-infinite-sentinel', '.nh-scroll-page-marker',
+        '#nh-library-overlay', '#nh-block-manager', '#nh-gallery-filters', '#nh-block-detail',
+        '.nh-explore-bar', '.nh-related-actions', '.nh-related-badge'
+    ].join(', ');
     const isManagedMutation = node => Boolean(node?.closest?.(managedObserverSelector));
 
     function getTopLevelObservedNodes(nodes) {
@@ -15572,6 +18681,8 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
             if (node.matches('#bigcontainer .buttons, #info .buttons') || node.querySelector('#bigcontainer .buttons, #info .buttons')) return true;
             if (node.closest?.('#info-container') || node.querySelector?.('#info-container')) return true;
             if (node.closest?.('#tags, #tag-container') || node.querySelector?.('#tags, #tag-container')) return true;
+            if (node.matches?.('#related-container, #related-container h2, #related-container h3')
+                || node.querySelector?.('#related-container')) return true;
             if (node.matches?.('.tag, .tagchip, .sort, h1')) return true;
             if (node.querySelector?.('.tag, .tagchip, .sort, h1')) return true;
             if (node.matches?.(GALLERY_SELECTORS.dynamicRoot)) return true;
@@ -15653,6 +18764,8 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     function initCoreUI() {
         Styles.inject();
         SiteBlacklist.init();
+        // 同步存储立即可用，GM4 回读完成后只更新受影响的卡片。
+        if (typeof GalleryBlocklist !== 'undefined') void GalleryBlocklist.init?.();
         Diagnostics.sync();
         setupSettingsUI();
         updatePageSettingsButton();
@@ -15807,7 +18920,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
         // 输入框里的方向键用于移动光标，组合键留给浏览器/站点。
         if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
         if (isEditableKeyTarget(e.target)) return;
-        if (document.getElementById('nh-settings-overlay') || document.getElementById('nh-preview-modal')) return;
+        if (OverlayScrollLock.isLocked()) return;
         if (hoveredGallery && !ReadingMode.overlay && !document.fullscreenElement) {
             if (e.key === 'ArrowRight') {
                 e.preventDefault();

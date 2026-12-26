@@ -1,0 +1,264 @@
+    // 独立于正文的滚动窗口和下载队列。只有选中页码才通知阅读器跳转。
+    class ReaderThumbnails {
+        constructor(meta, view, { select, dismiss }) {
+            this.pages = meta.pages;
+            this.view = view;
+            this.cards = new Map();
+            this.running = new Set();
+            this.queue = [];
+            const panel = this.panel = document.createElement('div');
+            panel.id = 'nh-reading-thumbnails';
+            panel.hidden = true;
+            panel.setAttribute('role', 'dialog');
+            panel.setAttribute('aria-modal', 'true');
+            panel.setAttribute('aria-labelledby', 'nh-reading-thumb-heading');
+            panel.innerHTML = `
+                <div class="nh-reading-thumb-sheet">
+                    <div class="nh-reading-thumb-header">
+                        <strong id="nh-reading-thumb-heading"></strong>
+                        <span></span>
+                        <button type="button" class="nh-reading-action"></button>
+                    </div>
+                    <div class="nh-reading-thumb-scroll" tabindex="-1">
+                        <div class="nh-reading-thumb-grid"></div>
+                    </div>
+                </div>`;
+            this.scroller = queryOne(panel, '.nh-reading-thumb-scroll');
+            this.grid = queryOne(panel, '.nh-reading-thumb-grid');
+            this.closeButton = queryOne(panel, 'button');
+            this.closeButton.textContent = readerText('reading_mode_dismiss', '关闭', 'Close');
+            queryOne(panel, 'strong').textContent = view.thumbnailsButton.title;
+            panel.addEventListener('click', event => {
+                event.stopPropagation();
+                if (event.target === panel || event.target === this.closeButton) return dismiss();
+                const card = event.target.closest('.nh-reading-thumb-card');
+                if (card) select(Number(card.dataset.page));
+            });
+            this.scroller.addEventListener('scroll', () => this.render(), { passive: true });
+            this.resize = new ResizeObserver(() => this.layout());
+            view.overlay.appendChild(panel);
+            view.thumbnailsButton.hidden = false;
+        }
+
+        get isOpen() { return !this.panel.hidden; }
+
+        open(page) {
+            if (this.isOpen) return;
+            this.page = page;
+            this.panel.hidden = false;
+            this.view.thumbnailsButton.setAttribute('aria-expanded', 'true');
+            this.view.scrollContainer.inert = this.view.toolRoot.inert = true;
+            this.view.jumpBack.inert = true;
+            queryOne(this.panel, 'span').textContent = page + ' / ' + this.pages.length;
+            this.layout(page);
+            this.resize.observe(this.scroller);
+            this.cards.get(page)?.button.focus({ preventScroll: true });
+        }
+
+        close() {
+            if (!this.isOpen) return;
+            this.panel.hidden = true;
+            this.resize.disconnect();
+            this.view.thumbnailsButton.setAttribute('aria-expanded', 'false');
+            this.view.scrollContainer.inert = this.view.toolRoot.inert = false;
+            this.view.jumpBack.inert = !this.view.jumpBack.classList.contains('is-visible');
+            this.queue.length = 0;
+            for (const card of this.cards.values()) this.cancel(card);
+            this.cards.clear();
+            this.first = this.last = null;
+            this.grid.replaceChildren();
+        }
+
+        layout(center) {
+            if (!this.isOpen) return;
+            const compact = this.view.compact.matches;
+            const columns = compact ? (this.scroller.clientWidth >= 500 ? 4 : 3) : 5;
+            const stride = compact ? 142 : 156;
+            // 在修改总高度前保存中心行，避免旋转时滚动位置被新高度截断。
+            const previousCenter = this.columns && 1 + Math.floor((this.scroller.scrollTop + this.height / 2) / this.stride) * this.columns;
+            this.grid.style.height = Math.ceil(this.pages.length / columns) * stride + 'px';
+            const height = this.scroller.clientHeight;
+            const limit = compact || ImageLoader.mobile() ? 2 : 4;
+            if (!center && this.columns === columns && this.height === height && this.limit === limit) return;
+            this.columns = columns;
+            this.stride = stride;
+            this.height = height;
+            this.limit = limit;
+            while (this.running.size > limit) this.cancel(this.running.values().next().value);
+            this.grid.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
+            this.grid.style.gridAutoRows = (stride - 10) + 'px';
+            this.first = this.last = null;
+            this.centerOn(center || previousCenter || this.page);
+        }
+
+        centerOn(page) {
+            const row = Math.floor((page - 1) / this.columns);
+            this.scroller.scrollTop = Math.max(0, (row + 0.5) * this.stride - this.height / 2);
+            this.render();
+        }
+
+        render() {
+            if (!this.isOpen) return;
+            const scrollTop = Math.max(0, this.scroller.scrollTop);
+            const firstRow = Math.max(0, Math.floor(scrollTop / this.stride) - 1);
+            const endRow = Math.ceil((scrollTop + this.height) / this.stride) + 1;
+            const first = firstRow * this.columns + 1;
+            const last = Math.min(this.pages.length, endRow * this.columns);
+            if (first === this.first && last === this.last) return;
+            this.first = first;
+            this.last = last;
+            this.grid.style.paddingTop = firstRow * this.stride + 'px';
+            for (const [page, card] of this.cards) {
+                if (page >= first && page <= last) continue;
+                if (card.button === document.activeElement) this.scroller.focus({ preventScroll: true });
+                this.cancel(card);
+                card.button.remove();
+                this.cards.delete(page);
+            }
+
+            // 只插入新行，交集内的焦点、图片和在途请求原样保留。
+            let next = null;
+            for (let page = last; page >= first; page--) {
+                let card = this.cards.get(page);
+                if (!card) {
+                    const button = document.createElement('button');
+                    button.type = 'button';
+                    button.className = 'nh-reading-thumb-card';
+                    button.dataset.page = String(page);
+                    if (page === this.page) button.setAttribute('aria-current', 'page');
+                    const number = document.createElement('span');
+                    number.textContent = String(page);
+                    button.appendChild(number);
+                    this.grid.insertBefore(button, next);
+                    card = { page, button };
+                    this.cards.set(page, card);
+                    this.paint(card);
+                }
+                next = card.button;
+            }
+            const middle = ((scrollTop + this.height / 2) / this.stride) * this.columns + 0.5;
+            this.queue = [...this.cards.values()].sort((a, b) => Math.abs(a.page - middle) - Math.abs(b.page - middle));
+            this.updatePriority();
+        }
+
+        paint({ page, button }) {
+            const failed = this.view.pageStates.get(page) === 'error';
+            button.classList.toggle('is-error', failed);
+            button.setAttribute('aria-label', failed
+                ? readerText('reading_mode_thumbnail_error', '第 {page} 页原图加载失败', 'Page {page} failed to load').replace('{page}', page)
+                : readerPageLabel(page));
+        }
+
+        updateState(page) {
+            if (!this.isOpen) return;
+            const card = this.cards.get(page);
+            if (card) this.paint(card);
+            this.updatePriority();
+        }
+
+        foregroundBusy() {
+            const { pageStates, pagesRoot, scrollContainer, activePage } = this.view;
+            if (pageStates.get(activePage) === 'loading') return true;
+            // 横页可能多页同屏。只检查正文可见范围，后台预读不阻塞目录。
+            const top = scrollContainer.scrollTop;
+            const bottom = top + scrollContainer.clientHeight;
+            for (const step of [-1, 1]) {
+                for (let page = activePage + step; ; page += step) {
+                    const figure = pagesRoot.children[page - 1];
+                    if (!figure || figure.offsetTop >= bottom || figure.offsetTop + figure.offsetHeight <= top) break;
+                    if (pageStates.get(page) === 'loading') return true;
+                }
+            }
+            return false;
+        }
+
+        updatePriority() {
+            if (this.foregroundBusy()) {
+                for (const card of this.running) this.cancel(card);
+                return;
+            }
+            this.pump();
+        }
+
+        thumbnailUrl(page) {
+            const data = this.pages[page - 1];
+            const path = typeof data?.thumbnail === 'string' ? data.thumbnail.trim() : '';
+            if (!path || path === data.path) return '';
+            try {
+                const url = buildThumbCandidateUrls(path)[0];
+                return url !== data.path ? url : '';
+            } catch {
+                // 页面提供的 CDN 接口可能失效。保留页码，不让它打断正文的状态更新。
+                return '';
+            }
+        }
+
+        pump() {
+            for (const card of this.queue) {
+                if (this.running.size >= this.limit) break;
+                if (card.done || card.image) continue;
+                // 缺少缩略图时只留页码，绝不走正文的 URL 解析或下载管线。
+                const url = this.thumbnailUrl(card.page);
+                if (!url) {
+                    card.done = true;
+                    continue;
+                }
+                const image = card.image = document.createElement('img');
+                image.alt = '';
+                image.hidden = true;
+                image.fetchPriority = 'low';
+                image.decoding = 'async';
+                image.referrerPolicy = 'no-referrer';
+                const finish = loaded => {
+                    if (card.image !== image || !this.running.delete(card)) return;
+                    clearTimeout(card.timer);
+                    image.onload = image.onerror = null;
+                    card.done = true;
+                    if (loaded) {
+                        image.hidden = false;
+                        card.button.classList.add('has-image');
+                    } else this.cancel(card);
+                    this.pump();
+                };
+                this.running.add(card);
+                card.button.appendChild(image);
+                image.onload = () => finish(true);
+                image.onerror = () => finish(false);
+                card.timer = setTimeout(image.onerror, 12000);
+                image.src = url;
+            }
+        }
+
+        cancel(card) {
+            const image = card.image;
+            if (!image) return;
+            this.running.delete(card);
+            clearTimeout(card.timer);
+            card.image = null;
+            image.onload = image.onerror = null;
+            image.removeAttribute('src');
+            image.remove();
+        }
+
+        handleKeydown(event) {
+            if (event.ctrlKey || event.metaKey || event.altKey) return;
+            const target = document.activeElement;
+            const center = Math.floor((this.scroller.scrollTop + this.height / 2) / this.stride) * this.columns + 1;
+            const page = Number(target?.dataset.page) || Math.min(this.pages.length, center);
+            const step = Math.max(1, Math.floor(this.height / this.stride)) * this.columns;
+            const moves = {
+                ArrowLeft: -1, ArrowRight: 1, ArrowUp: -this.columns, ArrowDown: this.columns,
+                PageUp: -step, PageDown: step, Home: 1 - page, End: this.pages.length - page
+            };
+            if (event.key === 'Tab') {
+                event.preventDefault();
+                if (target !== this.closeButton) this.closeButton.focus();
+                else this.cards.get(page)?.button.focus();
+            } else if (Object.hasOwn(moves, event.key)) {
+                event.preventDefault();
+                const next = Math.min(this.pages.length, Math.max(1, page + moves[event.key]));
+                if (!this.cards.has(next)) this.centerOn(next);
+                this.cards.get(next)?.button.focus();
+            }
+        }
+    }

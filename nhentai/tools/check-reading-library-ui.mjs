@@ -1,0 +1,367 @@
+// node tools/check-reading-library-ui.mjs [--jsdom <本地模块目录>]
+// 独立加载生产源码，默认无需浏览器、网络或 npm 依赖。可选的布局检查复用项目离线页面。
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+const read = file => fs.readFileSync(new URL('../src/' + file, import.meta.url), 'utf8');
+const css = read('styles/library.css');
+const modules = ['gm-compat', 'reader-policy', 'config-foundation', 'dom-utils', 'settings-navbar',
+    'reader-progress', 'preview-modal', 'reading-mode', 'reading-library-ui'];
+const source = modules.map(name => read('modules/' + name + '.js')).join('\n');
+const progressKey = 'nh_reading_mode_progress_v1';
+const hideKey = 'nh_library_hide_covers_v1';
+
+function sandbox(asyncGM) {
+    const requests = [];
+    const store = new Map();
+    const warnings = [];
+    let rejectKey;
+    const get = (key, fallback) => store.get(key) ?? fallback;
+    const set = (key, value) => {
+        if (key === rejectKey) return false;
+        store.set(key, value);
+    };
+    class Element {
+        constructor(tag) {
+            this.tag = tag;
+            this.className = this.value = '';
+            this.children = [];
+            this.dataset = {};
+            this.attrs = {};
+            this.style = {};
+            this.classList = {
+                add: name => { this.className += ' ' + name; },
+                remove: name => { this.className = this.className.replace(name, ''); }
+            };
+        }
+        setAttribute(k, v) { this.attrs[k] = String(v); }
+        removeAttribute(k) { delete this.attrs[k]; }
+        set src(value) { if (!value.startsWith('data:image/')) requests.push(value); }
+        append(...nodes) { for (const node of nodes) this.appendChild(node); }
+        appendChild(node) { node.remove(); this.children.push(node); node.parent = this; }
+        replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+        remove() {
+            if (this.parent) this.parent.children = this.parent.children.filter(n => n !== this);
+            this.parent = null;
+        }
+        get isConnected() { return this === document || !!this.parent?.isConnected; }
+        contains(node) { return node === this || this.children.some(n => n.contains(node)); }
+        matches(sel) {
+            if (sel.startsWith('dialog[open]')) return this.tag === 'dialog' && this.open;
+            if (sel.startsWith('.')) return this.className.split(' ').includes(sel.slice(1));
+            return sel === '#' + this.id || sel === this.tag;
+        }
+        closest(sel) { return this.matches(sel) ? this : this.parent?.closest(sel); }
+        querySelectorAll(sel) {
+            return this.children.flatMap(n => [...(n.matches(sel) ? [n] : []), ...n.querySelectorAll(sel)]);
+        }
+        querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+        focus() { document.activeElement = this; }
+        showModal() { this.open = true; }
+        close() { this.open = false; }
+        click() {
+            assert(!this.disabled && this.isConnected);
+            this.focus();
+            return this.onclick({ target: this });
+        }
+    }
+    const document = new Element('html');
+    document.documentElement = document;
+    document.head = new Element('head');
+    document.body = new Element('body');
+    document.append(document.head, document.body);
+    document.createElement = tag => new Element(tag);
+    document.getElementById = id => document.querySelector('#' + id);
+    const location = { href: 'https://offline.invalid/', assign(url) { this.assigned = url; } };
+    const window = { addEventListener() {}, removeEventListener() {}, scrollTo() {}, scrollX: 0, scrollY: 0, location };
+    const context = vm.createContext({
+        document, window, location, libraryCss: css, AbortController, requestAnimationFrame: fn => fn(),
+        console: { ...console, warn: (...args) => warnings.push(args) },
+        setTimeout: (...args) => setTimeout(...args).unref(), clearTimeout,
+        getCurrentGalleryIdFromLocation: () => '',
+        fetch: url => requests.push(url), GM_xmlhttpRequest: details => requests.push(details.url),
+        ...asyncGM ? { GM: { getValue: async (...a) => get(...a), setValue: async (...a) => set(...a) } }
+            : { GM_getValue: get, GM_setValue: set }
+    });
+    const api = vm.runInContext(source + '\n({ReadingLibraryUI, ReadingLibrary, ReadingModeStorage, ' +
+        'ReadingMode, OverlayScrollLock, GMCompat, Config, SettingsUIDict})', context);
+    return { ...api, document, location, store, requests, warnings, reject: key => { rejectKey = key; } };
+}
+
+for (const asyncGM of [false, true]) {
+    const env = sandbox(asyncGM);
+    const { ReadingLibraryUI: ui, ReadingLibrary: db, ReadingModeStorage: progress, ReadingMode: mode,
+        OverlayScrollLock: lock, GMCompat: gm, SettingsUIDict: { zh, en }, document, location, store } = env;
+    assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());
+    for (const key of Object.keys(zh).filter(key => key.startsWith('library_'))) {
+        assert(en[key] && zh[key]);
+        const fields = v => v.match(/\{\w+\}/g)?.sort() || [];
+        assert.deepEqual(fields(zh[key]), fields(en[key]));
+    }
+    env.Config.settings.settingsLanguage = asyncGM ? 'en' : 'zh';
+    env.Config.settings.enableReadingMode = true;
+    const dict = asyncGM ? en : zh;
+    const trigger = document.createElement('button');
+    document.body.append(trigger);
+    const now = Date.now();
+    store.set(progressKey, JSON.stringify({
+        101: { page: 126, total: 432, updatedAt: now - 120000 },
+        102: { page: 7, total: 7, updatedAt: now - 180000 },
+        103: { page: 2, updatedAt: now - 240000 }
+    }));
+    await gm.init();
+    const saved = await ui.recordOpen({ galleryId: 101, title: 'Coast <img>', thumbnail: 'https://offline.invalid/cover.jpg',
+        pages: Array(432), tagIds: [29963, 4] });
+    assert.equal(saved.total, 432);
+    assert.deepEqual([...saved.languageIds], ['29963']);
+    assert(!('pages' in saved));
+    assert.equal(await ui.toggleReadLater(104, { title: 'Later' }), true);
+    assert.equal(await ui.toggleReadLater(102), true);
+    const $ = name => document.querySelector('.nh-library-' + name);
+    const id = name => document.getElementById('nh-library-' + name);
+    const counts = () => document.querySelectorAll('.nh-library-count').map(n => +n.textContent);
+    const ids = () => document.querySelectorAll('.nh-library-card').map(n => n.dataset.galleryId);
+    const search = value => { $('search').value = value; $('search').oninput(); };
+    const checkClosed = () => {
+        assert(!ui.isOpen() && !lock.isLocked() && !id('overlay'));
+        assert.equal(document.activeElement, trigger);
+    };
+
+    await ui.open(undefined, trigger);
+    assert(ui.isOpen() && lock.isLocked());
+    assert.equal(id('style').textContent, css);
+    assert.deepEqual(counts(), [2, 2, 1]);
+    assert.deepEqual(ids(), ['101', '103']);
+    for (const tab of ['later', 'readLater']) {
+        await ui.open(tab);
+        assert.deepEqual(ids().sort(), ['102', '104']);
+    }
+    await ui.open('continue');
+    assert.deepEqual(ids(), ['101', '103']);
+    assert.equal($('pages').textContent, '126 / 432 · 29%');
+    assert.equal($('title').textContent, 'Coast <img>');
+    assert.equal($('title').href, '/g/101/');
+    assert.equal($('cover').href, '/g/101/');
+    assert($('time').textContent);
+    const firstCard = $('card');
+    search('COAst');
+    assert.deepEqual(ids(), ['101']);
+    assert.equal($('card'), firstCard);
+    search('#103');
+    assert.deepEqual(ids(), ['103']);
+    assert.equal($('title').textContent, '#103');
+    search('no matches');
+    assert.equal($('empty').textContent, dict.library_no_match);
+    search('');
+    await $('mark').click();
+    assert.equal(await db.isReadLater(101), true);
+    assert.deepEqual(counts(), [2, 3, 1]);
+    assert.equal($('toast').textContent, dict.library_added);
+    id('tab-later').click();
+    assert.deepEqual(ids().sort(), ['101', '102', '104']);
+    search('104');
+    await $('mark').click();
+    assert.equal(await db.isReadLater(104), false);
+    search('');
+    id('tab-finished').click();
+    assert.deepEqual(ids(), ['102']);
+    await $('hide').click();
+    assert.equal(store.get(hideKey), true);
+    assert(!$('cover'));
+    await $('pause').click();
+    assert(await db.isPaused());
+    assert.equal(await ui.recordOpen({ galleryId: 105 }), null);
+    assert.equal(await db.get(105), null);
+    assert.equal($('pause').textContent, dict.library_resume);
+    id('overlay').onkeydown({ key: 'Escape', preventDefault() {}, stopPropagation() {} });
+    checkClosed();
+
+    await ui.open('continue', trigger);
+    assert(!$('cover'));
+    assert.equal(document.querySelectorAll('#nh-library-style').length, 1);
+    await $('hide').click();
+    assert($('cover'));
+    await $('pause').click();
+    assert.equal(await db.isPaused(), false);
+    await ui.toggleReadLater(103, { title: 'Delete me' });
+    search('103');
+    await $('remove').click();
+    assert.equal(progress.get(103), null);
+    assert.equal(await db.get(103), null);
+    search('');
+    $('clear').click();
+    assert(!$('confirm').hidden && progress.get(101));
+    $('cancel').click();
+    assert($('confirm').hidden && progress.get(101));
+    $('clear').click();
+    assert.equal($('scope').value, 'current');
+    await $('accept').click();
+    assert.deepEqual(counts(), [0, 2, 1]);
+    assert(!progress.get(101) && progress.get(102) && await db.isReadLater(101));
+    id('tab-later').click();
+    $('clear').click();
+    await $('accept').click();
+    assert.deepEqual(counts(), [0, 0, 1]);
+    assert(progress.get(102));
+    id('tab-finished').click();
+    let call;
+    mode.openGallery = async options => { assert(lock.isLocked()); call = options; return true; };
+    await $('read').click();
+    assert.equal(call.galleryId, '102');
+    assert.equal(call.source, 'library');
+    assert.equal(call.returnFocus, trigger);
+    checkClosed();
+    mode.openGallery = async () => undefined;
+    await ui.open('finished', trigger);
+    await $('read').click();
+    assert.equal(location.assigned, '/g/102/');
+    checkClosed();
+    location.assigned = null;
+    env.Config.settings.enableReadingMode = false;
+    await ui.open('finished', trigger);
+    await $('read').click();
+    assert.equal(location.assigned, '/g/102/');
+    checkClosed();
+
+    await ui.open('finished', trigger);
+    env.reject(progressKey);
+    await $('remove').click();
+    assert(progress.get(102) && env.warnings.length);
+    assert.equal($('toast').textContent, dict.storage_write_failed);
+    env.reject(null);
+    await ui.toggleReadLater(106, { title: 'Next' });
+    $('clear').click();
+    $('scope').value = 'all';
+    $('scope').onchange();
+    assert.equal($('question').textContent, dict.library_confirm_all);
+    assert(progress.get(102) && await db.isReadLater(106));
+    await $('accept').click();
+    assert.deepEqual(counts(), [0, 0, 0]);
+    assert.equal((await db.getAll()).length, 0);
+    assert.equal(Object.keys(progress.readAll()).length, 0);
+    id('overlay').onclick({ target: id('overlay') });
+    checkClosed();
+    const opening = ui.open('continue', trigger);
+    $('close').click();
+    await opening;
+    checkClosed();
+    const inline = 'data:image/png;base64,iVBORw0KGgo=';
+    await ui.toggleReadLater(108, { thumbnail: inline });
+    await ui.open('later', trigger);
+    assert.equal($('cover').children[0].tag, 'img');
+    await $('hide').click();
+    assert(!$('cover') && !document.querySelector('img'));
+    ui.close();
+    checkClosed();
+    assert.deepEqual(env.requests, []);
+    console.log('[PASS] 中英文对等、页签、搜索、封面、暂停、稍后阅读、删除、清空、写入失败、阅读器与锁焦点 / ' +
+        (asyncGM ? 'GM4' : '同步 GM'));
+}
+
+// 与 check-reader-interface 一样可传入本地 jsdom，额外验证实际节点、事件和两种导航排列。
+const domFlag = process.argv.indexOf('--jsdom');
+if (domFlag !== -1) {
+    const { createRequire } = await import('node:module');
+    const { resolve } = await import('node:path');
+    const { fixture } = await import('./check-browser-fixture.mjs');
+    const { JSDOM } = createRequire(import.meta.url)(process.argv[domFlag + 1] ? resolve(process.argv[domFlag + 1]) : 'jsdom');
+    for (const mobile of [false, true]) {
+        const dom = new JSDOM(fixture(), { url: 'https://offline.invalid/', runScripts: 'outside-only', pretendToBeVisual: true });
+        try {
+            const { window: w } = dom;
+            const $ = selector => w.document.querySelector(selector);
+            const all = selector => [...w.document.querySelectorAll(selector)];
+            const menu = $('.menu.left');
+            const native = [...menu.children];
+            const toggle = $('.hamburger');
+            const requests = [];
+            // jsdom 不排版。仅为原站菜单和汉堡开关提供矩形，布局判断使用生产逻辑。
+            const rect = i => ({ width: 50, height: 44, left: mobile ? 0 : 50 * i, top: mobile ? 44 * i : 0 });
+            const visible = () => !mobile || $('.collapse').classList.contains('open');
+            toggle.getBoundingClientRect = () => mobile ? rect(0) : {};
+            toggle.onclick = () => toggle.setAttribute('aria-expanded', $('.collapse').classList.toggle('open'));
+            menu.getBoundingClientRect = () => visible() ? rect(0) : {};
+            native.forEach((li, i) => { li.getBoundingClientRect = () => visible() ? rect(i) : {}; });
+            const records = Array.from({ length: 200 }, (_, i) => ({
+                galleryId: String(i + 101), title: i ? 'Book ' + i : '<img src=x>',
+                thumbnail: 'https://offline.invalid/cover.jpg', readLater: i % 3 === 0, lastOpenedAt: Date.now() - i
+            }));
+            const store = new Map([
+                [progressKey, JSON.stringify(Object.fromEntries(records.map(({ galleryId }, i) =>
+                    [galleryId, { page: i % 4 === 3 ? 432 : 126, total: 432 }])))]
+            ]);
+            Object.assign(w, {
+                libraryCss: css, scrollTo() {}, GM_registerMenuCommand() {},
+                GM_getValue: (key, fallback) => store.get(key) ?? fallback,
+                GM_setValue: (key, value) => store.set(key, value),
+                fetch: url => requests.push(url), GM_xmlhttpRequest: req => requests.push(req.url)
+            });
+            Object.defineProperty(w.HTMLImageElement.prototype, 'src', {
+                set(url) { if (!url.startsWith('data:image/')) requests.push(url); }
+            });
+            const api = vm.runInContext(source + '\n({ Config, ReadingLibrary, ReadingLibraryUI, updatePageSettingsButton, ' +
+                'syncNavbarLayout, setupLanguageFilterUI })', dom.getInternalVMContext());
+            api.Config.settings = { settingsLanguage: mobile ? 'en' : 'zh', showPageSettingsButton: true,
+                showLangDropDown: true, langFilter: [] };
+            await api.ReadingLibrary.merge(records);
+            api.updatePageSettingsButton();
+            api.setupLanguageFilterUI();
+            api.updatePageSettingsButton();
+            const nav = $('#nh-library-nav-btn');
+            assert.equal(all('#nh-library-nav-btn').length, 1);
+            assert.equal($('#nh-web-settings-btn').nextElementSibling, nav.parentNode);
+            assert.equal(menu.dataset.nhNavLayout, mobile ? 'drawer' : 'inline');
+            if (mobile) toggle.click();
+            api.syncNavbarLayout();
+            assert.equal(menu.dataset.nhNavLayout, mobile ? 'drawer' : 'inline');
+            assert.deepEqual(all('.menu.left > li:not(.nh-nav-item)'), native);
+            nav.click();
+            await new Promise(resolve => setImmediate(resolve));
+            assert.equal(all('.nh-library-card').length, 150);
+            assert.equal($('.nh-library-title').textContent, '<img src=x>');
+            assert(!$('.nh-library-title img'));
+            assert(!$('.nh-library-cover img[src^="http"]'));
+            assert.deepEqual(all('.nh-library-count').map(el => el.textContent), ['150', '67', '50']);
+            assert.equal(w.document.activeElement, $('#nh-library-tab-continue'));
+            w.document.activeElement.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+            assert.equal(all('.nh-library-card').length, 67);
+            $('.nh-library-search').value = '#101';
+            $('.nh-library-search').dispatchEvent(new w.Event('input'));
+            assert.equal(all('.nh-library-card').length, 1);
+            $('.nh-library-mark').click();
+            await new Promise(resolve => setImmediate(resolve));
+            assert.equal(all('.nh-library-card').length, 0);
+            assert.equal(w.document.activeElement, $('#nh-library-tab-later'));
+            w.document.activeElement.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            assert.equal(w.document.activeElement, nav);
+            assert(!api.ReadingLibraryUI.isOpen());
+            await api.ReadingLibraryUI.open('continue', nav);
+            const title = $('.nh-library-title');
+            title.addEventListener('click', event => event.preventDefault());
+            title.dispatchEvent(new w.MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true }));
+            assert(api.ReadingLibraryUI.isOpen());
+            title.click();
+            assert(!api.ReadingLibraryUI.isOpen());
+            if (mobile) {
+                assert.equal(toggle.getAttribute('aria-expanded'), 'true');
+                $('.nh-lang-btn').click();
+                assert($('.nh-lang-menu').classList.contains('show'));
+                toggle.click();
+                assert(!visible());
+            }
+            api.Config.settings.showPageSettingsButton = false;
+            api.updatePageSettingsButton();
+            assert(!$('#nh-web-settings-btn'));
+            assert.equal($('#nh-library-nav-btn'), nav);
+            nav.parentNode.remove();
+            api.updatePageSettingsButton();
+            assert.equal(all('#nh-library-nav-btn').length, 1);
+            assert.equal(all('#nh-library-style').length, 1);
+            assert.deepEqual(requests, []);
+            console.log('[PASS] jsdom 导航挂载、200 条记录、零远程资源、键盘焦点和菜单重建 / ' + menu.dataset.nhNavLayout);
+        } finally {
+            dom.window.close();
+        }
+    }
+}

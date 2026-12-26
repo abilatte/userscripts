@@ -144,6 +144,8 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
     file.files = [{ text: async () => JSON.stringify({ app: 'nhentai-pro', settings: { enableMetaPersistentCache:false } }) }];
     await file.onchange();
     assert.equal(errors.length,5);
+    node('nh-settings-cancel').onclick();
+    assert.equal(vm.runInContext('OverlayScrollLock.isLocked()', context), false);
     delete context.GalleryMetaStore;
     Config.load();
     const original = storage.get('user_settings');
@@ -426,7 +428,9 @@ await list.loadNextPage();
 assert.equal(list.lastAttemptAt,0);
 console.log('[PASS] 首屏自动补载上限、哨兵点击、触摸和五页熔断、收藏分页与限流响应头');
 
-for (const mode of ['preview', 'reader', 'settings', 'route']) {
+const scrollLock = vm.runInContext('OverlayScrollLock', context);
+context.document.documentElement = { clientWidth: context.window.innerWidth, classList: { add() {}, remove() {} } };
+for (const mode of ['preview', 'reader', 'settings', 'library', 'blocklist', 'route']) {
     const list = Object.create(scroll);
     let resolvePage;
     let appended = false;
@@ -442,6 +446,7 @@ for (const mode of ['preview', 'reader', 'settings', 'route']) {
     });
     const loading = list.loadNextPage();
     open = true;
+    if (mode === 'library' || mode === 'blocklist') scrollLock.acquire(mode);
     if (mode === 'route') location.hash = 'changed';
     const before = location.href;
     const state = context.history.state;
@@ -458,10 +463,14 @@ for (const mode of ['preview', 'reader', 'settings', 'route']) {
         await list.loadNextPage();
         assert.equal(list.lastAttemptAt, 0);
     }
+    if (mode === 'library' || mode === 'blocklist') {
+        scrollLock.release(mode, { restore: false });
+        assert.equal(list.hasReadingOverlay(), false);
+    }
     location.href = initial;
 }
 context.ReadingMode.isOpen = () => false;
-console.log('[PASS] 灯箱、阅读器和设置阻止在途分页改写路由，真实导航不记录延迟同步');
+console.log('[PASS] 灯箱、阅读器、设置、阅读中心和单本黑名单阻止在途分页改写路由，真实导航不记录延迟同步');
 {
     // 执行真实 init/resetForList/cleanup，模拟站点替换列表和延迟挂载分页控件。
     const route = n => '/search/?q=sky' + (n === 1 ? '' : '&page=' + n);
@@ -476,6 +485,7 @@ console.log('[PASS] 灯箱、阅读器和设置阻止在途分页改写路由，
     } };
     const env = vm.createContext({
         URL, history, location: address, clearTimeout,
+        OverlayScrollLock: scrollLock,
         document: { getElementById: id => preview && id === 'nh-preview-modal' ? {} : null },
         ReadingMode: { isOpen: () => false },
         NhentaiUserscriptBridge: {

@@ -35,14 +35,16 @@ async function checkNavbar(page, report, prefix) {
     const mobile = prefix !== 'desktop-1440';
     const toggle = page.locator('nav .hamburger');
     const settings = page.locator('#nh-web-settings-btn a');
+    const library = page.locator('#nh-library-nav-btn');
     const language = page.locator('#nh-lang-filter .nh-lang-btn');
     const layout = mobile ? 'drawer' : 'inline';
     await page.locator('ul.menu.left[data-nh-nav-layout="' + layout + '"]').waitFor({state:'attached'});
     await language.waitFor({state:'attached'});
     await settings.waitFor({state:'attached'});
+    await library.waitFor({state:'attached'});
     if (mobile) {
         assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
-        assert.ok(await settings.isHidden() && await language.isHidden());
+        assert.ok(await settings.isHidden() && await library.isHidden() && await language.isHidden());
         await toggle.tap();
         assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
     } else {
@@ -66,19 +68,21 @@ async function checkNavbar(page, report, prefix) {
         };
         const left = $('.menu.left');
         const settings = $('#nh-web-settings-btn a');
+        const library = $('#nh-library-nav-btn');
         const native = all('.menu.left > li.desktop > a');
         const account = all('.menu.right a');
         const button = $('.nh-lang-btn');
         const menu = $('.nh-lang-menu');
         const options = all('.nh-lang-item');
-        const items = [settings, ...native, button, ...account];
+        const items = [settings, library, ...native, button, ...account];
+        check(all('#nh-library-nav-btn').length === 1 && library.getAttribute('aria-label') === '阅读记录', 'library entry');
         check(left.dataset.nhNavLayout === (mobile ? 'drawer' : 'inline'), 'layout after toggle');
         check(native.map(a=>a.textContent).join('/') === '随机/标签/作者/角色/原作/社团', 'six translated links');
         check(account.map(a=>a.textContent).join('/') === '登录/注册', 'account links');
         check(options.length === 3 && [...items, ...options].every(reachable), 'on-screen hit targets');
         check(document.documentElement.scrollWidth <= innerWidth && $('.collapse').scrollWidth <= $('.collapse').clientWidth + 1,
             'no horizontal overflow');
-        for (const a of [settings, ...native, ...account]) {
+        for (const a of [settings, library, ...native, ...account]) {
             const text = document.createRange();
             text.selectNodeContents(a.lastChild);
             const r = text.getBoundingClientRect(), parent = box(a);
@@ -110,7 +114,7 @@ async function checkNavbar(page, report, prefix) {
     if (mobile) {
         await language.tap();
         await toggle.tap();
-        assert.ok(await settings.isHidden() && await language.isHidden());
+        assert.ok(await settings.isHidden() && await library.isHidden() && await language.isHidden());
     } else await language.click();
     return geometry;
 }

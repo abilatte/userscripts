@@ -826,7 +826,8 @@
         },
 
         hasReadingOverlay() {
-            return !!document.getElementById('nh-preview-modal')
+            return OverlayScrollLock.isLocked()
+                || !!document.getElementById('nh-preview-modal')
                 || !!document.getElementById('nh-settings-overlay') || ReadingMode.isOpen();
         },
 

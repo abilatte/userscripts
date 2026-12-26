@@ -74,6 +74,16 @@ for (const key of Object.keys(zh)) {
     assert.deepEqual(zh[key].match(/{\w+}/g)?.sort(), en[key].match(/{\w+}/g)?.sort(), key);
 }
 console.log('[PASS] SettingsUIDict 中英文键和插值严格对等，共', Object.keys(zh).length, '项');
+// 功能模块支持独立加载。双语兜底文案不能掩盖打包时漏掉的词条或占位符。
+for (const name of ['gallery-blocklist', 'gallery-filters', 'reader-view', 'reader-thumbnails',
+    'favorite-service', 'detail-explore', 'preview-modal']) {
+    const source = fs.readFileSync(`src/modules/${name}.js`, 'utf8');
+    for (const [, key, fallback] of source.matchAll(/\b(?:t|label|readerText|previewLabel)\('([\w]+)',\s*'([^']*)'/g)) {
+        assert.ok(Object.hasOwn(zh, key), name + ': ' + key);
+        assert.deepEqual(zh[key].match(/{\w+}/g)?.sort(), fallback.match(/{\w+}/g)?.sort(), key);
+    }
+}
+console.log('[PASS] 单本拉黑、筛选、缩略图、收藏、详情和灯箱的兜底键与插值均已收录');
 Object.assign(Config.settings, { enableSuggestions: true, enableQuickTags: true, settingsLanguage: 'zh' });
 const longStars = Object.fromEntries(Array.from({ length: 35 }, (_, i) => ['star a very long name ' + i, '']));
 const fragments = Object.fromEntries(Array.from({ length: 35 }, (_, i) => ['a' + i + 'beam', '']));

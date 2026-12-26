@@ -23,6 +23,70 @@
         if (gallery.classList.contains(name) !== enabled) gallery.classList.toggle(name, enabled);
     }
 
+    function galleryUIText(key, zh, en) {
+        const translated = getUIText(key);
+        return translated && translated !== key ? translated : getSettingsLanguage() === 'en' ? en : zh;
+    }
+
+    function galleryButton(className, label, action) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = className;
+        button.textContent = label;
+        button.onclick = event => {
+            event.preventDefault();
+            event.stopPropagation();
+            action();
+        };
+        return button;
+    }
+
+    // 这两个独立键不在启动预读列表内。GM4 首次读取也走带版本保护的 refreshValues，
+    // 点击时先更新本页，再由 GMCompat 在写入队列内基于最新数据重复执行纯更新。
+    function createGalleryStore(key, parse, onChange) {
+        let value = parse(undefined);
+        let lastRaw, ready;
+        function read(notify = true) {
+            const raw = GMCompat.getValue(key);
+            if (raw === lastRaw || GMCompat.hasReadError(key)) return;
+            const previous = value;
+            try {
+                value = parse(typeof raw === 'string' ? JSON.parse(raw) : raw);
+            } catch {
+                console.warn('[nHentai Pro] Invalid gallery data', key);
+                return;
+            }
+            lastRaw = raw;
+            if (notify) onChange(previous);
+        }
+        function init() {
+            if (ready) return ready;
+            GMCompat.watchValues([key], read);
+            read(false);
+            // watchValues 的 focus 兜底仅刷新 GM4，同步管理器需主动读。
+            window.addEventListener('focus', () => {
+                if (GMCompat.capabilities.storage === 'sync') read();
+            });
+            ready = GMCompat.refreshValues([key]);
+            return ready;
+        }
+        async function update(edit) {
+            init();
+            const ok = await GMCompat.updateValue(key, raw => {
+                const current = parse(typeof raw === 'string' ? JSON.parse(raw) : raw);
+                const next = edit(current);
+                return next === undefined ? undefined : JSON.stringify(next);
+            }, { optimistic: true });
+            if (!ok) {
+                await GMCompat.refreshValues([key]);
+                read();
+                showToast(getUIText('storage_write_failed'), { type: 'error' });
+            }
+            return ok;
+        }
+        return { init, update, get: () => value };
+    }
+
     const SiteBlacklist = {
         tagSet: new Set(),
         invalidatedBlacklistIds: new WeakMap(),
@@ -120,7 +184,7 @@
             this.hasSyncedOnce = true;
             this.tagSet = nextSet;
             syncBlacklistAppOptions(nextSet);
-            if (removed.length) this.apply(document, true);
+            if (added.length || removed.length) this.apply(document, removed.length > 0);
         },
 
         patchBlacklistArray(arrayRef) {
@@ -192,7 +256,7 @@
 
         applyToGallery(gallery, invalidateBlacklist = false) {
             if (!gallery) return;
-            syncGalleryNodeMetaState(gallery);
+            const meta = syncGalleryNodeMetaState(gallery);
             let tags;
             // 列表缓存刷新时也可能写回旧标记。同一卡片以最新标签集合为准，节点复用后重新采信元数据。
             if (invalidateBlacklist || this.invalidatedBlacklistIds.has(gallery)) {
@@ -211,6 +275,7 @@
                 delete gallery.dataset.nhUnblacklisted;
             }
             setGalleryClass(gallery, GALLERY_STATE_CLASSES.blacklisted, blocked);
+            return meta;
         },
 
         syncHideClass() {
@@ -220,7 +285,7 @@
 
         apply(context = document, invalidateBlacklist = false) {
             this.syncHideClass();
-            getGalleryNodes(context).forEach(gallery => this.applyToGallery(gallery, invalidateBlacklist));
+            applyGalleryVisibility(getGalleryNodes(context), Config.get('langFilter'), invalidateBlacklist);
         },
 
         sync() {
@@ -262,21 +327,53 @@
         }
     };
 
-    function applyGalleryVisibility(galleries, langIds = Config.get('langFilter')) {
-        if (!galleries.length) return;
-        const showAllLangs = langIds.length === 0 || langIds.length === 3;
+    // 关闭页数角标后，已有的列表预取可能只更新本地缓存，不产生 DOM 变更。
+    // 在列表归一化入口旁听这一批结果，保留原返回值，不触发请求或预取。
+    function observeGalleryListEntries(onEntries) {
+        const remember = rememberGalleryListEntries;
+        rememberGalleryListEntries = entries => {
+            const normalized = remember(entries);
+            onEntries(normalized);
+            return normalized;
+        };
+    }
 
+    function mountGalleryControls() {
+        // 启动、路由和增量刷新共用此入口，离开详情页时也要解绑旧节点。
+        if (typeof DetailExplore !== 'undefined') DetailExplore.refresh?.(document);
+        if (typeof GalleryBlocklist === 'undefined' && typeof GalleryFilters === 'undefined') return;
+        const active = document.querySelector(GALLERY_SELECTORS.listContainer)
+            || document.querySelector(GALLERY_SELECTORS.gallery) || isGalleryDetailRoute();
+        if (active && typeof filtersCss !== 'undefined' && !document.getElementById('nh-filters-style')) {
+            const style = document.createElement('style');
+            style.id = 'nh-filters-style';
+            style.textContent = filtersCss;
+            document.head.appendChild(style);
+        }
+        if (typeof GalleryBlocklist !== 'undefined') GalleryBlocklist.mountDetail?.();
+        if (typeof GalleryFilters !== 'undefined') GalleryFilters.mount();
+    }
+
+    function applyGalleryVisibility(galleries, langIds = Config.get('langFilter'), invalidateBlacklist = false) {
+        const showAllLangs = !langIds?.length || langIds.length === 3;
+        const blocks = typeof GalleryBlocklist !== 'undefined' && GalleryBlocklist;
+        const filters = typeof GalleryFilters !== 'undefined' && GalleryFilters;
+        const progress = filters && filters.progress();
         galleries.forEach(gallery => {
-            SiteBlacklist.applyToGallery(gallery);
-            const hidden = !showAllLangs && !resolveGalleryLanguageMatch(gallery, langIds);
-            setGalleryClass(gallery, GALLERY_STATE_CLASSES.hidden, hidden);
+            const meta = SiteBlacklist.applyToGallery(gallery, invalidateBlacklist);
+            const id = getGalleryNodeId(gallery);
+            const blocked = blocks && blocks.apply(gallery, id, meta);
+            const filtered = filters && filters.apply(gallery, id, meta, progress);
+            const language = !showAllLangs && !resolveGalleryLanguageMatch(gallery, langIds);
+            // 账号屏蔽独立保留。其余原因只写一次，预取和空页判断共享最终结果。
+            setGalleryClass(gallery, GALLERY_STATE_CLASSES.hidden, blocked || filtered || language);
         });
+        if (filters) filters.updateCounts(galleries);
     }
 
     function runLanguageFilter(context = document, langIds = Config.get('langFilter')) {
-        const galleries = getGalleryNodes(context);
-        if (galleries.length === 0) return;
-        applyGalleryVisibility(galleries, langIds);
+        mountGalleryControls();
+        applyGalleryVisibility(getGalleryNodes(context), langIds);
     }
 
     function refreshGalleryEnhancements(
@@ -284,6 +381,7 @@
         { translate = false, metaData = NhentaiUserscriptBridge.getData() } = {}
     ) {
         GalleryMeta.refresh(context, metaData);
+        mountGalleryControls();
         const galleries = getGalleryNodes(context);
         if (!galleries.length) {
             if (translate) runContentTranslation(context);
@@ -299,11 +397,9 @@
         if (!gallery) return;
 
         disposeGalleryPreview(gallery);
-        gallery.classList.remove(
-            GALLERY_STATE_CLASSES.hidden,
-            GALLERY_STATE_CLASSES.blacklisted,
-            GALLERY_STATE_CLASSES.previewing
-        );
+        // 重用节点时保留已有隐藏状态，避免观察器下一批刷新前闪现被屏蔽作品。
+        delete gallery.dataset.nhUnblacklisted;
+        gallery.classList.remove(GALLERY_STATE_CLASSES.previewing);
         delete gallery.dataset.init;
         delete gallery.dataset.gid;
         delete gallery.dataset.tagsLoaded;

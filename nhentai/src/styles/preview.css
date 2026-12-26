@@ -182,6 +182,17 @@
 }
 .nh-light-top { padding-top: max(6px,env(safe-area-inset-top)); }
 .nh-light-actions { display: flex; gap: 6px; }
+.nh-light-quick { display: flex; gap: 4px; }
+#nh-preview-modal .nh-light-quick button { padding: 0; width: 36px; }
+#nh-preview-modal .nh-light-favorite { font: 24px/1 var(--nh-font-family); }
+#nh-preview-modal .nh-light-favorite[aria-pressed=true] { color: #ff7092; background: #ed25532b; }
+#nh-preview-modal .nh-light-later[aria-pressed=true] { color: #ffcf80; background: #ffc0611f; }
+#nh-preview-modal .nh-light-later[aria-pressed=true] svg { fill: currentColor; }
+#nh-preview-modal .nh-light-block:hover { color: #ff98ab; }
+#nh-preview-modal > .nh-toast {
+    position: absolute; z-index: 2; top: 50%; left: 50%; transform: translate(-50%,-50%);
+    box-sizing: border-box; width: max-content; max-width: calc(100% - 32px); pointer-events: none;
+}
 #nh-preview-title { flex: 1; margin: 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 15px; }
 #nh-preview-modal .nh-light-close { font-size: 25px; padding: 0; font-weight: 400; }
 .nh-light-stage { display: grid; place-items: center; min-height: 0; grid-template: 100% / 100%; touch-action: pan-y pinch-zoom; }
@@ -275,5 +286,12 @@
         grid-column: 1 / -1; justify-self: stretch; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
     }
     .nh-light-bottom:has(.nh-light-resume) { grid-template-columns: auto 1fr auto; }
+    .nh-light-bottom:has(.nh-light-quick) { grid-template-columns: auto minmax(0,1fr) auto auto; }
+    .nh-light-bottom:has(.nh-light-quick) output { min-width: 0; font-size: 13px; }
+    .nh-light-bottom:has(.nh-light-quick) .nh-light-actions {
+        grid-column: 1 / -1; justify-self: stretch; display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0,1fr);
+    }
+    #nh-preview-modal .nh-light-bottom .nh-light-quick button { width: 40px; }
+    #nh-preview-modal .nh-light-actions button { line-height: 1.25; padding-block: 4px; }
     .nh-light-top, .nh-light-bottom { padding-left: max(8px,env(safe-area-inset-left)); padding-right: max(8px,env(safe-area-inset-right)); }
 }

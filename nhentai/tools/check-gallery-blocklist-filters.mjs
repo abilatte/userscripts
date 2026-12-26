@@ -1,0 +1,553 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { createRequire } from 'node:module';
+import { fixture } from './check-browser-fixture.mjs';
+
+const read = file => fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8');
+const source = name => read('src/modules/' + name + '.js');
+const pass = message => console.log('[PASS]', message);
+
+const blockKey = 'nh_blocked_galleries_v1';
+const preferredKey = 'nh_preferred_tags_v1';
+const tick = () => new Promise(resolve => setImmediate(resolve));
+
+// 测试仅模拟这里用到的 DOM 接口。布局与真正的点击命中由 --browser 单独检查。
+class Element extends EventTarget {
+    constructor(tag, className = '', text = '') {
+        super();
+        this.tag = tag;
+        this.className = className;
+        this.children = [];
+        this.dataset = {};
+        this.value = '';
+        this.title = '';
+        this._text = text;
+        this.writes = 0;
+        this.classList = {
+            contains: value => this.className.split(' ').includes(value),
+            toggle: (value, on) => {
+                const classes = new Set(this.className.split(' ').filter(Boolean));
+                if (on) classes.add(value);
+                else classes.delete(value);
+                this.className = [...classes].join(' ');
+                this.writes++;
+            },
+            add: value => this.classList.toggle(value, true),
+            remove: (...values) => values.forEach(value => this.classList.toggle(value, false))
+        };
+    }
+    get textContent() { return this._text + this.children.map(c => c.textContent).join(''); }
+    set textContent(value) { this.replaceChildren(); this._text = value; }
+    get firstChild() { return this.children[0]; }
+    get childElementCount() { return this.children.length; }
+    get isConnected() { return this.tag === 'document' || !!this.parentElement?.isConnected; }
+    get offsetParent() { return this.matches('.nh-helper-hidden,.nh-site-blacklisted') ? null : this.parentElement; }
+    append(...nodes) {
+        for (let child of nodes) {
+            if (typeof child === 'string') child = new Element('text', '', child);
+            if (child.tag === 'fragment') { this.append(...child.children); continue; }
+            child.remove();
+            child.parentElement = this;
+            this.children.push(child);
+        }
+    }
+    appendChild(node) { this.append(node); return node; }
+    before(child) {
+        child.remove();
+        child.parentElement = this.parentElement;
+        const list = child.parentElement.children;
+        list.splice(list.indexOf(this), 0, child);
+    }
+    add(option) { this.appendChild(option); }
+    remove() {
+        if (!this.parentElement) return;
+        const list = this.parentElement.children;
+        list.splice(list.indexOf(this), 1);
+        this.parentElement = null;
+    }
+    replaceChildren(...nodes) {
+        for (const node of this.children) node.parentElement = null;
+        this.children = [];
+        this._text = '';
+        this.append(...nodes);
+    }
+    matches(selectors) {
+        return selectors.split(',').some(selector => {
+            const parts = selector.trim().split(' ');
+            const token = parts.pop();
+            if (parts.length && !this.parentElement?.closest(parts.join(' '))) return false;
+            if (token.startsWith('#')) return token.slice(1) === this.id;
+            if (token === '[data-tag-name]') return !!this.dataset.tagName;
+            const [tag, ...classes] = token.split('.');
+            return (!tag || tag === this.tag) && classes.every(key => this.classList.contains(key));
+        });
+    }
+    closest(selector) { return this.matches(selector) ? this : this.parentElement?.closest(selector); }
+    querySelectorAll(sel) {
+        return this.children.flatMap(child => [...(child.matches(sel) ? [child] : []), ...child.querySelectorAll(sel)]);
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
+    getElementById(id) { return this.querySelector('#' + id); }
+    setAttribute(key, value) { this[key] = value; }
+    getAttribute(key) { return key === 'data-tags' ? this.dataset.tags : this[key]; }
+    click() {
+        assert(!this.disabled);
+        this.onclick?.({ preventDefault() {}, stopPropagation() {} });
+        this.dispatchEvent(new Event('click'));
+    }
+    focus() {}
+    showModal() { this.open = true; }
+    close() { this.open = false; this.dispatchEvent(new Event('close')); }
+}
+
+function card(id, title, tags = '') {
+    const node = new Element('div', 'gallery');
+    node.dataset.tags = tags;
+    const link = node.appendChild(new Element('a', 'cover'));
+    link.href = '/g/' + id + '/';
+    link.appendChild(new Element('div', 'caption', title));
+    return node;
+}
+
+async function tab(gm4, gm, lang = 'zh') {
+    const document = new Element('document');
+    document.documentElement = document.appendChild(new Element('html'));
+    document.head = document.documentElement.appendChild(new Element('head'));
+    document.body = document.documentElement.appendChild(new Element('body'));
+    document.createElement = tag => new Element(tag);
+    document.createDocumentFragment = () => new Element('fragment');
+    const grid = document.body.appendChild(new Element('div', 'index-container'));
+    const cards = [card(11, '海边', '29963'), card(22, 'North', '12227'), card(33, '星夜', '29963'), card(44, 'Unknown')];
+    grid.append(...cards);
+    const events = new Map();
+    const window = new EventTarget();
+    window.location = new URL('https://local.invalid/');
+    window.scrollTo = () => {};
+    const stats = { requests: 0, refreshes: 0, timers: [], warnings: [] };
+    const network = () => { stats.requests++; throw new Error('unexpected network'); };
+    const getValue = (key, fallback) => gm[key] ?? fallback;
+    const setValue = (key, value) => {
+        if (stats.reject === key) throw new Error('write rejected');
+        gm[key] = value;
+    };
+    const listen = (key, callback) => events.set(key, callback);
+    const env = vm.createContext({
+        window, document, location: window.location, AbortController, URL, queueMicrotask, requestAnimationFrame: fn => fn(),
+        console: { ...console, warn: (...args) => stats.warnings.push(args) },
+        setTimeout(fn, delay) { stats.timers.push(delay); return setTimeout(fn, delay).unref(); }, clearTimeout,
+        Option: class extends Element { constructor(label, value) { super('option', '', label); this.value = value; } },
+        MutationObserver: class { constructor(callback) { stats.mutate = callback; } observe() {} },
+        ...gm4 ? { GM: { getValue: async (...args) => getValue(...args),
+            setValue: async (...args) => setValue(...args), addValueChangeListener: listen } }
+            : { GM_getValue: getValue, GM_setValue: setValue, GM_addValueChangeListener: listen },
+        filtersCss: read('src/styles/filters.css'),
+        NhentaiUserscriptBridge: { getData: () => ({}) },
+        fetch: network, GM_xmlhttpRequest: network,
+        GalleryMeta: { get: network, refresh: () => stats.refreshes++ },
+        lookupTagTranslation: name => name === 'sky' ? { cnName: '天空' } : null,
+        ReadingMode: { isEnabled: () => true, isOpen: () => false, updateEntryButtonText() {} },
+        getComputedStyle: () => ({ position: 'relative' }),
+        resetPreviewSessions() {}, disposeGalleryPreview() {}, initPreviewUI() {}
+    });
+    const modules = ['gm-compat', 'reader-policy', 'config-foundation', 'core-cache', 'dom-utils',
+        'settings-navbar', 'detail-blacklist', 'gallery-normalize', 'gallery-runtime-bridge', 'reader-progress',
+        'infinite-scroll', 'gallery-blocklist', 'gallery-filters'];
+    for (const name of modules) vm.runInContext(source(name), env, { filename: name + '.js' });
+    const api = vm.runInContext('({ GMCompat, Config, GalleryBlocklist, GalleryFilters, SiteBlacklist, InfiniteScroll, '
+        + 'ReadingLibrary, ReadingModeStorage, OverlayScrollLock, remember: entries => rememberGalleryListEntries(entries), runLanguageFilter, '
+        + 'resetSingleGalleryEnhancementState, refreshGalleryEnhancements })', env);
+    await api.GMCompat.init();
+    api.Config.settings = { settingsLanguage: lang, langFilter: [], enableFullBlacklistHide: true };
+    api.remember([
+        { id: 11, num_pages: 19, tags: [{ name: 'ocean' }] },
+        { id: 22, num_pages: 40, tags: [{ name: 'sky', id: 7 }] },
+        { id: 33, num_pages: 100, tags: [{ name: 'moon' }] }
+    ]);
+    const initialized = api.GalleryBlocklist.init();
+    api.runLanguageFilter();
+    await initialized;
+    await tick();
+    function remote(key, value) {
+        const old = gm[key];
+        gm[key] = value;
+        events.get(key)(key, old, value, true);
+    }
+    return { ...api, document, grid, cards, stats, window, remote, $: sel => document.querySelector(sel),
+        visible: () => cards.map(node => !!node.offsetParent) };
+}
+
+for (const gm4 of [false, true]) {
+    const gm = { [blockKey]: JSON.stringify({ 33: { id: '33', title: '星夜', blockedAt: 1 } }) };
+    const env = await tab(gm4, gm, gm4 ? 'en' : 'zh');
+    const { GalleryBlocklist: blocks, GMCompat, document, $, cards, visible, stats } = env;
+    assert.deepEqual(visible(), [true, true, false, true]);
+    assert.equal($('.nh-filter-toggle').textContent, gm4 ? 'Filters' : '筛选');
+    assert.equal(document.querySelectorAll('.nh-block-gallery-btn').length, 4);
+    const first = $('.nh-block-gallery-btn');
+    first.click();
+    assert.equal(cards[0].offsetParent, null, '同一事件内隐藏');
+    assert(stats.timers.includes(6000));
+    $('.nh-blacklist-undo').click();
+    assert(cards[0].offsetParent, '撤销无需等待 GM4');
+    await GMCompat.flush();
+    assert(!JSON.parse(gm[blockKey])[11]);
+    first.click();
+    await GMCompat.flush();
+    const saved = JSON.parse(gm[blockKey]);
+    assert.equal(saved[11].title, '海边');
+    assert.equal(saved[11].id, '11');
+    assert(saved[11].blockedAt > 0);
+    const other = await tab(gm4, gm);
+    assert(other.GalleryBlocklist.has(11));
+    await other.GalleryBlocklist.restore(11);
+    env.remote(blockKey, gm[blockKey]);
+    assert(!blocks.has(11));
+    await other.GalleryBlocklist.block(22, 'North');
+    env.window.dispatchEvent(new Event('focus'));
+    await tick();
+    assert(blocks.has(22));
+    $('.nh-filter-reveal').click();
+    assert(cards[1].classList.contains('nh-block-revealed') && cards[1].offsetParent);
+    assert(!other.GalleryBlocklist.revealBlocked);
+    cards[1].querySelector('.nh-block-gallery-btn').click();
+    assert(!blocks.has(22));
+    $('.nh-filter-reveal').click();
+    await GMCompat.flush();
+    assert.deepEqual(visible(), [true, true, false, true]);
+    stats.reject = blockKey;
+    assert.equal(await blocks.block(44), false);
+    assert(!blocks.has(44) && $('.nh-toast-error'));
+    assert.equal(stats.warnings.length, 1);
+    stats.reject = null;
+    assert.equal(await blocks.merge(JSON.stringify({
+        11: { id: '11', title: '<img onerror=1>', blockedAt: 30 },
+        22: { id: 22, title: 'North', blockedAt: 20 },
+        33: { id: 33, title: 'OLD', blockedAt: 0 },
+        44: { id: '666', title: 'Wrong', blockedAt: 40 }
+    })), 2);
+    const copy = await blocks.exportData();
+    assert.deepEqual(Object.keys(copy), ['11', '22', '33']);
+    assert.equal(copy[33].title, '星夜');
+    copy[33].title = '';
+    assert.equal((await blocks.exportData())[33].title, '星夜');
+    pass((gm4 ? 'GM4' : 'GM') + ' · 持久化、即时撤销、监听和 focus、临时显示、拒写回滚、导出与去重合并');
+
+    $('.nh-filter-manage').click();
+    assert(env.OverlayScrollLock.isLocked());
+    const list = $('.nh-block-list');
+    const search = $('.nh-block-tools input');
+    const sort = $('.nh-block-tools select');
+    assert.match(list.firstChild.textContent, /#11/);
+    assert(!list.querySelector('img'));
+    search.value = 'north';
+    search.oninput();
+    assert.equal(list.childElementCount, 1);
+    assert.match(list.textContent, /#22/);
+    search.value = '#33';
+    search.oninput();
+    assert.match(list.textContent, /星夜/);
+    search.value = '';
+    search.oninput();
+    sort.value = 'title';
+    sort.onchange();
+    const names = list.querySelectorAll('span').map(el => el.textContent.split('  ')[1]);
+    assert.deepEqual(names, [...names].sort((a,b) => a.localeCompare(b)));
+    for (const box of list.querySelectorAll('input').slice(0, 2)) {
+        box.checked = true;
+        box.onchange();
+    }
+    assert.match($('.nh-block-bulk').textContent, /2/);
+    $('.nh-block-bulk').click();
+    assert.equal(list.childElementCount, 1);
+    $('.nh-block-single').click();
+    assert.equal(list.querySelectorAll('input').length, 0);
+    await blocks.merge(copy);
+    env.window.confirm = () => false;
+    $('.nh-block-clear').click();
+    assert(blocks.has(11));
+    env.window.confirm = () => true;
+    $('.nh-block-clear').click();
+    assert(!blocks.has(11));
+    $('.nh-block-close').click();
+    assert(!env.OverlayScrollLock.isLocked());
+    await GMCompat.flush();
+    assert.deepEqual(JSON.parse(gm[blockKey]), {});
+    env.window.location.pathname = '/g/22/';
+    const detail = document.body.appendChild(new Element('div'));
+    detail.id = 'bigcontainer';
+    const info = detail.appendChild(new Element('div'));
+    info.id = 'info';
+    info.appendChild(new Element('h1', 'title', 'North'));
+    const group = info.appendChild(new Element('div', 'buttons'));
+    const reader = group.appendChild(new Element('button', 'nh-reading-mode-entry'));
+    reader.id = 'nh-reading-mode-btn';
+    env.runLanguageFilter();
+    env.runLanguageFilter();
+    assert.equal(group.childElementCount, 2);
+    assert(!$('#nh-gallery-filters'));
+    assert(!$('#nh-block-detail').matches('.secondary'));
+    $('#nh-block-detail').click();
+    assert(blocks.has(22));
+    assert.equal($('#nh-block-detail')['aria-pressed'], 'true');
+    $('#nh-block-detail').click();
+    assert(!blocks.has(22));
+    assert.equal($('#nh-reading-mode-btn'), reader);
+    await GMCompat.flush();
+    assert.equal(stats.requests + stats.refreshes, 0);
+    pass((gm4 ? 'GM4' : 'GM') + ' · 弹窗搜索、排序、单条及批量恢复、清空确认与详情页切换');
+}
+
+for (const gm4 of [false, true]) {
+    const gm = {
+        nh_reading_mode_progress_v1: JSON.stringify({ 11: { page: 1 }, 22: { page: 2, total: 40 }, 33: { page: 100, total: 100 } }),
+        nh_reading_library_v1: JSON.stringify({ entries: { 22: { galleryId: '22', readLater: true } } })
+    };
+    const env = await tab(gm4, gm);
+    const { cards, $, document, grid, visible, stats, GalleryFilters: filters, GalleryBlocklist: blocks } = env;
+    assert.equal(document.body.firstChild, $('#nh-gallery-filters'));
+    $('.nh-filter-toggle').click();
+    const panel = $('#nh-filter-panel');
+    assert.equal(panel.hidden, false);
+    const [reading, pages] = panel.querySelectorAll('select');
+    const [custom, later, quick, tags, only] = panel.querySelectorAll('input');
+    for (const [status, expected] of [
+        ['unread', [true,false,false,true]], ['reading', [false,true,false,false]],
+        ['finished', [false,false,true,false]], ['all', [true,true,true,true]]
+    ]) {
+        reading.value = status;
+        reading.onchange();
+        assert.deepEqual(visible(), expected);
+    }
+    pages.value = '40';
+    pages.onchange();
+    assert.deepEqual(visible(), [false,true,true,true]);
+    pages.value = 'custom';
+    pages.onchange();
+    custom.value = '99';
+    custom.validity = { valid: true };
+    custom.oninput();
+    assert.deepEqual(visible(), [false,false,true,true]);
+    $('.nh-filter-chip').click();
+    assert.deepEqual(visible(), [true,true,true,true]);
+    later.checked = true;
+    later.onchange();
+    await tick();
+    assert.deepEqual(visible(), [false,true,false,false]);
+    await env.ReadingLibrary.toggleReadLater('33');
+    await tick();
+    assert.deepEqual(visible(), [false,true,true,false]);
+    quick.checked = true;
+    quick.onchange();
+    assert(document.documentElement.classList.contains('nh-quick-block'));
+    tags.value = '天空，星夜, 天空';
+    tags.onchange();
+    await env.GMCompat.flush();
+    assert.deepEqual(JSON.parse(gm[preferredKey]), ['天空','星夜']);
+    assert.equal(document.querySelectorAll('.nh-preferred-badge').length, 2);
+    only.checked = true;
+    only.onchange();
+    later.checked = false;
+    later.onchange();
+    assert.deepEqual(visible(), [false,true,true,true], '未知标签可见');
+    await filters.setPreferredTags('SKY, 海边');
+    assert.deepEqual(visible(), [true,true,false,true]);
+    assert.equal(document.querySelectorAll('.nh-preferred-badge').length, 2);
+    await blocks.block(22, 'North');
+    assert.deepEqual(visible(), [true,false,false,true]);
+    env.SiteBlacklist.applyDiff([7]);
+    blocks.setReveal(true);
+    assert.equal(cards[1].offsetParent, null, '仅解除本地单本隐藏');
+    $('.nh-filter-clear').click();
+    assert.equal(cards[1].offsetParent, null, '清除不穿透账号黑名单');
+    env.SiteBlacklist.applyDiff([], [7]);
+    assert(cards[1].offsetParent);
+    blocks.setReveal(false);
+    env.Config.settings.langFilter = ['12227'];
+    env.runLanguageFilter();
+    assert.deepEqual(visible(), [false,false,false,false]);
+    for (let i = 0; i < env.InfiniteScroll.maxConsecutiveEmptyPages; i++) env.InfiniteScroll.trackEmptyPage(grid);
+    assert(env.InfiniteScroll.pausedForEmptyPages);
+    await blocks.restore(22);
+    env.InfiniteScroll.trackEmptyPage(grid);
+    assert(!env.InfiniteScroll.pausedForEmptyPages);
+    assert.deepEqual(visible(), [false,true,false,false]);
+    env.Config.settings.langFilter = [];
+    filters.change({ minPages: 40 });
+    assert(cards[3].offsetParent);
+    env.remember([{ id: 44, num_pages: 23, tags: [{ name: 'sky' }] }]);
+    await tick();
+    assert(!cards[3].offsetParent && cards[3].querySelector('.nh-preferred-badge'), '无页数角标时也响应已有列表元数据');
+    env.remember([{ id: 44, tags: [] }]);
+    await tick();
+    assert(cards[3].offsetParent);
+    const late = cards[3].querySelector('a.cover').appendChild(new Element('div','nh-page-number','12P'));
+    stats.mutate([{ type: 'childList', target: late.parentElement, addedNodes: [late], removedNodes: [] }]);
+    assert.deepEqual(visible(), [false,true,true,false]);
+    assert.match($('.nh-filter-count').textContent, /已加载 4 本 · 显示 2 本/);
+    const writes = cards.map(node => node.writes);
+    env.runLanguageFilter();
+    assert.deepEqual(cards.map(node => node.writes), writes, '重复刷新未重写卡片 class');
+    assert.equal(document.querySelectorAll('#nh-gallery-filters').length, 1);
+    assert.equal(document.querySelectorAll('#nh-filters-style').length, 1);
+    assert.equal(stats.requests + stats.refreshes, 0);
+    const duplicate = grid.appendChild(card(22, 'Again'));
+    env.refreshGalleryEnhancements(duplicate);
+    assert.equal(stats.refreshes, 1, '仅原列表增强流程刷新元数据');
+    await blocks.block(22);
+    assert(!duplicate.offsetParent && !cards[1].offsetParent);
+    assert.match($('.nh-filter-count').textContent, /已加载 5 本 · 显示 1 本（已拉黑 2 本）/);
+    duplicate.querySelector('a.cover').href = '/g/33/';
+    env.resetSingleGalleryEnhancementState(duplicate);
+    env.runLanguageFilter(duplicate);
+    assert(duplicate.offsetParent && !duplicate.querySelector('.nh-preferred-badge'));
+    duplicate.remove();
+    stats.mutate([{ type: 'childList', target: grid, addedNodes: [], removedNodes: [duplicate] }]);
+    assert.match($('.nh-filter-count').textContent, /已加载 4 本 · 显示 1 本（已拉黑 1 本）/);
+    for (const [pathname, className] of [['/user/favorites', ''], ['/search/', 'gallery-grid'], ['/tag/sky/', 'index-container']]) {
+        env.window.location.pathname = pathname;
+        const next = new Element('div', className);
+        if (!className) next.id = 'favcontainer';
+        next.append(card(22, 'North'), card(33, 'Moon'));
+        document.body.replaceChildren(next);
+        env.runLanguageFilter();
+        assert.equal(document.body.firstChild, $('#nh-gallery-filters'));
+        assert.equal(next.childElementCount, 2);
+        assert.equal(next.firstChild.offsetParent, null);
+        assert.match($('.nh-filter-count').textContent, /已加载 2 本 · 显示 1 本（已拉黑 1 本）/);
+    }
+    assert.equal(stats.requests, 0);
+    assert.equal(stats.refreshes, 1);
+    assert.equal(stats.warnings.length, 0);
+    pass((gm4 ? 'GM4' : 'GM') + ' · 组合筛选、标签翻译、未知数据补齐、拉黑优先、空页熔断、节点复用与零额外请求');
+}
+
+{
+    const records = Array.from({ length: 5001 }, (_, i) => ({
+        id: String(10000 + i), title: 'Gallery ' + i, blockedAt: i
+    }));
+    const { GalleryBlocklist: blocks, $, stats } = await tab(true, {});
+    assert.equal(await blocks.merge([...records, { id: [99], blockedAt: 1 }, { id: '0', blockedAt: null }]), 5001);
+    assert.equal(Object.keys(await blocks.exportData()).length, 5001);
+    blocks.openManager();
+    const list = $('.nh-block-list');
+    assert.equal(list.querySelectorAll('.nh-block-item').length, 100);
+    $('.nh-block-more').click();
+    assert.equal(list.querySelectorAll('.nh-block-item').length, 200);
+    const search = $('.nh-block-tools input');
+    search.value = '#10000';
+    search.oninput();
+    assert.equal(list.querySelectorAll('.nh-block-item').length, 1);
+    $('.nh-block-single').click();
+    assert(!blocks.has(10000));
+    blocks.closeManager();
+    assert.equal(stats.requests, 0);
+    pass('5,001 条合并导入、非法记录过滤、分批渲染与跨批搜索恢复');
+}
+
+assert.match(read('src/styles/base.css'), /\.nh-helper-hidden\s*\{\s*display:\s*none !important/);
+for (const file of ['gallery-blocklist', 'gallery-filters', 'gallery-runtime-bridge']) {
+    assert.doesNotMatch(source(file), /\bGalleryMeta\.get\s*\(/);
+}
+
+
+// 在内存中按项目构建顺序组合源码，检查所有模块是否能在同一作用域使用。
+const manifest = read('build-userscript.mjs').match(/const sourceFiles = \[([\s\S]*?)\];/)[1];
+const files = [...manifest.matchAll(/'(src\/[^']+\.(?:js|css))'/g)].map(match => match[1]);
+assert.equal(new Set(files).size, files.length, '构建清单中有重复模块');
+for (const file of ['styles/library.css', 'styles/filters.css', 'styles/explore.css',
+    'modules/reading-library-ui.js', 'modules/gallery-blocklist.js', 'modules/gallery-filters.js',
+    'modules/reader-thumbnails.js', 'modules/favorite-service.js', 'modules/detail-explore.js']) {
+    assert.ok(files.includes('src/' + file), '构建清单缺少 ' + file);
+}
+const bundle = files.map(file => file.endsWith('.css')
+    ? 'const ' + path.basename(file, '.css') + 'Css = ' + JSON.stringify(read(file)) + ';'
+    : read(file)).join('\n');
+new vm.Script(bundle);
+pass('内存组装脚本语法与模块作用域');
+
+// 可选真实排版检查，不写入生成物或截图。
+async function browserCheck() {
+    const require = createRequire(import.meta.url);
+    const cache = path.join(process.env.LOCALAPPDATA || '', 'npm-cache/_npx');
+    const candidates = [process.env.PLAYWRIGHT_CORE, 'playwright-core',
+        ...fs.existsSync(cache) ? fs.readdirSync(cache).map(id => path.resolve(cache, id, 'node_modules/playwright-core')) : []];
+    const pw = candidates.find(name => {
+        if (!name) return false;
+        try { return !!require.resolve(name); } catch { return false; }
+    });
+    assert(pw, 'Set PLAYWRIGHT_CORE for --browser');
+    const browser = await require(pw).chromium.launch({
+        executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
+        headless: true
+    });
+    try {
+        for (const width of [1440, 390]) {
+            const mobile = width === 390;
+            const page = await browser.newPage({ viewport: { width, height: mobile ? 844 : 900 }, hasTouch: mobile, isMobile: mobile });
+            const errors = [];
+            page.on('pageerror', error => errors.push(error.message));
+            page.setDefaultTimeout(4000);
+            await page.route('**/*', route => {
+                const url = new URL(route.request().url());
+                if (url.pathname === '/bundle.js') return route.fulfill({ contentType: 'application/javascript', body: bundle });
+                if (url.pathname === '/user/favorites') return route.fulfill({ contentType: 'text/html', body: fixture().replace(
+                    'enableMetaPersistentCache:false, langFilter', "enableMetaPersistentCache:false, previewMode:'click', langFilter") });
+                return route.abort();
+            });
+            await page.goto('https://local.invalid/user/favorites');
+            const card = page.locator('.gallery').first();
+            const block = card.locator('.nh-block-gallery-btn');
+            await block.waitFor({ state: 'attached' });
+            await page.waitForSelector('.nh-page-number');
+            assert.equal(await page.locator('#nh-filters-style').count(), 1);
+            assert.equal(await block.evaluate(b => getComputedStyle(b).opacity), '0');
+            await page.click('.nh-filter-toggle');
+            await page.locator('#nh-filter-panel select').nth(1).selectOption('custom');
+            const custom = page.locator('#nh-filter-panel input[type=number]');
+            await custom.fill('600');
+            assert.equal(await card.isVisible(), false);
+            await page.click('.nh-filter-clear');
+            assert.equal(await card.isVisible(), true);
+            assert.equal(await custom.isVisible(), false);
+            await page.locator('#nh-filter-panel input[type=text]').fill('星野列车');
+            await page.locator('#nh-filter-panel input[type=text]').press('Enter');
+            await card.locator('.nh-preferred-badge').waitFor();
+            await page.locator('#nh-filter-panel input[type=checkbox]').nth(1).check();
+            if (process.argv.includes('--shots')) console.log('SHOT ' + (await page.screenshot({ type: 'jpeg', quality: 65 })).toString('base64'));
+            const metrics = await page.evaluate(() => {
+                const rect = node => node.getBoundingClientRect();
+                const overlap = (a,b) => a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+                const overlapping = [...document.querySelectorAll('.gallery')].some(g =>
+                    [...g.querySelectorAll('.nh-page-number,.nh-read-progress,.remove-button,.nh-preview-launch-btn,.nh-preferred-badge')]
+                        .some(node => overlap(rect(node), rect(g.querySelector('.nh-block-gallery-btn')))));
+                return [overlapping, document.documentElement.scrollWidth > innerWidth, document.querySelectorAll('.nh-preview-launch-btn').length];
+            });
+            assert.deepEqual(metrics, [false, false, 10]);
+            const original = await card.boundingBox();
+            await block.click();
+            assert.equal(await card.isVisible(), false);
+            assert.deepEqual(await page.locator('.gallery').nth(1).boundingBox(), original);
+            await page.click('.nh-blacklist-undo');
+            assert.deepEqual(await card.boundingBox(), original);
+            await block.click();
+            await page.click('.nh-filter-reveal');
+            assert.equal(await card.isVisible(), true);
+            await page.click('.nh-filter-manage');
+            assert(await page.locator('#nh-block-manager').isVisible());
+            await page.click('.nh-block-single');
+            await page.keyboard.press('Escape');
+            await page.waitForSelector('#nh-block-manager', { state: 'detached' });
+            assert.equal(await page.locator('html.nh-scroll-locked').count(), 0);
+            assert.deepEqual(await page.evaluate(() => lab.errors), []);
+            assert.deepEqual(errors, []);
+            await page.close();
+            pass(width + 'px 离线浏览器 · 封面避让、筛选、补位、撤销、恢复、滚动锁');
+        }
+    } finally {
+        await browser.close();
+    }
+}
+
+if (process.argv.includes('--browser')) await browserCheck();

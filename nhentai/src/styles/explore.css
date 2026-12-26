@@ -1,0 +1,42 @@
+/* 详情页组合搜索及本页推荐开关 */
+.nh-explore-bar, .nh-related-actions {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+    font: 13px/1.4 var(--nh-font-family); color: #dddde4; font-variant-numeric: tabular-nums;
+}
+.nh-explore-bar { margin: 4px 0 10px; }
+.nh-explore-bar:has(.nh-explore-start[hidden]) {
+    position: sticky; top: 6px; z-index: 15; padding: 6px 8px; border-radius: 9px;
+    background: #202025f5; box-shadow: 0 2px 9px #0003;
+}
+.nh-explore-bar [hidden] { display: none !important; }
+.nh-explore-bar span { margin-right: 4px; }
+#tags .nh-explore-bar button, #related-container .nh-related-actions button {
+    appearance: none; min-height: 32px; padding: 4px 10px; border-radius: 7px;
+    background: #ffffff0d; border: 1px solid #ffffff24; color: #e6e6eb;
+    cursor: pointer; font: inherit; font-weight: 600;
+}
+#tags .nh-explore-bar .nh-explore-start, #related-container .nh-related-actions [aria-pressed=true] {
+    background: #ed25531c; border-color: #ed255375; color: #ff91ab;
+}
+#tags .nh-explore-bar .nh-explore-search:enabled { background: var(--nh-color-accent); color: white; }
+#tags .nh-explore-bar button:disabled { opacity: .5; cursor: default; }
+#tags .nh-explore-bar button:enabled:hover, #related-container .nh-related-actions button:hover { border-color: #ff91ab; }
+:is(.nh-explore-bar, .nh-related-actions) button:focus-visible { outline: 2px solid white; outline-offset: 1px; }
+#tags a[data-nh-pick] { background: var(--nh-color-accent); color: white; }
+#tags a[data-nh-pick]::before { content: '✓'; font-weight: bold; margin-right: .3em; }
+#tags a[data-nh-pick=exclude] { background: #593629; color: #ffd29b; box-shadow: inset 0 0 0 1px #ffc07180; }
+#tags a[data-nh-pick=exclude]::before { content: '⊖'; }
+#tags a[data-nh-pick=exclude] .name, #tags a[data-nh-pick=exclude]:not(:has(.name)) { text-decoration: line-through; }
+#tags a[data-nh-pick] .name { color: inherit; background: transparent; }
+#related-container :is(h2,h3):has(+ .nh-related-actions) { display: inline-block; vertical-align: middle; }
+.nh-related-actions { display: inline-flex; vertical-align: middle; margin: 6px 10px; }
+#related-container .gallery.nh-explore-read { display: none !important; }
+#related-container .gallery:has(> .nh-related-badge) { position: relative; }
+.nh-related-badge {
+    position: absolute; top: 6px; left: 6px; z-index: 9; pointer-events: none;
+    padding: 2px 6px; border-radius: 4px; font: 600 11px/1.5 var(--nh-font-family);
+    color: #ffb5c7; background: #360f1aeb; border: 1px solid #ff91ab80;
+}
+@media (pointer: coarse) {
+    #tags .nh-explore-bar button, #related-container .nh-related-actions button { min-height: 40px; }
+}

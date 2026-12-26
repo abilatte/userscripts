@@ -1,0 +1,523 @@
+    // 导航入口和面板共用同一份样式，任一入口都可以先挂载。
+    function ensureReadingLibraryStyles() {
+        if (typeof libraryCss === 'undefined' || document.getElementById('nh-library-style')) return;
+        const style = document.createElement('style');
+        style.id = 'nh-library-style';
+        style.textContent = libraryCss;
+        document.head.appendChild(style);
+    }
+
+    const ReadingLibraryUI = (() => {
+        const hideKey = 'nh_library_hide_covers_v1';
+        const tabs = ['continue', 'later', 'finished'];
+        const t = key => getUIText('library_' + key);
+        let active = null;
+
+        function element(tag, name, text) {
+            const node = document.createElement(tag);
+            if (name) node.className = 'nh-library-' + name;
+            if (text != null) node.textContent = text;
+            return node;
+        }
+
+        function button(name, label, action) {
+            const node = element('button', name, label);
+            node.type = 'button';
+            node.onclick = action;
+            return node;
+        }
+
+        function iconButton(name, label, path, action) {
+            const node = button(name, null, action);
+            node.title = label;
+            node.setAttribute('aria-label', label);
+            node.innerHTML = '<svg aria-hidden="true" viewBox="0 0 24 24" width="18" height="18" ' +
+                'stroke="currentColor" fill="none" stroke-linejoin="round" stroke-linecap="round" ' +
+                'stroke-width="1.8"><path d="' + path + '"/></svg>';
+            return node;
+        }
+
+        function notify(message, error = false) {
+            const toast = showToast(message, { type: error ? 'error' : 'info' });
+            // 原生 dialog 在顶层，body 中的提示会被遮住。
+            const dialog = document.querySelector('dialog[open]#nh-library-overlay, dialog[open]#nh-preview-modal');
+            if (dialog && toast) {
+                ensureReadingLibraryStyles();
+                toast.classList.add('nh-library-toast');
+                toast.setAttribute('role', 'status');
+                dialog.appendChild(toast);
+            }
+        }
+
+        // 只取已解码的封面。跨域图仍可绘到 canvas，但浏览器可能不允许导出。
+        function loadedCovers() {
+            const covers = new Map();
+            for (const image of document.querySelectorAll('.gallery:not(.is-previewing) a.cover img, #cover img')) {
+                if (!image.complete || !image.naturalWidth) continue;
+                const href = image.closest('#cover') ? location.pathname : image.closest('a.cover')?.getAttribute('href') || '';
+                const id = href.match(/\/g\/([1-9]\d*)\/?$/)?.[1];
+                if (id) covers.set(id, image);
+            }
+            return covers;
+        }
+
+        function drawCover(image, width) {
+            const canvas = element('canvas');
+            canvas.width = width;
+            canvas.height = Math.round(width * 1.4);
+            try {
+                const context = canvas.getContext('2d');
+                if (!context) return null;
+                context.drawImage(image, 0, 0, canvas.width, canvas.height);
+                return canvas;
+            } catch {
+                // 禁用 canvas 或页面正在切换图片时，仍显示记录和详情链接。
+                return null;
+            }
+        }
+
+        function summaryOf(meta) {
+            const galleryId = String(meta.galleryId ?? meta.id ?? '');
+            const summary = { galleryId };
+            const title = typeof meta.title === 'string' ? meta.title
+                : meta.title?.english || meta.title?.japanese || meta.englishTitle || meta.japaneseTitle;
+            if (title) summary.title = title;
+            const total = meta.total || meta.pages?.length;
+            if (total) summary.total = total;
+            const tags = meta.tagIds || meta.tag_ids;
+            if (meta.languageIds) summary.languageIds = meta.languageIds;
+            else if (Array.isArray(tags)) summary.languageIds = tags.filter(id => Object.hasOwn(LANG_LABELS, id));
+            const thumbnail = typeof meta.thumbnail === 'string' ? meta.thumbnail : meta.thumbnail?.path;
+            if (thumbnail && thumbnail.length <= 2048) summary.thumbnail = thumbnail;
+            const image = loadedCovers().get(galleryId);
+            if (image) {
+                try {
+                    // 适配 W1 的 2048 字符上限，绝不写入截断的 base64。
+                    const local = drawCover(image, 48)?.toDataURL('image/jpeg', 0.55);
+                    if (local && local.length <= 2048) summary.thumbnail = local;
+                } catch {
+                    // 不可导出的封面仅在当前页面复用。
+                }
+            }
+            return summary;
+        }
+
+        async function recordOpen(meta) {
+            if (!meta) return null;
+            try {
+                const saved = await ReadingLibrary.upsert(summaryOf(meta));
+                if (saved && active) await refresh(active);
+                return saved;
+            } catch {
+                notify(getUIText('storage_write_failed'), true);
+                return null;
+            }
+        }
+
+        async function toggleReadLater(galleryId, summary = {}) {
+            try {
+                const marked = await ReadingLibrary.toggleReadLater(galleryId, summaryOf({ ...summary, galleryId }));
+                if (marked == null) return null;
+                notify(t(marked ? 'added' : 'removed'));
+                if (active) await refresh(active);
+                return marked;
+            } catch {
+                notify(getUIText('storage_write_failed'), true);
+                return null;
+            }
+        }
+
+        function classify(entries, progress) {
+            const rows = new Map(entries.map(item => [item.galleryId, { ...item, page: 0 }]));
+            for (const [galleryId, saved] of Object.entries(progress)) {
+                if (!/^[1-9]\d*$/.test(galleryId)) continue;
+                const item = rows.get(galleryId);
+                rows.set(galleryId, { ...item, galleryId, ...saved, total: saved.total || item?.total || 0 });
+            }
+            const groups = { continue: [], later: [], finished: [] };
+            for (const row of rows.values()) {
+                row.time = Math.max(row.updatedAt || 0, row.lastOpenedAt || 0);
+                if (row.page) {
+                    const done = row.total > 0 && row.page >= row.total;
+                    groups[done ? 'finished' : 'continue'].push(row);
+                }
+                if (row.readLater === true) groups.later.push({ ...row, time: row.readLaterAt || row.time });
+            }
+            for (const group of Object.values(groups)) group.sort((a, b) => b.time - a.time);
+            return groups;
+        }
+
+        function relativeTime(time, formatter) {
+            if (!time) return t('no_time');
+            const seconds = Math.max(0, (Date.now() - time) / 1000);
+            const [unit, size] = [['year', 31536000], ['month', 2592000], ['day', 86400],
+                ['hour', 3600], ['minute', 60], ['second', 1]].find(([, size]) => seconds >= size) || ['second', 1];
+            return formatter.format(-Math.floor(seconds / size), unit);
+        }
+
+        function coverLink(row, covers) {
+            const cover = element('a', 'cover');
+            cover.href = '/g/' + row.galleryId + '/';
+            cover.tabIndex = -1;
+            cover.setAttribute('aria-label', row.title || '#' + row.galleryId);
+            // 不能把远程 thumbnail 赋给 src，即使 loading=lazy 也会请求可见行。
+            const image = covers.get(row.galleryId);
+            const canvas = image && drawCover(image, 112);
+            if (canvas) {
+                cover.append(canvas);
+            } else if (/^data:image\/(?:jpeg|png|webp|gif|avif);base64,[a-z0-9+/]+=*$/i.test(row.thumbnail)) {
+                const img = element('img');
+                img.alt = '';
+                img.onerror = () => img.remove();
+                img.src = row.thumbnail;
+                cover.append(img);
+            }
+            return cover;
+        }
+
+        function card(s, row, covers) {
+            const { galleryId, page, total } = row;
+            const item = element('article', 'card');
+            item.dataset.galleryId = galleryId;
+            if (covers) item.append(coverLink(row, covers));
+            const info = element('div', 'info');
+            const title = element('a', 'title', row.title || '#' + galleryId);
+            title.href = '/g/' + galleryId + '/';
+            title.title = title.textContent;
+            const meta = element('div', 'meta');
+            const percent = total ? Math.min(100, Math.round(page / total * 100)) : 0;
+            const progress = total ? page + ' / ' + total + ' · ' + percent + '%'
+                : page ? getUIText('reading_mode_page_number').replace('{page}', page) : t('not_started');
+            const time = element('time', 'time', relativeTime(row.time, s.formatter));
+            if (row.time) {
+                time.dateTime = new Date(row.time).toISOString();
+                time.title = new Date(row.time).toLocaleString(getSettingsLanguage());
+            }
+            meta.append(element('span', 'pages', progress), time);
+            const bar = element('div', 'track');
+            bar.setAttribute('aria-hidden', 'true');
+            const fill = element('div', 'fill');
+            fill.style.width = percent + '%';
+            bar.append(fill);
+            info.append(title, meta, bar);
+            const actions = element('div', 'actions');
+            const read = button('read', getUIText('reading_mode_continue'), () => launch(s, galleryId, read));
+            const mark = iconButton('mark', t(row.readLater ? 'unmark' : 'later'), 'M6 3h12v18l-6-4-6 4Z',
+                () => change(s, () => toggleReadLater(galleryId, row), false));
+            mark.setAttribute('aria-pressed', String(!!row.readLater));
+            const remove = iconButton('remove', t('remove'), 'M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7',
+                () => change(s, () => erase([row], 'single')));
+            actions.append(read, mark, remove);
+            item.append(info, actions);
+            return item;
+        }
+
+        function render(s) {
+            const query = s.search.value.trim().toLowerCase();
+            const id = query.replace(/^#/, '');
+            const matches = row => !query || (id && row.galleryId.includes(id))
+                || row.title?.toLowerCase().includes(query);
+            const before = document.activeElement;
+            const index = Array.from(s.list.children).indexOf(before?.closest?.('.nh-library-card'));
+            let visible;
+            for (const tab of tabs) {
+                const rows = s.groups[tab].filter(matches);
+                const selected = tab === s.tab;
+                const { control, count } = s.buttons[tab];
+                count.textContent = String(rows.length);
+                control.setAttribute('aria-selected', String(selected));
+                control.tabIndex = selected ? 0 : -1;
+                if (selected) visible = rows;
+            }
+            s.list.setAttribute('aria-labelledby', s.buttons[s.tab].control.id);
+            s.pause.textContent = t(s.paused ? 'resume' : 'pause');
+            s.note.hidden = !s.paused;
+            s.hide.textContent = t(s.hidden ? 'show' : 'hide');
+            s.hide.setAttribute('aria-pressed', String(s.hidden));
+            s.clear.disabled = !s.hasRecords;
+            s.current.disabled = !s.groups[s.tab].length;
+            s.current.textContent = t('current').replace('{tab}', t(s.tab)).replace('{count}', s.groups[s.tab].length);
+            // 同一份记录上的搜索只重排已有节点，避免逐字重新解码封面、解析图标。
+            s.list.replaceChildren(...visible.map(row => {
+                if (!s.cards.has(row)) s.cards.set(row, card(s, row, s.covers));
+                return s.cards.get(row);
+            }));
+            if (!visible.length) s.list.append(element('p', 'empty', t(query ? 'no_match' : 'empty')));
+            if (index >= 0) {
+                const next = s.list.children[Math.min(index, visible.length - 1)];
+                (next?.querySelector('.' + before.className) || s.buttons[s.tab].control).focus({ preventScroll: true });
+            }
+        }
+
+        async function refresh(s) {
+            const version = ++s.version;
+            try {
+                const [items, paused] = await Promise.all([
+                    ReadingLibrary.getAll(), ReadingLibrary.isPaused(),
+                    GMCompat.refreshValues([hideKey, READING_MODE_PROGRESS_KEY])
+                ]);
+                if (s !== active || version !== s.version) return;
+                const progress = ReadingModeStorage.readAll();
+                const hidden = GMCompat.getValue(hideKey, false);
+                if (GMCompat.hasReadError(hideKey) || GMCompat.hasReadError(READING_MODE_PROGRESS_KEY)) {
+                    throw new Error('Reading history unavailable');
+                }
+                s.groups = classify(items, progress);
+                s.hasRecords = !!(items.length || Object.keys(progress).length);
+                s.paused = paused;
+                s.hidden = hidden === true;
+                s.covers = s.hidden ? null : loadedCovers();
+                s.cards = new Map();
+                s.pause.disabled = s.hide.disabled = false;
+                render(s);
+            } catch {
+                if (s !== active || version !== s.version) return;
+                s.groups = null;
+                s.cards = s.covers = null;
+                for (const tab of tabs) s.buttons[tab].count.textContent = '–';
+                s.pause.disabled = s.hide.disabled = s.clear.disabled = true;
+                s.confirm.hidden = true;
+                s.list.replaceChildren(element('p', 'empty', t('read_failed')));
+            }
+        }
+
+        // W1 的页码仓库只有合并接口。删除时在 GM 队列内重读，保留其他标签页刚写入的作品。
+        async function erase(rows, scope) {
+            if (scope === 'later') {
+                await ReadingLibrary.merge(rows.map(row => ({
+                    ...row, readLater: false, readLaterAt: Math.max(Date.now(), row.readLaterAt + 1)
+                })));
+                return;
+            }
+            const ok = await GMCompat.updateValue(READING_MODE_PROGRESS_KEY, raw => {
+                const all = ReadingModeStorage.parse(raw);
+                if (scope === 'all') return '{}';
+                for (const row of rows) delete all[row.galleryId];
+                return JSON.stringify(all);
+            });
+            if (!ok) throw new Error('Reading progress write failed');
+            if (scope === 'all') return ReadingLibrary.clear();
+            for (const row of rows) {
+                if (scope === 'single' || (!row.readLater && row.lastOpenedAt != null)) {
+                    await ReadingLibrary.remove(row.galleryId);
+                }
+            }
+        }
+
+        async function change(s, operation, reload = true) {
+            if (s !== active || s.busy) return;
+            s.busy = true;
+            s.panel.setAttribute('aria-busy', 'true');
+            try {
+                await operation();
+            } catch {
+                notify(getUIText('storage_write_failed'), true);
+            } finally {
+                if (reload && active === s) await refresh(s);
+                s.panel.removeAttribute('aria-busy');
+                s.busy = false;
+            }
+        }
+
+        async function launch(s, galleryId, control) {
+            if (s.busy) return;
+            const detail = '/g/' + galleryId + '/';
+            if (!ReadingMode.isEnabled()) {
+                close();
+                location.assign(detail);
+                return;
+            }
+            s.busy = true;
+            s.launching = true;
+            control.textContent = getUIText('preview_loading');
+            const route = location.href;
+            try {
+                // 先交接滚动锁，再移除 dialog。returnFocus 不能指向即将移除的卡片。
+                const opened = await ReadingMode.openGallery({ galleryId, source: 'library', returnFocus: s.anchor });
+                if (active !== s) return;
+                s.launching = false;
+                close();
+                if (opened) {
+                    ReadingMode.overlay?.focus({ preventScroll: true });
+                    OverlayScrollLock.ensurePosition();
+                } else if (opened === undefined && location.href === route
+                    && typeof getCurrentGalleryIdFromLocation === 'function' && getCurrentGalleryIdFromLocation() !== galleryId) {
+                    // 兼容尚未放行 library 来源的阅读器。
+                    location.assign(detail);
+                }
+            } catch {
+                if (active !== s) return;
+                s.busy = s.launching = false;
+                control.textContent = getUIText('reading_mode_continue');
+                notify(getUIText('reading_mode_open_failed'), true);
+            }
+        }
+
+        function choose(s, tab) {
+            s.tab = tabs.includes(tab) ? tab : 'continue';
+            s.confirm.hidden = true;
+            s.list.scrollTop = 0;
+            if (s.groups) render(s);
+            s.buttons[s.tab].control.focus({ preventScroll: true });
+        }
+
+        function buildConfirmation(s) {
+            s.confirm = element('div', 'confirm');
+            s.confirm.hidden = true;
+            const scope = element('select', 'scope');
+            scope.setAttribute('aria-label', t('clear'));
+            s.current = element('option');
+            s.current.value = 'current';
+            const all = element('option', null, t('all'));
+            all.value = 'all';
+            scope.append(s.current, all);
+            const question = element('span', 'question');
+            question.id = 'nh-library-question';
+            question.setAttribute('role', 'status');
+            scope.onchange = () => {
+                question.textContent = t(scope.value === 'all' ? 'confirm_all'
+                    : s.tab === 'later' ? 'confirm_later' : 'confirm_progress');
+            };
+            const dismiss = () => {
+                s.confirm.hidden = true;
+                s.clear.focus();
+            };
+            const cancel = button('cancel', getUIText('btn_cancel'), dismiss);
+            const confirm = button('accept', t('confirm'), () => {
+                if (s.busy || !s.groups) return;
+                dismiss();
+                const target = scope.value === 'all' ? 'all' : s.tab;
+                return change(s, () => erase(s.groups[s.tab], target));
+            });
+            confirm.setAttribute('aria-describedby', question.id);
+            s.confirm.append(scope, question, cancel, confirm);
+            s.clear = button('clear', t('clear'), () => {
+                if (s.busy || !s.groups) return;
+                if (!s.confirm.hidden) return dismiss();
+                scope.value = s.current.disabled ? 'all' : 'current';
+                scope.onchange();
+                s.confirm.hidden = false;
+                scope.focus();
+            });
+        }
+
+        function build(s) {
+            s.root = element('dialog');
+            s.root.id = 'nh-library-overlay';
+            s.root.setAttribute('aria-labelledby', 'nh-library-heading');
+            s.root.setAttribute('data-sveltekit-preload-data', 'off');
+            s.root.setAttribute('data-sveltekit-preload-code', 'off');
+            s.panel = element('div', 'panel');
+            const header = element('div', 'header');
+            const heading = element('h2', 'heading', t('title'));
+            heading.id = 'nh-library-heading';
+            header.append(heading, iconButton('close', getUIText('reading_mode_dismiss'), 'M5 5l14 14M19 5 5 19', close));
+            const tools = element('div', 'tools');
+            s.search = element('input', 'search');
+            s.search.type = 'search';
+            s.search.autocomplete = 'off';
+            s.search.placeholder = t('search');
+            s.search.setAttribute('aria-label', t('search'));
+            s.search.oninput = () => {
+                s.confirm.hidden = true;
+                s.list.scrollTop = 0;
+                if (s.groups) render(s);
+            };
+            s.pause = button('pause', t('pause'), () => change(s, () => ReadingLibrary.setPaused(!s.paused)));
+            s.note = element('div', 'note', t('paused'));
+            s.note.hidden = true;
+            s.hide = button('hide', t('hide'), () => change(s, async () => {
+                const ok = await GMCompat.updateValue(hideKey, () => !s.hidden);
+                if (!ok) throw new Error('Cover preference write failed');
+            }));
+            buildConfirmation(s);
+            s.pause.disabled = s.hide.disabled = s.clear.disabled = true;
+            tools.append(s.search, s.pause, s.hide, s.clear);
+            const strip = element('div', 'tabs');
+            strip.setAttribute('role', 'tablist');
+            strip.setAttribute('aria-label', t('title'));
+            for (const tab of tabs) {
+                const control = button('tab', t(tab), () => choose(s, tab));
+                control.id = 'nh-library-tab-' + tab;
+                control.setAttribute('role', 'tab');
+                control.setAttribute('aria-controls', 'nh-library-list');
+                const count = element('span', 'count', '–');
+                control.append(count);
+                strip.append(control);
+                s.buttons[tab] = { control, count };
+            }
+            strip.onkeydown = event => {
+                const index = tabs.indexOf(s.tab);
+                const next = { ArrowLeft: (index + 2) % 3, ArrowRight: (index + 1) % 3, Home: 0, End: 2 }[event.key];
+                if (next == null) return;
+                event.preventDefault();
+                choose(s, tabs[next]);
+            };
+            s.list = element('div', 'list');
+            s.list.id = 'nh-library-list';
+            s.list.setAttribute('role', 'tabpanel');
+            s.list.append(element('p', 'empty', getUIText('preview_loading')));
+            s.panel.append(header, tools, s.note, s.confirm, strip, s.list);
+            s.root.append(s.panel);
+            s.root.onclick = event => {
+                if (event.target === s.root) return close();
+                // 站内路由可能保留 body，新标签页打开时则保留当前阅读中心。
+                if (event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey
+                    && event.target.closest('a[href]')) close();
+            };
+            s.root.oncancel = event => { event.preventDefault(); close(); };
+            s.root.onkeydown = event => {
+                if (event.isComposing) return;
+                if (event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    close();
+                } else if (event.key === 'Tab') trapModalTab(event, s.root);
+            };
+        }
+
+        function close() {
+            const s = active;
+            if (!s) return;
+            active = null;
+            window.removeEventListener('focus', s.onFocus);
+            try {
+                if (s.launching && ReadingMode.pendingOpen?.source === 'library') ReadingMode.cancelOpen();
+                s.root.close?.();
+                s.root.remove();
+                const trigger = s.anchor?.isConnected ? s.anchor : document.getElementById('nh-library-nav-btn');
+                trigger?.focus({ preventScroll: true });
+            } finally {
+                OverlayScrollLock.release('library');
+            }
+        }
+
+        async function open(initialTab = 'continue', trigger = document.activeElement) {
+            const tab = initialTab === 'readLater' ? 'later' : initialTab;
+            if (active) {
+                choose(active, tab);
+                return refresh(active);
+            }
+            ensureReadingLibraryStyles();
+            const anchor = trigger || document.getElementById('nh-library-nav-btn');
+            const s = { anchor, version: 0, buttons: {}, formatter: new Intl.RelativeTimeFormat(getSettingsLanguage()) };
+            build(s);
+            active = s;
+            s.onFocus = () => { if (active === s && !s.busy) void refresh(s); };
+            try {
+                OverlayScrollLock.acquire('library', { anchor });
+                document.body.appendChild(s.root);
+                if (s.root.showModal) s.root.showModal();
+                else s.root.setAttribute('open', '');
+                choose(s, tab);
+                OverlayScrollLock.ensurePosition();
+                window.addEventListener('focus', s.onFocus);
+                await refresh(s);
+            } catch (error) {
+                close();
+                throw error;
+            }
+        }
+
+        return { open, close, isOpen: () => !!active, recordOpen, toggleReadLater };
+    })();

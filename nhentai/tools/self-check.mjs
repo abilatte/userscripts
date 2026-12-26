@@ -43,15 +43,27 @@ async function runNodeScriptCheck(relativePath, description, failures) {
   }
 }
 
-function runSyntaxCheck(scriptPath, failures, description) {
+function checkUserscript(scriptPath, source, failures) {
   try {
-    const source = fs.readFileSync(path.join(rootDir, scriptPath), 'utf8');
-    new vm.Script(source, { filename: scriptPath });
-    pass(`${description} 通过`);
-    return true;
+    const script = new vm.Script(source, { filename: scriptPath });
+    pass(`语法检查 ${scriptPath} 通过`);
+    // 执行真实产物到 DOMContentLoaded 注册，捕捉只做语法检查无法发现的声明顺序错误。
+    let starts = 0;
+    const location = new URL('https://offline.invalid/');
+    script.runInNewContext({
+      location, URL, URLSearchParams, IntersectionObserver: class {}, matchMedia: () => ({ matches: false }),
+      window: { location, addEventListener() {} },
+      document: {
+        readyState: 'loading',
+        addEventListener(type, listener) {
+          if (type === 'DOMContentLoaded' && typeof listener === 'function') starts++;
+        }
+      }
+    }, { timeout: 3000 });
+    if (starts !== 1) throw new Error(`启动监听注册了 ${starts} 次`);
+    pass('产物顶层初始化与启动监听注册');
   } catch (error) {
-    fail(`${description} 失败（${error.message}）`, failures);
-    return false;
+    fail(`脚本语法或顶层初始化失败（${error.message}）`, failures);
   }
 }
 
@@ -121,12 +133,22 @@ const requiredFiles = [
   'src/modules/search-ui.js',
   'src/modules/ui-translation.js',
   'src/modules/content-translation.js',
+  'src/modules/favorite-service.js',
+  'src/modules/detail-explore.js',
+  'src/modules/gallery-blocklist.js',
+  'src/modules/gallery-filters.js',
+  'src/modules/reader-thumbnails.js',
+  'src/modules/reading-library-ui.js',
   'src/modules/reading-mode.js',
   'src/modules/image-loader.js',
   'tools/check-config-migration.mjs',
   'tools/check-gm-compat.mjs',
   'tools/check-image-loader.mjs',
   'tools/check-search-behavior.mjs',
+  'tools/check-reading-library-ui.mjs',
+  'tools/check-gallery-blocklist-filters.mjs',
+  'tools/check-reader-thumbnails.mjs',
+  'tools/check-favorite-and-explore.mjs',
   'src/modules/reader-policy.js',
   'src/modules/reader-progress.js',
   'src/modules/reader-view.js',
@@ -139,6 +161,9 @@ const requiredFiles = [
   'src/styles/reader.css',
   'src/styles/preview.css',
   'src/styles/diagnostics.css',
+  'src/styles/library.css',
+  'src/styles/filters.css',
+  'src/styles/explore.css',
   'src/modules/gallery-meta.js',
   'src/modules/gallery-meta-transport.js',
   'src/modules/gallery-meta-queue-policy.js',
@@ -218,11 +243,15 @@ if (builtScript.includes(VERSION_TOKEN)) {
 }
 
 await runNodeScriptCheck('tools/check-browser-regression.mjs', '离线回归模块及模拟页加载', failures);
-runSyntaxCheck(expectedMainScript, failures, `语法检查 ${expectedMainScript}`);
+checkUserscript(expectedMainScript, builtScript, failures);
 await runNodeScriptCheck('tools/check-gm-compat.mjs', 'GM 同步与异步兼容性检查', failures);
 await runNodeScriptCheck('tools/check-config-migration.mjs', '配置与 DOM 兼容性检查', failures);
 await runNodeScriptCheck('tools/check-image-loader.mjs', '图片调度与阅读器检查', failures);
 await runNodeScriptCheck('tools/check-search-behavior.mjs', '搜索表单与联想行为检查', failures);
+await runNodeScriptCheck('tools/check-reading-library-ui.mjs', '阅读中心与续读检查', failures);
+await runNodeScriptCheck('tools/check-gallery-blocklist-filters.mjs', '单本拉黑与列表筛选检查', failures);
+await runNodeScriptCheck('tools/check-reader-thumbnails.mjs', '阅读器缩略图与跳页返回检查', failures);
+await runNodeScriptCheck('tools/check-favorite-and-explore.mjs', '快捷收藏与详情组合搜索检查', failures);
 await runNodeScriptCheck(
   'tools/check-reader-interface.mjs',
   '阅读器兼容性检查',

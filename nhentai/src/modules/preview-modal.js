@@ -184,6 +184,94 @@
             }
         }
 
+        function mountQuickActions(s, bar) {
+            const { id, root } = s;
+            const { signal } = s.controller;
+            const quick = document.createElement('div');
+            quick.className = 'nh-light-quick';
+            const current = () => !signal.aborted && isSessionCurrent(s.sessionId);
+            const error = message => {
+                if (!current()) return;
+                const toast = showToast(message, { type: 'error' });
+                if (toast) {
+                    toast.setAttribute('role', 'alert');
+                    root.append(toast);
+                }
+            };
+            function iconButton(name, path) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'nh-light-' + name;
+                button.innerHTML = '<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">' + path + '</svg>';
+                quick.append(button);
+                return button;
+            }
+            if (typeof FavoriteService !== 'undefined' && typeof FavoriteService?.mountButton === 'function') {
+                quick.append(FavoriteService.mountButton(id, { compact: true, className: 'nh-light-favorite', signal }));
+            }
+            const library = typeof ReadingLibrary !== 'undefined' ? ReadingLibrary : null;
+            const ui = typeof ReadingLibraryUI !== 'undefined' ? ReadingLibraryUI : null;
+            const writer = typeof ui?.toggleReadLater === 'function' ? ui : library;
+            if (typeof writer?.toggleReadLater === 'function') {
+                const mark = iconButton('later', '<path d="M5 3h14v18l-7-5-7 5z"/>');
+                const render = on => {
+                    mark.title = on ? previewLabel('preview_later_remove', '移出稍后阅读', 'Remove from Read Later')
+                        : previewLabel('preview_later_add', '稍后阅读', 'Read Later');
+                    mark.setAttribute('aria-label', mark.title);
+                    if (typeof on === 'boolean') mark.setAttribute('aria-pressed', String(on));
+                    else mark.removeAttribute('aria-pressed');
+                };
+                async function update(toggle) {
+                    if (!current() || mark.disabled) return;
+                    mark.disabled = true;
+                    try {
+                        let on;
+                        if (toggle) {
+                            const meta = s.meta;
+                            on = await writer.toggleReadLater(id, {
+                                title: meta?.title || root.querySelector('#nh-preview-title').textContent,
+                                thumbnail: meta?.thumbnail || '', total: meta?.total || meta?.pages?.length || 0,
+                                languageIds: (meta?.tags || []).filter(tag => tag.type === 'language').map(tag => tag.id)
+                            });
+                        }
+                        if (typeof on !== 'boolean' && typeof library?.isReadLater === 'function') {
+                            on = await library.isReadLater(id);
+                        }
+                        if (current()) render(on);
+                    } catch {
+                        error(previewLabel('preview_later_error', '无法更新稍后阅读，请重试', 'Could not update Read Later. Try again.'));
+                    } finally {
+                        mark.disabled = false;
+                    }
+                }
+                render();
+                mark.onclick = () => update(true);
+                void update(false);
+            }
+            if (typeof GalleryBlocklist !== 'undefined' && typeof GalleryBlocklist?.block === 'function') {
+                const block = iconButton('block', '<circle cx="12" cy="12" r="9"/><path d="M6 6l12 12"/>');
+                const failed = () => error(previewLabel('preview_block_error', '屏蔽失败，请重试', 'Could not block this gallery. Try again.'));
+                block.title = previewLabel('preview_block', '屏蔽这本作品', 'Block this gallery');
+                block.setAttribute('aria-label', block.title);
+                block.onclick = async () => {
+                    if (!current() || block.disabled) return;
+                    block.disabled = true;
+                    try {
+                        const title = s.meta?.title || root.querySelector('#nh-preview-title').textContent;
+                        const result = await GalleryBlocklist.block(id, title);
+                        if (active !== s) return;
+                        if (result !== false || GalleryBlocklist.has?.(id)) close();
+                        else failed();
+                    } catch {
+                        failed();
+                    } finally {
+                        block.disabled = false;
+                    }
+                };
+            }
+            if (quick.childElementCount) bar.append(quick);
+        }
+
         function initialize(s, link, failed) {
             const { root, btn, id, sessionId } = s;
             const { signal } = s.controller;
@@ -199,10 +287,12 @@
             tags.setAttribute('aria-controls', drawer.id);
             tags.setAttribute('aria-expanded', 'false');
             actions.hidden = !ReadingMode.isEnabled();
-            (supportsPopupPreview() ? $('.nh-light-top') : $('.nh-light-bottom')).append(actions);
+            const bar = supportsPopupPreview() ? $('.nh-light-top') : $('.nh-light-bottom');
             document.body.append(root);
             document.documentElement.classList.add('nh-preview-open');
             root.showModal();
+            mountQuickActions(s, bar);
+            bar.append(actions);
             OverlayScrollLock.ensurePosition();
             requestAnimationFrame(() => {
                 if (active !== s) return;

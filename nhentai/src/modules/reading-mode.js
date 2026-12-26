@@ -29,6 +29,9 @@
         keydownHandler: null,
         scrollbarPointerId: null,
         isDraggingScrollbar: false,
+        scrollbarOrigin: null,
+        jumpStack: [],
+        jumpDestination: null,
         currentGalleryId: '',
         currentPage: 1,
         totalPages: 0,
@@ -100,7 +103,7 @@
 
         persistProgress() {
             if (!this.currentGalleryId || !this.totalPages) return;
-            const preserve = this.source === 'preview' && !this.hasChangedPage;
+            const preserve = this.isExternalEntry() && !this.hasChangedPage;
             if (preserve && (this.currentPage === 1 || ReadingModeStorage.get(this.currentGalleryId))) return;
             ReadingModeStorage.set(this.currentGalleryId, {
                 page: this.currentPage,
@@ -219,6 +222,7 @@
         },
 
         hideTools(options = {}) {
+            if (this.view.thumbnails?.isOpen) return;
             const force = options.force === true;
             if (!force && (!this.view.adjustmentsNode?.hidden || this.view.failurePanel?.hidden === false)) return;
             if (!force && (this.isDraggingScrollbar || this.view.toolRoot?.matches(':active'))) {
@@ -470,7 +474,30 @@
             }
         },
 
+        openThumbnails() {
+            const panel = this.view?.thumbnails;
+            if (!panel || panel.isOpen || this.isDraggingScrollbar) return;
+            this.stopAutoScroll();
+            // 终止尚未结束的平滑翻页，面板滚动不会传递给正文。
+            this.scrollContainer.scrollTo({ top: this.scrollContainer.scrollTop, behavior: 'instant' });
+            this.syncCurrentPage();
+            this.clearToolAutoHideTimer();
+            panel.open(this.currentPage);
+        },
+
+        closeThumbnails() {
+            this.view.thumbnails.close();
+            this.showTools();
+            const view = this.view;
+            const target = view.compact.matches && !view.adjustmentsNode.hidden ? view.adjustButtonNode : view.thumbnailsButton;
+            target.focus({ preventScroll: true });
+        },
+
         requestClose() {
+            if (this.view.thumbnails?.isOpen) {
+                this.closeThumbnails();
+                return;
+            }
             if (this.view.failurePanel?.hidden === false) {
                 this.view.setFailuresVisible(false);
                 this.scheduleToolsAutoHide();
@@ -533,7 +560,7 @@
                 return;
             }
             if (input === this.view.toolPageInputNode || input === this.view.seekNode) {
-                this.scrollToPage(Math.round(input.valueAsNumber));
+                this.jumpToPage(Math.round(input.valueAsNumber));
                 this.view.toolPageInputNode.value = this.currentPage;
             } else {
                 const range = queryOne(input.closest('.nh-reading-tool-field'), '[data-tool]');
@@ -654,12 +681,16 @@
             }
         },
 
+        isExternalEntry(source = this.source) {
+            return source === 'preview' || source === 'library';
+        },
+
         ensureEntryButton() {
             const existing = document.getElementById('nh-reading-mode-btn');
             if (this.pendingOpen && (this.pendingOpen.route !== location.href || !this.isEnabled())) this.cancelOpen();
             if (!isGalleryDetailRoute() || !this.isEnabled()) {
                 existing?.remove();
-                if (!this.isEnabled() || (this.view && this.source !== 'preview')) this.close();
+                if (!this.isEnabled() || (this.view && !this.isExternalEntry())) this.close();
                 return;
             }
 
@@ -696,7 +727,7 @@
 
         unmountGalleryDetail() {
             document.getElementById('nh-reading-mode-btn')?.remove();
-            if ((this.pendingOpen?.source || this.source) !== 'preview') this.close();
+            if (!this.isExternalEntry(this.pendingOpen?.source || this.source)) this.close();
         },
 
         scrollbarGeometry() {
@@ -751,11 +782,49 @@
 
         setCurrentPage(page) {
             this.currentPage = page;
+            if (!this.isDraggingScrollbar && this.jumpDestination != null && Math.abs(page - this.jumpDestination) >= 3) {
+                this.jumpDestination = null;
+                this.view.showJumpBack(null);
+            }
             // 只记实际页码变化。翻回起始页也仍然属于已翻页会话。
             if (page !== this.initialPage) this.hasChangedPage = true;
         },
 
-        scrollToPage(pageNumber, behavior = 'auto') {
+        capturePosition() {
+            const page = this.currentPage;
+            const figure = this.pagesRoot.children[page - 1];
+            if (!figure?.offsetHeight) return null;
+            // 当前页按视口上部判定，页首还在视口内时保留负偏移，返回时才能对齐同一屏。
+            return { page, ratioWithinPage: (this.scrollContainer.scrollTop - figure.offsetTop) / figure.offsetHeight };
+        },
+
+        rememberJump(origin) {
+            if (!origin || Math.abs(this.currentPage - origin.page) < 2) return;
+            this.jumpStack.push(origin);
+            if (this.jumpStack.length > 10) this.jumpStack.shift();
+            this.jumpDestination = this.currentPage;
+            this.view.showJumpBack(origin.page);
+        },
+
+        jumpToPage(page) {
+            this.stopAutoScroll();
+            this.syncCurrentPage();
+            const origin = this.capturePosition();
+            this.scrollToPage(page);
+            this.rememberJump(origin);
+        },
+
+        returnFromJump() {
+            const origin = this.jumpStack.pop();
+            if (!origin) return;
+            this.stopAutoScroll();
+            this.jumpDestination = null;
+            this.scrollToPage(origin.page, 'instant', origin.ratioWithinPage);
+            if (this.jumpStack.length) this.jumpDestination = this.currentPage;
+            this.view.showJumpBack(this.jumpStack.at(-1)?.page);
+        },
+
+        scrollToPage(pageNumber, behavior = 'auto', ratioWithinPage = 0) {
             const normalized = Math.max(1, Math.min(this.totalPages, Math.round(Number(pageNumber)) || 1));
             const target = this.pagesRoot.children[normalized - 1];
             if (!target) return;
@@ -764,15 +833,17 @@
             this.view.updateActiveScrollbarItem(normalized);
             this.scheduleSaveProgress();
             const scroller = this.scrollContainer;
-            scroller.scrollTo({ top: target.offsetTop, behavior });
+            const offset = ratioWithinPage ? ratioWithinPage * target.offsetHeight : 0;
+            scroller.scrollTo({ top: target.offsetTop + offset, behavior });
             // 跳转后再按实际视口保留可见页，避免保留上一屏的排队请求。
             if (!this.isDraggingScrollbar) this.images.primeNearbyImages(normalized - 1, 'jump');
             this.updateScrollbarThumb();
-            this.layoutScrollTop = behavior === 'auto' ? scroller.scrollTop : null;
+            this.layoutScrollTop = behavior === 'smooth' ? null : scroller.scrollTop;
             this.rememberResizeAnchor();
         },
 
         beginScrollbarDrag(pointerId) {
+            this.scrollbarOrigin = this.capturePosition();
             this.pauseImages();
             this.scrollbarPointerId = pointerId;
             this.isDraggingScrollbar = true;
@@ -786,6 +857,7 @@
             this.view.grabOffset = null;
             this.view.scrollbarRoot?.classList.remove('is-dragging');
             this.resumeImages();
+            this.scrollbarOrigin = null;
         },
 
         handleScrollbarPointerDown(event) {
@@ -795,6 +867,7 @@
             this.stopAutoScroll();
             const root = this.view.scrollbarRoot;
             root.setPointerCapture(event.pointerId);
+            this.syncCurrentPage();
             this.beginScrollbarDrag(event.pointerId);
             this.pointAtScrollbar(event.clientY, true);
         },
@@ -810,8 +883,10 @@
         finishScrollbarPointer(event) {
             if (this.scrollbarPointerId !== event.pointerId) return;
             event.stopPropagation();
+            const origin = this.scrollbarOrigin;
             if (event.type === 'pointerup') this.pointAtScrollbar(event.clientY, true);
             this.endScrollbarDrag(event.pointerId);
+            if (event.type === 'pointerup') this.rememberJump(origin);
             if (event.type !== 'pointerup' || event.pointerType !== 'mouse'
                 || !this.view.scrollbarRoot.matches(':hover')) this.clearScrollbarHover();
         },
@@ -867,7 +942,12 @@
             };
             if (event.key === 'Escape') {
                 consume();
-                this.requestClose();
+                if (!event.repeat) this.requestClose();
+                return;
+            }
+            if (this.view.thumbnails?.isOpen) {
+                event.stopImmediatePropagation?.();
+                this.view.thumbnails.handleKeydown(event);
                 return;
             }
 
@@ -878,6 +958,9 @@
                     .filter(node => node.getClientRects().length);
                 // 页内重试和收尾操作仅在当前视口参与 Tab，避免从开头跳到几百页后。
                 if (panel.hidden) {
+                    if (!this.view.jumpBack.inert && this.view.adjustmentsNode.hidden) {
+                        controls.push(this.view.returnButton, this.view.dismissReturnButton);
+                    }
                     const { top, bottom } = this.scrollContainer.getBoundingClientRect();
                     for (const button of queryAll(this.scrollContainer, 'button:enabled')) {
                         const rect = button.getBoundingClientRect();
@@ -1039,8 +1122,27 @@
             this.images = new ReaderImages(meta, this.view);
             this.setToolsVisible(false);
             this.applyOverlayPreferences();
-            this.view.titleNode.textContent = meta.title || this.getDetailTitle() || document.title;
-            this.view.titleNode.title = this.view.titleNode.textContent;
+            this.view.titleText.textContent = meta.title || (this.source === 'library'
+                ? '#' + this.currentGalleryId : this.getDetailTitle() || document.title);
+            this.view.titleNode.title = this.view.titleText.textContent;
+            if (typeof ReaderThumbnails === 'function') {
+                this.view.thumbnails = new ReaderThumbnails(meta, this.view, {
+                    select: page => {
+                        this.view.thumbnails.close();
+                        this.hideTools({ force: true });
+                        this.overlay.focus({ preventScroll: true });
+                        this.jumpToPage(page);
+                    },
+                    dismiss: () => this.closeThumbnails()
+                });
+                this.view.thumbnailsButton.addEventListener('click', () => this.openThumbnails());
+            }
+            this.view.returnButton.addEventListener('click', () => this.returnFromJump());
+            this.view.dismissReturnButton.addEventListener('click', () => {
+                this.jumpStack.length = 0;
+                this.jumpDestination = null;
+                this.view.showJumpBack(null);
+            });
             this.bindToolLayout();
             this.view.seekNode.disabled = this.totalPages <= 1;
             this.view.adjustButtonNode.setAttribute('aria-controls', this.view.adjustmentsNode.id);
@@ -1134,6 +1236,12 @@
             });
 
             document.body.appendChild(overlay);
+            if (this.view.favoriteMount && typeof FavoriteService !== 'undefined' && typeof FavoriteService?.mountButton === 'function') {
+                this.view.favoriteButton = FavoriteService.mountButton(this.currentGalleryId, {
+                    compact: true, className: 'nh-reading-action'
+                });
+                this.view.favoriteMount.appendChild(this.view.favoriteButton);
+            }
             document.documentElement.classList.add('nh-reading-open');
             document.body.classList.add('nh-reading-open');
             overlay.focus({ preventScroll: true });
@@ -1152,8 +1260,9 @@
         async openGallery({ galleryId, startPage, source = 'detail', returnFocus, previewSessionId }) {
             galleryId = String(galleryId || '');
             if (!/^\d+$/.test(galleryId) || this.isOpen() || !this.isEnabled()) return;
-            if (source !== 'preview' && galleryId !== getCurrentGalleryIdFromLocation()) return;
-            if (this.pendingOpen?.galleryId === galleryId && this.pendingOpen.route === location.href) return;
+            if (!this.isExternalEntry(source) && galleryId !== getCurrentGalleryIdFromLocation()) return;
+            if (this.pendingOpen?.galleryId === galleryId && this.pendingOpen.source === source
+                && this.pendingOpen.route === location.href) return;
             Styles.ensureFeatureStyles('readingMode');
 
             // 对象身份区分 A → B → A 的不同请求，旧请求也不能清掉新按钮的加载态。
@@ -1177,7 +1286,7 @@
 
                 this.source = source;
                 this.route = request.route;
-                this.returnFocus = returnFocus || (source === 'preview' ? document.activeElement : entryButton);
+                this.returnFocus = returnFocus || (this.isExternalEntry(source) ? document.activeElement : entryButton);
                 this.currentGalleryId = galleryId;
                 this.totalPages = meta.pages.length;
                 this.currentPage = 1;
@@ -1228,6 +1337,12 @@
                 this.bindPopstate();
                 this.restoreProgress(startPage);
                 this.bindCloseWatcher();
+                // 阅读中心可独立装载。记录失败不应让已挂载的阅读器退出。
+                void Promise.resolve().then(() => {
+                    if (typeof ReadingLibraryUI !== 'undefined' && typeof ReadingLibraryUI?.recordOpen === 'function') {
+                        return ReadingLibraryUI.recordOpen(meta);
+                    }
+                }).catch(error => console.warn('[nHentai Pro] Failed to record reader open', error));
                 return true;
             } catch (error) {
                 if (!isCurrent()) return;
@@ -1246,6 +1361,11 @@
         close({ fromNavigation = false, failed = false } = {}) {
             this.cancelOpen();
             if (!this.view) return;
+            this.view.favoriteButton?.dispose();
+            this.view.thumbnails?.close();
+            this.jumpStack.length = 0;
+            this.jumpDestination = null;
+            this.scrollbarOrigin = null;
             if (!failed) {
                 this.syncCurrentPage();
                 this.persistProgress();
@@ -1275,7 +1395,7 @@
             this.overlay?.remove();
             if (!fromNavigation && this.returnFocus?.isConnected) this.returnFocus.focus?.({ preventScroll: true });
             this.returnFocus = null;
-            if (this.source === 'preview' && !failed && this.progressChanged) {
+            if (this.isExternalEntry() && !failed && this.progressChanged) {
                 applyReadingProgressBadges(getGalleryNodes(document), this.currentGalleryId);
             }
             this.sessionId = null;

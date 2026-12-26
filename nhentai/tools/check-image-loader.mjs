@@ -767,6 +767,7 @@ console.log('[PASS] 过期灯箱会话、嵌套交接、异步全屏退出与导
     doc.body.removeChild = node => { node.parentNode = null; };
     const control = () => ({ setAttribute() {}, append() {}, removeAttribute() {}, style: { setProperty() {} } });
     doc.createElement = tag => {
+        if (tag === 'div') return control();
         if (tag === 'button') return {
             ...control(), closest: () => gallery, remove() { this.isConnected = false; },
             focus() { if (fault === 'focus') throw Error('focus failed'); }

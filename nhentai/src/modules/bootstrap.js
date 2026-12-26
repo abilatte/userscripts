@@ -1,5 +1,10 @@
     // ===== 7. 启动流程与动态观察器 =====
-    const managedObserverSelector = '#nh-reading-overlay, #nh-settings-overlay, #nh-preview-modal, .nh-preview-popup, #nh-dev-panel, #nh-toast-root, .nh-tag-blacklist-btn, #nh-infinite-sentinel, .nh-scroll-page-marker';
+    const managedObserverSelector = [
+        '#nh-reading-overlay', '#nh-settings-overlay', '#nh-preview-modal', '.nh-preview-popup',
+        '#nh-dev-panel', '#nh-toast-root', '.nh-tag-blacklist-btn', '#nh-infinite-sentinel', '.nh-scroll-page-marker',
+        '#nh-library-overlay', '#nh-block-manager', '#nh-gallery-filters', '#nh-block-detail',
+        '.nh-explore-bar', '.nh-related-actions', '.nh-related-badge'
+    ].join(', ');
     const isManagedMutation = node => Boolean(node?.closest?.(managedObserverSelector));
 
     function getTopLevelObservedNodes(nodes) {
@@ -55,6 +60,8 @@
             if (node.matches('#bigcontainer .buttons, #info .buttons') || node.querySelector('#bigcontainer .buttons, #info .buttons')) return true;
             if (node.closest?.('#info-container') || node.querySelector?.('#info-container')) return true;
             if (node.closest?.('#tags, #tag-container') || node.querySelector?.('#tags, #tag-container')) return true;
+            if (node.matches?.('#related-container, #related-container h2, #related-container h3')
+                || node.querySelector?.('#related-container')) return true;
             if (node.matches?.('.tag, .tagchip, .sort, h1')) return true;
             if (node.querySelector?.('.tag, .tagchip, .sort, h1')) return true;
             if (node.matches?.(GALLERY_SELECTORS.dynamicRoot)) return true;
@@ -136,6 +143,8 @@
     function initCoreUI() {
         Styles.inject();
         SiteBlacklist.init();
+        // 同步存储立即可用，GM4 回读完成后只更新受影响的卡片。
+        if (typeof GalleryBlocklist !== 'undefined') void GalleryBlocklist.init?.();
         Diagnostics.sync();
         setupSettingsUI();
         updatePageSettingsButton();
@@ -290,7 +299,7 @@
         // 输入框里的方向键用于移动光标，组合键留给浏览器/站点。
         if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
         if (isEditableKeyTarget(e.target)) return;
-        if (document.getElementById('nh-settings-overlay') || document.getElementById('nh-preview-modal')) return;
+        if (OverlayScrollLock.isLocked()) return;
         if (hoveredGallery && !ReadingMode.overlay && !document.fullscreenElement) {
             if (e.key === 'ArrowRight') {
                 e.preventDefault();

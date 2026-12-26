@@ -16,6 +16,7 @@
                 fit: 'M3 4v16M21 4v16M6 12h12M9 9l-3 3 3 3M15 9l3 3-3 3',
                 autoscroll: 'M6 4l12 8-12 8Z',
                 fullscreen: 'M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5',
+                thumbnails: 'M3 3h7v7H3ZM14 3h7v7h-7ZM3 14h7v7H3ZM14 14h7v7h-7Z',
                 prev: 'M6 15l6-6 6 6',
                 next: 'M6 9l6 6 6-6',
                 adjust: 'M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0'
@@ -40,6 +41,7 @@
                     </div>`;
             };
             const label = key => getUIText('reading_mode_' + key);
+            const thumbnailsLabel = readerText('reading_mode_thumbnails', '缩略图', 'Thumbnails');
             const button = (group, value, content) => `<button type="button" class="nh-reading-choice"
                 data-choice="${group}" data-value="${value}" aria-pressed="false">${content}</button>`;
             const choices = (name, buttons) => `<div class="nh-reading-tool-field">
@@ -68,6 +70,11 @@
                     </div>
                 </div>
                 <div class="nh-reading-corner" hidden></div>
+                <div class="nh-reading-jump-back" inert>
+                    <button type="button" class="nh-reading-action nh-reading-return"></button>
+                    <button type="button" class="nh-reading-action nh-reading-return-dismiss"
+                        aria-label="${readerText('reading_mode_dismiss', '关闭', 'Close')}">×</button>
+                </div>
                 <div class="nh-reading-scrollbar">
                     <div class="nh-reading-scrollbar-popper"></div>
                     <div class="nh-reading-scrollbar-track">
@@ -86,7 +93,10 @@
                     </div>
                     <div class="nh-reading-topbar">
                         ${action('close', 'reading_mode_close', 'reading_mode_close', 'reading_mode_short_close')}
-                        <div class="nh-reading-title"></div>
+                        <div class="nh-reading-title">
+                            <div class="nh-reading-title-text"></div>
+                            <div class="nh-reading-extra-actions"><div class="nh-reading-favorite"></div></div>
+                        </div>
                     </div>
                     <div class="nh-reading-dock">
                         <div class="nh-reading-adjustments" id="nh-reading-adjustments" hidden>
@@ -117,6 +127,11 @@
                             </label>
                             ${action('next', 'reading_mode_next')}
                             <input class="nh-reading-range nh-reading-seek" type="range" min="1" max="${totalPages}" value="1" aria-label="${getUIText('reading_mode_tool_page_label')}">
+                            <button type="button" class="nh-reading-action nh-reading-thumbnails" hidden
+                                title="${thumbnailsLabel}" aria-label="${thumbnailsLabel}" aria-haspopup="dialog"
+                                aria-controls="nh-reading-thumbnails" aria-expanded="false">
+                                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="${icons.thumbnails}"/></svg>
+                            </button>
                         </div>
                         <div class="nh-reading-actions">
                             ${action('fit', 'reading_mode_fit_width', 'reading_mode_fit_tip', 'reading_mode_short_width')}
@@ -141,9 +156,16 @@
             this.retryButtons = queryAll(overlay, '[data-reader-action="retry-all"]');
             this.failureRows = new Map();
             this.seekNode = queryOne(overlay, '.nh-reading-seek');
+            this.thumbnailsButton = queryOne(overlay, '.nh-reading-thumbnails');
+            this.jumpBack = queryOne(overlay, '.nh-reading-jump-back');
+            this.returnButton = queryOne(overlay, '.nh-reading-return');
+            this.dismissReturnButton = queryOne(overlay, '.nh-reading-return-dismiss');
             this.adjustButtonNode = queryOne(overlay, '.nh-reading-adjust');
             this.adjustmentsNode = queryOne(overlay, '.nh-reading-adjustments');
             this.titleNode = queryOne(overlay, '.nh-reading-title');
+            this.titleText = queryOne(overlay, '.nh-reading-title-text');
+            this.extraActions = queryOne(overlay, '.nh-reading-extra-actions');
+            this.favoriteMount = queryOne(overlay, '.nh-reading-favorite');
             this.scrollbarRoot = queryOne(overlay, '.nh-reading-scrollbar');
             this.scrollbarTrack = queryOne(overlay, '.nh-reading-scrollbar-track');
             this.scrollbarThumb = queryOne(overlay, '.nh-reading-scrollbar-thumb');
@@ -161,6 +183,17 @@
             this.scrollbarItems = new Map();
             this.pageStates = new Map();
             this.syncScrollbarItems();
+        }
+
+        showJumpBack(page) {
+            if (page) {
+                this.returnButton.textContent = readerText('reading_mode_jump_back', '返回第 {page} 页', 'Back to page {page}')
+                    .replace('{page}', page);
+            } else if (this.jumpBack.contains(document.activeElement)) {
+                this.overlay.focus({ preventScroll: true });
+            }
+            this.jumpBack.inert = !page;
+            this.jumpBack.classList.toggle('is-visible', !!page);
         }
 
         setFailuresVisible(visible) {
@@ -260,6 +293,7 @@
 
         updateScrollbarItem(pageNumber, loadState) {
             this.pageStates.set(Number(pageNumber), loadState);
+            this.thumbnails?.updateState(Number(pageNumber));
             const item = this.segmentFor(Number(pageNumber));
             if (item) this.paintSegment(item);
         }

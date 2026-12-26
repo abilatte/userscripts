@@ -28,6 +28,13 @@ const saveSettings = async () => {
 const mode = async value => {
     $('#nh-web-settings-btn a').click();
     $('[name=nh-preview-mode][value='+value+']').click();
+    assert.deepEqual([...doc.querySelectorAll('[name=nh-preview-mode]')].filter(el=>el.checked).map(el=>el.value),[value]);
+    // happy-dom 21 可能缓存了上一次 :checked 的节点，先验证实际选中值再使缓存失效。
+    const group = $('.nh-mode-group');
+    if (!group.querySelector(':checked').checked) {
+        group.querySelector(':checked').removeAttribute('checked');
+    }
+    assert.equal(group.querySelector(':checked').value,value);
     await saveSettings();
     assert.equal(JSON.parse(win.lab.gm.user_settings).previewMode,value);
 };
@@ -66,6 +73,10 @@ try {
             }
         }});
     }
+    // happy-dom 提供 HTMLOptionElement，但部分版本缺少浏览器的 Option 构造器。
+    win.Option ??= function Option(text, value) {
+        return Object.assign(doc.createElement('option'), { textContent: text, value });
+    };
     win.Response=Response;
     // Run the actual search Worker source asynchronously in a separate VM context.
     const blobs = new Map();
@@ -88,9 +99,35 @@ try {
         queueMicrotask(()=>this.dispatchEvent(new win.Event(value.endsWith('AA==')?'error':'load')));
     }});
     win.eval(html.split('<script>')[1].split('</script>')[0]);
+    // happy-dom 不排版，只给原站菜单提供方向和可见性，新增按钮仍使用产物中的 CSS。
+    const menuLeft = $('.menu.left'), hamburger = $('.hamburger');
+    const nativeLinks = [...menuLeft.children];
+    for (const el of [hamburger,menuLeft,...nativeLinks]) {
+        if (!win.getComputedStyle(el).visibility) el.style.visibility = 'visible';
+    }
+    const openMenu = () => !mobile || $('.collapse').classList.contains('open');
+    const nativeRect = i => ({ width: 50, height: 44, left: mobile ? 0 : 50*i, top: mobile ? 44*i : 0 });
+    hamburger.getBoundingClientRect = () => mobile ? nativeRect(0) : {};
+    menuLeft.getBoundingClientRect = () => openMenu() ? nativeRect(0) : {};
+    nativeLinks.forEach((item,i) => { item.getBoundingClientRect = () => openMenu() ? nativeRect(i) : {}; });
     win.eval(exposePagination(fs.readFileSync(new URL('../nhentai-pro.user.js',import.meta.url),'utf8')));
     await pause(450);
     const settings=$('#nh-web-settings-btn a');
+    const navLibrary = $('#nh-library-nav-btn');
+    assert.equal(menuLeft.dataset.nhNavLayout, mobile ? 'drawer' : 'inline');
+    assert.ok(settings.parentElement.nextElementSibling === navLibrary.parentElement);
+    assert.equal(navLibrary.getAttribute('aria-label'),'阅读记录');
+    if (mobile) hamburger.click();
+    $('.nh-lang-btn').click();
+    assert.ok($('.nh-lang-menu.show'));
+    assert.equal(win.getComputedStyle($('.nh-lang-menu')).position,mobile ? 'static' : 'absolute');
+    if (mobile) {
+        assert.equal(win.getComputedStyle(navLibrary).minHeight,'44px');
+        assert.equal($('#nh-lang-label').textContent,'中文');
+    }
+    $('.nh-lang-btn').click();
+    if (mobile) hamburger.click();
+    console.log('PASS navigation order, library label and language menu CSS /',menuLeft.dataset.nhNavLayout);
     settings.focus();
     settings.click();
     assert.ok(doc.documentElement.classList.contains('nh-scroll-locked'));
@@ -165,6 +202,8 @@ try {
     assert.equal(JSON.parse(win.lab.gm.user_settings).readingModePreloadAhead,null);
     settings.click();
     console.log('PASS custom selects, native sync, keyboard, language rebuild, save and cancel');
+    key(doc.activeElement,'ArrowRight');
+    assert.equal($('.nh-tab-btn.active').dataset.tab,'reading');
     key(doc.activeElement,'ArrowRight');
     assert.equal($('.nh-tab-btn.active').dataset.tab,'translate');
     $('#nh-lang-switch').click();
@@ -246,7 +285,9 @@ try {
     assert.equal(count('.nh-reading-title'),1);
     assert.ok($(mobile?'.nh-reading-actions > .nh-reading-close:first-child':'.nh-reading-topbar > .nh-reading-close'));
     const readerTitle=$(mobile?'.nh-reading-adjustments > .nh-reading-title':'.nh-reading-topbar > .nh-reading-title');
-    assert.ok(readerTitle.textContent && readerTitle.title===readerTitle.textContent);
+    const titleText = readerTitle.querySelector('.nh-reading-title-text').textContent;
+    assert.ok(titleText && readerTitle.title===titleText);
+    assert.equal(count('.nh-reading-favorite > .nh-favorite-btn'), 1);
     assert.equal(count('.nh-reading-actions button'),mobile?5:4);
     assert.equal($('.nh-reading-fullscreen').hidden,!doc.fullscreenEnabled || typeof $('#nh-reading-overlay').requestFullscreen!=='function');
     assert.equal($('.nh-reading-fit .nh-reading-short').textContent,'适宽');
@@ -271,6 +312,8 @@ try {
             assert.equal($('.nh-reading-tool-page-input').value,'179');
         }
         assert.ok(offsets[0]<offsets[1] && offsets[1]<offsets[2],JSON.stringify(offsets));
+        // 移除模拟尺寸前回到同一页的起点，避免零高度 DOM 把 30px 算成尾页。
+        scroller.scrollTop=0;
         delete track.clientHeight;
         delete scroller.scrollHeight;
         figures.forEach(figure=>delete figure.offsetTop);
@@ -354,6 +397,40 @@ try {
     assert.equal(historySnapshot(),beforePreview);
     assert.ok(!doc.documentElement.classList.contains('nh-scroll-locked'));
     console.log('PASS click, seek, history unchanged, 500 reader figures, fallback, retry, close');
+    assert.equal(count('#nh-library-nav-btn'),1);
+    assert.equal(count('#nh-library-style'),1);
+    assert.equal(count('#nh-filters-style'),1);
+    assert.equal(count('#nh-gallery-filters'),1);
+    navLibrary.click();
+    await pause(60);
+    assert.ok($('#nh-library-overlay') && win.lab.infinite.hasReadingOverlay());
+    const resume = $('.nh-library-card[data-gallery-id="102"] .nh-library-read');
+    resume.click();
+    await pause(220);
+    assert.ok(!$('#nh-library-overlay') && $('#nh-reading-overlay'));
+    assert.equal($('.nh-reading-tool-page-input').value,'7');
+    const favorite=$('.nh-reading-favorite .nh-favorite-btn');
+    assert.ok(favorite.hidden && favorite.disabled);
+    assert.equal(JSON.parse(win.lab.gm.nh_reading_library_v1).entries[102].total,500);
+    $('.nh-reading-close').click();
+    assert.equal(favorite.onclick,null);
+    assert.ok(doc.activeElement===navLibrary && !win.lab.infinite.hasReadingOverlay());
+    $(button).click();
+    await pause(80);
+    $('.nh-light-later').click();
+    await pause(30);
+    assert.equal($('.nh-light-later').getAttribute('aria-pressed'),'true');
+    $('.nh-light-block').click();
+    await pause(40);
+    assert.ok(!$(modal) && first.classList.contains('nh-helper-hidden'));
+    assert.match(JSON.parse(win.lab.gm.nh_blocked_galleries_v1)[101].title,/星野列车/);
+    $('.nh-filter-manage').click();
+    assert.ok($('#nh-block-manager') && win.lab.infinite.hasReadingOverlay());
+    $('.nh-block-single').click();
+    $('.nh-block-close').click();
+    await pause(60);
+    assert.ok(!first.classList.contains('nh-helper-hidden') && !win.lab.infinite.hasReadingOverlay());
+    console.log('PASS library → reader at page 7, favorite cleanup, preview → read later, block, restore and unlock');
     const cycles=[];
     const snapshot = () => ({
         elements:count('*'),badge:count('.nh-read-progress'),heapKiB:Math.round(process.memoryUsage().heapUsed/1024)
@@ -473,6 +550,15 @@ try {
         await pause(1500);
         assert.equal(count('#nh-reading-mode-btn'),1);
         assert.equal(count('#tags .nh-translated-tag'),150);
+        assert.equal(count('#nh-block-detail'),1);
+        assert.equal(count('#tags .nh-explore-bar'),1);
+        assert.equal(count('#nh-explore-style'),1);
+        $('.nh-explore-start').click();
+        const tag = $('#tags a');
+        tag.dispatchEvent(new win.MouseEvent('click',{bubbles:true,cancelable:true,shiftKey:true}));
+        assert.equal(tag.dataset.nhPick,'exclude');
+        $('.nh-explore-exit').click();
+        assert.equal(count('[data-nh-pick]'),0);
         let changes=0;
         const obs=new win.MutationObserver(records=>{changes+=records.length;});
         obs.observe($('#bigcontainer'),{childList:true,subtree:true,characterData:true});
