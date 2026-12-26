@@ -60,6 +60,12 @@ for (const name of ['image-loader', 'reader-policy', 'reader-images', 'reader-vi
 const { ImageLoader: loader, ReaderImages, ReaderView, ReadingMode: reader } =
     vm.runInContext('({ImageLoader, ReaderImages, ReaderView, ReadingMode})', context);
 
+function partialSession(fields) {
+    return Object.assign(Object.create(ReaderImages.prototype), {
+        mountTimers: new Map(), manual: { waiting: new Set(), running: new Set() }
+    }, fields);
+}
+
 for (mobile of [false, true]) {
     const cap = mobile ? 2 : 4;
     images.length = 0;
@@ -100,6 +106,48 @@ retry.cancel();
 assert.ok(images.at(-1).cancelled);
 assert.equal(timers.size, 0);
 
+// 共享任务只占一个槽位。原归属的最后一个订阅离开时，排队和运行中都要交接。
+{
+    loader.setReaderLimit(1);
+    const preview = loader.subscribe('shared');
+    const another = loader.subscribe('shared');
+    const reader = loader.subscribe('shared', 'current', true);
+    const inFlight = images.at(-1);
+    preview.cancel();
+    assert.equal(loader.snapshot().readerActive, 0);
+    another.cancel();
+    another.cancel();
+    assert.equal(loader.snapshot().readerActive, 1);
+    assert.equal(loader.snapshot().active, 1);
+    const queued = loader.subscribe('next', 'current', true);
+    assert.ok(queued.queued && !inFlight.cancelled);
+    inFlight.onload();
+    assert.equal(await reader.promise, 'shared/0');
+    assert.equal(images.at(-1).url, 'next/0');
+    const joined = loader.subscribe('next');
+    queued.cancel();
+    assert.equal(loader.snapshot().readerActive, 0);
+    joined.cancel();
+
+    const busy = loader.subscribe('busy', 'current', true);
+    const slots = Array.from({ length: loader.snapshot().limit }, (_, i) => loader.subscribe('slot' + i));
+    const owner = loader.subscribe('waiting');
+    const follower = loader.subscribe('waiting', 'current', true);
+    assert.ok(owner.queued && follower.queued);
+    owner.cancel();
+    slots[0].cancel();
+    await Promise.resolve();
+    assert.ok(follower.queued, '预览释放的槽位不能启动仅剩阅读器的排队任务');
+    busy.cancel();
+    await Promise.resolve();
+    assert.ok(!follower.queued && loader.snapshot().readerActive === 1);
+    follower.cancel();
+    slots.forEach(slot => slot.cancel());
+    loader.setReaderLimit(0);
+    assert.equal(loader.snapshot().active + loader.snapshot().readerActive + timers.size, 0);
+    console.log('[PASS] 预览与阅读器共享任务在排队、下载中双向交接并发槽位');
+}
+
 for (mobile of [false,true]) {
     const cap = mobile ? 2 : 4;
     loader.setReaderLimit(1);
@@ -116,7 +164,7 @@ for (mobile of [false,true]) {
     readers[0].cancel();
     await Promise.resolve();
     assert.equal(loader.snapshot().readerActive,5);
-    const closing = Object.assign(Object.create(ReaderImages.prototype), {
+    const closing = partialSession({
         events:{abort(){}}, pending:new Map(readers.entries())
     });
     closing.dispose();
@@ -139,7 +187,7 @@ for (mobile of [false,true]) {
         return figure;
     });
     const observed = new Set();
-    const session = Object.assign(Object.create(ReaderImages.prototype), {
+    const session = partialSession({
         pagesRoot: { children: figures }, view: { updateScrollbarItem() {} },
         events: new AbortController(), pending: new Map(), preload: null,
         lazyObserver: { observe: img => observed.add(img), unobserve: img => observed.delete(img), disconnect() {} }
@@ -171,8 +219,9 @@ for (mobile of [false,true]) {
     images.at(-1).onload();
     assert.equal(images.at(-1).url, 'img31/0');
     // 预取为 0 时仍保留部分可见页。另一页退出窗口不能撤掉共享的预览订阅。
-    session.scrollContainer = { scrollTop: 3100, clientHeight: 150 };
-    Object.assign(figures[32], { offsetTop: 3200, offsetHeight: 100 });
+    session.scrollContainer = { clientHeight: 150, getBoundingClientRect() { return { top: 17, bottom: 17 + this.clientHeight }; } };
+    figures[32].getBoundingClientRect = () => ({ top: 117, bottom: 217 });
+    figures[33].getBoundingClientRect = () => ({ top: 270, bottom: 370 });
     session.loadImage(img(32), 'current');
     session.loadImage(img(33), 'preload');
     const shared = loader.subscribe('img33', 'preload');
@@ -182,6 +231,9 @@ for (mobile of [false,true]) {
     assert.equal(img(33).dataset.loaded, undefined);
     assert.ok(shared.queued);
     session.scrollContainer.clientHeight = 100;
+    session.primeNearbyImages(31);
+    assert.ok(session.pending.get(img(32)).queued, '边缘缓冲内暂不撤销');
+    figures[32].getBoundingClientRect = () => ({ top: 198, bottom: 298 });
     session.primeNearbyImages(31);
     assert.equal(img(32).dataset.loadState, 'wait');
     images.at(-1).onload();
@@ -203,7 +255,8 @@ for (mobile of [false,true]) {
     function node(tag) {
         return Object.assign(element(), {
             tag, naturalWidth: 700, naturalHeight: 950,
-            addEventListener() {},
+            listeners: {},
+            addEventListener(type, listener, options) { this.listeners[type] = { listener, options }; },
             appendChild(child) { this.children.push(child); child.parent = this; },
             remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); },
             closest: function () { return this.parent; },
@@ -232,7 +285,8 @@ for (mobile of [false,true]) {
     function open(size) {
         images.length = 0;
         const view = Object.assign(Object.create(ReaderView.prototype), {
-            pagesRoot: node('div'), scrollContainer: { clientHeight: 90, scrollTop: 0 },
+            pagesRoot: node('div'), scrollContainer: { clientHeight: 90, scrollTop: 0,
+                getBoundingClientRect() { return { top: 32.25, bottom: 32.25 + this.clientHeight }; } },
             scrollbarItems: new Map(), pageStates: new Map(), totalPages: size, scrollbarTrack: element(),
             updateFailures(failures, retrying) { this.status = [failures.size, retrying]; }
         });
@@ -241,7 +295,13 @@ for (mobile of [false,true]) {
         }));
         const session = new ReaderImages({ pages }, view);
         const figures = view.pagesRoot.children;
-        figures.forEach((figure, i) => Object.assign(figure, { offsetTop: i * 100, offsetHeight: 100 }));
+        figures.forEach((figure, i) => Object.assign(figure, {
+            offsetTop: i * 100, offsetHeight: 100,
+            getBoundingClientRect() {
+                const top = 32.25 + this.offsetTop - view.scrollContainer.scrollTop;
+                return { top, bottom: top + this.offsetHeight };
+            }
+        }));
         const img = n => figures[n - 1].querySelector('img');
         const jump = n => {
             view.scrollContainer.scrollTop = (n - 1) * 100;
@@ -345,6 +405,142 @@ for (mobile of [false,true]) {
 
     mobile = false;
     preload = 0;
+    {
+        const { session, figures, img, jump, finish } = open(500);
+        jump(250);
+        await finish(250);
+        const observer = session.lazyObserver;
+        for (const [page, top] of [[1, 122.125], [500, -67.625]]) {
+            const figure = figures[page - 1];
+            figure.getBoundingClientRect = () => ({ top, bottom: top + 100 });
+            observer.enter(img(page));
+            await finish(page);
+            assert.equal(trims.size, 1);
+            [...trims][0]();
+            assert.ok(img(page).src && !observer.observed.has(img(page)), '只露出 0.125px 也不回收或重新观察');
+            for (const distance of [79.75, 80.25]) {
+                const edge = page === 1 ? 122.25 + distance : 32.25 - 100 - distance;
+                figure.getBoundingClientRect = () => ({ top: edge, bottom: edge + 100 });
+                session.retention.trim();
+                assert.equal(observer.observed.has(img(page)), distance > 80);
+                assert.equal(img(page).dataset.loadState, distance > 80 ? 'evicted' : 'loaded');
+            }
+        }
+        assert.equal(images.length, 3);
+        session.dispose();
+        console.log('[PASS] IO 上下边缘亚像素相交、250ms 回收和 80px 缓冲不循环重载');
+    }
+
+    {
+        const { session, figures, img, view, finish } = open(6);
+        const fire = (type, n) => {
+            const { listener, options } = view.pagesRoot.listeners[type];
+            assert.ok(options.capture && !options.signal.aborted);
+            listener({ target: img(n) });
+        };
+        loader.setReaderLimit(1);
+        for (const n of [1, 2, 3]) session.setImageState(img(n), 'error');
+        session.retryAll();
+        await finish(1, true, false);
+        const timeout = [...timers][0];
+        session.retryFigure(figures[2]);
+        session.retryFigure(figures[2]);
+        assert.equal(images.length, 1, '单页点击不能抢占等待 DOM 的并发槽');
+        timeout();
+        assert.ok(!img(1).src && session.failures.has(1));
+        assert.equal(images.at(-1).url, 'p3/0');
+        await finish(3, true, false);
+        session.setImageState(img(4), 'error');
+        session.retryFigure(figures[3]);
+        assert.equal(images.length, 2, '快照之外的手动重试也受限');
+        fire('error', 3);
+        await finish(4, true, false);
+        fire('load', 4);
+        await finish(2, true, false);
+        [...timers][0]();
+        assert.deepEqual(view.status, [3, false]);
+        assert.equal(session.batch, null);
+        assert.equal(session.mountTimers.size + timers.size, 0);
+        session.retryFigure(figures[0]);
+        await finish(1, true, false);
+        timeout();
+        assert.equal(img(1).dataset.loadState, 'loading', '旧超时不能覆盖新一轮挂载');
+        fire('load', 1);
+        session.retryAll();
+        await finish(2, true, false);
+        session.dispose();
+        assert.equal(timers.size + loader.snapshot().subscribers, 0);
+        console.log('[PASS] 捕获 load/error、DOM 超时补位和收尾、手动重试限流、过期回调与关闭清理');
+    }
+
+    // 对齐 Chrome 夹具的 1440×900、放大 5%、每七页一张横页。模拟整数鼠标坐标和真实排队订阅。
+    {
+        preload = 3;
+        const { session, view, figures, img, finish } = open(500);
+        let top = 0;
+        figures.forEach((figure, i) => {
+            const height = 1428 * ((i + 1) % 7 ? 7 / 5 : 5 / 7);
+            Object.assign(figure, { offsetTop: Math.round(top), offsetHeight: Math.round(height) });
+            top += height + 10;
+        });
+        view.pagesRoot.offsetHeight = Math.round(top - 10);
+        const scroller = Object.assign(view.scrollContainer, { clientHeight: 900, scrollHeight: view.pagesRoot.offsetHeight + 250 });
+        Object.assign(view.scrollbarTrack, { clientHeight: 880, getBoundingClientRect: () => ({ top: 10, height: 880 }) });
+        Object.assign(view, {
+            scrollbarRoot: Object.assign(element(), { setPointerCapture() {}, matches: () => true }),
+            scrollbarThumb: element(), scrollbarPopper: { style: { setProperty() {} } }, showJumpBack() {}
+        });
+        const mode = Object.assign(Object.create(reader), {
+            view, images: session, totalPages: 500, isOpen: () => true, jumpStack: [],
+            scheduleSaveProgress() {}, updateStatus() {}
+        });
+        const max = view.pagesRoot.offsetHeight - scroller.clientHeight;
+        const y = (n, range = max) => Math.round(20 + 860 *
+            (figures[n - 1].offsetTop + figures[n - 1].offsetHeight / 2 - 300) / range);
+        assert.equal(mode.scrollbarGeometry().max, max);
+        assert.equal(y(203, scroller.scrollHeight - scroller.clientHeight), 368);
+        assert.equal(y(203), 369);
+        const pointer = { button: 0, pointerId: 7, pointerType: 'mouse', isPrimary: true,
+            preventDefault() {}, stopPropagation() {} };
+        const down = () => mode.handleScrollbarPointerDown({ ...pointer, clientY: y(102) });
+        const up = n => mode.finishScrollbarPointer({ ...pointer, type: 'pointerup', clientY: y(n) });
+        down();
+        up(102);
+        assert.equal(mode.currentPage, 102);
+        assert.equal(loader.snapshot().queued, 1);
+        const before = images.length;
+        down();
+        // 一张在途图失败、一张完成，既不能启动备用源，也不能让排队的旧窗口补位。
+        images.find(image => image.url === 'p102/0').onerror();
+        await finish(101);
+        assert.ok(!img(101).src && !session.mountTimers.size, '拖动期间在途成功的图片也不挂载');
+        for (let i = 1; i <= 18; i++) {
+            mode.handleScrollbarPointerMove({ ...pointer, clientY: Math.round(y(102) + (y(203) - y(102)) * i / 18) });
+            mode.syncCurrentPage();
+            scroller.scrollHeight += 20;
+        }
+        assert.equal(mode.currentPage, 203);
+        assert.equal(view.scrollbarPopper.textContent, '203 / 500');
+        assert.ok(mode.isDraggingScrollbar && session.paused && view.scrollbarRoot.classList.contains('is-hovering'));
+        assert.equal(images.length, before);
+        up(203);
+        await Promise.resolve();
+        assert.equal(mode.jumpStack.at(-1).page, 102);
+        assert.equal(img(101).dataset.loadState, 'wait', '松手时丢弃已经离开窗口的待挂载图片');
+        assert.equal(images[before].url, 'p203/0');
+        assert.ok(images.slice(before).every(image => /^p20[2-6]\//.test(image.url)));
+        mode.beginScrollbarDrag(8);
+        await finish(203, true, false);
+        assert.ok(!img(203).src);
+        mode.endScrollbarDrag(8);
+        assert.equal(img(203).src, 'p203/0', '仍在原窗口的待挂载图片复用下载结果');
+        session.handleImageLoad({ target: img(203) });
+        session.dispose();
+        assert.equal(timers.size + loader.snapshot().subscribers, 0);
+        console.log('[PASS] fixed edge drag no intermediate loads · 102 → 203、收尾区变化、排队与回退冻结、松手加载');
+    }
+
+    preload = 0;
     loader.setReaderLimit(2);
     const { session, figures, img, view, jump, finish } = open(10);
     for (const n of [1, 2, 3, 4, 5]) {
@@ -370,8 +566,10 @@ for (mobile of [false,true]) {
     assert.equal(session.pending.size, 1);
     assert.equal(view.status[0], 4);
     jump(2);
+    images.find(image => image.onload && image.url === 'p2/0').onerror();
     session.setPaused(true);
-    await finish(2, false);
+    images.find(image => image.onload && image.url === 'p2/1').onerror();
+    await Promise.resolve();
     assert.equal(loader.snapshot().readerActive, 0, '拖动中不补发下一张');
     assert.ok(session.batch);
     session.setPaused(false);
@@ -513,7 +711,7 @@ const requested = [];
 const children = Array.from({ length: 500 }, (_, index) => ({
     querySelector: () => index + 1
 }));
-const session = Object.assign(Object.create(ReaderImages.prototype), {
+const session = partialSession({
     pagesRoot: { children }, scrollContainer: {}, pending: new Map(), loadImage: page => { if (page) requested.push(page); }
 });
 reader.view = { pagesRoot: session.pagesRoot, scrollContainer: session.scrollContainer };
@@ -608,10 +806,11 @@ const integration = vm.createContext({
 });
 const lock = vm.runInContext(fs.readFileSync('src/modules/dom-utils.js', 'utf8') + '\nOverlayScrollLock', integration);
 const api = vm.runInContext(fs.readFileSync('src/modules/reading-mode.js', 'utf8') + '\nReadingMode', integration);
-const scroller = { clientWidth: 800, clientHeight: 600, scrollTop: 125 };
+const scroller = { clientWidth: 800, clientHeight: 600, scrollHeight: 8000, scrollTop: 125 };
 const page = { offsetTop: 100, offsetHeight: 100 };
 api.buildOverlay = () => {
-    api.view = { overlay: element(), scrollContainer: scroller, pagesRoot: { children: { 6: page } }, syncScrollbarItems() {} };
+    const children = { length: 40, 5: { offsetHeight: 40 }, 6: page, 7: { offsetTop: 400 } };
+    api.view = { overlay: element(), scrollContainer: scroller, pagesRoot: { children }, syncScrollbarItems() {} };
     api.images = { setupLazyObserver() {}, dispose() {}, updatePreload() {}, setPaused(value) { this.paused = value; } };
 };
 const syncCurrentPage = api.syncCurrentPage;

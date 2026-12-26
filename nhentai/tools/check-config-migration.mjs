@@ -310,6 +310,145 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         assert.equal(config.get('enableMetaPersistentCache'),false);
         console.log('[PASS] GM 写入与缓存清理期间锁定关闭和语言切换，完成后三处状态一致');
     }
+    {
+        const lock = vm.runInContext('OverlayScrollLock', context);
+        const pending = new Set(['preview', 'library', 'blocklist']);
+        const close = owner => () => {
+            assert.ok(pending.delete(owner));
+            lock.release(owner);
+        };
+        let keydown;
+        const panel = node('div'), beforeClose = closed;
+        const reader = { id: 'nh-reading-overlay', appendChild(el) {
+            assert.equal(el, panel);
+            assert.equal(pending.size, 0);
+        }};
+        lock.acquire('reader');
+        for (const owner of pending) lock.acquire(owner);
+        Object.assign(context, {
+            PreviewModal: { close: close('preview') }, ReadingLibraryUI: { close: close('library') },
+            GalleryBlocklist: { closeManager: close('blocklist') }, trapModalTab() {}
+        });
+        context.document.fullscreenElement = reader;
+        context.document.addEventListener = (type, fn) => { if (type === 'keydown') keydown = fn; };
+        openSettings();
+        assert.equal(pending.size, 0);
+        let prevented = false;
+        keydown({key:'Escape', target:panel, preventDefault() { prevented = true; }});
+        assert.ok(prevented && lock.isLocked());
+        assert.equal(closed, beforeClose + 1);
+        lock.release('reader');
+        assert.equal(lock.isLocked(), false);
+        delete context.document.fullscreenElement;
+        for (const key of ['PreviewModal','ReadingLibraryUI','GalleryBlocklist','trapModalTab']) delete context[key];
+        console.log('[PASS] 设置先收起灯箱、阅读中心和黑名单管理窗口，全屏阅读器保留，Esc 只释放设置锁');
+    }
+    for (const sync of [true, false]) {
+        // 走真实的导出按钮、下载 Blob 和文件导入事件。GM4 首次预读不含扩展数据。
+        const progress = 'nh_reading_mode_progress_v1', library = 'nh_reading_library_v1';
+        const blocks = 'nh_blocked_galleries_v1', tags = 'nh_preferred_tags_v1';
+        const searches = 'nh_saved_searches_v1', covers = 'nh_library_hide_covers_v1';
+        const secret = 'fixture-key-only', key = 'nh_api_credentials_v1';
+        const credentials = JSON.stringify({apiKey:secret, updatedAt:10});
+        const entry = query => ({name:query, raw:query, query});
+        const disk = new Map([
+            [key, credentials], ['user_settings', JSON.stringify({legacy:{apiKey:secret}})],
+            ['nh_reading_mode_layout_preset_v2',true], [covers,true],
+            [progress, JSON.stringify({1:{page:4, updatedAt:4}, 2:{page:3, updatedAt:8}})],
+            [library, JSON.stringify({paused:true, entries:{
+                1:{galleryId:'1', title:'old', lastOpenedAt:5, readLater:true, readLaterAt:12, apiKey:secret}
+            }})],
+            [blocks, JSON.stringify({1:{id:'1', title:'old', blockedAt:3}, 2:{id:'2', blockedAt:2}})],
+            [tags, JSON.stringify(['Blue', 'night'])],
+            [searches, JSON.stringify([{...entry('a'),apiKey:secret}, entry('b'), entry('c')])]
+        ]);
+        let exported, reloadCount = 0, denied, unavailable;
+        const errors = [];
+        const getValue = k => { if (k === unavailable) throw Error('read'); return disk.get(k); };
+        const setValue = (k,v) => { if (k === denied) throw Error('quota'); disk.set(k,v); };
+        const page = vm.createContext({
+            window: context.window, location: {href:location.href, reload() { reloadCount++; }},
+            document: {...context.document, querySelectorAll:()=>[]}, getCurrentGalleryIdFromLocation:()=>null,
+            setTimeout, clearTimeout, AbortController, requestAnimationFrame:queueMicrotask, Blob,
+            URL:{createObjectURL(blob) { exported = blob; return 'blob:backup'; }, revokeObjectURL() {}},
+            ...(sync ? {GM_getValue:getValue, GM_setValue:setValue}
+                : {GM:{getValue:async k=>getValue(k), setValue:async (k,v)=>setValue(k,v)}})
+        });
+        for (const name of ['gm-compat','reader-policy','config-foundation','dom-utils','settings-navbar',
+            'settings-modal','search-ui','gallery-runtime-bridge','reader-progress','gallery-blocklist']) {
+            vm.runInContext(fs.readFileSync('src/modules/' + name + '.js','utf8'), page);
+        }
+        page.showToast = text => errors.push(text);
+        const {gm, config} = vm.runInContext('({gm:GMCompat, config:Config})',page);
+        await gm.init();
+        config.load();
+        assert.equal(config.get('apiKey'),secret);
+        openSettings(page);
+        node('a').click = () => {};
+        const download = node('nh-settings-export');
+        await download.onclick();
+        const text = await exported.text();
+        assert.ok(!text.includes(secret) && !text.includes('apiKey'));
+        const backup = JSON.parse(text);
+        assert.equal(backup.readingLibrary.paused, true);
+        assert.equal(backup.readingLibrary.entries[0].title, 'old');
+        assert.equal(backup.blockedGalleries['2'].blockedAt, 2);
+        assert.deepEqual(backup.preferredTags,['blue','night']);
+        assert.deepEqual(backup.savedSearches,['a','b','c'].map(entry));
+        assert.equal(backup.libraryHideCovers,true);
+        const upload = async data => {
+            file.files = [{text:async () => JSON.stringify(data)}];
+            await file.onchange();
+        };
+        const read = k => JSON.parse(disk.get(k));
+        disk.set(progress, JSON.stringify({1:{page:8,updatedAt:5}}));
+        disk.set(library, JSON.stringify({entries:{1:{galleryId:'1',title:'new',lastOpenedAt:8,readLaterAt:9}}}));
+        disk.set(blocks, JSON.stringify({1:{id:'1',title:'new',blockedAt:7}}));
+        disk.set(tags, JSON.stringify(['local','BLUE']));
+        const local = [{...entry('a'),name:'local'}, ...Array.from({length:28}, (_,i)=>entry(String(i)))];
+        disk.set(searches, JSON.stringify(local));
+        disk.set(covers,false);
+        backup.settings.apiKey = 'ignored';
+        await upload(backup);
+        assert.equal(reloadCount,1);
+        assert.equal(read(progress)[1].page,8);
+        assert.equal(read(progress)[2].page,3);
+        assert.equal(read(library).entries[1].title,'new');
+        assert.ok(read(library).entries[1].readLater && read(library).paused);
+        assert.equal(read(blocks)[1].title,'new');
+        assert.equal(read(blocks)[2].id,'2');
+        assert.deepEqual(read(tags),['local','blue','night']);
+        assert.deepEqual(read(searches),[...local,entry('b')]);
+        assert.equal(disk.get(covers),true);
+        assert.equal(disk.get(key),credentials);
+        const extra = [library,blocks,tags,searches,covers];
+        const values = extra.map(k=>disk.get(k));
+        const legacy = {app:'nhentai-pro',settings:{enableHoverPreview:true},readingProgress:{3:{page:'2'}}};
+        await upload(legacy);
+        assert.equal(reloadCount,2);
+        assert.equal(read(progress)[3].page,2);
+        assert.equal(config.get('previewMode'),'inline');
+        assert.deepEqual(extra.map(k=>disk.get(k)),values);
+        await upload({...legacy,savedSearches:[{query:'missing fields'}]});
+        assert.equal(node('nh-data-message').dataset.state,'failure');
+        denied = covers;
+        await upload({...legacy,libraryHideCovers:false});
+        assert.equal(errors.length,1);
+        assert.match(node('nh-data-message').textContent,/部分数据未能导入/);
+        assert.equal(reloadCount,2);
+        assert.equal(disk.get(covers),true);
+        denied = undefined;
+        await upload({...legacy,libraryHideCovers:false});
+        assert.equal(disk.get(covers),false);
+        assert.equal(reloadCount,3);
+        unavailable = tags;
+        exported = null;
+        await download.onclick();
+        assert.equal(exported,null);
+        assert.equal(node('nh-data-message').dataset.state,'failure');
+        node('nh-settings-cancel').onclick();
+        console.log('[PASS] 全量备份排除凭据，按时间合并、搜索去重限额、旧格式兼容，读写失败不下载或刷新 / ' + (sync ? '同步 GM' : 'GM4'));
+    }
     delete context.GalleryMetaStore;
     storage.set('user_settings',before);
     Config.load();
@@ -885,6 +1024,37 @@ const observers = vm.createContext({
     refreshGalleryEnhancements(nodes) { observers.refreshed = nodes; }
 });
 const bootstrap = fs.readFileSync('src/modules/bootstrap.js', 'utf8');
+{
+    // 关闭汉化、没有左侧语言菜单时，桌面和移动下拉仍须各自净化。
+    const makeLink = (textContent, hostname) => {
+        const li = {classList:{add(name) { assert.equal(name,'nh-helper-hidden'); li.hidden = true; }}};
+        return {textContent, hostname, li, closest(selector) { assert.equal(selector,'li'); return li; }};
+    };
+    const desktop = makeLink('AI Sluts😈', 'ads.tsyndicate.com');
+    const mobile = makeLink('aISlUtS😈', 'elsewhere.invalid');
+    const domain = makeLink('More', 'tsyndicate.com');
+    const ordinary = makeLink('More', 'tsyndicate.com.example.org');
+    const document = {querySelectorAll(selector) {
+        assert.ok(selector.includes('.dropdown-menu') && selector.includes('nav li'));
+        return [desktop, mobile, domain, ordinary];
+    }};
+    const page = vm.createContext({document, Config:{get:()=>false}, LANG_IDS:{},
+        GALLERY_STATE_CLASSES:{hidden:'nh-helper-hidden'},
+        MutationObserver:class {constructor(fn) { this.fire = fn; }}});
+    for (const name of ['settings-navbar','ui-translation']) {
+        vm.runInContext(fs.readFileSync('src/modules/'+name+'.js','utf8'),page);
+    }
+    page.runUITranslation();
+    assert.ok([desktop,mobile,domain].every(link => link.li.hidden));
+    assert.ok(!ordinary.li.hidden);
+    vm.runInContext(bootstrap.slice(0,bootstrap.indexOf('    function initCoreUI')),page);
+    const late = makeLink('AI  Sluts😈','elsewhere.invalid');
+    const menu = {querySelectorAll:()=>[late]};
+    const target = {closest:selector=>selector.includes('.dropdown-menu') ? menu : null};
+    page.createContentObserver().fire([{type:'childList',target,addedNodes:[],removedNodes:[]}]);
+    assert.ok(late.li.hidden);
+    console.log('[PASS] 桌面和移动菜单隐藏 AI Sluts😈、无空格变体和推广域名，关闭翻译、晚挂载和相似域名均符合预期');
+}
 // 首次详情页没有任何登录线索，直到黑名单重试结束后才插入右侧账号链接。
 for (const hasApp of [false,true]) {
     const timers = new Map();
@@ -1107,12 +1277,14 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
     const layout = [], raf = [], resize = [], images = [], starts = [];
     const controls = new Map();
     let root, enabled = true, saved = 7, lang = 'zh';
+    let mode = 'click', scans = 0, refresh;
+    const media = [], cancelled = [];
     const control = () => ({
         style: { setProperty() {} }, isConnected: true, hidden: false,
         setAttribute(key, value) { this[key] = value; },
         removeAttribute(key) { delete this[key]; },
         addEventListener(type, fn) { this[type] = fn; },
-        append(node) { controls.set('.' + node.className, node); },
+        append(node) { node.parentElement = this; controls.set('.' + node.className, node); },
         focus(options) { this.focused = options?.preventScroll; },
         replaceWith(node) {
             assert.equal(controls.get('img'), this);
@@ -1121,6 +1293,7 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
     });
     const $ = key => controls.get(key);
     const doc = {
+        addEventListener() {},
         documentElement: { clientWidth: 1600, classList: { add() {}, remove() {} } },
         body: { append(node) { root = node; } },
         createElement(type) {
@@ -1131,12 +1304,25 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
             controls.set('img', { ...control(), hidden: true });
             controls.set('aside', { ...control(), hidden: true, id: 'nh-light-drawer', contains: () => false });
             controls.set('.nh-light-slider span', { ...control(), hidden: true });
+            // 监听 close 不应覆盖原生 close() 方法，事件在关闭之后单独派发。
             return Object.assign(el, {
+                addEventListener(type, fn, { signal } = {}) {
+                    if (type === 'close') {
+                        this.closed = fn;
+                        this.signal = signal;
+                    } else this[type] = fn;
+                },
                 querySelector(key) {
                     if (!controls.has(key)) controls.set(key, control());
                     return $(key);
                 },
-                showModal() { this.open = true; }, close() { this.open = false; }, remove() {}
+                showModal() { this.open = true; },
+                close() {
+                    if (!this.open) return;
+                    this.open = false;
+                    queueMicrotask(() => { if (!this.signal?.aborted) this.closed?.(); });
+                },
+                remove() { this.isConnected = false; }
             });
         }
     };
@@ -1148,7 +1334,17 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
     const env = vm.createContext({
         document: doc, window: win, location: new URL('https://local.invalid/'), crypto,
         history: { replaceState: assert.fail, pushState: assert.fail, back: assert.fail },
-        AbortController, matchMedia: () => ({ matches: false }), setTimeout, clearTimeout,
+        AbortController, clearTimeout,
+        setTimeout(fn, ms) {
+            if (ms === 40) { refresh = fn; return; }
+            return setTimeout(fn, ms);
+        },
+        matchMedia(query) {
+            const mq = { query, matches: true, addEventListener(type, fn) { this[type] = fn; } };
+            media.push(mq);
+            return mq;
+        },
+        getGalleryNodes() { scans++; return []; },
         requestAnimationFrame(fn) { return raf.push(fn); },
         ResizeObserver: class {
             targets = new Set();
@@ -1157,9 +1353,12 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
             unobserve(node) { assert.ok(this.targets.delete(node)); }
         },
         getUIText: key => key, getSettingsLanguage: () => lang, getGalleryNodeId: g => g.id,
-        Config: { get: () => 'inline' }, GalleryMeta: { get: async () => meta },
+        Config: { get: key => key === 'previewMode' ? mode : 'inline' }, GalleryMeta: { get: async () => meta },
         buildImageCandidateUrls: path => [path], Styles: { ensureFeatureStyles() {} },
-        ImageLoader: { mobile: () => false, subscribe: ([url]) => ({ promise: Promise.resolve(url), cancel() {} }) },
+        ImageLoader: { mobile: () => false, subscribe: ([url], priority) => ({
+            promise: priority === 'preload' ? new Promise(() => {}) : Promise.resolve(url),
+            cancel() { cancelled.push(url); }
+        }) },
         ReadingModeStorage: { get(id) { assert.equal(id, '1'); return { page: saved }; } },
         ReadingMode: {
             isEnabled: () => enabled, isOpen: () => false,
@@ -1172,6 +1371,9 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
         vm.runInContext(fs.readFileSync(filename, 'utf8'), env, { filename });
     }
     const { modal, lock } = vm.runInContext('({ modal: PreviewModal, lock: OverlayScrollLock })', env);
+    vm.runInContext(bootstrap.slice(bootstrap.indexOf('    function handlePreviewKeyNavigation'),
+        bootstrap.indexOf('    function isUserscriptPageName')), env);
+    env.bindGlobalInteractions();
     const state = env.getPreviewState('1');
     const popup = control();
     env.applyPopupFrameSize(popup, state);
@@ -1200,7 +1402,7 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
                 });
             }
         };
-        const link = { href: '/g/' + id + '/', closest: () => gallery, querySelector: () => img };
+        const link = { href: 'https://outside.invalid/g/' + id + '/?tracker', closest: () => gallery, querySelector: () => img };
         modal.mount(gallery, link, id, controller.signal);
         return { gallery, img, controller, button: gallery.button };
     }
@@ -1230,6 +1432,34 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
         while (raf.length) raf.shift()();
     };
     await launch();
+    assert.equal($('a').href, '/g/1/');
+    const previous = root, sessionId = modal.sessionId;
+    const pending = $('img');
+    const actions = $('.nh-light-actions');
+    assert.equal(actions.parentElement, $('.nh-light-top'));
+    assert.equal(media.length, 2);
+    assert.match(media[0].query, /900px/);
+    for (const mq of media) {
+        mq.matches = false;
+        mq.change();
+        refresh();
+        assert.equal(modal.sessionId, sessionId);
+        assert.equal(actions.parentElement, $('.nh-light-bottom'));
+        assert.ok(root.open && lock.isLocked());
+    }
+    assert.equal(scans, 0);
+    root.close();
+    await tick();
+    assert.ok(!lock.isLocked() && !previous.isConnected && previous.signal.aborted);
+    assert.deepEqual([previous.oncancel, previous.onclick, previous.onkeydown], [null, null, null]);
+    assert.equal(modal.sessionId, undefined);
+    assert.equal(pending.onload, null);
+    assert.deepEqual(cancelled, ['p2', 'p3']);
+    await launch();
+    previous.closed();
+    assert.ok(modal.sessionId !== sessionId && root.open && lock.isLocked());
+    assert.equal(cancelled.length, 2);
+    console.log('[PASS] 详情使用站内数字 ID，跨 900px 和指针切换保留灯箱，原生 close 释放锁和预取，重开不受旧事件影响');
     const first = $('img');
     assert.equal(first.src, 'p1');
     assert.ok(first.hidden && !$('.nh-light-wait').hidden);
@@ -1303,6 +1533,14 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
     assert.ok(!root.open && !lock.isLocked());
     console.log('[PASS] Esc 与 cancel 优先关闭标签抽屉，续读与当前页分流，单按钮、禁用和滚动恢复正常');
 
+    for (const nextMode of ['off', 'inline', 'hover']) {
+        mode = nextMode;
+        for (const mq of media) mq.change();
+        refresh();
+        assert.equal(scans, mode === 'hover' ? 1 : 0);
+    }
+    mode = 'inline';
+
     // 复用真实 seek 控制器，区分丢失捕获与正常松手后的隐式释放。
     const seek = {
         getBoundingClientRect: () => ({ left: 0, width: 90 }),
@@ -1310,8 +1548,13 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
         hasPointerCapture(id) { return id === this.captured; },
         releasePointerCapture() { this.captured = null; }
     };
-    const ui = { ...control(), classList: { toggle(_, on) { ui.dragging = on; } },
+    const ui = { ...control(), dataset: {}, classList: {
+        contains(name) { return ui.className === name; }, toggle(_, on) { ui.dragging = on; }
+    },
+        remove() { this.isConnected = false; },
         querySelector: key => key === '.seek-container' ? seek : control() };
+    seek.parentElement = ui;
+    env.bindPreviewOwnership();
     doc.createElement = () => ui;
     const link = { href: '/g/12/', style: {}, appendChild() {} };
     const gallery = { ...control(), dataset: {}, id: '12', querySelector: () => link };
@@ -1319,6 +1562,7 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
     const jumps = [];
     env.updatePreview = (_, page) => jumps.push(page);
     env.initPreviewUI(gallery);
+    assert.equal(ui.dataset.nhOwned, '1');
     const pointer = (pointerId, clientX) => ({ pointerId, clientX, button: 0, preventDefault() {}, stopPropagation() {} });
     const down = pointer(8, 12), up = pointer(8, 89);
     for (const cancel of ['onpointercancel','onlostpointercapture']) {
@@ -1340,4 +1584,20 @@ console.log('[PASS] 导航几何优先、收起状态、帧合并、同内容节
     assert.deepEqual(jumps, [9]);
     assert.ok(!ui.dragging && !seek.hasPointerCapture(8));
     console.log('[PASS] 内联拖动区分多指、取消、丢失捕获与正常松手，元数据晚返回时只提交有效跳页');
+    vm.runInContext(fs.readFileSync('src/modules/gallery-runtime-bridge.js', 'utf8'), env);
+    const foreign = { className: 'inline-preview-ui', matches: selector => selector === '.inline-preview-ui', remove: assert.fail };
+    gallery.classList = { remove() {} };
+    env.GALLERY_STATE_CLASSES = { previewing: 'is-previewing' };
+    link.dataset = {};
+    link.querySelectorAll = gallery.querySelectorAll = selector => {
+        if (!selector.includes('.inline-preview-ui')) return [];
+        return selector.includes('.inline-preview-ui[data-nh-owned="1"]') ? (ui.isConnected ? [ui] : []) : [foreign];
+    };
+    env.resetSingleGalleryEnhancementState(gallery);
+    assert.ok(!ui.isConnected);
+    const css = fs.readFileSync('src/styles/base.css','utf8');
+    assert.match(css, /@keyframes nh-fade-in\b/);
+    assert.doesNotMatch(css, /\bfadeIn\b/);
+    assert.match(css, /\.inline-preview-ui\[data-nh-owned="1"\] \.tag-popup\s*\{[^}]*border-box[^}]*min\([^)]*100% - 10px[^)]*100vw - 20px/);
+    console.log('[PASS] 复用封面时仅移除带归属标记的内联预览，保留宿主同名元素');
 }

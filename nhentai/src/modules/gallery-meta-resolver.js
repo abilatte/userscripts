@@ -100,13 +100,17 @@
             return targetIds.every(id => entry.byId.has(String(id)));
         },
 
+        hasPageCount(meta) {
+            return Number.isSafeInteger(meta?.total) && meta.total > 0;
+        },
+
         // 无限滚动传入的列表没有站点页签名。按作品复用，不能把它认作地址栏对应的整页。
         getListMeta(id) {
             const key = String(id);
             const cached = partialCache.get(key);
-            if (cached) return cached;
+            if (this.hasPageCount(cached)) return cached;
             const meta = galleryListMetaCache.get(key);
-            if (!meta || String(meta.galleryId) !== key || !Number.isSafeInteger(meta.total) || meta.total < 1) return null;
+            if (!this.hasPageCount(meta) || String(meta.galleryId) !== key) return null;
             return meta.tag_ids?.length || meta.tags?.length || isCompleteMeta(meta, key) ? meta : null;
         },
 
@@ -117,7 +121,7 @@
             const listMeta = this.getListMeta(id);
             // 列表 LRU 比完整详情 LRU 大，完整记录可能只剩这一份。
             if (!allowPartial) return isCompleteMeta(listMeta, id) ? listMeta : null;
-            return listMeta || record?.meta || null;
+            return listMeta || (this.hasPageCount(record?.meta) ? record.meta : null);
         },
 
         hasRecentFailure(signature) {
@@ -137,7 +141,7 @@
 
         getUserscriptMeta(id, { allowPartial = false } = {}) {
             const currentGalleryMeta = NhentaiUserscriptBridge.getCurrentGalleryMeta(id);
-            if (currentGalleryMeta && (allowPartial || isCompleteMeta(currentGalleryMeta, id))) {
+            if (this.hasPageCount(currentGalleryMeta) && (allowPartial || isCompleteMeta(currentGalleryMeta, id))) {
                 return currentGalleryMeta;
             }
             return null;
@@ -151,7 +155,11 @@
         },
 
         async fetchJson(endpoint) {
-            return requestNhentaiApiJson(endpoint, { method: 'GET' });
+            const beforeFetch = () => {
+                if (RequestQueue.isRateLimited()) throw new Error('Gallery metadata cooldown');
+            };
+            beforeFetch();
+            return requestNhentaiApiJson(endpoint, { method: 'GET', beforeFetch });
         },
 
         async resolveNamespaceTagId(context) {
@@ -201,14 +209,12 @@
             const normalized = [];
             for (const entry of entries) {
                 if (!entry?.id && !entry?.galleryId) continue;
-                const meta = entry.galleryId && Array.isArray(entry.tag_ids) ? entry : normalizeGalleryMeta(entry);
+                const meta = entry.galleryId ? entry : normalizeGalleryMeta(entry);
                 const id = String(meta.galleryId || '');
                 if (!id) continue;
                 const complete = isCompleteMeta(meta, id);
                 if (complete) cache.set(id, meta);
-                // 归一化会把缺失标签也变成 []，须在原始数据上判断列表字段是否齐全。
-                if (complete || (Number.isSafeInteger(meta.total) && meta.total > 0
-                    && (Array.isArray(entry.tag_ids) || Array.isArray(entry.tags)))) {
+                if (complete || (this.hasPageCount(meta) && Array.isArray(meta.tag_ids))) {
                     partialCache.set(id, meta);
                 }
                 byId?.set(id, { meta, complete });
@@ -219,7 +225,7 @@
 
         storeEntries(signature, entries, generation = ++this.generation) {
             if (generation !== this.generation || signature !== this.getContext()?.signature) return null;
-            const byId = new Map();
+            const byId = new LRUCache(500);
             this.storeInlineEntries(entries, byId);
             const stored = { signature, fetchedAt: Date.now(), byId };
             this.activeSignature = signature;
@@ -228,6 +234,7 @@
         },
 
         async ensurePopularEntries() {
+            if (RequestQueue.isRateLimited()) return null;
             if ((Date.now() - this.popularFetchedAt) < this.popularCacheTtlMs) {
                 return null;
             }
@@ -241,7 +248,10 @@
                     this.popularFetchedAt = Date.now();
                     return entries;
                 })
-                .catch(() => null)
+                .catch(error => {
+                    if (error?.status === 429) RequestQueue.handleRateLimitedResponse(error);
+                    return null;
+                })
                 .finally(() => {
                     this.popularInFlightPromise = null;
                 });
@@ -263,6 +273,7 @@
             // 当前页列表已就绪时缺失的 id 不属于这一页（如无限滚动后地址栏已切到下一页），重复请求同一页也拿不到。
             if (seededEntry) return seededEntry;
             if (this.isFresh(cachedEntry)) return cachedEntry;
+            if (RequestQueue.isRateLimited()) return cachedEntry;
             if (this.inFlightPromise && this.inFlightSignature === context.signature
                 && this.inFlightGeneration === this.generation) return this.inFlightPromise;
 
@@ -272,6 +283,7 @@
             const requestPromise = this.fetchPageEntries(context)
                 .then(entries => this.storeEntries(context.signature, entries, generation))
                 .catch(error => {
+                    if (error?.status === 429) RequestQueue.handleRateLimitedResponse(error);
                     if (generation !== this.generation || context.signature !== this.getContext()?.signature) return null;
                     this.rememberFailure(context.signature);
                     if (Config.get('showDevPanel')) {
@@ -309,6 +321,7 @@
             if (!targetId) return null;
             const local = this.resolveLocal(targetId, { allowPartial });
             if (local) return local;
+            if (RequestQueue.isRateLimited()) return null;
             // 已有页数与标签时，缺的是详情页路径，重取同一列表也无法补齐。
             if (this.getListMeta(targetId)) return null;
             const context = this.getContext();
@@ -323,7 +336,7 @@
             const resolved = this.getStoredMeta(entry, targetId, allowPartial);
             if (resolved) return resolved;
 
-            if (allowPartial && context.type === 'home') {
+            if (allowPartial && context.type === 'home' && !RequestQueue.isRateLimited()) {
                 await this.ensurePopularEntries();
                 return this.getListMeta(targetId);
             }
@@ -333,8 +346,11 @@
         prewarm(galleryIds = []) {
             const missingIds = galleryIds
                 .map(id => String(id || ''))
-                .filter(id => id && !cache.has(id) && !this.getListMeta(id));
+                .filter(id => id && !this.resolveLocal(id, { allowPartial: true }));
             if (!missingIds.length) return;
+            if (RequestQueue.isRateLimited()) {
+                return Promise.all(missingIds.map(id => RequestQueue.readStored(id)));
+            }
             return this.ensureContextEntries(missingIds);
         },
 

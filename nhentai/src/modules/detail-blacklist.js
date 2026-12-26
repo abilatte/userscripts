@@ -72,7 +72,7 @@
     }
 
     function readAccessTokenCookie() {
-        const match = document.cookie.match(/(?:^|; )access_token=([^;]*)/);
+        const match = document.cookie?.match(/(?:^|;\s*)access_token=([^;]*)/);
         return match ? decodeURIComponent(match[1]) : '';
     }
 
@@ -103,7 +103,7 @@
 
     // 超时覆盖响应体解析。即使 fetch 实现忽略 abort，也要让调用方结束等待。
     async function fetchNhentaiJson(endpoint, options = {}) {
-        const { timeoutMs = 15000, signal, ...init } = options;
+        const { timeoutMs = 15000, signal, beforeFetch, ...init } = options;
         const controller = new AbortController();
         const abort = () => controller.abort();
         if (signal?.aborted) abort();
@@ -112,18 +112,23 @@
         try {
             const request = async () => {
                 if (isNhentaiApiV2Endpoint(endpoint)) await Config.refreshCredentials?.();
+                controller.signal.throwIfAborted();
+                beforeFetch?.();
                 const response = await fetch(endpoint, {
                     credentials: 'same-origin', ...init,
                     headers: buildNhentaiApiHeaders(endpoint, init),
                     signal: controller.signal
                 });
-                let payload = null;
+                let payload = null, parsed = false;
                 try {
-                    payload = await response.json();
+                    if (response.status !== 204) {
+                        payload = await response.json();
+                        parsed = true;
+                    }
                 } catch (error) {
                     if (controller.signal.aborted) throw error;
                 }
-                return { response, payload };
+                return { response, payload, parsed };
             };
             return await Promise.race([
                 request(),
@@ -154,7 +159,9 @@
     }
 
     async function requestNhentaiApiJson(endpoint, options = {}) {
-        const { response, payload } = await fetchNhentaiJson(endpoint, options);
+        const { withResponse, ...init } = options;
+        const result = await fetchNhentaiJson(endpoint, init);
+        const { response, payload } = result;
         // 登录失效时可能被重定向到 200 HTML，不能当作已完成的收藏或黑名单操作。
         const html = response.headers?.get('Content-Type')?.includes('text/html');
         if (!response.ok || html) {
@@ -164,13 +171,188 @@
             error.headers = response.headers;
             throw error;
         }
-        return payload;
+        return withResponse ? result : payload;
+    }
+
+    // 账号私有数据共用同一代次。凭据仅在闭包内比较，不放入 DOM、日志或公共元数据。
+    let pageSession = null;
+    const sessionListeners = new Set();
+
+    function currentPageSession() {
+        const users = [window.nhentai_userscript_v1?.get?.()?.user, window.nhentai_data_v1?.user,
+            (window._n_app ?? window.n)?.user];
+        const ids = users.map(user => String(user?.id || '')).filter(id => /^[1-9]\d*$/.test(id));
+        const profile = document.querySelector?.('nav a[href^="/users/"], .menu.right a[href^="/users/"], '
+            + 'nav a[href^="https://nhentai.net/users/"], .menu.right a[href^="https://nhentai.net/users/"]')?.pathname || '';
+        const navId = profile.match(/^\/users\/([1-9]\d*)(?:\/|$)/)?.[1] || '';
+        if (navId) ids.push(navId);
+        const uniqueIds = [...new Set(ids)];
+        const guest = hasGuestNavigation();
+        const loggedIn = !guest && (!!profile || isUserLoggedIn());
+        const signature = JSON.stringify([uniqueIds, profile, guest, loggedIn]);
+        let token = '', auth = '';
+        try {
+            token = readAccessTokenCookie();
+            auth = buildNhentaiApiHeaders('/api/v2/user').Authorization || '';
+        } catch (error) {
+            if (!(error instanceof URIError)) throw error;
+        }
+        if (pageSession?.signature === signature && pageSession.auth === auth && pageSession.token === token
+            && !pageSession.invalidated) {
+            return pageSession;
+        }
+        const previous = pageSession;
+        pageSession = {
+            signature, token, auth, loggedIn, guest, siteId: uniqueIds[0] || '',
+            conflict: uniqueIds.length > 1,
+            generation: (previous?.generation || 0) + 1
+        };
+        if (previous) for (const notify of sessionListeners) notify(pageSession, previous);
+        return pageSession;
+    }
+
+    function assertPageSession(session) {
+        if (session !== currentPageSession()) throw Object.assign(new Error('Account changed'), { accountChanged: true });
+    }
+
+    function assertAccountOwner(session, userId) {
+        assertPageSession(session);
+        if (session.conflict || (session.siteId && session.siteId !== userId)
+            || (session.loggedIn && !session.siteId && session.auth.startsWith('Key '))) {
+            throw Object.assign(new Error('Account mismatch'), { accountMismatch: true });
+        }
+    }
+
+    function accountErrorText(error) {
+        const en = getSettingsLanguage() === 'en';
+        if (error.accountMismatch) return en
+            ? 'Account mismatch. Check your signed-in account and API key. No changes made.'
+            : '页面账号与 API Key 账号不一致或无法核实，已阻止操作，请检查登录账号与 API Key。';
+        return en ? 'Account changed. This action has expired.' : '账号已切换或登出，本次操作已失效。';
+    }
+
+    async function requestFavoriteState(id, method, session, beforeFetch, signal) {
+        const { response, payload, parsed } = await requestNhentaiApiJson('/api/v2/galleries/' + id + '/favorite', {
+            method, signal, withResponse: true, beforeFetch,
+            headers: session.auth ? { Authorization: session.auth } : {}
+        });
+        if (response.status === 204 && method !== 'GET') return method === 'POST' ? 'favorited' : 'unfavorited';
+        if (!parsed || typeof payload?.favorited !== 'boolean' || Object.hasOwn(payload, 'error')) {
+            throw new Error('Invalid favorite response');
+        }
+        return payload.favorited ? 'favorited' : 'unfavorited';
     }
 
     function getApiFailureText(action, status) {
         if (status === 401 || status === 403) return getUIText(action + '_auth');
         if (status === 429) return getUIText(action + '_limited');
         return getUIText(action + '_error');
+    }
+
+    const blacklistUndos = new Map();
+
+    async function verifyPageSessionOwner(session, { write = true } = {}) {
+        assertPageSession(session);
+        if (!session.loggedIn) throw Object.assign(new Error('Not signed in'), { accountChanged: true });
+        // 只有“登出”入口或旧 options 时，无法凭 DOM 辨认账号。写入和撤销都重新确认实际用户。
+        const anonymousSession = !session.siteId && !session.token && !session.auth;
+        if (session.auth.startsWith('Key ') || (write && anonymousSession)) {
+            const user = await requestNhentaiApiJson('/api/v2/user', {
+                method: 'GET', beforeFetch: () => assertPageSession(session)
+            });
+            assertPageSession(session);
+            const id = String(user?.id || '');
+            if (user?.error || !/^[1-9]\d*$/.test(id)) throw new Error('Invalid user');
+            if (session.verifiedId && session.verifiedId !== id) {
+                session.invalidated = true;
+                assertPageSession(session);
+            }
+            assertAccountOwner(session, id);
+            session.verifiedId = id;
+        } else {
+            assertAccountOwner(session, session.siteId);
+        }
+    }
+
+    // 运行时桥在本模块之后定义。绑定后，页面选项、异步同步及快捷操作都受同一代次约束。
+    function bindSiteBlacklist() {
+        const session = currentPageSession();
+        if (typeof SiteBlacklist === 'undefined' || SiteBlacklist.accountGeneration) return session;
+        const site = SiteBlacklist;
+        const fromPage = site.syncFromPage.bind(site);
+        let previousList = null;
+        const setOwner = owner => {
+            site.accountGeneration = owner.generation;
+            site.accountSignature = owner.generation + ':' + owner.signature;
+        };
+        setOwner(session);
+        sessionListeners.add((owner, previous) => {
+            setOwner(owner);
+            if (previous.loggedIn) previousList = site.getApp()?.options?.blacklisted_tags;
+            site.hasSyncedOnce = false;
+            site.tagSet.clear();
+            site.invalidatedBlacklistIds = new WeakMap();
+            site.syncPromise = null;
+            site.syncAttempts = 0;
+            DetailQuickBlacklistState.pendingTagIds.clear();
+            clearDetailQuickBlacklistButtons();
+            if (blacklistUndos.size) {
+                for (const toast of blacklistUndos.values()) toast.remove();
+                blacklistUndos.clear();
+                showToast(accountErrorText({ accountChanged: true }), { type: 'error' });
+            }
+            site.apply(document);
+            if (owner.loggedIn && !owner.conflict) site.scheduleSync(120);
+        });
+        site.syncFromPage = function() {
+            const owner = currentPageSession();
+            if (!owner.loggedIn || owner.conflict || this.getApp()?.options?.blacklisted_tags === previousList) return false;
+            return fromPage();
+        };
+        site.syncFromApi = async function() {
+            const owner = currentPageSession();
+            try {
+                await verifyPageSessionOwner(owner, { write: false });
+                const data = await requestNhentaiApiJson(API_ENDPOINTS.blacklistIds, {
+                    method: 'GET', beforeFetch: () => assertPageSession(owner)
+                });
+                assertPageSession(owner);
+                const ids = [data, data?.ids, data?.result].find(Array.isArray);
+                if (!ids) return false;
+                const tags = new Set(ids.map(Number).filter(id => Number.isSafeInteger(id) && id > 0));
+                const changed = this.replaceTagSet(tags);
+                syncBlacklistAppOptions(tags);
+                return changed;
+            } catch {
+                return false;
+            }
+        };
+        site.sync = function() {
+            const owner = currentPageSession();
+            if (this.syncPromise) return this.syncPromise;
+            if (!owner.loggedIn || owner.conflict || this.hasSyncedOnce) return Promise.resolve();
+            this.hookAppOptions();
+            const promise = (async () => {
+                if (!this.syncFromPage()) await this.syncFromApi();
+                if (owner === currentPageSession()) this.apply(document);
+            })().finally(() => {
+                if (this.syncPromise === promise) this.syncPromise = null;
+            });
+            this.syncPromise = promise;
+            return promise;
+        };
+        window.addEventListener?.('focus', currentPageSession);
+        window.addEventListener?.('nhentai:update', currentPageSession);
+        window.nhentai_userscript_v1?.onUpdate?.(() => { currentPageSession(); });
+        window.cookieStore?.addEventListener?.('change', currentPageSession);
+        if (document.body && typeof MutationObserver === 'function') {
+            new MutationObserver(records => {
+                if (records.some(r => r.target.closest?.('nav, .menu.right')
+                    || [...r.addedNodes, ...r.removedNodes].some(node =>
+                        node.matches?.('nav, .menu.right') || node.querySelector?.('nav, .menu.right')))) currentPageSession();
+            }).observe(document.body, { subtree: true, childList: true, attributes: true, attributeFilter: ['href'] });
+        }
+        return session;
     }
 
     function getBlacklistButtonState(tagId) {
@@ -208,20 +390,23 @@
         });
     }
 
-    async function updateQuickBlacklist(tagId, shouldBlacklist) {
+    async function updateQuickBlacklist(tagId, shouldBlacklist, session = bindSiteBlacklist()) {
         const normalizedId = Number(tagId);
         if (!Number.isFinite(normalizedId) || normalizedId <= 0) {
             throw new Error('Invalid tag id');
         }
 
+        await verifyPageSessionOwner(session);
         const payload = await requestNhentaiApiJson(API_ENDPOINTS.blacklist, {
             method: 'POST',
+            beforeFetch: () => assertPageSession(session),
             body: JSON.stringify({
                 added: shouldBlacklist ? [normalizedId] : [],
                 removed: shouldBlacklist ? [] : [normalizedId]
             })
         });
 
+        assertPageSession(session);
         SiteBlacklist.applyDiff(
             shouldBlacklist ? [normalizedId] : [],
             shouldBlacklist ? [] : [normalizedId]
@@ -231,23 +416,30 @@
         return payload;
     }
 
-    function showQuickBlacklistUndo(tagId, name, blocked) {
+    function showQuickBlacklistUndo(tagId, name, blocked, session = bindSiteBlacklist()) {
         const id = 'nh-blacklist-undo-' + tagId;
         document.getElementById(id)?.remove();
         const message = getUIText(blocked ? 'quick_blacklist_added' : 'quick_blacklist_removed');
         const toast = showToast(message.replace('{tag}', () => name), { duration: 5000 });
         if (!toast) return;
         toast.id = id;
+        const expiresAt = Date.now() + 5000;
+        blacklistUndos.set(tagId, toast);
+        setTimeout(() => {
+            if (blacklistUndos.get(tagId) === toast) blacklistUndos.delete(tagId);
+        }, 5000);
         const undo = document.createElement('button');
         undo.type = 'button';
         undo.className = 'nh-blacklist-undo';
         undo.textContent = getUIText('quick_blacklist_undo');
         undo.onclick = () => {
-            if (!toast.isConnected || DetailQuickBlacklistState.pendingTagIds.has(tagId)) return;
+            if (session !== currentPageSession() || !toast.isConnected || Date.now() >= expiresAt
+                || blacklistUndos.get(tagId) !== toast || DetailQuickBlacklistState.pendingTagIds.has(tagId)) return;
+            blacklistUndos.delete(tagId);
             toast.remove();
             // 只反转这一项，不覆盖其余标签，也不反转之后已经被其他操作修改的状态。
             if (SiteBlacklist.tagSet.has(tagId) !== blocked || !isUserLoggedIn()) return;
-            return performQuickBlacklistChange(tagId, !blocked);
+            return performQuickBlacklistChange(tagId, !blocked, null, session);
         };
         toast.appendChild(undo);
     }
@@ -257,25 +449,34 @@
         event.stopPropagation();
 
         const button = event.currentTarget;
+        const session = bindSiteBlacklist();
+        if (button.dataset.accountGeneration && button.dataset.accountGeneration !== String(session.generation)) {
+            showToast(accountErrorText({ accountChanged: true }), { type: 'error' });
+            return;
+        }
         const tagId = Number(button?.dataset?.tagId || 0);
         if (!tagId || DetailQuickBlacklistState.pendingTagIds.has(tagId)) return;
 
-        return performQuickBlacklistChange(tagId, button.dataset.blacklisted !== 'true', button.dataset.tagName || String(tagId));
+        return performQuickBlacklistChange(tagId, button.dataset.blacklisted !== 'true', button.dataset.tagName || String(tagId), session);
     }
 
-    async function performQuickBlacklistChange(tagId, shouldBlacklist, name) {
+    async function performQuickBlacklistChange(tagId, shouldBlacklist, name, session = bindSiteBlacklist()) {
         DetailQuickBlacklistState.pendingTagIds.add(tagId);
         refreshRenderedQuickBlacklistButtons(document);
 
         try {
-            await updateQuickBlacklist(tagId, shouldBlacklist);
-            if (name) showQuickBlacklistUndo(tagId, name, shouldBlacklist);
+            await updateQuickBlacklist(tagId, shouldBlacklist, session);
+            assertPageSession(session);
+            if (name) showQuickBlacklistUndo(tagId, name, shouldBlacklist, session);
         } catch (error) {
-            console.error('[nHentai Pro] Failed to update quick blacklist:', error);
-            showToast(getApiFailureText('quick_blacklist', error.status), { type: 'error' });
+            const message = error.accountChanged || error.accountMismatch
+                ? accountErrorText(error) : getApiFailureText('quick_blacklist', error.status);
+            showToast(message, { type: 'error' });
         } finally {
-            DetailQuickBlacklistState.pendingTagIds.delete(tagId);
-            refreshRenderedQuickBlacklistButtons(document);
+            if (session === currentPageSession()) {
+                DetailQuickBlacklistState.pendingTagIds.delete(tagId);
+                refreshRenderedQuickBlacklistButtons(document);
+            }
         }
     }
 
@@ -290,6 +491,7 @@
             link.insertAdjacentElement('afterend', button);
         }
         button.dataset.tagId = String(tag.id);
+        button.dataset.accountGeneration = String(SiteBlacklist.accountGeneration);
         button.dataset.tagType = tag.type || '';
         button.dataset.tagName = tag.name || link.textContent?.trim() || String(tag.id);
         renderQuickBlacklistButton(button, tag.id);
@@ -297,13 +499,14 @@
     }
 
     async function refreshDetailQuickBlacklistButtons(context = document) {
+        const session = bindSiteBlacklist();
         const galleryId = getCurrentGalleryIdFromLocation();
-        if (!galleryId || !Config.get('enableDetailQuickBlacklist') || !isUserLoggedIn()
+        if (!galleryId || !Config.get('enableDetailQuickBlacklist') || !session.loggedIn || session.conflict
             || !queryAll(context, '#tags .tag-container').length) return clearDetailQuickBlacklistButtons(context);
         await SiteBlacklist.sync();
-        if (galleryId !== getCurrentGalleryIdFromLocation()) return;
+        if (session !== currentPageSession() || galleryId !== getCurrentGalleryIdFromLocation()) return;
         const meta = await getDetailBlacklistMeta(galleryId);
-        if (galleryId !== getCurrentGalleryIdFromLocation()) return;
+        if (session !== currentPageSession() || galleryId !== getCurrentGalleryIdFromLocation()) return;
         if (!meta?.tags?.length || !Config.get('enableDetailQuickBlacklist') || !isUserLoggedIn()) {
             return clearDetailQuickBlacklistButtons(context);
         }

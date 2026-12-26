@@ -1,6 +1,7 @@
     const GalleryFilters = (() => {
         const t = galleryUIText;
         const preferred = createGalleryStore('nh_preferred_tags_v1', keywords, () => {
+            if (state.onlyPreferred) suppressAutoRefill();
             if (!preferred.get().length) state.onlyPreferred = false;
             runLanguageFilter();
         });
@@ -8,6 +9,21 @@
         const state = { ...defaults };
         let bar, observer, laterIds, lastLibrary, libraryRevision = 0;
         let quickBlock = false;
+        let refillPaused = false;
+
+        function suppressAutoRefill(gallery) {
+            // 新追加的一页仍走无限滚动原有的空页策略。只拦截已加载列表的本地重排。
+            if (!bar?.root.isConnected || (gallery && !counted.has(gallery)) || typeof InfiniteScroll === 'undefined') return;
+            refillPaused = true;
+            InfiniteScroll.inputIntentSinceInit = false;
+        }
+
+        function isSuppressingAutoRefill() {
+            // 高度收缩本身也能触发 scroll，不能用 scrollY 或此前的滚动记录解除。
+            // 无限滚动仅在向下滚轮、触屏滑动、中键或手动点击哨兵时重新设置该标记。
+            if (refillPaused && InfiniteScroll.inputIntentSinceInit) refillPaused = false;
+            return refillPaused;
+        }
 
         function keywords(input) {
             const parts = typeof input === 'string' ? input.split(/[,，、;\n；]/) : Array.isArray(input) ? input : [];
@@ -71,9 +87,7 @@
                 || parseInt(gallery.querySelector('.nh-page-number')?.textContent, 10)
                 || Number(record?.total);
             if (state.minPages && total > 0 && total < state.minPages) return true;
-            // 与阅读器的续读入口一致，停在第一页仍视为未读。
-            const reading = !record || record.page <= 1 ? 'unread'
-                : total > 0 && record.page >= total ? 'finished' : 'reading';
+            const reading = ReadingModeStorage.getReadingState(record);
             return state.reading !== 'all' && state.reading !== reading;
         }
 
@@ -94,6 +108,7 @@
         }
 
         function change(patch) {
+            suppressAutoRefill();
             const reload = patch.later === true && !state.later;
             Object.assign(state, patch);
             if (!preferred.get().length) state.onlyPreferred = false;
@@ -106,6 +121,15 @@
         }
 
         function observe() {
+            guardGalleryAutoRefill(isSuppressingAutoRefill);
+            window.addEventListener('keydown', event => {
+                if (!refillPaused || !event.isTrusted || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+                if (event.target?.closest?.('input, select, textarea, button, [contenteditable], dialog')) return;
+                if (['ArrowDown', 'PageDown', 'End', ' '].includes(event.key)) refillPaused = false;
+            });
+            window.addEventListener('pointerdown', event => {
+                if (event.isTrusted && event.clientX >= document.documentElement.clientWidth) refillPaused = false;
+            });
             const pending = new Map();
             observeGalleryListEntries(entries => {
                 const scheduled = pending.size > 0;
@@ -248,6 +272,7 @@
             panel.id = 'nh-filter-panel';
             panel.hidden = true;
             const toggle = galleryButton('nh-filter-toggle', t('gallery_filter', '筛选', 'Filters'), () => {
+                suppressAutoRefill();
                 panel.hidden = !panel.hidden;
                 toggle.setAttribute('aria-expanded', String(!panel.hidden));
             });
@@ -347,6 +372,7 @@
             const detail = /^\/g\/\d+/.test(location.pathname);
             const first = !detail && document.querySelector(GALLERY_SELECTORS.listContainer);
             if (!first) {
+                refillPaused = false;
                 bar?.root.remove();
                 cardsById.clear();
                 GalleryBlocklist.closeManager();
@@ -364,5 +390,6 @@
             bar.sync();
         }
 
-        return { mount, apply, progress, updateCounts, setPreferredTags, change, getState: () => ({ ...state }) };
+        return { mount, apply, progress, updateCounts, setPreferredTags, change,
+            suppressAutoRefill, isSuppressingAutoRefill, getState: () => ({ ...state }) };
     })();

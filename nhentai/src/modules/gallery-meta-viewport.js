@@ -39,19 +39,18 @@
     }
 
     async function loadPageCount(gallery) {
+        if (!gallery?.isConnected) return;
         const cover = gallery.querySelector('.cover');
         cleanupLegacyPageBadges(gallery);
         if (!Config.get('showPageNumbers') || !cover || cover.querySelector('.nh-page-number') || cover.dataset.pageProcessed) return;
 
         const href = cover.getAttribute('href');
-        if (!href) return;
-        const match = href.match(/\/g\/(\d+)\//);
-        if (!match) return;
+        const id = getGalleryNodeId(gallery);
+        if (!href || !id) return;
 
         cover.dataset.pageProcessed = 'true';
         const stillCurrent = () => gallery.isConnected && gallery.contains(cover)
             && cover.getAttribute('href') === href && Config.get('showPageNumbers');
-        const id = match[1];
 
         // Priority feature: Move to front of queue on hover
         const priorityHandler = () => {
@@ -63,7 +62,7 @@
         try {
             meta = await PageMetaResolver.resolve(id, { allowPartial: true });
             // 不在当前列表上下文里的画廊（如详情页“相似推荐”）回退到详情请求；与预取共享同一排队请求，不会重复发起。
-            if (!meta && stillCurrent()) meta = await GalleryMeta.get(id);
+            if (!PageMetaResolver.hasPageCount(meta) && stillCurrent()) meta = await GalleryMeta.get(id);
         } catch (error) {
             console.error(`[nHentai Pro] Failed to resolve page count for ${id}:`, error);
         } finally {
@@ -72,7 +71,7 @@
         }
 
         if (!stillCurrent()) return;
-        if (!meta || !meta.total) {
+        if (!PageMetaResolver.hasPageCount(meta)) {
             schedulePageCountRetry(gallery, cover, href);
             return;
         }
@@ -181,11 +180,7 @@
         },
 
         getGalleryId(gallery) {
-            if (!gallery) return null;
-            const link = gallery.querySelector(GALLERY_SELECTORS.coverLink);
-            if (!link || !link.href) return null;
-            const match = link.href.match(/\/g\/(\d+)\//);
-            return match ? match[1] : null;
+            return getGalleryNodeId(gallery) || null;
         },
 
         isVisibleGallery(gallery) {
@@ -203,6 +198,23 @@
         syncObservedGalleries() {
             if (!this.observer) return;
             if (!this.needsFullSync && this.pendingAppends.size) {
+                // 增量追加也可能伴随旧页卸载。原地压紧索引，避免重新查询整页 DOM。
+                let next = 0;
+                for (const gallery of this.observedGalleries) {
+                    if (!gallery.isConnected) {
+                        this.observer.unobserve(gallery);
+                        pageObserver.unobserve(gallery);
+                        this.activeGalleries.delete(gallery);
+                        this.observedIndexes.delete(gallery);
+                        continue;
+                    }
+                    if (this.observedGalleries[next] !== gallery) {
+                        this.observedGalleries[next] = gallery;
+                        this.observedIndexes.set(gallery, next);
+                    }
+                    next++;
+                }
+                this.observedGalleries.length = next;
                 for (const gallery of this.pendingAppends) {
                     if (this.observedIndexes.has(gallery) || !this.isEligible(gallery)) continue;
                     this.observedIndexes.set(gallery, this.observedGalleries.length);
@@ -225,6 +237,7 @@
             this.observedIndexes.forEach((_, gallery) => {
                 if (indexes.has(gallery)) return;
                 this.observer.unobserve(gallery);
+                if (!gallery.isConnected) pageObserver.unobserve(gallery);
                 this.activeGalleries.delete(gallery);
             });
             this.observedIndexes = indexes;
@@ -262,6 +275,7 @@
                 if (capacity <= 0) return;
                 const nearby = galleries.slice(start, end + 1).filter(gallery => this.isVisibleGallery(gallery));
                 await PageMetaResolver.prewarm(nearby.map(gallery => this.getGalleryId(gallery)));
+                if (RequestQueue.isRateLimited()) return;
                 if (!allowDetailPrefetch || !['inline', 'hover'].includes(Config.get('previewMode'))) return;
 
                 let dispatched = 0;

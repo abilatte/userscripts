@@ -70,10 +70,11 @@
         }
 
         function mount(gallery, link, id, signal) {
-            if (signal.aborted) return;
+            if (signal.aborted || !/^[1-9]\d*$/.test(id)) return;
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 'nh-preview-launch-btn';
+            btn.setAttribute('data-nh-owned', '1');
             btn.title = t('preview_click');
             btn.setAttribute('aria-label', btn.title + ' · ' + (gallery.querySelector('.caption')?.textContent || id));
             btn.setAttribute('aria-haspopup', 'dialog');
@@ -99,13 +100,13 @@
 
         function isSessionCurrent(sessionId) {
             const s = active;
-            return !!s && s.sessionId === sessionId && s.route === location.href
+            return !!s && s.root.open && s.sessionId === sessionId && s.route === location.href
                 && s.btn.isConnected && getGalleryNodeId(s.btn.closest('.gallery')) === s.id;
         }
 
         function removeDialog(root) {
             try {
-                root.close?.();
+                if (root.open) root.close?.();
             } catch (error) {
                 console.warn('[nHentai Pro] Failed to close preview dialog', error);
             }
@@ -128,6 +129,7 @@
                     if (s.openingReader && ReadingMode.pendingOpen?.source === 'preview') ReadingMode.cancelOpen();
                     releasePreviewImages(s);
                 } finally {
+                    s.root.oncancel = s.root.onclick = s.root.onkeydown = null;
                     document.documentElement.classList.remove('nh-preview-open');
                     removeDialog(s.root);
                 }
@@ -184,7 +186,7 @@
             }
         }
 
-        function mountQuickActions(s, bar) {
+        function createQuickActions(s) {
             const { id, root } = s;
             const { signal } = s.controller;
             const quick = document.createElement('div');
@@ -269,7 +271,22 @@
                     }
                 };
             }
-            if (quick.childElementCount) bar.append(quick);
+            return quick.childElementCount ? quick : null;
+        }
+
+        function syncActionBar() {
+            const root = active?.root;
+            if (!root?.open) return;
+            const bar = root.querySelector(supportsPopupPreview() ? '.nh-light-top' : '.nh-light-bottom');
+            const actions = root.querySelector('.nh-light-actions');
+            if (actions.parentElement === bar) return;
+            // 旋转屏幕后沿用原按钮和订阅，避免在窄屏把操作挤出顶栏。
+            const focused = document.activeElement;
+            if (active.quick) bar.append(active.quick);
+            bar.append(actions);
+            if (focused && document.activeElement !== focused && bar.contains(focused)) {
+                focused.focus({ preventScroll: true });
+            }
         }
 
         function initialize(s, link, failed) {
@@ -283,16 +300,19 @@
             let resume = null;
             const prev = $('.nh-light-prev'), next = $('.nh-light-next');
             title.textContent = link.closest('.gallery').querySelector('.caption')?.textContent || '#' + id;
-            $('a').href = link.href;
+            $('a').href = '/g/' + id + '/';
             tags.setAttribute('aria-controls', drawer.id);
             tags.setAttribute('aria-expanded', 'false');
             actions.hidden = !ReadingMode.isEnabled();
-            const bar = supportsPopupPreview() ? $('.nh-light-top') : $('.nh-light-bottom');
             document.body.append(root);
             document.documentElement.classList.add('nh-preview-open');
+            // 原生 close 事件异步派发。旧窗口的迟到事件不能清理新会话。
+            root.addEventListener('close', () => {
+                if (active === s) close(location.href === s.route ? undefined : 'navigation');
+            }, { once: true, signal });
             root.showModal();
-            mountQuickActions(s, bar);
-            bar.append(actions);
+            s.quick = createQuickActions(s);
+            syncActionBar();
             OverlayScrollLock.ensurePosition();
             requestAnimationFrame(() => {
                 if (active !== s) return;
@@ -465,7 +485,7 @@
                 turn(Math.sign(sum));
                 blocked = now + 300;
                 sum = 0;
-            }, { passive: false });
+            }, { passive: false, signal });
             root.onkeydown = event => {
                 event.stopPropagation();
                 trapModalTab(event, root);
@@ -490,5 +510,5 @@
             };
             return load();
         }
-        return { mount, close, isSessionCurrent, get sessionId() { return active?.sessionId; } };
+        return { mount, close, isSessionCurrent, syncActionBar, get sessionId() { return active?.sessionId; } };
     })();

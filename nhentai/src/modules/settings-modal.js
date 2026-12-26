@@ -191,7 +191,7 @@
 
     // 凭据不进入备份，恢复默认时也保留。
     function exportableSettings() {
-        return Config.snapshot();
+        return pickImportedSettings(Config.snapshot());
     }
 
     // 只接受 DEFAULT_CONFIG 里存在且类型一致的键；取值范围由刷新后的 Config.load 统一规整。
@@ -218,10 +218,118 @@
         return patch;
     };
 
+    const SettingsBackup = (() => {
+        const app = 'nhentai-pro';
+        const tagsKey = 'nh_preferred_tags_v1';
+        const coversKey = 'nh_library_hide_covers_v1';
+        const blocksKey = 'nh_blocked_galleries_v1';
+        const isObject = value => value !== null && typeof value === 'object';
+
+        function tags(raw) {
+            const list = typeof raw === 'string' ? JSON.parse(raw) : raw ?? [];
+            if (!Array.isArray(list)) throw new Error('Invalid preferred tags');
+            return list.filter(tag => typeof tag === 'string').map(tag => tag.trim().toLowerCase()).filter(Boolean);
+        }
+
+        function searches(raw) {
+            // 只携带搜索面板使用的字段，不透传备份或存储中的额外属性。
+            return SavedSearches.parse(raw).map(({ name, raw, query }) => ({ name, raw, query }));
+        }
+
+        async function snapshot() {
+            if (!await GMCompat.flush()) throw new Error('Pending writes failed');
+            const keys = [blocksKey, tagsKey, coversKey, SavedSearches.key, READING_MODE_PROGRESS_KEY];
+            await GMCompat.refreshValues(keys);
+            const [entries, paused, blockedGalleries] = await Promise.all([
+                ReadingLibrary.getAll(), ReadingLibrary.isPaused(), GalleryBlocklist.exportData()
+            ]);
+            const backup = {
+                app, version: '__NH_VERSION__', exportedAt: new Date().toISOString(),
+                settings: exportableSettings(),
+                readingProgress: ReadingModeStorage.parse(GMCompat.getValue(READING_MODE_PROGRESS_KEY)),
+                readingLibrary: { entries, paused },
+                blockedGalleries,
+                preferredTags: [...new Set(tags(GMCompat.getValue(tagsKey)))],
+                savedSearches: searches(GMCompat.getValue(SavedSearches.key)),
+                libraryHideCovers: GMCompat.getValue(coversKey) === true
+            };
+            if (GMCompat.hasReadError('user_settings') || keys.some(key => GMCompat.hasReadError(key))) {
+                throw new Error('Backup read failed');
+            }
+            return backup;
+        }
+
+        function parse(text) {
+            const data = JSON.parse(text);
+            if (data?.app !== app || !isObject(data.settings) || Array.isArray(data.settings)) {
+                throw new Error('Invalid settings backup');
+            }
+            // 旧文件没有这些字段。先检查新增字段，再开始任何写入。
+            for (const key of ['readingLibrary', 'blockedGalleries']) {
+                if (key in data && !isObject(data[key])) throw new Error('Invalid ' + key);
+            }
+            for (const key of ['preferredTags', 'savedSearches']) {
+                if (key in data && !Array.isArray(data[key])) throw new Error('Invalid ' + key);
+            }
+            const library = data.readingLibrary;
+            if (library && !Array.isArray(library) && 'entries' in library && !isObject(library.entries)) {
+                throw new Error('Invalid reading library entries');
+            }
+            if ((library && 'paused' in library && typeof library.paused !== 'boolean')
+                || ('libraryHideCovers' in data && typeof data.libraryHideCovers !== 'boolean')) {
+                throw new Error('Invalid library options');
+            }
+            if (data.savedSearches) data.savedSearches = searches(data.savedSearches);
+            return data;
+        }
+
+        async function merge(data) {
+            // 各模块在写入队列内重新读取并按时间合并，不能用导入开始时的快照覆盖其他标签页。
+            const library = data.readingLibrary;
+            if (library) {
+                await ReadingLibrary.merge(Array.isArray(library) ? library : library.entries ?? library);
+                if (typeof library.paused === 'boolean') await ReadingLibrary.setPaused(library.paused);
+            }
+            if (data.blockedGalleries) await GalleryBlocklist.merge(data.blockedGalleries);
+            if (data.preferredTags?.length) {
+                const incoming = tags(data.preferredTags);
+                if (!await GMCompat.updateValue(tagsKey, raw =>
+                    JSON.stringify([...new Set([...tags(raw), ...incoming])]))) return false;
+            }
+            if (data.savedSearches?.length) {
+                const error = await SavedSearches.change(local => {
+                    const seen = new Set();
+                    return [...local, ...data.savedSearches].filter(({ query }) => {
+                        if (seen.has(query)) return false;
+                        seen.add(query);
+                        return true;
+                    }).slice(0, SavedSearches.limit);
+                });
+                if (error) return false;
+            }
+            if (typeof data.libraryHideCovers === 'boolean'
+                && !await GMCompat.updateValue(coversKey, () => data.libraryHideCovers)) return false;
+            return true;
+        }
+        return { snapshot, parse, merge };
+    })();
+
+    function closeTransientDialogs() {
+        // 原生模态框位于浏览器顶层。先走各模块的关闭流程，取消待打开的阅读请求并归还焦点。
+        if (typeof PreviewModal !== 'undefined') PreviewModal.close?.();
+        if (typeof ReadingLibraryUI !== 'undefined') ReadingLibraryUI.close?.();
+        if (typeof GalleryBlocklist !== 'undefined') GalleryBlocklist.closeManager?.();
+        // 仅兜底关闭脚本自己的残留窗口，保留阅读器及站点对话框。
+        for (const dialog of document.querySelectorAll?.(
+            'dialog[open]:is(#nh-preview-modal, #nh-library-overlay, #nh-block-manager)'
+        ) || []) dialog.close?.();
+    }
+
     // draft：切换界面语言时带上尚未保存的表单值；activeTab：重建后停留的标签页。
     function showSettingsModal({ draft = null, activeTab = 'browse', apiKeyDraft = '',
         session = { draftValues: new Map(), pendingCacheClear: false, pendingKeys: new Set() } } = {}) {
         if (document.getElementById('nh-settings-overlay')) return;
+        closeTransientDialogs();
         const overlay = document.createElement('div');
         overlay.id = 'nh-settings-overlay';
         const pick = (key) => (draft && key in draft ? draft[key] : Config.get(key));
@@ -638,7 +746,14 @@
         const confirmTimers = new Set();
         OverlayScrollLock.acquire('settings');
         document.documentElement.classList.add('nh-settings-open');
-        document.body.appendChild(overlay);
+        // 全屏阅读器也在顶层，其同级元素无法覆盖它。
+        const fullscreen = document.fullscreenElement;
+        const host = fullscreen?.id === 'nh-reading-overlay' ? fullscreen : document.body;
+        host.appendChild(overlay);
+        const leaveFullscreen = () => {
+            if (document.fullscreenElement !== host) document.body.appendChild(overlay);
+        };
+        if (host !== document.body) document.addEventListener('fullscreenchange', leaveFullscreen, { once: true });
         overlay.querySelectorAll('.nh-switch input, .nh-setting-control input, .nh-setting-control select').forEach(input => {
             const label = input.closest('.nh-setting-item')?.querySelector('.nh-setting-label');
             if (label) input.setAttribute('aria-label', label.textContent);
@@ -674,7 +789,11 @@
         window.addEventListener('resize', syncDeviceDefaults);
         let isSaving = false;
         const handleModalKeydown = (event) => {
-            if (isSaving && event.key === 'Escape') return;
+            if (event.key === 'Escape' && !event.isComposing) {
+                event.preventDefault();
+                event.stopImmediatePropagation?.();
+                if (isSaving || event.repeat) return;
+            }
             if (selects.keydown(event)) return;
             trapModalTab(event, overlay);
             const currentTab = event.target === modal ? modal.querySelector('.nh-tab-btn.active') : event.target;
@@ -687,7 +806,6 @@
                 return;
             }
             if (event.key !== 'Escape' || event.isComposing) return;
-            event.preventDefault();
             closeModal();
         };
         const closeModal = ({ rebuilding = false } = {}) => {
@@ -695,6 +813,7 @@
             if (!rebuilding) Config.rollbackDraft(session.draftValues);
             selects.destroy();
             window.removeEventListener?.('resize', syncDeviceDefaults);
+            document.removeEventListener('fullscreenchange', leaveFullscreen);
             document.removeEventListener('keydown', handleModalKeydown);
             confirmTimers.forEach(clearTimeout);
             overlay.remove();
@@ -845,17 +964,14 @@
             DB.update(true);
         });
 
-        const SETTINGS_BACKUP_APP_ID = 'nhentai-pro';
-
-        document.getElementById('nh-settings-export').onclick = () => {
-            const settings = exportableSettings();
-            const payload = {
-                app: SETTINGS_BACKUP_APP_ID,
-                version: '__NH_VERSION__',
-                exportedAt: new Date().toISOString(),
-                settings,
-                readingProgress: ReadingModeStorage.readAll()
-            };
+        document.getElementById('nh-settings-export').onclick = async () => {
+            let payload;
+            try {
+                payload = await SettingsBackup.snapshot();
+            } catch {
+                setDataMessage(t('msg_export_failed'), 'failure');
+                return;
+            }
             const url = URL.createObjectURL(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' }));
             const link = document.createElement('a');
             link.href = url;
@@ -872,24 +988,30 @@
         importFileInput.onchange = async () => {
             const file = importFileInput.files?.[0];
             importFileInput.value = '';
-            if (!file) return;
-            let payload;
+            if (!file || isSaving) return;
+            isSaving = true;
+            setDataMessage('');
             try {
-                payload = JSON.parse(await file.text());
-            } catch (error) {
-                setDataMessage(t('msg_import_invalid'), 'failure');
-                return;
+                let payload;
+                try {
+                    payload = SettingsBackup.parse(await file.text());
+                } catch {
+                    setDataMessage(t('msg_import_invalid'), 'failure');
+                    return;
+                }
+                const patch = pickImportedSettings(payload.settings);
+                if (!await confirmPersistence(Config.setMany(patch, session.draftValues))) return;
+                ReadingModeStorage.merge(payload.readingProgress);
+                const merged = await GMCompat.flush() && await SettingsBackup.merge(payload).catch(() => false);
+                if (!await confirmPersistence(merged, GMCompat.flush())) {
+                    setDataMessage(t('msg_import_incomplete'), 'failure');
+                    return;
+                }
+                if (patch.enableMetaPersistentCache === false && !await clearGalleryCache()) return;
+                location.reload();
+            } finally {
+                isSaving = false;
             }
-            if (payload?.app !== SETTINGS_BACKUP_APP_ID || !payload.settings || typeof payload.settings !== 'object') {
-                setDataMessage(t('msg_import_invalid'), 'failure');
-                return;
-            }
-            const patch = pickImportedSettings(payload.settings);
-            const saved = Config.setMany(patch, session.draftValues);
-            ReadingModeStorage.merge(payload.readingProgress);
-            if (!await confirmPersistence(saved, GMCompat.flush())) return;
-            if (patch.enableMetaPersistentCache === false && !await clearGalleryCache()) return;
-            location.reload();
         };
 
         armConfirm(document.getElementById('nh-settings-reset'), t('confirm_reset'), async () => {

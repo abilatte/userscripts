@@ -132,15 +132,14 @@
             for (const [galleryId, saved] of Object.entries(progress)) {
                 if (!/^[1-9]\d*$/.test(galleryId)) continue;
                 const item = rows.get(galleryId);
-                rows.set(galleryId, { ...item, galleryId, ...saved, total: saved.total || item?.total || 0 });
+                rows.set(galleryId, { ...item, galleryId, ...saved });
             }
             const groups = { continue: [], later: [], finished: [] };
             for (const row of rows.values()) {
                 row.time = Math.max(row.updatedAt || 0, row.lastOpenedAt || 0);
-                if (row.page) {
-                    const done = row.total > 0 && row.page >= row.total;
-                    groups[done ? 'finished' : 'continue'].push(row);
-                }
+                const state = ReadingModeStorage.getReadingState(row);
+                if (state === 'finished') groups.finished.push(row);
+                if (state === 'reading') groups.continue.push(row);
                 if (row.readLater === true) groups.later.push({ ...row, time: row.readLaterAt || row.time });
             }
             for (const group of Object.values(groups)) group.sort((a, b) => b.time - a.time);
@@ -281,27 +280,12 @@
             }
         }
 
-        // W1 的页码仓库只有合并接口。删除时在 GM 队列内重读，保留其他标签页刚写入的作品。
         async function erase(rows, scope) {
-            if (scope === 'later') {
-                await ReadingLibrary.merge(rows.map(row => ({
-                    ...row, readLater: false, readLaterAt: Math.max(Date.now(), row.readLaterAt + 1)
-                })));
-                return;
-            }
-            const ok = await GMCompat.updateValue(READING_MODE_PROGRESS_KEY, raw => {
-                const all = ReadingModeStorage.parse(raw);
-                if (scope === 'all') return '{}';
-                for (const row of rows) delete all[row.galleryId];
-                return JSON.stringify(all);
-            });
-            if (!ok) throw new Error('Reading progress write failed');
+            const ids = rows.map(row => row.galleryId);
+            if (scope !== 'later') await ReadingModeStorage.erase(scope === 'all' ? null : ids);
             if (scope === 'all') return ReadingLibrary.clear();
-            for (const row of rows) {
-                if (scope === 'single' || (!row.readLater && row.lastOpenedAt != null)) {
-                    await ReadingLibrary.remove(row.galleryId);
-                }
-            }
+            if (scope === 'single') return ReadingLibrary.remove(ids[0]);
+            return ReadingLibrary.clearTab(ids, scope);
         }
 
         async function change(s, operation, reload = true) {
@@ -466,6 +450,7 @@
                     && event.target.closest('a[href]')) close();
             };
             s.root.oncancel = event => { event.preventDefault(); close(); };
+            s.root.addEventListener('close', () => cleanup(s), { once: true });
             s.root.onkeydown = event => {
                 if (event.isComposing) return;
                 if (event.key === 'Escape') {
@@ -477,13 +462,17 @@
         }
 
         function close() {
-            const s = active;
-            if (!s) return;
+            if (active) cleanup(active);
+        }
+
+        function cleanup(s) {
+            // close 事件可以晚于下一次 open，旧 dialog 不得释放新实例持有的锁。
+            if (active !== s) return;
             active = null;
             window.removeEventListener('focus', s.onFocus);
             try {
                 if (s.launching && ReadingMode.pendingOpen?.source === 'library') ReadingMode.cancelOpen();
-                s.root.close?.();
+                if (s.root.open) s.root.close?.();
                 s.root.remove();
                 const trigger = s.anchor?.isConnected ? s.anchor : document.getElementById('nh-library-nav-btn');
                 trigger?.focus({ preventScroll: true });
@@ -494,6 +483,7 @@
 
         async function open(initialTab = 'continue', trigger = document.activeElement) {
             const tab = initialTab === 'readLater' ? 'later' : initialTab;
+            if (active?.root.open === false) cleanup(active);
             if (active) {
                 choose(active, tab);
                 return refresh(active);
@@ -514,7 +504,7 @@
                 window.addEventListener('focus', s.onFocus);
                 await refresh(s);
             } catch (error) {
-                close();
+                cleanup(s);
                 throw error;
             }
         }

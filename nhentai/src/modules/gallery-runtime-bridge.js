@@ -45,19 +45,23 @@
     // 点击时先更新本页，再由 GMCompat 在写入队列内基于最新数据重复执行纯更新。
     function createGalleryStore(key, parse, onChange) {
         let value = parse(undefined);
-        let lastRaw, ready;
-        function read(notify = true) {
-            const raw = GMCompat.getValue(key);
-            if (raw === lastRaw || GMCompat.hasReadError(key)) return;
+        let lastRaw, ready, pending;
+        const decode = raw => parse(typeof raw === 'string' ? JSON.parse(raw) : raw);
+        function applyRaw(raw, notify = true) {
+            if (raw === lastRaw) return;
             const previous = value;
             try {
-                value = parse(typeof raw === 'string' ? JSON.parse(raw) : raw);
+                value = decode(raw);
             } catch {
                 console.warn('[nHentai Pro] Invalid gallery data', key);
                 return;
             }
             lastRaw = raw;
             if (notify) onChange(previous);
+        }
+        function read(notify = true) {
+            const raw = GMCompat.getValue(key);
+            if (!GMCompat.hasReadError(key)) applyRaw(raw, notify);
         }
         function init() {
             if (ready) return ready;
@@ -70,21 +74,36 @@
             ready = GMCompat.refreshValues([key]);
             return ready;
         }
+        async function snapshot() {
+            await init();
+            // 等待本键已排队的提交。没有监听器的管理器也必须导出实际存储值。
+            let latest;
+            do {
+                latest = pending;
+                await latest;
+                await GMCompat.refreshValues([key]);
+            } while (latest !== pending);
+            const raw = GMCompat.getValue(key);
+            if (GMCompat.hasReadError(key)) throw new Error('Gallery store read failed');
+            applyRaw(raw);
+            return decode(raw);
+        }
         async function update(edit) {
             init();
-            const ok = await GMCompat.updateValue(key, raw => {
-                const current = parse(typeof raw === 'string' ? JSON.parse(raw) : raw);
-                const next = edit(current);
+            pending = GMCompat.updateValue(key, raw => {
+                const next = edit(decode(raw));
                 return next === undefined ? undefined : JSON.stringify(next);
             }, { optimistic: true });
+            const ok = await pending;
             if (!ok) {
                 await GMCompat.refreshValues([key]);
-                read();
                 showToast(getUIText('storage_write_failed'), { type: 'error' });
             }
+            // GMCompat 已撤回本次预演。即使回读失败，仍可用已提交的值或失败前的快照。
+            applyRaw(GMCompat.getValue(key));
             return ok;
         }
-        return { init, update, get: () => value };
+        return { init, update, snapshot, get: () => value };
     }
 
     const SiteBlacklist = {
@@ -338,6 +357,16 @@
         };
     }
 
+    // 观察器、延时检查、resize 和滚动兜底共用这一入口。只在筛选条首次挂载时接入，
+    // 点击哨兵仍由 InfiniteScroll 自己处理，包括 429 退避和手动重试。
+    function guardGalleryAutoRefill(isSuppressed) {
+        if (typeof InfiniteScroll === 'undefined') return;
+        const activated = InfiniteScroll.hasUserScrollActivation;
+        InfiniteScroll.hasUserScrollActivation = function () {
+            return !isSuppressed() && activated.call(this);
+        };
+    }
+
     function mountGalleryControls() {
         // 启动、路由和增量刷新共用此入口，离开详情页时也要解绑旧节点。
         if (typeof DetailExplore !== 'undefined') DetailExplore.refresh?.(document);
@@ -364,6 +393,9 @@
             const id = getGalleryNodeId(gallery);
             const blocked = blocks && blocks.apply(gallery, id, meta);
             const filtered = filters && filters.apply(gallery, id, meta, progress);
+            if ((blocked || filtered) && !gallery.classList.contains(GALLERY_STATE_CLASSES.hidden)) {
+                filters?.suppressAutoRefill?.(gallery);
+            }
             const language = !showAllLangs && !resolveGalleryLanguageMatch(gallery, langIds);
             // 账号屏蔽独立保留。其余原因只写一次，预取和空页判断共享最终结果。
             setGalleryClass(gallery, GALLERY_STATE_CLASSES.hidden, blocked || filtered || language);

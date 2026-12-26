@@ -73,7 +73,7 @@ function install(gm4) {
     const gm = { user_settings: JSON.stringify({ enableMetaPersistentCache:false, langFilter:['29963'] }),
         nh_reading_mode_progress_v1:JSON.stringify({102:{page:7,total:500,updatedAt:1}}),
         tag_db:JSON.stringify(dict) };
-    const stats = window.lab = { gm, requests:[], images:[], errors:[], retry:false, attempts:[] };
+    const stats = window.lab = { gm, requests:[], images:[], readerMounts:[], errors:[], retry:false, attempts:[] };
     history.replaceState({ site:'kept' }, '', location.href);
     stats.popstateCount = 0;
     stats.historyCalls = [];
@@ -233,6 +233,7 @@ function install(gm4) {
         if (!match) return src.set.call(this,value);
         const page = Number(match[2]);
         const attempt = !this.isConnected;
+        if (!attempt && this.closest('.nh-reading-page')) stats.readerMounts.push(page);
         // 仅延迟指定请求的完成，滚动条状态由实际阅读会话生成。
         if (attempt && stats.holdPage===page) {
             stats.releasePage=()=>{ stats.holdPage=null; this.src=value; delete stats.releasePage; };
@@ -693,6 +694,7 @@ export async function exercise() {
         && location.href===listUrl,'reader page and history');
     await close();
     check($('.nh-read-progress')?.textContent===target+'/500' && document.activeElement===$(launch),'badge and focus');
+    await wait(()=>JSON.parse(lab.gm.nh_reading_mode_progress_v1||'{}')[101]?.page===target,'progress committed');
     const previousProgress=lab.gm.nh_reading_mode_progress_v1;
     await open();
     click('.nh-light-read');
@@ -702,6 +704,7 @@ export async function exercise() {
     await sleep(180);
     check(readPage()===1,'one pixel stays on first page');
     await close();
+    if(navigator.locks?.request) await navigator.locks.request('nh-pro:nh_reading_mode_progress_v1',()=>{});
     check(lab.gm.nh_reading_mode_progress_v1===previousProgress && $('.nh-read-progress')?.textContent===target+'/500',
         'one-pixel scroll keeps prior progress and badge');
     await open();
@@ -865,7 +868,7 @@ export async function exercise() {
     tool('step',55);
     for (let n=1;n<=6;n++) {
         choose('concurrency',n);
-        check(JSON.parse(lab.gm.user_settings).readingModeImageConcurrency===n,'concurrency '+n);
+        await wait(()=>JSON.parse(lab.gm.user_settings).readingModeImageConcurrency===n,'concurrency '+n);
     }
     choose('concurrency',0);
     await checkFields();
@@ -958,10 +961,11 @@ export async function exercise() {
         const edge=async(n,action,steps)=>{
             const rect=track.getBoundingClientRect();
             const pageNode=all('.nh-reading-page')[n-1];
-            const max=scroller.scrollHeight-scroller.clientHeight;
+            // 分段与滑块都只映射正文。500 页中横页在轨道上可能不足 1px，给驱动明确的整数坐标。
+            const max=$('.nh-reading-pages').offsetHeight-scroller.clientHeight;
             const target=n===500 ? max : pageNode.offsetTop+pageNode.offsetHeight/2-scroller.clientHeight/3;
             const h=thumb.getBoundingClientRect().height;
-            const x=innerWidth-1, y=rect.top+h/2+(rect.height-h)*target/max;
+            const x=innerWidth-1, y=Math.round(rect.top+h/2+(rect.height-h)*target/max);
             if (driver) return driver('edgePointer',{x,y,action,steps});
             if(action==='click'){
                 scroller.scrollTop=target;
@@ -992,13 +996,22 @@ export async function exercise() {
         await wait(()=>readPage()===150 && !shown(),'stationary mouse loses thumb');
         await edge(102,'click');
         await wait(()=>readPage()===102 && shown(),'return to thumb');
+        // 第 150 页会回收原图。先等第 102 页重新载入，避免把按下前的旧窗口补位算作拖动请求。
+        await wait(()=>[101,102,103,104,105].every(n=>all('.nh-reading-page')[n-1].dataset.loadState==='loaded'),
+            'settled drag origin');
         lab.holdPage=203;
         if(driver){
             const beforeDrag=lab.images.length;
+            const beforeMounts=lab.readerMounts.length;
             await edge(102,'down');
             await edge(203,'move',18);
-            check(readPage()===203 && shown() && bubble.textContent==='203 / 500' &&
-                fixedRail() && bar.classList.contains('is-dragging') && lab.images.length===beforeDrag,'fixed edge drag no intermediate loads');
+            result.rail.drag={page:readPage(),label:bubble.textContent,top:scroller.scrollTop,
+                loads:lab.images.slice(beforeDrag).map(image=>image.page),held:!!lab.releasePage,
+                mounts:lab.readerMounts.slice(beforeMounts)};
+            check(readPage()===203 && shown() && bubble.textContent==='203 / 500','edge drag targets page 203');
+            check(fixedRail() && bar.classList.contains('is-dragging'),'fixed rail during pointer capture');
+            check(lab.images.length===beforeDrag && !lab.releasePage,'fixed edge drag no intermediate loads');
+            check(lab.readerMounts.length===beforeMounts,'fixed edge drag no intermediate DOM mounts');
             await driver('release');
         } else await edge(203,'click');
         await wait(()=>lab.releasePage && segment(203).dataset.state==='loading','held page');
@@ -1179,6 +1192,7 @@ export async function exercise() {
         }
     }
     window.nhentai_data_v1={user:{id:42}};
+    $('nav .menu.right').innerHTML='<li><a href="/users/42/user/">User</a></li><li><a href="/logout/">Log out</a></li>';
     history.pushState({},'', '/user/settings');
     content.innerHTML='<section class="acc-page"><div class="acc-body"><input class="bl-search"><div class="tag-list">'+
         ['sky','north'].map((name,i)=>'<span class="bl-row"><span class="tagchip" data-tag-id="'+(i?4:1)+'">'+name+'</span><button class="bl-action">×</button></span>').join('')+'</div></div></section>';

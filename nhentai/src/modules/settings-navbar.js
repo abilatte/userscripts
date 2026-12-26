@@ -163,13 +163,15 @@
             "confirm_update": "确定要从 EhTagTranslation 重新下载汉化词库吗？将直接拉取社区维护的最新数据。",
             "btn_confirm_again": "再次点击确认",
             "grp_backup": "备份与重置",
-            "desc_backup": "导出文件包含全部设置和阅读进度，不含 API Key。导入会覆盖当前设置并合并阅读进度。",
+            "desc_backup": "备份包含全部设置（含暂停记录和隐藏封面），不含 API Key。导入时按文件覆盖对应设置，合并阅读进度、阅读摘要、稍后阅读、单本黑名单、偏好标签和常用搜索。常用搜索优先保留本地组合，最多 30 条。",
             "btn_export": "导出设置",
             "btn_import": "导入设置",
             "btn_reset": "恢复默认",
-            "confirm_reset": "将把所有设置恢复为默认值（保留 API Key 和阅读进度），页面会刷新。",
+            "confirm_reset": "恢复默认设置并刷新页面。保留界面语言、API Key、阅读记录及独立保存的列表。",
             "msg_export_done": "已导出设置文件",
+            "msg_export_failed": "导出失败，请检查脚本管理器存储后重试。",
             "msg_import_invalid": "导入失败：不是有效的 nHentai Pro 设置文件",
+            "msg_import_incomplete": "部分数据未能导入。已保存的更改会保留，请检查脚本管理器存储后重新导入。",
             "menu_force_update": "强制更新汉化数据库",
             "menu_toggle_settings_button": "显示/隐藏网页设置按钮",
             "menu_open_settings": "打开助手设置",
@@ -518,13 +520,15 @@
             "confirm_update": "Redownload translation database from EhTagTranslation?",
             "btn_confirm_again": "Click again to confirm",
             "grp_backup": "Backup & Reset",
-            "desc_backup": "The export includes all settings and reading progress, but not the API key. Importing overwrites current settings and merges reading progress.",
+            "desc_backup": "Backups include all settings (including Pause history and Hide covers) and exclude the API key. Import replaces only the settings in the file and merges reading progress, gallery summaries, Read Later, blocked galleries, preferred tags and saved searches. Up to 30 searches are kept, with local searches first.",
             "btn_export": "Export Settings",
             "btn_import": "Import Settings",
             "btn_reset": "Restore Defaults",
-            "confirm_reset": "All settings will be restored to defaults (API key and reading progress are kept). The page will reload.",
+            "confirm_reset": "Restore defaults and reload. Your interface language, API key, reading history and separately saved lists will be kept.",
             "msg_export_done": "Settings file exported",
+            "msg_export_failed": "Export failed. Check your userscript manager’s storage and try again.",
             "msg_import_invalid": "Import failed: not a valid nHentai Pro settings file",
+            "msg_import_incomplete": "Import incomplete. Saved changes are kept. Check your userscript manager’s storage and import again.",
             "menu_force_update": "Force update translation database",
             "menu_toggle_settings_button": "Show/hide the on-page settings button",
             "menu_open_settings": "Open settings",
@@ -823,6 +827,19 @@
 
     let langFilterOutsideClickBound = false;
 
+    function isNavbarPromotion(link) {
+        return /(^|\.)tsyndicate\.com\.?$/i.test(link.hostname || '')
+            || /AI\s*Sluts/i.test(link.textContent);
+    }
+
+    function hideNavbarPromotions(context) {
+        // 桌面和抽屉菜单可同时存在，嵌套菜单只隐藏链接所在的那一行。
+        const selector = 'nav li a, .menu li a, .dropdown-menu li a, li.desktop a, li a[href*="tsyndicate.com" i]';
+        for (const link of context.querySelectorAll(selector)) {
+            if (isNavbarPromotion(link)) link.closest('li')?.classList.add(GALLERY_STATE_CLASSES.hidden);
+        }
+    }
+
     function cleanNavbarPromoItems(container) {
         if (!container) return;
         Array.from(container.children).forEach(child => {
@@ -835,7 +852,7 @@
             const text = link.textContent.trim().toLowerCase();
             const host = link.hostname || '';
 
-            const isAI = text.includes('ai jerk off') || text.includes('ai porn') || text.includes('ai sluts') || /(^|\.)tsyndicate\.com$/i.test(host);
+            const isAI = text.includes('ai jerk off') || text.includes('ai porn') || isNavbarPromotion(link);
             const isTwitter = /(^|\.)(twitter|x)\.com$/i.test(host) || link.querySelector('.fa-twitter');
 
             if (isAI || isTwitter) {

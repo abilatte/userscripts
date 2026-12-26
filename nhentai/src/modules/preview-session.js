@@ -95,6 +95,32 @@
     const previewWide = matchMedia('(width > 900px)');
     const previewPointer = matchMedia('(hover: hover) and (pointer: fine)');
     const supportsPopupPreview = () => previewWide.matches && previewPointer.matches;
+    function refreshPreviewLayout() {
+        // 防抖期间可能已切换到点击大图。只有悬停模式依赖媒体查询。
+        const mode = Config.get('previewMode');
+        if (mode === 'hover') remountPreviews();
+        if (mode === 'click') PreviewModal.syncActionBar();
+    }
+
+    const ownedInlinePreview = '.inline-preview-ui[data-nh-owned="1"]';
+    function bindPreviewOwnership() {
+        // 内联进度条在自建容器插入封面之前初始化，此时能准确取得所属节点。
+        const createSeek = createPreviewSeekController;
+        createPreviewSeekController = options => {
+            const ui = options.seek.parentElement;
+            if (ui?.classList.contains('inline-preview-ui')) ui.dataset.nhOwned = '1';
+            return createSeek(options);
+        };
+
+        // 画廊复用时，旧的统一清理还会在 dispose 后查询一次封面。两条路径遵守同一归属约束。
+        const selectAll = queryAll;
+        queryAll = (root, selector) => {
+            const nodes = selectAll(root, selector);
+            if (!selector.includes('.inline-preview-ui')) return nodes;
+            return nodes.filter(node => !node.matches('.inline-preview-ui') || node.matches(ownedInlinePreview));
+        };
+    }
+
     function remountPreviews() {
         resetPreviewSessions();
         const galleries = getGalleryNodes(document);
@@ -109,7 +135,8 @@
         stopPreviewPreload(gallery);
         previewBindings.get(gallery)?.abort();
         previewBindings.delete(gallery);
-        gallery.querySelectorAll('.inline-preview-ui, .nh-preview-launch-btn').forEach(node => node.remove());
+        gallery.querySelectorAll(ownedInlinePreview + ', .nh-preview-launch-btn[data-nh-owned="1"]')
+            .forEach(node => node.remove());
         gallery.classList.remove(GALLERY_STATE_CLASSES.previewing);
         delete gallery.dataset.init;
         delete gallery.dataset.gid;

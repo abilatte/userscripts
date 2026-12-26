@@ -11,6 +11,7 @@
 
         function normalize(raw) {
             const records = {};
+            const latest = Date.now() + 86400000;
             for (const [index, item] of Object.entries(raw ?? {})) {
                 if (!item || typeof item !== 'object') continue;
                 const inputId = item.id ?? (Array.isArray(raw) ? '' : index);
@@ -18,7 +19,7 @@
                 const id = String(inputId);
                 if (!validId(id) || (!Array.isArray(raw) && id !== index)) continue;
                 const blockedAt = item.blockedAt;
-                if (!Number.isSafeInteger(blockedAt) || blockedAt < 0) continue;
+                if (!Number.isSafeInteger(blockedAt) || blockedAt < 0 || blockedAt > latest) continue;
                 if (!records[id] || blockedAt > records[id].blockedAt) {
                     records[id] = { id, title: titleOf(item.title), blockedAt };
                 }
@@ -70,8 +71,7 @@
         }
 
         async function exportData() {
-            await store.init();
-            return normalize(store.get());
+            return store.snapshot();
         }
 
         async function merge(input) {
@@ -130,6 +130,7 @@
         }
 
         function mountDetail() {
+            if (/^\/g\/\d+/.test(location.pathname)) revealBlocked = false;
             const id = getCurrentGalleryIdFromLocation();
             const group = id && (document.querySelector('#bigcontainer .buttons.btn-group')
                 || document.querySelector('#bigcontainer .buttons') || document.querySelector('#info .buttons'));
@@ -204,7 +205,14 @@
                 }
             });
             const download = galleryButton('nh-block-export', t('gallery_block_export', '导出', 'Export'), async () => {
-                const file = new Blob([JSON.stringify(await exportData(), null, 2)], { type: 'application/json' });
+                let snapshot;
+                try {
+                    snapshot = await exportData();
+                } catch {
+                    status.textContent = getUIText('library_read_failed');
+                    return;
+                }
+                const file = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
                 const link = document.createElement('a');
                 link.download = 'nh-blocked-galleries.json';
                 link.href = URL.createObjectURL(file);

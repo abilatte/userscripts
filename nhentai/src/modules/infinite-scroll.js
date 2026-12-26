@@ -137,7 +137,8 @@
         getNextUrl(root = document) {
             const pagination = this.getTailPagination(root);
             const nextLink = pagination?.querySelector?.('a.next') || null;
-            return nextLink?.href || '';
+            const href = nextLink?.getAttribute?.('href') ?? nextLink?.href;
+            return getSameOriginUrl(href, location.href)?.href || '';
         },
 
         deriveImplicitNextUrl() {
@@ -472,15 +473,6 @@
             this.setStatus(loading ? 'loading' : 'idle', { sentinelState: state });
         },
 
-        normalizeNewGalleryNodes(container) {
-            queryAll(container, GALLERY_SELECTORS.gallery).forEach(gallery => {
-                queryAll(gallery, 'img').forEach(img => {
-                    const actualSrc = img.getAttribute('data-src') || img.dataset?.src || img.getAttribute('src');
-                    if (actualSrc) img.setAttribute('src', actualSrc);
-                });
-            });
-        },
-
         observe() {
             if (!this.sentinel || !this.hasNextPage()) return;
             if (!this.observer) {
@@ -626,16 +618,69 @@
             }
         },
 
-        parseNextPageDocument(htmlText) {
-            const parsed = new DOMParser().parseFromString(htmlText, 'text/html');
-            return {
-                parsed,
-                container: queryOne(parsed, GALLERY_SELECTORS.listContainer),
-                pagination: queryOne(parsed, GALLERY_SELECTORS.pagination)
-            };
+        safeThumbnail(src, base = location.href) {
+            if (typeof src !== 'string' || !src.trim()) return '';
+            try {
+                const url = new URL(src, base);
+                if (url.username || url.password || !/^https?:$/.test(url.protocol)) return '';
+                return url.origin === location.origin || /^https:\/\/t[1-4]?\.nhentai\.net$/.test(url.origin)
+                    ? url.href : '';
+            } catch {
+                return '';
+            }
         },
 
-        async resolveApiTagId(namespace, slug) {
+        rebuildPagination(source, base) {
+            const pagination = document.createElement('section');
+            pagination.className = 'pagination';
+            const current = this.getPageNumberFromUrl(base.href);
+            for (const link of queryAll(source, 'a[href]')) {
+                const url = getSameOriginUrl(link.getAttribute('href'), base.href);
+                if (!url || url.pathname !== base.pathname) continue;
+                const value = url.searchParams.get('page') ?? '1';
+                const page = Number(value);
+                if (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(page) || page === current) continue;
+                // 仅复用页码；列表路径和其它查询参数全部来自已校验的请求。
+                const anchor = document.createElement('a');
+                anchor.href = NhentaiUserscriptBridge.buildPageUrl(page, base.href);
+                anchor.textContent = String(page);
+                if (link.classList.contains('next') && page > current) anchor.className = 'next';
+                else if (link.classList.contains('previous') && page < current) anchor.className = 'previous';
+                else anchor.className = 'page';
+                pagination.appendChild(anchor);
+            }
+            return pagination.childElementCount ? pagination : null;
+        },
+
+        parseNextPageDocument(htmlText, base) {
+            // template 的内容保持惰性。只读取原始属性，不采用返回文档的 base，也不移植任何节点。
+            const template = document.createElement('template');
+            template.innerHTML = htmlText;
+            const source = queryOne(template.content, GALLERY_SELECTORS.listContainer);
+            const entries = [];
+            for (const card of queryAll(source, GALLERY_SELECTORS.gallery)) {
+                const id = getGalleryNodeId(card);
+                if (!id) continue;
+                const img = queryOne(card.querySelector(GALLERY_SELECTORS.coverLink), 'img');
+                const entry = {
+                    id,
+                    english_title: queryOne(card, '.caption')?.textContent?.trim() || img?.getAttribute('alt') || '',
+                    thumbnail: this.safeThumbnail(img?.getAttribute('data-src'), base.href)
+                        || this.safeThumbnail(img?.getAttribute('src'), base.href),
+                    languages: Object.values(LANG_CLASS_MAP).flat().filter(name => card.classList.contains(name))
+                };
+                const tags = card.getAttribute('data-tags');
+                if (tags && /^\s*\d+(?:\s+\d+)*\s*$/.test(tags)) {
+                    entry.tag_ids = normalizeGalleryTagIds({ tag_ids: tags.trim().split(/\s+/) });
+                }
+                if (card.classList.contains('blacklisted')) entry.blacklisted = true;
+                entries.push(entry);
+            }
+            const pagination = this.rebuildPagination(queryOne(template.content, GALLERY_SELECTORS.pagination), base);
+            return { entries, pagination };
+        },
+
+        async resolveApiTagId(namespace, slug, requestToken) {
             const key = `${namespace}:${slug}`;
             if (this.tagIdBySlugCache.has(key)) return this.tagIdBySlugCache.get(key);
             const currentTag = NhentaiUserscriptBridge.getCurrentTag();
@@ -652,6 +697,7 @@
             const payload = await requestNhentaiApiJson(`/api/v2/tags/${encodeURIComponent(namespace)}/${encodeURIComponent(slug)}`, {
                 method: 'GET'
             });
+            if (!this.isRequestTokenActive(requestToken)) return 0;
             const tagId = Number(payload?.id || payload?.result?.id || payload?.data?.id || 0);
             if (tagId > 0) {
                 this.tagIdBySlugCache.set(key, tagId);
@@ -661,6 +707,7 @@
         },
 
         createRemoveFavoriteButton(gallery, id) {
+            const generation = currentPageSession().generation;
             const button = document.createElement('button');
             button.type = 'button';
             button.className = 'remove-button nh-unfavorite';
@@ -673,11 +720,22 @@
                 if (button.disabled) return;
                 button.disabled = true;
                 try {
-                    await requestNhentaiApiJson(`/api/v2/galleries/${id}/favorite`, { method: 'DELETE' });
-                    gallery.remove();
+                    let state;
+                    if (typeof FavoriteService !== 'undefined') {
+                        state = await FavoriteService.remove(id, generation);
+                    } else {
+                        const owner = currentPageSession();
+                        if (owner.generation !== generation) throw Object.assign(new Error('Account changed'), { accountChanged: true });
+                        await verifyPageSessionOwner(owner);
+                        state = await requestFavoriteState(id, 'DELETE', owner, () => assertPageSession(owner));
+                    }
+                    if (state === 'unfavorited' && currentPageSession().generation === generation) gallery.remove();
                 } catch (error) {
+                    const message = error.accountChanged || error.accountMismatch
+                        ? accountErrorText(error) : getApiFailureText('unfavorite', error.status);
+                    showToast(message, { type: 'error' });
+                } finally {
                     button.disabled = false;
-                    showToast(getApiFailureText('unfavorite', error.status), { type: 'error' });
                 }
             };
             return button;
@@ -690,13 +748,18 @@
 
             entries.forEach(entry => {
                 const id = String(entry?.id || '');
-                if (!/^[1-9]\d*$/.test(id)) return;
+                if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) return;
                 const tagIds = Array.isArray(entry.tag_ids)
                     ? entry.tag_ids.map(tid => Number(tid)).filter(tid => Number.isFinite(tid) && tid > 0)
                     : [];
 
                 const gallery = document.createElement('div');
                 gallery.className = 'gallery';
+                if (Array.isArray(entry.languages)) {
+                    for (const name of Object.values(LANG_CLASS_MAP).flat()) {
+                        if (entry.languages.includes(name)) gallery.classList.add(name);
+                    }
+                }
                 if (tagIds.includes(Number(LANG_IDS.CHINESE))) gallery.classList.add('lang-cn');
                 if (tagIds.includes(Number(LANG_IDS.ENGLISH))) gallery.classList.add('lang-gb');
                 if (tagIds.includes(Number(LANG_IDS.JAPANESE))) gallery.classList.add('lang-jp');
@@ -717,7 +780,7 @@
                 img.className = 'lazyload';
                 img.alt = title;
                 const thumbPath = typeof entry.thumbnail === 'string' ? entry.thumbnail : (entry.thumbnail?.path || '');
-                const thumbSrc = buildThumbCandidateUrls(thumbPath)[0] || '';
+                const thumbSrc = this.safeThumbnail(buildThumbCandidateUrls(thumbPath)[0]);
                 if (thumbSrc) img.src = thumbSrc;
 
                 const caption = document.createElement('div');
@@ -736,7 +799,7 @@
             return container;
         },
 
-        async fetchNextPageViaApi(requestUrl) {
+        async fetchNextPageViaApi(requestUrl, requestToken) {
             const parsed = new URL(requestUrl, location.origin);
             const pathname = parsed.pathname;
             const page = this.getPageNumberFromUrl(requestUrl);
@@ -754,8 +817,8 @@
             } else {
                 const nsMatch = pathname.match(/^\/(tag|artist|group|parody|character|language|category)\/([^/]+)\/?$/);
                 if (!nsMatch) return null;
-                const tagId = await this.resolveApiTagId(nsMatch[1], decodeURIComponent(nsMatch[2]));
-                if (!tagId) return null;
+                const tagId = await this.resolveApiTagId(nsMatch[1], decodeURIComponent(nsMatch[2]), requestToken);
+                if (!tagId || !this.isRequestTokenActive(requestToken)) return null;
                 endpoint = `/api/v2/galleries/tagged?tag_id=${tagId}&sort=${encodeURIComponent(sort)}&page=${page}`;
             }
 
@@ -765,22 +828,21 @@
                 : (Array.isArray(payload?.galleries) ? payload.galleries : []);
             if (!entries.length) return null;
 
-            rememberGalleryListEntries(entries);
-            const container = this.buildGalleryListContainerFromEntries(entries, pathname);
             const numPages = Number(payload?.num_pages || 0);
             const nextPageUrl = (Number.isFinite(numPages) && numPages > page)
                 ? NhentaiUserscriptBridge.buildPageUrl(page + 1, requestUrl)
                 : '';
 
             return {
-                container,
-                pagination: null,
                 nextPageUrl,
                 entries
             };
         },
 
-        appendLoadedPage(contentRoot, container, pagination, pageNumber, entries = null) {
+        appendLoadedPage(contentRoot, entries, pagination, pageNumber, pathname) {
+            const container = this.buildGalleryListContainerFromEntries(entries, pathname);
+            if (!container.childElementCount) throw new Error('No valid galleries in pagination response');
+            rememberGalleryListEntries(entries);
             this.removeExistingPagination(contentRoot);
             const shouldWrapSearchGrid = container.matches?.('.gallery-grid') && !contentRoot.matches('.container');
             const pageMarker = this.markInfiniteAppended(this.createPageMarker(pageNumber));
@@ -796,16 +858,16 @@
                 contentRoot.appendChild(pageMarker);
                 this.markInfiniteAppended(container);
                 contentRoot.appendChild(container);
-                if (pagination) {
-                    this.markInfiniteAppended(pagination);
-                    contentRoot.appendChild(pagination);
-                    runUITranslation(pagination);
-                }
+            }
+            if (pagination) {
+                this.markInfiniteAppended(pagination);
+                contentRoot.appendChild(pagination);
+                runUITranslation(pagination);
             }
             this.ensureSentinel(contentRoot);
             refreshGalleryEnhancements(container, {
                 translate: true,
-                metaData: entries ? { galleries: entries } : undefined
+                metaData: { galleries: entries }
             });
             this.observeOffscreenPage(container);
             this.trackEmptyPage(container);
@@ -1013,27 +1075,29 @@
             this.setStatus('loading');
 
             try {
+                const target = new URL(requestUrl, location.origin);
+                if (target.origin !== location.origin || !/^https?:$/.test(target.protocol) || target.username || target.password) {
+                    throw new Error('Invalid pagination URL');
+                }
+                const session = currentPageSession();
                 // 优先走 /api/v2/* 列表 JSON：规避 Cloudflare 对 fetch(HTML) 的 403 拦截，且自带页数与标签元数据。
                 let apiResult = null;
                 try {
-                    apiResult = await this.fetchNextPageViaApi(requestUrl);
+                    apiResult = await this.fetchNextPageViaApi(requestUrl, requestToken);
                 } catch (apiError) {
                     if ([401, 403, 429].includes(apiError?.status)) throw apiError;
                     apiResult = null;
                 }
                 if (!this.isRequestTokenActive(requestToken)) return;
+                assertPageSession(session);
 
-                let container = null;
                 let pagination = null;
-                let entries = null;
-
-                if (apiResult?.container) {
-                    container = apiResult.container;
-                    pagination = null;
-                    entries = apiResult.entries;
-                } else {
-                    const res = await fetch(requestUrl, { credentials: 'same-origin' });
+                let entries = apiResult?.entries;
+                if (!apiResult) {
+                    const res = await fetch(target.href, { mode: 'same-origin', credentials: 'same-origin' });
                     if (!this.isRequestTokenActive(requestToken)) return;
+                    const finalUrl = getSameOriginUrl(res.url);
+                    if (!finalUrl) throw new Error('Invalid pagination response URL');
                     if (!res.ok) {
                         const error = new Error(res.statusText || `HTTP ${res.status}`);
                         error.status = res.status;
@@ -1043,21 +1107,20 @@
 
                     const htmlText = await res.text();
                     if (!this.isRequestTokenActive(requestToken)) return;
-                    const parsedDoc = this.parseNextPageDocument(htmlText);
-                    container = parsedDoc.container;
-                    pagination = parsedDoc.pagination;
-                }
-
-                if (!container) {
-                    throw new Error('Infinite scroll container not found');
+                    assertPageSession(session);
+                    ({ entries, pagination } = this.parseNextPageDocument(htmlText, finalUrl));
+                    if (!entries.length) throw new Error('No valid galleries in pagination response');
                 }
 
                 const latestContentRoot = this.getContentRoot();
-                if (!latestContentRoot || !this.isRequestTokenActive(requestToken)) {
+                if (!this.isRequestTokenActive(requestToken)) return;
+                if (!latestContentRoot || latestContentRoot !== contentRoot || normalizeRouteUrl() !== normalizeRouteUrl(initialUrl)) {
+                    this.setStatus('idle');
                     return;
                 }
-
                 const pageNumber = this.getPageNumberFromUrl(requestUrl);
+                this.appendLoadedPage(latestContentRoot, entries, pagination, pageNumber, target.pathname);
+                if (!this.isRequestTokenActive(requestToken)) return;
                 this.loadedUrls.add(requestUrl);
                 this.lastLoadedPageUrl = requestUrl;
                 this.resetPaginationRecovery();
@@ -1066,11 +1129,8 @@
                     this.nextUrl = apiResult.nextPageUrl || '';
                 } else {
                     this.nextUrl = pagination?.querySelector('a.next')?.href || '';
-                    this.normalizeNewGalleryNodes(container);
                 }
 
-                this.appendLoadedPage(latestContentRoot, container, pagination, pageNumber, entries);
-                if (!this.isRequestTokenActive(requestToken)) return;
                 if (!apiResult) {
                     this.syncNextUrlFromDom(latestContentRoot, { preserveWhenMissing: true });
                 }

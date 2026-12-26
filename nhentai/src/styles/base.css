@@ -91,7 +91,7 @@ body.nh-shift-pressed .nh-helper-suggestion-item:hover::after { content: attr(da
 #nh-helper-quick-tags .nh-saved-row button:last-child { font-size: 20px; }
 #nh-helper-quick-tags .nh-saved-row button:hover { background: var(--nh-color-bg-muted); }
 #nh-helper-quick-tags :is(input, button):focus-visible { outline: 2px solid #ff91aa; outline-offset: -2px; }
-@keyframes fadeIn { from { opacity: 0; transform: translateY(-5px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes nh-fade-in { from { opacity: 0; transform: translateY(-5px); } to { opacity: 1; transform: translateY(0); } }
 /* 仅重置脚本控件，避免覆盖宿主表单。 */
 #nh-settings-overlay button,
 #nh-settings-modal .nh-mode-options input[type="radio"],
@@ -110,7 +110,7 @@ body.nh-shift-pressed #nh-helper-quick-tags .nh-helper-tag-btn:not([data-no-excl
 .tag:hover .nh-translated-tag, .tag:hover .nh-original-tag,
 .tagchip:hover .nh-translated-tag, .tagchip:hover .nh-original-tag { color: inherit; opacity: .94; }
 #nh-toast-root { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 10101; display: flex; flex-direction: column; align-items: center; gap: 8px; width: max-content; max-width: calc(100vw - 32px); pointer-events: none; }
-.nh-toast { padding: 9px 16px; border-radius: var(--nh-radius-md); background: rgba(20,20,20,0.94); color: var(--nh-color-text); border: 1px solid var(--nh-color-border-strong); box-shadow: var(--nh-shadow-md); font-family: var(--nh-font-family); font-size: var(--nh-font-size-md); line-height: 1.4; animation: fadeIn 0.2s ease-out; }
+.nh-toast { padding: 9px 16px; border-radius: var(--nh-radius-md); background: rgba(20,20,20,0.94); color: var(--nh-color-text); border: 1px solid var(--nh-color-border-strong); box-shadow: var(--nh-shadow-md); font-family: var(--nh-font-family); font-size: var(--nh-font-size-md); line-height: 1.4; animation: nh-fade-in 0.2s ease-out; }
 .nh-toast-error { color: #ffd3dd; border-color: rgba(255, 99, 132, 0.55); }
 #nh-db-status button, .nh-toast .nh-blacklist-undo { pointer-events: auto; margin-left: 8px; padding: 4px 8px; background: transparent; color: inherit; border: 1px solid currentColor; border-radius: var(--nh-radius-sm); cursor: pointer; }
 .nh-toast .nh-blacklist-undo { min-height: 36px; color: #ff91aa; }
@@ -693,7 +693,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 .nh-helper-tag-btn:focus-visible,
 .nh-preview-hotzone:focus-visible,
 #nh-web-settings-btn a:focus-visible,
-.tag-trigger:focus-visible {
+:where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .tag-trigger:focus-visible {
     outline: 2px solid var(--nh-color-accent);
     outline-offset: 2px;
     box-shadow: 0 0 0 3px var(--nh-focus-ring);
@@ -729,17 +729,20 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     .nh-api-key-status { grid-template-columns: 1fr; }
     .nh-settings-actions { gap: 8px; }
     .nh-settings-actions .nh-btn { flex: 1 1 auto; text-align: center; }
-    .hotzone { width: 34%; }
-    .tag-popup { width: min(70vw, 220px); max-height: 180px; right: 5px; left: auto; top: 22px; }
+    .inline-preview-ui[data-nh-owned="1"] .hotzone { width: 34%; }
+    .inline-preview-ui[data-nh-owned="1"] .tag-popup {
+        box-sizing: border-box; width: min(220px, 100% - 10px, 100vw - 20px);
+        max-height: 180px; left: 5px; top: 22px; overflow-wrap: anywhere;
+    }
 }
 @media (max-width: 520px) {
     #nh-lang-label { display: none; }
     .nh-lang-short { display: inline; }
     .nh-helper-suggestion-box, #nh-helper-quick-tags { animation: none; }
     .nh-lang-arrow { margin-left: 4px; }
-    .seek-container { height: 16px; }
-    .seek-bg { height: 2px; }
-    .seek-container:hover .seek-bg { height: 10px; }
+    :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .seek-container { height: 16px; }
+    :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .seek-bg { height: 2px; }
+    :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .seek-container:hover .seek-bg { height: 10px; }
 }
 @media (prefers-reduced-motion: reduce) {
     .nh-helper-suggestion-item,
@@ -747,11 +750,11 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     .nh-slider,
     .nh-slider:before,
     .nh-tab-btn,
-    .seek-bg,
-    .seek-fill,
-    .seek-tooltip,
-    .tag-trigger,
-    .tag-pill,
+    :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .seek-bg,
+    :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .seek-fill,
+    :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .seek-tooltip,
+    :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .tag-trigger,
+    :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup, #nh-light-drawer) .tag-pill,
     .nh-select-trigger,
     .nh-select-trigger svg,
     .nh-lang-btn,

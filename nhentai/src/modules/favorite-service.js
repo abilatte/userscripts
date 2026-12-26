@@ -3,6 +3,8 @@
         const listeners = new Map();
         const mounted = new Map();
         const identityUrl = '/api/v2/user';
+        const maxEntries = 200;
+        let retryAt = 0;
         let account = null;
         let observer = null;
 
@@ -12,6 +14,7 @@
         }
 
         function failureText(error) {
+            if (error.accountChanged || error.accountMismatch) return accountErrorText(error);
             if (error.status === 401) return label('favorite_auth', '登录已失效，请重新登录或检查 API Key', 'Session expired. Sign in again or check your API key.');
             if (error.status === 403) return label('favorite_forbidden', '没有收藏权限，请检查账号或 API Key 权限', 'Favorites access denied. Check your account or API key permissions.');
             if (error.status === 429) return label('favorite_limited', '收藏请求过于频繁，请稍后重试', 'Too many favorite requests. Try again later.');
@@ -68,11 +71,14 @@
             }
         }
 
-        function replaceAccount(identity, expired = false) {
+        function replaceAccount(session, expired = false) {
             const previous = account;
+            const { auth, siteId, guest } = session;
+            const key = auth.startsWith('Key ');
             account = {
-                ...identity, expired, entries: new Map(), controller: new AbortController(),
-                userId: expired || identity.auth.startsWith('Key ') ? '' : identity.siteId
+                session, auth, siteId, eligible: key || (!!auth && !guest),
+                expired, entries: new Map(), controller: new AbortController(),
+                userId: expired || key ? '' : siteId
             };
             if (previous) {
                 previous.controller.abort();
@@ -85,39 +91,46 @@
         }
 
         function currentAccount() {
-            const user = window.nhentai_userscript_v1?.get?.()?.user || window.nhentai_data_v1?.user
-                || (window._n_app ?? window.n)?.user;
-            const profile = document.querySelector('nav a[href^="/users/"], .menu.right a[href^="/users/"]')?.pathname || '';
-            const siteId = Number(user?.id) > 0 ? String(user.id) : '';
-            let auth = '';
-            try {
-                auth = buildNhentaiApiHeaders(identityUrl).Authorization || '';
-            } catch (error) {
-                // 损坏的 access_token 不能导致整个灯箱打不开。
-                if (!(error instanceof URIError)) throw error;
-            }
-            const key = auth.startsWith('Key ');
-            const eligible = key || (!!auth && !hasGuestNavigation());
-            if (account && account.auth === auth && account.siteId === siteId
-                && account.profile === profile && account.eligible === eligible) return account;
-            return replaceAccount({ auth, siteId, profile, eligible });
+            const session = currentPageSession();
+            return account?.session === session ? account : replaceAccount(session);
+        }
+
+        // 由黑名单监听到的 cookie 或站点 bridge 变化也要立即撤销在途收藏。
+        sessionListeners.add(session => {
+            if (account && account.session !== session) replaceAccount(session);
+        });
+
+        function checkRequest(owner) {
+            assertPageSession(owner.session);
+            if (Date.now() < retryAt) throw Object.assign(new Error('Favorite cooldown'), { status: 429, cooldown: true });
         }
 
         // 无可靠页面 ID（或 API Key 拥有者可能不同）时，所有挂载共享一次身份确认。
         async function identify(owner) {
             if (owner.userId) return;
             owner.identifying ??= requestNhentaiApiJson(identityUrl, {
-                method: 'GET', signal: owner.controller.signal
+                method: 'GET', signal: owner.controller.signal, beforeFetch: () => checkRequest(owner)
             }).then(user => {
-                if (!Number.isSafeInteger(Number(user?.id)) || Number(user.id) < 1) throw new Error('Invalid user');
+                if (user?.error || !/^[1-9]\d*$/.test(String(user?.id)) || !Number.isSafeInteger(Number(user.id))) {
+                    throw new Error('Invalid user');
+                }
                 owner.userId = String(user.id);
                 owner.expired = false;
             }).finally(() => { owner.identifying = null; });
             await owner.identifying;
         }
 
+        function touch(owner, id) {
+            const entry = owner.entries.get(id);
+            if (entry) {
+                owner.entries.delete(id);
+                owner.entries.set(id, entry);
+            }
+            return entry;
+        }
+
         function getState(id) {
-            return currentAccount().entries.get(String(id))?.state || 'unknown';
+            return touch(currentAccount(), String(id))?.state || 'unknown';
         }
 
         function subscribe(id, callback) {
@@ -154,42 +167,71 @@
             };
         }
 
-        function run(id, change) {
+        function run(id, change, remove = false) {
             id = String(id);
             const owner = currentAccount();
-            if (!owner.eligible || !/^[1-9]\d*$/.test(id)) return Promise.resolve('unknown');
-            let entry = owner.entries.get(id);
-            if (entry?.flight) return entry.flight;
+            if ((!owner.eligible && !(remove && owner.session.loggedIn)) || !/^[1-9]\d*$/.test(id)) {
+                if (remove) report({ status: 401 });
+                return Promise.resolve('unknown');
+            }
+            if (Date.now() < retryAt) {
+                report({ status: 429 });
+                return Promise.resolve('unknown');
+            }
+            let entry = touch(owner, id);
+            if (entry?.flight) {
+                // 取消收藏是明确的目标状态。只等待正在进行的查询，不反转其他在途写入。
+                if (remove && entry.method === 'GET') {
+                    return entry.flight.then(state => {
+                        if (owner !== currentAccount()) return 'unknown';
+                        return state === 'favorited' ? run(id, true, true) : state;
+                    });
+                }
+                return entry.flight;
+            }
             if (!entry) {
+                if (owner.entries.size >= maxEntries) {
+                    // 在途写入不可淘汰，否则同一作品可能发出第二次写请求。
+                    const victim = [...owner.entries].find(([, item]) => !item.flight);
+                    if (!victim) {
+                        report({ status: 429 });
+                        return Promise.resolve('unknown');
+                    }
+                    owner.entries.delete(victim[0]);
+                    publish(victim[0], 'unknown');
+                }
                 entry = { state: 'unknown' };
                 owner.entries.set(id, entry);
             }
             // 未知时点击只能重新查询。进行中的点击合并，绝不排队反向写入。
-            const method = !change || entry.state === 'unknown' ? 'GET'
+            const method = remove ? 'DELETE' : !change || entry.state === 'unknown' ? 'GET'
                 : entry.state === 'favorited' ? 'DELETE' : 'POST';
+            entry.method = method;
             entry.state = 'pending';
             entry.flight = Promise.resolve().then(async () => {
                 let next = 'unknown';
                 try {
-                    if (owner !== currentAccount()) return next;
+                    checkRequest(owner);
                     await identify(owner);
-                    if (method !== 'GET') await Config.refreshCredentials?.();
-                    if (owner !== currentAccount()) return next;
-                    const payload = await requestNhentaiApiJson('/api/v2/galleries/' + id + '/favorite', {
-                        // 封装内部也会异步刷新凭据，避免已确认的写操作被换到另一账号。
-                        method, signal: owner.controller.signal, headers: { Authorization: owner.auth }
-                    });
-                    if ((method === 'GET' || Object.hasOwn(payload ?? {}, 'favorited'))
-                        && typeof payload?.favorited !== 'boolean') throw new Error('Invalid favorite');
-                    // 成功写入允许空响应；服务端明确返回布尔值时以它为准。
-                    const on = typeof payload?.favorited === 'boolean' ? payload.favorited : method === 'POST';
-                    next = on ? 'favorited' : 'unfavorited';
+                    const beforeFetch = () => {
+                        checkRequest(owner);
+                        if (method !== 'GET' || owner.auth.startsWith('Key ')) assertAccountOwner(owner.session, owner.userId);
+                    };
+                    beforeFetch();
+                    next = await requestFavoriteState(id, method, owner.session, beforeFetch, owner.controller.signal);
                 } catch (error) {
-                    if (owner !== currentAccount()) return 'unknown';
+                    if (owner !== currentAccount()) {
+                        if (error.accountChanged && method !== 'GET') report(error);
+                        return 'unknown';
+                    }
+                    if (error.status === 429 && !error.cooldown) {
+                        const now = Date.now();
+                        const delay = GalleryMeta.getRateLimitBackoffMs(error.headers, now, 2147483647) || 5000;
+                        retryAt = Math.max(retryAt, now + delay);
+                    }
                     report(error);
                     if (error.status === 401) {
-                        const { auth, siteId, profile, eligible } = owner;
-                        replaceAccount({ auth, siteId, profile, eligible }, true);
+                        replaceAccount(owner.session, true);
                         return 'unknown';
                     }
                 }
@@ -246,5 +288,13 @@
             return button;
         }
 
-        return { getState, subscribe, mountButton, refresh: id => run(id, false), toggle: id => run(id, true) };
+        function remove(id, generation) {
+            if (generation !== undefined && generation !== currentPageSession().generation) {
+                report({ accountChanged: true });
+                return Promise.resolve('unknown');
+            }
+            return run(id, true, true);
+        }
+
+        return { getState, subscribe, mountButton, remove, refresh: id => run(id, false), toggle: id => run(id, true) };
     })();

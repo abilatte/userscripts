@@ -12,9 +12,8 @@ const source = modules.map(name => read('modules/' + name + '.js')).join('\n');
 const progressKey = 'nh_reading_mode_progress_v1';
 const hideKey = 'nh_library_hide_covers_v1';
 
-function sandbox(asyncGM) {
+function sandbox(asyncGM, store = new Map()) {
     const requests = [];
-    const store = new Map();
     const warnings = [];
     let rejectKey;
     const get = (key, fallback) => store.get(key) ?? fallback;
@@ -22,8 +21,9 @@ function sandbox(asyncGM) {
         if (key === rejectKey) return false;
         store.set(key, value);
     };
-    class Element {
+    class Element extends EventTarget {
         constructor(tag) {
+            super();
             this.tag = tag;
             this.className = this.value = '';
             this.children = [];
@@ -59,7 +59,11 @@ function sandbox(asyncGM) {
         querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
         focus() { document.activeElement = this; }
         showModal() { this.open = true; }
-        close() { this.open = false; }
+        close() {
+            if (!this.open) return;
+            this.open = false;
+            queueMicrotask(() => this.dispatchEvent(new Event('close')));
+        }
         click() {
             assert(!this.disabled && this.isConnected);
             this.focus();
@@ -257,6 +261,77 @@ for (const asyncGM of [false, true]) {
     assert.deepEqual(env.requests, []);
     console.log('[PASS] 中英文对等、页签、搜索、封面、暂停、稍后阅读、删除、清空、写入失败、阅读器与锁焦点 / ' +
         (asyncGM ? 'GM4' : '同步 GM'));
+}
+
+for (const asyncGM of [false, true]) {
+    const env = sandbox(asyncGM);
+    const { ReadingLibraryUI: ui, ReadingLibrary: db, ReadingModeStorage: progress,
+        OverlayScrollLock: lock, GMCompat: gm, document, store } = env;
+    const other = sandbox(asyncGM, store);
+    const trigger = document.createElement('button');
+    document.body.append(trigger);
+    const overlay = () => document.getElementById('nh-library-overlay');
+    const click = name => document.querySelector('.nh-library-' + name).click();
+    const ids = () => document.querySelectorAll('.nh-library-card').map(node => node.dataset.galleryId).sort();
+    store.set(progressKey, JSON.stringify({
+        10: { page: 1, total: 1 }, 11: { page: 1, total: 2 }, 12: { page: 2, total: 0 },
+        13: { page: 3, total: 4 }, 14: { page: 2, total: 2 }
+    }));
+    await gm.init();
+    await db.merge([10, 11, 12, 13, 14].map(galleryId => ({ galleryId, total: 2, title: 'Book ' + galleryId })));
+    await db.toggleReadLater(13);
+    await ui.open('continue', trigger);
+    assert.deepEqual(ids(), ['12', '13'], '第一页未读，未知总页数不从旧摘要推断读完');
+    click('clear');
+    await other.ReadingLibrary.toggleReadLater(12);
+    await other.ReadingLibrary.toggleReadLater(13);
+    await click('accept');
+    assert.deepEqual(ids(), []);
+    assert.equal(await db.isReadLater(12), true);
+    assert.equal(await db.get(13), null, '以最新取消标记为准');
+    assert.equal(progress.get(12), null);
+    assert(JSON.parse(store.get(progressKey))[12].deletedAt);
+
+    await ui.open('finished');
+    assert.deepEqual(ids(), ['10', '14']);
+    click('clear');
+    await other.ReadingLibrary.toggleReadLater(10);
+    await other.ReadingLibrary.toggleReadLater(99);
+    await click('accept');
+    assert.equal(await db.get(14), null);
+    assert.equal(progress.get(10), null);
+    assert.equal(progress.get(11).page, 1);
+    await ui.open('later');
+    assert.deepEqual(ids(), ['10', '12', '99']);
+    click('clear');
+    await other.ReadingLibrary.remove(99);
+    await other.ReadingLibrary.upsert({ galleryId: 12, title: 'Remote' });
+    await click('accept');
+    assert.equal(await db.get(99), null, '清空稍后阅读时不重建别页已删除的条目');
+    assert.equal((await db.get(12)).title, 'Remote');
+    assert.equal(await db.isReadLater(12), false);
+    assert.deepEqual(ids(), []);
+
+    const closed = overlay();
+    closed.close();
+    await Promise.resolve();
+    assert(!ui.isOpen() && !lock.isLocked() && !overlay());
+    assert.equal(document.activeElement, trigger);
+    await ui.open('later', trigger);
+    const old = overlay();
+    old.close();
+    // 浏览器尚未派发旧 close 事件时立即重开。
+    await ui.open('finished', trigger);
+    assert.notEqual(overlay(), old);
+    assert(ui.isOpen() && lock.isLocked());
+    ui.close();
+    await ui.open('continue', trigger);
+    assert(ui.isOpen() && lock.isLocked());
+    overlay().close();
+    await Promise.resolve();
+    assert(!ui.isOpen() && !lock.isLocked() && !overlay());
+    assert.deepEqual(env.requests, []);
+    console.log('[PASS] 1/1 与未读分组、跨页标记复核、原生关闭及迟到事件隔离 / ' + (asyncGM ? 'GM4' : '同步 GM'));
 }
 
 // 与 check-reader-interface 一样可传入本地 jsdom，额外验证实际节点、事件和两种导航排列。

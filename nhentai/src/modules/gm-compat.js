@@ -11,6 +11,8 @@
                 : typeof gm?.xmlHttpRequest === 'function' ? 'gm4' : 'none'
         };
         const gmValues = new Map();
+        // 同步 GM 在等待 Web Lock 时也需要即时反馈。预演值不能覆盖可回滚的快照。
+        const previews = new Map();
         const readErrors = new Set();
         let initialization;
         let writes = Promise.resolve();
@@ -21,16 +23,25 @@
         const watchers = new Map();
         const refreshErrors = new Set();
 
-        function notify(key, value) {
+        function readSucceeded(key) {
+            readErrors.delete(key);
             refreshErrors.delete(key);
+        }
+
+        function remember(key, value) {
+            revisions.set(key, Symbol());
+            readSucceeded(key);
             gmValues.set(key, value);
+        }
+
+        function notify(key, value) {
+            remember(key, value);
             watchers.get(key)?.();
         }
 
         function watchValues(keys, callback) {
             const listener = (key, oldValue, value, remote) => {
                 if (remote === false) return;
-                revisions.set(key, Symbol());
                 notify(key, value);
             };
             for (const key of keys) {
@@ -50,18 +61,15 @@
         }
 
         async function refreshValues(keys) {
-            if (capabilities.storage !== 'async') return;
+            if (capabilities.storage === 'memory'
+                || (capabilities.storage === 'sync' && !keys.some(key => readErrors.has(key)))) return;
             const versions = keys.map(key => revisions.get(key));
-            const results = await Promise.allSettled(keys.map(async key =>
-                boundedRead(gm?.getValue ? gm.getValue(key) : legacyGet(key))));
+            const results = await Promise.allSettled(keys.map(async key => readStorage(key)));
             // 关联记录全部到达后再通知，读取失败不能被当成从未清除。
             for (const [i, key] of keys.entries()) {
                 if (versions[i] !== revisions.get(key)) continue;
                 if (results[i].status === 'rejected') refreshErrors.add(key);
-                else {
-                    refreshErrors.delete(key);
-                    gmValues.set(key, results[i].value);
-                }
+                else remember(key, results[i].value);
             }
             watchers.get(keys[0])?.();
         }
@@ -83,22 +91,36 @@
             console.warn('[nHentai Pro] GM 读取失败，本页仅在内存中修改', key);
         }
 
+        function readStorage(key) {
+            return boundedRead(capabilities.storage === 'async' && gm?.getValue
+                ? gm.getValue(key) : legacyGet(key));
+        }
+
+        function cachedValue(key, fallback) {
+            const value = previews.has(key) ? previews.get(key).value : gmValues.get(key);
+            return value === undefined ? fallback : value;
+        }
+
         async function getValueAsync(key, defaultValue) {
-            if (capabilities.storage === 'memory' || readErrors.has(key)
-                || (capabilities.storage === 'async' && gmValues.has(key))) {
-                return gmValues.has(key) ? gmValues.get(key) : defaultValue;
+            const retry = readErrors.has(key) || refreshErrors.has(key);
+            if (capabilities.storage === 'memory' || previews.has(key)
+                || (!retry && capabilities.storage === 'async' && gmValues.has(key))) {
+                return cachedValue(key, defaultValue);
             }
+            const version = revisions.get(key);
             try {
                 const result = legacyGet ? legacyGet(key, defaultValue) : gm.getValue(key, defaultValue);
                 const value = await boundedRead(result);
+                if (version !== revisions.get(key)) return cachedValue(key, defaultValue);
+                if (retry) notify(key, value);
                 return value === undefined ? defaultValue : value;
             } catch {
-                readFailed(key);
+                if (version === revisions.get(key)) readFailed(key);
                 return defaultValue;
             }
         }
 
-        function persist(key, operation) {
+        function persist(key, operation, transaction = false) {
             if (batch.flushing) batch = { ok: true };
             const group = batch;
             const failed = () => {
@@ -106,10 +128,13 @@
                 console.warn('[nHentai Pro] GM 写入失败', key);
                 return false;
             };
-            if (capabilities.storage === 'memory' || readErrors.has(key)) return failed();
-            if (capabilities.storage === 'sync') {
+            // 读改写会先重新读取，允许它从暂时性读取错误中恢复。盲写仍须阻止。
+            if (capabilities.storage === 'memory' || (!transaction && readErrors.has(key))) return failed();
+            const locks = globalThis.navigator?.locks;
+            const locked = typeof locks?.request === 'function' && (transaction || capabilities.storage === 'async');
+            if (capabilities.storage === 'sync' && !locked && !pending.size) {
                 try {
-                    const result = operation();
+                    const result = operation(false);
                     if (typeof result?.then !== 'function') return true;
                     capabilities.storage = 'async';
                     writes = Promise.resolve(result);
@@ -118,10 +143,9 @@
                 }
             } else {
                 writes = writes.then(() => {
-                    if (readErrors.has(key)) throw new Error('GM read failed');
+                    if (!transaction && readErrors.has(key)) throw new Error('GM read failed');
                     // 本页队列保证操作次序，Web Locks 让同源标签页的读改写互斥。
-                    const locks = globalThis.navigator?.locks;
-                    return locks ? locks.request('nh-pro:' + key, operation) : operation();
+                    return locked ? locks.request('nh-pro:' + key, () => operation(true)) : operation(false);
                 });
             }
             const task = writes = writes.then(() => true, failed);
@@ -141,51 +165,85 @@
         }
 
         // updater 返回 undefined 表示跳过写入。进度允许先在缓存预演，持久化时仍以最新值为准。
-        function updateValue(key, updater, { optimistic = false, refreshBefore = [], refreshAfter = [] } = {}) {
-            const revision = Symbol();
-            if (optimistic || watchers.has(key)) revisions.set(key, revision);
-            const cache = value => {
-                if ((optimistic || watchers.has(key)) && revision !== revisions.get(key)) return;
-                if (refreshAfter.length && capabilities.storage === 'async') return refreshValues(refreshAfter);
-                notify(key, value);
-            };
-            const apply = current => {
-                const next = updater(current);
-                if (next === undefined) return cache(current);
-                const result = write(key, next);
-                if (typeof result?.then === 'function') return Promise.resolve(result).then(() => cache(next));
-                return cache(next);
-            };
-            if (capabilities.storage === 'memory' || readErrors.has(key)
-                || (optimistic && capabilities.storage === 'async')) {
+        function updateValue(key, updater, {
+            optimistic = false, keepInMemory = false, refreshBefore = [], refreshAfter = []
+        } = {}) {
+            let preview;
+            if (capabilities.storage === 'memory' || (optimistic && (capabilities.storage === 'async'
+                || readErrors.has(key) || globalThis.navigator?.locks || pending.size))) {
                 try {
-                    const next = updater(gmValues.get(key));
-                    if (next !== undefined) cache(next);
+                    const next = updater(GMCompat.getValue(key));
+                    if (next !== undefined) {
+                        preview = { value: next };
+                        previews.set(key, preview);
+                        watchers.get(key)?.();
+                    }
                 } catch {
                     // 缓存损坏时跳过预演，仍由队列重读并报告实际结果。
                 }
             }
-            const update = () => {
-                let current;
+
+            function discardPreview() {
+                if (preview && previews.get(key) === preview) previews.delete(key);
+            }
+
+            // 无锁的同步 GM 保持同步返回，异步读取则有相同的校验和错误处理。
+            const then = (value, fn) => typeof value?.then === 'function' ? value.then(fn) : fn(value);
+            function read() {
+                const success = value => {
+                    readSucceeded(key);
+                    return value;
+                };
+                const failed = error => {
+                    readFailed(key);
+                    throw error;
+                };
                 try {
-                    current = boundedRead(capabilities.storage === 'async' && gm?.getValue
-                        ? gm.getValue(key) : legacyGet(key));
+                    const value = readStorage(key);
+                    return typeof value?.then === 'function' ? value.then(success, failed) : success(value);
                 } catch (error) {
-                    readFailed(key);
-                    throw error;
+                    return failed(error);
                 }
-                if (typeof current?.then !== 'function') return apply(current);
-                // 无锁时，首次读取的快照可能在等待期间已被其他页迁移或清除。
-                if (watchers.has(key) && !globalThis.navigator?.locks) {
-                    current = current.then(() => boundedRead(gm?.getValue ? gm.getValue(key) : legacyGet(key)));
+            }
+
+            function update(locked) {
+                const revision = revisions.get(key);
+                function commit(current, next) {
+                    if (revision === revisions.get(key)) gmValues.set(key, current);
+                    const saved = () => {
+                        discardPreview();
+                        const changed = revision !== revisions.get(key);
+                        // 使尚未完成的旧 refresh 失效。远端通知可能早于或晚于本地落盘，
+                        // 此时重读最终值，不能仅因版本变化而丢弃本次成功的提交。
+                        remember(key, next === undefined ? current : next);
+                        if (capabilities.storage === 'async') {
+                            if (refreshAfter.length) return refreshValues(refreshAfter);
+                            if (changed || (optimistic && next !== undefined)) return refreshValues([key]);
+                        }
+                        watchers.get(key)?.();
+                    };
+                    return next === undefined ? saved() : then(write(key, next), saved);
                 }
-                return current.then(apply, error => {
-                    readFailed(key);
-                    throw error;
+                return then(read(), current => {
+                    const next = updater(current);
+                    if (locked) return commit(current, next);
+                    // 无原子 CAS 时尽量缩短窗口。第二次读取变了，就在新快照上重放本次操作。
+                    return then(read(), latest => commit(latest, Object.is(current, latest) ? next : updater(latest)));
                 });
-            };
-            return persist(key, () => refreshBefore.length && capabilities.storage === 'async'
-                ? refreshValues(refreshBefore).then(update) : update());
+            }
+
+            const result = persist(key, locked => refreshBefore.length && capabilities.storage === 'async'
+                ? refreshValues(refreshBefore).then(() => update(locked)) : update(locked), true);
+            if (preview) then(result, ok => {
+                if (ok || previews.get(key) !== preview) return;
+                discardPreview();
+                // 进度在管理器从未可读时可暂存；拉黑等操作即使首次读取失败也要撤销。
+                if (capabilities.storage === 'memory' || (keepInMemory && readErrors.has(key) && !gmValues.has(key))) {
+                    gmValues.set(key, preview.value);
+                }
+                watchers.get(key)?.();
+            });
+            return result;
         }
 
         return {
@@ -206,21 +264,29 @@
             refreshValues,
             getValueAsync,
             getValue(key, defaultValue) {
-                if (capabilities.storage === 'sync' && !readErrors.has(key)) {
+                if (previews.has(key)) return cachedValue(key, defaultValue);
+                if (capabilities.storage === 'sync') {
                     try {
                         const value = legacyGet(key, defaultValue);
-                        if (typeof value?.then !== 'function') return value === undefined ? defaultValue : value;
+                        if (typeof value?.then !== 'function') {
+                            readSucceeded(key);
+                            if (watchers.has(key)) gmValues.set(key, value);
+                            return value === undefined ? defaultValue : value;
+                        }
                         // 管理器在预读之后才改为返回 Promise，不能把它交给同步 JSON.parse。
                         capabilities.storage = 'async';
                         if (!gmValues.has(key)) readFailed(key);
-                        Promise.resolve(value).catch(() => {
-                            if (!readErrors.has(key)) readFailed(key);
+                        const revision = revisions.get(key);
+                        boundedRead(value).then(result => {
+                            if (revision === revisions.get(key)) notify(key, result);
+                        }, () => {
+                            if (revision === revisions.get(key) && !readErrors.has(key)) readFailed(key);
                         });
                     } catch {
                         readFailed(key);
                     }
                 }
-                return gmValues.has(key) ? gmValues.get(key) : defaultValue;
+                return cachedValue(key, defaultValue);
             },
             updateValue,
             setValue(key, value) {

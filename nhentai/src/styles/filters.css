@@ -21,6 +21,9 @@
     flex-wrap: wrap;
 }
 :is(#nh-gallery-filters, #nh-block-manager) [hidden], .nh-filter-chips:empty { display: none; }
+:is(#nh-gallery-filters, #nh-block-manager) button, #nh-block-detail, .gallery > .nh-block-gallery-btn {
+    appearance: none;
+}
 :is(#nh-gallery-filters, #nh-block-manager) :is(button, input, select), #nh-block-detail {
     box-sizing: border-box;
     color: inherit;
@@ -141,7 +144,11 @@
 .gallery.nh-block-revealed > .nh-block-gallery-btn { opacity: 1; pointer-events: auto; }
 .gallery > .nh-block-gallery-btn:hover { background: var(--nh-color-accent, #ed2553); color: #fff; }
 .gallery:has(> .nh-block-gallery-btn) .inline-preview-ui .tag-trigger { top: 41px; }
-.gallery:has(> .nh-block-gallery-btn) .inline-preview-ui .tag-popup { top: 61px; }
+.gallery:has(> .nh-block-gallery-btn) .inline-preview-ui .tag-popup {
+    top: 61px;
+    box-sizing: border-box;
+    max-width: calc(100% - 10px);
+}
 .gallery.nh-block-revealed { outline: 1px dashed #ef849e; outline-offset: -1px; }
 .gallery.nh-block-revealed > .cover { opacity: .4; }
 .gallery.nh-block-revealed > .nh-block-gallery-btn {
@@ -160,9 +167,9 @@
 }
 .gallery > .nh-preferred-badge {
     position: absolute;
-    top: 40px;
-    left: 6px;
-    z-index: 11;
+    top: 10px;
+    left: 42px;
+    z-index: 9;
     background: var(--nh-color-accent, #ed2553);
     color: #fff;
     width: 22px;
@@ -171,7 +178,6 @@
     font: bold 14px/22px sans-serif;
     pointer-events: none;
 }
-.gallery:has(.inline-preview-ui) > .nh-preferred-badge { top: 68px; }
 .buttons:has(> #nh-block-detail) { flex-wrap: wrap; }
 #nh-block-detail {
     font-size: 14px;
@@ -210,7 +216,7 @@
 @media (pointer: coarse) {
     .nh-quick-block .gallery:not(.nh-block-revealed) > .nh-block-gallery-btn { width: 36px; height: 36px; }
     .nh-quick-block .gallery:has(> .nh-block-gallery-btn) .inline-preview-ui .tag-trigger { top: 45px; }
-    .nh-quick-block .gallery:not(:has(.inline-preview-ui)) > .nh-preferred-badge { top: 46px; }
+    .nh-quick-block .gallery > .nh-preferred-badge { left: 48px; top: 13px; }
 }
 @media (max-width: 720px) {
     #nh-gallery-filters { padding: 4px; }

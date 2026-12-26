@@ -11,8 +11,19 @@
         return Number.isSafeInteger(value) && value >= 0 && value <= Date.now() + 86400000;
     }
 
+    function validReadingId(value) {
+        return (typeof value === 'string' || Number.isSafeInteger(value)) && /^[1-9]\d*$/.test(value);
+    }
+
     const ReadingModeStorage = {
         lastSave: null,
+
+        getReadingState(progress) {
+            const page = readingNumber(progress?.page);
+            const total = readingNumber(progress?.total);
+            if (total > 0 && page >= total) return 'finished';
+            return page > 1 ? 'reading' : 'unread';
+        },
 
         normalize(record) {
             const page = readingNumber(record?.page);
@@ -24,12 +35,16 @@
             return { page, total, updatedAt };
         },
 
-        parse(raw) {
+        parse(raw, includeDeleted = false) {
             const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
             if (!data || typeof data !== 'object' || Array.isArray(data)) return {};
             const all = {};
             for (const [id, record] of Object.entries(data)) {
-                if (!/^\d+$/.test(id)) continue;
+                if (!validReadingId(id)) continue;
+                if (record?.deletedAt != null) {
+                    if (includeDeleted && validReadingTimestamp(record.deletedAt)) all[id] = { deletedAt: record.deletedAt };
+                    continue;
+                }
                 const normalized = this.normalize(record);
                 if (normalized) all[id] = normalized;
             }
@@ -45,52 +60,72 @@
         },
 
         get(galleryId) {
-            return /^\d+$/.test(galleryId) ? this.readAll()[galleryId] || null : null;
+            return validReadingId(galleryId) ? this.readAll()[galleryId] || null : null;
         },
 
         set(galleryId, record, preserveExisting = false) {
+            if (!validReadingId(galleryId)) return 0;
             const id = String(galleryId);
             const next = this.normalize({ ...record, updatedAt: record?.updatedAt ?? Date.now() });
-            if (!/^\d+$/.test(id) || !next) return 0;
+            if (!next) return 0;
 
             // close 会再次提交当前页。hasChangedPage 在首次翻页后一直为真，
             // 因而还要比较本会话上次提交的页码，不能用远端页码的大小判断回读。
             const active = typeof ReadingMode !== 'undefined' && ReadingMode.sessionId
                 && String(ReadingMode.currentGalleryId) === id;
             const sessionId = active ? ReadingMode.sessionId : null;
-            const repeated = this.lastSave?.sessionId === sessionId
-                && this.lastSave.id === id && this.lastSave.page === next.page;
-            if (active) preserveExisting ||= !ReadingMode.hasChangedPage || repeated;
-            else if (record.updatedAt == null) preserveExisting ||= repeated || this.get(id)?.page === next.page;
-            this.lastSave = { sessionId, id, page: next.page };
-            return this.merge({ [id]: next }, preserveExisting);
+            const save = { sessionId, id, page: next.page };
+            if (active) preserveExisting ||= !ReadingMode.hasChangedPage;
+            else if (record.updatedAt == null) preserveExisting ||= this.get(id)?.page === next.page;
+            return this.merge({ [id]: next }, preserveExisting, save);
         },
 
-        // 只保留最近更新的 200 本。
+        // 墓碑只供写事务使用，单独限量，不占用在读作品名额，也不进入导出。
         trim(all) {
-            return Object.fromEntries(
-                Object.entries(all)
-                    .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
-                    .slice(0, READING_RECORD_LIMIT)
-            );
+            const entries = Object.entries(all);
+            const recent = field => entries.filter(([, item]) => item[field] != null)
+                .sort((a, b) => b[1][field] - a[1][field]).slice(0, READING_RECORD_LIMIT);
+            return Object.fromEntries([...recent('updatedAt'), ...recent('deletedAt')]);
+        },
+
+        async erase(ids = null) {
+            const ok = await GMCompat.updateValue(READING_MODE_PROGRESS_KEY, raw => {
+                const all = this.parse(raw, true);
+                const deletedAt = Date.now();
+                for (const id of ids ?? Object.keys(all)) {
+                    if (validReadingId(id) && all[id]?.deletedAt == null) all[id] = { deletedAt };
+                }
+                return JSON.stringify(this.trim(all));
+            });
+            if (!ok) throw new Error('Reading progress write failed');
         },
 
         // 只提交本次阅读或导入的记录，避免把旧缓存中已淘汰的作品带回来。
-        merge(records, preserveExisting = false) {
+        merge(records, preserveExisting = false, save = null) {
             if (!records || typeof records !== 'object' || Array.isArray(records)) return 0;
             const incoming = this.parse(records);
+            if (!Object.keys(incoming).length) return 0;
             let merged = 0;
-            GMCompat.updateValue(READING_MODE_PROGRESS_KEY, raw => {
-                const all = this.parse(raw);
+            const result = GMCompat.updateValue(READING_MODE_PROGRESS_KEY, raw => {
+                const all = this.parse(raw, true);
+                // 上一次保存可能仍在排队。到实际提交时才知道是否需要重试。
+                const repeated = save && this.lastSave?.sessionId === save.sessionId
+                    && this.lastSave.id === save.id && this.lastSave.page === save.page;
                 merged = 0;
                 for (const [galleryId, record] of Object.entries(incoming)) {
                     const existing = all[galleryId];
-                    if (existing && (preserveExisting || existing.updatedAt > record.updatedAt)) continue;
+                    if (existing && (preserveExisting || repeated || existing.updatedAt > record.updatedAt
+                        || existing.deletedAt > record.updatedAt || (!save && existing.deletedAt === record.updatedAt))) continue;
                     all[galleryId] = record;
                     merged++;
                 }
                 return merged ? JSON.stringify(this.trim(all)) : undefined;
-            }, { optimistic: true });
+            }, { optimistic: true, keepInMemory: true });
+            if (save) {
+                const committed = ok => { if (ok) this.lastSave = save; };
+                if (typeof result?.then === 'function') result.then(committed);
+                else committed(result);
+            }
             return merged;
         }
     };
@@ -110,12 +145,12 @@
         let loading;
 
         function normalize(input) {
-            if (typeof input?.galleryId !== 'string' && typeof input?.galleryId !== 'number') return null;
+            if (!validReadingId(input?.galleryId)) return null;
             const galleryId = String(input.galleryId);
             const total = readingNumber(input.total ?? 0);
             const lastOpenedAt = readingNumber(input.lastOpenedAt ?? 0);
             const readLaterAt = readingNumber(input.readLaterAt ?? 0);
-            if (!/^[1-9]\d*$/.test(galleryId) || !Number.isSafeInteger(total) || total < 0
+            if (!Number.isSafeInteger(total) || total < 0
                 || !validReadingTimestamp(lastOpenedAt) || !validReadingTimestamp(readLaterAt)) return null;
             const languageIds = Array.isArray(input.languageIds) ? input.languageIds : [];
             return {
@@ -188,7 +223,7 @@
                 return recent(await read());
             },
             async get(galleryId) {
-                if (!/^[1-9]\d*$/.test(galleryId)) return null;
+                if (!validReadingId(galleryId)) return null;
                 return (await read()).entries[galleryId] || null;
             },
             async upsert(summary) {
@@ -201,11 +236,33 @@
                 }) ?? null;
             },
             async remove(galleryId) {
+                if (!validReadingId(galleryId)) return false;
                 return await update(({ entries }) => {
                     if (!Object.hasOwn(entries, galleryId)) return;
                     delete entries[galleryId];
                     return true;
                 }) ?? false;
+            },
+            clearTab(ids, tab) {
+                return update(({ entries }) => {
+                    let changed = false;
+                    for (const id of ids) {
+                        if (!validReadingId(id)) continue;
+                        const item = entries[id];
+                        if (!item) continue;
+                        // 弹窗只提供目标 ID。是否仍需保留摘要以本次事务里的标记为准。
+                        if (tab === 'later') {
+                            if (!item.readLater) continue;
+                            item.readLater = false;
+                            item.readLaterAt = Math.max(Date.now(), item.readLaterAt + 1);
+                        } else {
+                            if (item.readLater) continue;
+                            delete entries[id];
+                        }
+                        changed = true;
+                    }
+                    return changed || undefined;
+                });
             },
             clear() {
                 return update(state => {
@@ -227,7 +284,7 @@
                 return recent(await read()).filter(item => item.readLater).sort((a, b) => b.readLaterAt - a.readLaterAt);
             },
             async toggleReadLater(galleryId, summary = {}) {
-                if (!/^[1-9]\d*$/.test(galleryId)) return null;
+                if (!validReadingId(galleryId)) return null;
                 return await update(({ entries }) => {
                     const current = entries[galleryId];
                     const item = normalize({
@@ -256,7 +313,7 @@
         };
     })();
 
-    // 列表封面上的阅读进度角标：与详情页按钮一致，读到第 2 页及以后才显示。
+    // 列表封面上的阅读进度角标，单页作品读到第一页即已读完。
     function applyReadingProgressBadges(context, targetId = '') {
         const galleries = Array.isArray(context) ? context : getGalleryNodes(context);
         if (!galleries.length) return;
@@ -269,7 +326,8 @@
             const record = id ? all[id] : null;
             const page = Number(record?.page) || 0;
             let badge = cover.querySelector('.nh-read-progress');
-            if (page <= 1) {
+            const state = ReadingModeStorage.getReadingState(record);
+            if (state === 'unread') {
                 badge?.remove();
                 return;
             }
@@ -282,7 +340,7 @@
                 cover.appendChild(badge);
             }
             const total = Number(record.total) || 0;
-            const finished = total > 0 && page >= total;
+            const finished = state === 'finished';
             badge.classList.toggle('is-finished', finished);
             badge.textContent = finished
                 ? getUIText('reading_progress_finished')

@@ -3,6 +3,7 @@
         queue: [],
         queuedMap: new Map(),
         lookups: new Map(),
+        storeReads: new Map(),
         inFlight: new Map(),
         processing: false,
         lastRequestTime: 0,
@@ -48,12 +49,42 @@
             }
         },
 
+        isRateLimited() {
+            return this.rateLimitedUntil > GalleryMetaTransport.now();
+        },
+
         async waitForWindowSlot() {
-            this.pruneRecentRequests();
-            if (this.recentRequests.length < this.maxRequestsPerWindow) return;
-            const oldest = this.recentRequests[0];
-            const waitMs = Math.max(0, this.requestWindowMs - (GalleryMetaTransport.now() - oldest)) + 10;
-            await GalleryMetaTransport.sleep(waitMs);
+            // 等待窗口期间列表或热门接口仍可能延长冷却，唤醒后重新判断。
+            while (true) {
+                const now = GalleryMetaTransport.now();
+                this.pruneRecentRequests(now);
+                const windowEnd = this.recentRequests.length >= this.maxRequestsPerWindow
+                    ? this.recentRequests[0] + this.requestWindowMs + 10 : 0;
+                const until = Math.max(windowEnd, this.rateLimitedUntil, this.lastRequestTime + this.minInterval);
+                if (until <= now) return;
+                await GalleryMetaTransport.sleep(until - now);
+            }
+        },
+
+        // 冷却期的列表预热只读本地，和角标、详情请求共享 IDB 查询。
+        readStored(id) {
+            const storeGeneration = GalleryMetaStore.generation;
+            const pending = this.storeReads.get(id);
+            if (pending?.storeGeneration === storeGeneration) return pending.promise;
+            const generation = PageMetaResolver.generation;
+            const promise = GalleryMetaStore.get(id).then(stored => {
+                const current = cache.get(id);
+                if (current) return current;
+                if (!stored || storeGeneration !== GalleryMetaStore.generation) return null;
+                cache.set(id, stored);
+                PageMetaResolver.rememberResolvedMeta(id, stored, generation);
+                RuntimeMetrics.storeHit++;
+                return stored;
+            }).finally(() => {
+                if (this.storeReads.get(id)?.promise === promise) this.storeReads.delete(id);
+            });
+            this.storeReads.set(id, { promise, storeGeneration });
+            return promise;
         },
 
         // 视口预取直接调用 enqueue。公开 get 显式传入 normal 或 interactive。
@@ -86,20 +117,12 @@
 
         // 本地查询按 id 共享，不占用网络队列、窗口额度或 429 休眠时间。
         async resolveOrQueue(task) {
-            const { id, storeGeneration } = task;
-            const generation = PageMetaResolver.generation;
+            const { id } = task;
             try {
-                const stored = await GalleryMetaStore.get(id);
-                const current = cache.get(id);
-                if (current) return current;
-                if (stored && storeGeneration === GalleryMetaStore.generation) {
-                    cache.set(id, stored);
-                    PageMetaResolver.rememberResolvedMeta(id, stored, generation);
-                    RuntimeMetrics.storeHit++;
-                    return stored;
-                }
+                const stored = await this.readStored(id);
+                if (stored) return stored;
                 // 预取已执行 prewarm。429 期间的详情未命中直接排队，不旁路发起列表请求。
-                if (task.priority !== 'prefetch' && this.rateLimitedUntil <= GalleryMetaTransport.now()) {
+                if (task.priority !== 'prefetch' && !this.isRateLimited()) {
                     const meta = await PageMetaResolver.resolve(id);
                     if (isCompleteMeta(meta, id)) {
                         RuntimeMetrics.cacheHit++;
@@ -152,15 +175,15 @@
                 maxHeaderBackoffMs: this.maxHeaderBackoffMs
             });
             this.minInterval = next.minInterval;
-            this.rateLimitedUntil = next.rateLimitedUntil;
-            this.lastRateLimitDelayMs = next.lastRateLimitDelayMs;
+            this.lastRateLimitDelayMs = next.lastRateLimitDelayMs || 5000;
+            this.rateLimitedUntil = Math.max(next.rateLimitedUntil, now + this.lastRateLimitDelayMs);
             this.logRateLimitWarning(now);
         },
 
         async fetchMeta(id, storeGeneration = GalleryMetaStore.generation) {
             const generation = PageMetaResolver.generation;
             const controller = GalleryMetaTransport.createAbortController();
-            const timeoutId = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+            let timeoutId;
             try {
                 const endpoints = [
                     API_ENDPOINTS.galleryV2(id),
@@ -171,11 +194,19 @@
                 for (let index = 0; index < endpoints.length; index++) {
                     const endpoint = endpoints[index];
                     if (index === 0) await Config.refreshCredentials();
+                    // 每一次 HTTP 都占用窗口额度，等待配额不消耗响应超时。
+                    do {
+                        await this.waitForWindowSlot();
+                    } while (this.isRateLimited());
+                    this.lastRequestTime = GalleryMetaTransport.now();
+                    this.recentRequests.push(this.lastRequestTime);
+                    timeoutId = setTimeout(() => controller.abort(), this.requestTimeoutMs);
                     const res = await GalleryMetaTransport.fetch(endpoint, {
                         signal: controller.signal,
                         headers: buildNhentaiApiHeaders(endpoint)
                     });
                     if (res.status === 404 && index < endpoints.length - 1) {
+                        clearTimeout(timeoutId);
                         continue;
                     }
                     if (res.status === 429) {
@@ -226,16 +257,7 @@
             this.processing = true;
 
             while (this.queue.length > 0) {
-                let now = GalleryMetaTransport.now();
-                if (this.rateLimitedUntil > now) {
-                    await GalleryMetaTransport.sleep(this.rateLimitedUntil - now);
-                    now = GalleryMetaTransport.now();
-                }
-                const timeSinceLast = now - this.lastRequestTime;
-
-                if (timeSinceLast < this.minInterval) {
-                    await GalleryMetaTransport.sleep(this.minInterval - timeSinceLast);
-                }
+                // 休眠时任务继续留在队列里，允许交互请求提升优先级。
                 await this.waitForWindowSlot();
 
                 const { id } = this.queue.shift();
@@ -248,8 +270,6 @@
                     continue;
                 }
 
-                this.pruneRecentRequests();
-                this.recentRequests.push(GalleryMetaTransport.now());
                 const requestPromise = this.fetchMeta(id, queued.storeGeneration);
                 this.inFlight.set(id, requestPromise);
 

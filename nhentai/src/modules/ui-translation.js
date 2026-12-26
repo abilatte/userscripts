@@ -452,6 +452,7 @@
     }
 
     function runUITranslation(context = document) {
+        hideNavbarPromotions(context);
         if (!Config.get('enableTranslation')) return;
         const loc = window.location.href;
         const indexNamespace = getIndexPageNamespace();

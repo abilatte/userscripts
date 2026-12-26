@@ -179,6 +179,7 @@
                         const mark = document.createElement('span');
                         mark.className = 'nh-related-badge';
                         mark.textContent = label('explore_same_artist', '同作者', 'Same artist');
+                        mark.title = mark.textContent;
                         card.append(mark);
                     }
                 }

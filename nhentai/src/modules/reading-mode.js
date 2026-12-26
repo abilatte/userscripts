@@ -183,7 +183,10 @@
         },
 
         setAdjustmentsVisible(visible) {
-            if (visible) this.view.setFailuresVisible(false);
+            if (visible) {
+                this.stopAutoScroll();
+                this.view.setFailuresVisible(false);
+            }
             this.view.adjustmentsNode.parentElement.classList.toggle('is-adjusting', visible);
             this.view.adjustmentsNode.hidden = !visible;
             this.view.adjustButtonNode.setAttribute('aria-expanded', String(visible));
@@ -281,10 +284,7 @@
 
         rememberResizeAnchor() {
             if (this.viewportChanged()) return;
-            const page = this.pagesRoot?.children[this.currentPage - 1];
-            if (!page?.offsetHeight) return;
-            const ratio = (this.scrollContainer.scrollTop - page.offsetTop) / page.offsetHeight;
-            this.resizeAnchor = { page, ratio: Math.max(0, Math.min(1, ratio)) };
+            this.resizeAnchor = this.capturePosition();
         },
 
         viewportChanged() {
@@ -512,6 +512,11 @@
             this.scheduleToolsAutoHide();
         },
 
+        hasBlockingModalAboveReader(sourceDialog = null) {
+            return !!document.getElementById('nh-settings-overlay') || queryAll(document, 'dialog[open]')
+                .some(dialog => dialog !== sourceDialog && !this.overlay?.contains(dialog));
+        },
+
         bindCloseWatcher() {
             if (typeof CloseWatcher !== 'function') return;
             try {
@@ -520,7 +525,7 @@
                     if (this.closeWatcher !== watcher) return;
                     this.closeWatcher = null;
                     try {
-                        this.requestClose();
+                        if (!this.hasBlockingModalAboveReader()) this.requestClose();
                     } finally {
                         // close 事件后 watcher 已失效，抽屉收起异常时也要继续接收系统请求。
                         if (this.isOpen()) this.bindCloseWatcher();
@@ -732,7 +737,9 @@
 
         scrollbarGeometry() {
             const track = this.view.scrollbarTrack.clientHeight;
-            const { scrollTop, scrollHeight, clientHeight } = this.scrollContainer;
+            const { scrollTop, clientHeight } = this.scrollContainer;
+            // 轨道只表示正文页。进入收尾区时滑块停在底端，收尾区高度变化不影响拖动比例。
+            const scrollHeight = this.readingHeight();
             const max = Math.max(0, scrollHeight - clientHeight);
             const ratio = max ? Math.max(0, Math.min(1, scrollTop / max)) : 0;
             const height = max ? Math.min(track, Math.max(20, track * clientHeight / scrollHeight)) : track;
@@ -792,7 +799,7 @@
 
         capturePosition() {
             const page = this.currentPage;
-            const figure = this.pagesRoot.children[page - 1];
+            const figure = this.pagesRoot?.children[page - 1];
             if (!figure?.offsetHeight) return null;
             // 当前页按视口上部判定，页首还在视口内时保留负偏移，返回时才能对齐同一屏。
             return { page, ratioWithinPage: (this.scrollContainer.scrollTop - figure.offsetTop) / figure.offsetHeight };
@@ -824,7 +831,20 @@
             this.view.showJumpBack(this.jumpStack.at(-1)?.page);
         },
 
-        scrollToPage(pageNumber, behavior = 'auto', ratioWithinPage = 0) {
+        restoredScrollTop(index, ratio) {
+            const pages = this.pagesRoot.children;
+            const page = pages[index];
+            const height = this.scrollContainer.clientHeight;
+            const end = Math.max(0, this.readingHeight() - height);
+            // 与 findReadingPage 的翻页阈值一致。旧视口下短尾页的负偏移可能跨过好几页。
+            const boundary = i => Math.ceil(pages[i].offsetTop - Math.min(height / 3, pages[i - 1].offsetHeight / 2));
+            const min = index ? Math.min(end, boundary(index)) : 0;
+            // 正文底部最后 1px 已判为尾页，其他页要停在该阈值之前。
+            const max = index === pages.length - 1 ? end : Math.min(end - 2, boundary(index + 1) - 1);
+            return Math.max(0, min, Math.min(max, page.offsetTop + ratio * page.offsetHeight));
+        },
+
+        scrollToPage(pageNumber, behavior = 'auto', ratioWithinPage = null) {
             const normalized = Math.max(1, Math.min(this.totalPages, Math.round(Number(pageNumber)) || 1));
             const target = this.pagesRoot.children[normalized - 1];
             if (!target) return;
@@ -833,8 +853,8 @@
             this.view.updateActiveScrollbarItem(normalized);
             this.scheduleSaveProgress();
             const scroller = this.scrollContainer;
-            const offset = ratioWithinPage ? ratioWithinPage * target.offsetHeight : 0;
-            scroller.scrollTo({ top: target.offsetTop + offset, behavior });
+            const top = ratioWithinPage == null ? target.offsetTop : this.restoredScrollTop(normalized - 1, ratioWithinPage);
+            scroller.scrollTo({ top, behavior });
             // 跳转后再按实际视口保留可见页，避免保留上一屏的排队请求。
             if (!this.isDraggingScrollbar) this.images.primeNearbyImages(normalized - 1, 'jump');
             this.updateScrollbarThumb();
@@ -932,8 +952,7 @@
         },
 
         handleKeydown(event) {
-            if (document.getElementById('nh-settings-overlay')) return;
-            if (!ReadingMode.isOpen() || !ReadingMode.scrollContainer) return;
+            if (!this.isOpen() || !this.scrollContainer || this.hasBlockingModalAboveReader()) return;
 
             if (event.isComposing || event.keyCode === 229) return;
             const consume = () => {
@@ -951,14 +970,15 @@
                 return;
             }
 
+            const panel = this.view.failurePanel?.hidden === false ? this.view.failurePanel
+                : this.view.adjustmentsNode?.hidden === false ? this.view.adjustmentsNode : null;
             if (event.key === 'Tab') {
                 this.showTools();
-                const panel = this.view.failurePanel;
-                const controls = queryAll(panel.hidden ? this.view.toolRoot : panel, 'button:enabled, input:enabled')
+                const controls = queryAll(panel || this.view.toolRoot, 'button:enabled, input:enabled')
                     .filter(node => node.getClientRects().length);
                 // 页内重试和收尾操作仅在当前视口参与 Tab，避免从开头跳到几百页后。
-                if (panel.hidden) {
-                    if (!this.view.jumpBack.inert && this.view.adjustmentsNode.hidden) {
+                if (!panel) {
+                    if (!this.view.jumpBack.inert) {
                         controls.push(this.view.returnButton, this.view.dismissReturnButton);
                     }
                     const { top, bottom } = this.scrollContainer.getBoundingClientRect();
@@ -971,6 +991,16 @@
                 consume();
                 const next = event.shiftKey ? (index <= 0 ? controls.length - 1 : index - 1) : (index + 1) % controls.length;
                 controls[next]?.focus();
+                return;
+            }
+            if (panel) {
+                const activate = [' ', 'Space', 'Spacebar', 'Enter'].includes(event.key);
+                if (panel.contains(event.target) && (isEditableKeyTarget(event.target)
+                    || (activate && event.target.closest?.('button')))) return;
+                if (activate && panel === this.view.adjustmentsNode && event.target === this.view.adjustButtonNode) return;
+                const navigate = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'PageUp', 'PageDown', 'Home', 'End'];
+                const shortcut = !event.ctrlKey && !event.metaKey && !event.altKey && /^[af]$/i.test(event.key);
+                if (activate || navigate.includes(event.key) || shortcut) consume();
                 return;
             }
             if (event.key === ' ' && event.target.closest?.('button')) return;
@@ -1267,6 +1297,10 @@
 
             // 对象身份区分 A → B → A 的不同请求，旧请求也不能清掉新按钮的加载态。
             const request = { galleryId, source, route: location.href };
+            // 灯箱和阅读中心要等阅读器接管滚动锁才会关闭。仅放行发起交接时已打开的同一节点。
+            const sourceId = source === 'preview' ? 'nh-preview-modal' : source === 'library' ? 'nh-library-overlay' : null;
+            const sourceNode = sourceId && document.getElementById(sourceId);
+            const sourceDialog = sourceNode?.open ? sourceNode : null;
             this.pendingOpen = request;
             const isCurrent = () => this.pendingOpen === request && this.isEnabled()
                 && request.route === location.href
@@ -1279,6 +1313,7 @@
                 if (!isCurrent()) return;
                 const meta = await GalleryMeta.get(galleryId, { priority: 'interactive' });
                 if (!isCurrent()) return;
+                if (this.hasBlockingModalAboveReader(sourceDialog)) return false;
                 if (!meta?.pages?.length) {
                     showToast(getUIText('reading_mode_open_failed'), { type: 'error' });
                     return;
@@ -1305,7 +1340,6 @@
                         view.measureScrollbarItems();
                         this.updateScrollbarThumb();
                     }
-                    if (entries.some(entry => entry.target === view.endNode)) this.updateScrollbarThumb();
                     // 轨道独立于工具栏，仅在视口变化或切换紧凑布局时重新测量。
                     if (entries.some(entry => entry.target === this.view.scrollbarTrack)) {
                         if (!this.view.scrollbarTrack.clientHeight) {
@@ -1320,8 +1354,8 @@
                     if (this.viewportChanged()) {
                         this.pauseImages();
                         const anchor = this.resizeAnchor;
-                        if (anchor?.page.offsetHeight) {
-                            this.scrollContainer.scrollTop = anchor.page.offsetTop + anchor.ratio * anchor.page.offsetHeight;
+                        if (anchor?.page === this.currentPage) {
+                            this.scrollContainer.scrollTop = this.restoredScrollTop(anchor.page - 1, anchor.ratioWithinPage);
                             this.layoutScrollTop = this.scrollContainer.scrollTop;
                         }
                         this.resumeImages(140);
@@ -1331,7 +1365,6 @@
                 });
                 this.resizeObserver.observe(this.scrollContainer);
                 this.resizeObserver.observe(this.pagesRoot);
-                this.resizeObserver.observe(this.view.endNode);
                 this.resizeObserver.observe(this.view.scrollbarTrack);
                 this.bindKeydown();
                 this.bindPopstate();

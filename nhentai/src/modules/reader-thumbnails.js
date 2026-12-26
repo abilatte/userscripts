@@ -180,13 +180,39 @@
             this.pump();
         }
 
+        trustedThumbnailUrl(candidate) {
+            if (typeof candidate !== 'string') return '';
+            const value = candidate.trim();
+            if (!value || /[\\\x00-\x1f]/.test(value) || value.startsWith('//')) return '';
+            try {
+                const url = new URL(value, location.href);
+                if (url.username || url.password) return '';
+                if (!/^[a-z][a-z\d+.-]*:/i.test(value)) {
+                    // 先解析相对路径，避免页面的 <base> 把请求引到站外。
+                    return url.origin === location.origin ? url.href : '';
+                }
+                if (!/^https:\/\//i.test(value) || url.protocol !== 'https:' || url.port) return '';
+                if (/^t\d*\.nhentai\.net$/.test(url.hostname)) return url.href;
+                // CDN 配置也可能来自页面数据，只允许站方域名下明确配置的缩略图源。
+                if (!url.hostname.endsWith('.nhentai.net')) return '';
+                return CDN.thumbServers?.some(server => typeof server === 'string'
+                    && server.replace(/\/+$/, '') === url.origin) ? url.href : '';
+            } catch {
+                return '';
+            }
+        }
+
         thumbnailUrl(page) {
             const data = this.pages[page - 1];
             const path = typeof data?.thumbnail === 'string' ? data.thumbnail.trim() : '';
             if (!path || path === data.path) return '';
             try {
-                const url = buildThumbCandidateUrls(path)[0];
-                return url !== data.path ? url : '';
+                for (const candidate of buildThumbCandidateUrls(path)) {
+                    if (candidate === data.path) continue;
+                    const url = this.trustedThumbnailUrl(candidate);
+                    if (url && url !== data.path) return url;
+                }
+                return '';
             } catch {
                 // 页面提供的 CDN 接口可能失效。保留页码，不让它打断正文的状态更新。
                 return '';

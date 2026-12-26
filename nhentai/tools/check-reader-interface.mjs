@@ -175,6 +175,33 @@ const readerSource = ['reader-policy', 'reader-view', 'reader-images', 'reading-
     mode.syncCurrentPage();
     assert.equal(mode.currentPage, 3);
     console.log('[PASS] 短尾页定位、收尾区内保存、自动滚动等图后平滑恢复并停在正文底部');
+
+    // 竖屏下最后一张短横页仅在屏幕底部，保存的负偏移在横屏中会跨越多页。
+    const mixed = Array.from({ length: 500 }, (_, i) => ({
+        offsetTop: i * 300, offsetHeight: i === 499 ? 100 : 300, dataset: { pageNumber: String(i + 1) }
+    }));
+    view.pagesRoot = { children: mixed, offsetHeight: 149800 };
+    view.showJumpBack = () => {};
+    view.totalPages = mode.totalPages = mode.currentPage = 500;
+    Object.assign(scroller, { scrollTop: 149000, scrollHeight: 150050, scrollTo({ top }) { this.scrollTop = top; } });
+    mode.jumpToPage(100);
+    assert.equal(mode.jumpStack[0].ratioWithinPage, -7);
+    scroller.clientHeight = 390;
+    mixed[499].offsetHeight = 95;
+    view.pagesRoot.offsetHeight = 149795;
+    scroller.scrollHeight = 150045;
+    assert.equal(findReadingPage(mixed, 149700 - 7 * 95, 390, 149795), 498);
+    mode.returnFromJump();
+    assert.equal(scroller.scrollTop, 149405);
+    assert.equal(findReadingPage(mixed, scroller.scrollTop, 390, 149795), 500);
+    mode.layoutScrollTop = null;
+    mode.syncCurrentPage();
+    assert.equal(mode.currentPage, 500);
+    scroller.scrollTop = mixed[199].offsetTop - 100;
+    mode.jumpToPage(350);
+    mode.returnFromJump();
+    assert.equal(scroller.scrollTop, mixed[199].offsetTop - 100, '仍在页码范围内的负偏移应精确恢复');
+    console.log('[PASS] 横竖屏切换后按新视口恢复 500 页尾页、保留有效的页内偏移');
 }
 
 // 可选 --jsdom <本地模块目录>，离线挂载源码验证 DOM 结构、焦点和点击，不依赖打包产物。
@@ -190,7 +217,7 @@ if (domFlag !== -1) {
     let detail = false;
     const env = {
         window, document, URL, getUIText: key => key, Config: { get: () => lang },
-        AbortController: window.AbortController, clearTimeout,
+        AbortController: window.AbortController, setTimeout, clearTimeout,
         ImageLoader: {
             snapshot: () => ({ readerLimit: 2 }), setReaderLimit() {},
             subscribe(path) {
@@ -282,6 +309,7 @@ let now=10000;
 const events=[];
 const readerContext=vm.createContext({
     Date:{now:()=>now}, window:{}, document:{body:{contains:()=>true}, getElementById:()=>null},
+    queryAll: () => [],
     setTimeout:(_,delay)=>{events.push(delay);return 1;}, clearTimeout(){}
 });
 const reader=vm.runInContext(fs.readFileSync('src/modules/reading-mode.js','utf8')+'\nReadingMode',readerContext);
@@ -338,7 +366,54 @@ press('Escape',{},false);
 press('ArrowRight',{},false);
 assert.deepEqual(events, []);
 readerContext.document.getElementById = () => null;
+const externalDialog = {}, internalDialog = {};
+reader.view.overlay.contains = node => node === internalDialog;
+readerContext.queryAll = (root, selector) => {
+    assert.equal(root, readerContext.document);
+    assert.equal(selector, 'dialog[open]');
+    return [internalDialog, externalDialog];
+};
+for (const key of ['Escape', 'ArrowDown', 'PageUp', 'A', 'F', 'Tab']) press(key, {}, false);
+assert.deepEqual(events, []);
+readerContext.queryAll = () => [internalDialog];
+assert.equal(reader.hasBlockingModalAboveReader(), false);
+readerContext.queryAll = () => [];
 console.log('[PASS] 设置面板打开时阅读器不消费 Esc 和翻页键');
+{
+    const input = { closest: s => s === 'input' };
+    const button = { closest: s => s === 'button', getClientRects: () => [1], focus() { this.focused = true; } };
+    const controls = [button, input];
+    readerContext.isEditableKeyTarget = node => node === input;
+    reader.view.failurePanel = { hidden: true };
+    for (const panel of [reader.view.failurePanel, reader.view.adjustmentsNode]) {
+        panel.hidden = false;
+        panel.contains = node => controls.includes(node);
+        for (const key of ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','PageUp','PageDown','Home','End','a','A','F','f',' ']) {
+            press(key, {}, true);
+            press(key, { target: { closest: () => true } }, true);
+        }
+        press(' ', { shiftKey: true }, true);
+        press('Space', {}, true);
+        press('Enter', {}, true);
+        press('Enter', { target: button }, false);
+        press(' ', { target: button }, false);
+        for (const key of ['ArrowDown', 'End', 'a']) press(key, { target: input }, false);
+        assert.deepEqual(events, []);
+        readerContext.queryAll = (root, selector) => {
+            if (selector === 'dialog[open]') return [];
+            assert.equal(root, panel);
+            return [button];
+        };
+        press('Tab', {}, true);
+        assert.ok(button.focused);
+        button.focused = false;
+        events.length = 0;
+        readerContext.queryAll = () => [];
+        panel.hidden = true;
+    }
+    readerContext.isEditableKeyTarget = () => false;
+    console.log('[PASS] 失败浮层和调整抽屉隔离阅读键、保留内部编辑、按钮空格和 Tab 循环');
+}
 press('Escape', {isComposing:true}, false);
 press('Escape', {keyCode:229}, false);
 for (const key of ['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Home','End']) {
@@ -490,6 +565,21 @@ console.log('[PASS] 阅读设置迁移、进度合并、容量上限与横竖页
         constructor() { watchers.push(this); }
         destroy() { this.destroyed = true; }
     };
+    for (const settings of [true, false]) {
+        readerContext.document.getElementById = id => settings && id === 'nh-settings-overlay' ? {} : null;
+        readerContext.queryAll = () => settings ? [] : [externalDialog];
+        reader.view.overlay.contains = () => false;
+        reader.bindCloseWatcher();
+        const old = reader.closeWatcher;
+        const before = events.length;
+        old.onclose();
+        assert.ok(reader.isOpen() && reader.closeWatcher && old !== reader.closeWatcher);
+        assert.equal(events.length, before, '上层弹窗存在时系统关闭事件不得传到底层');
+        reader.unbindCloseHandlers();
+    }
+    watchers.length = 0;
+    readerContext.document.getElementById = () => null;
+    readerContext.queryAll = () => [];
     reader.view.adjustmentsNode.hidden = false;
     reader.close = () => { reader.view = null; reader.unbindCloseHandlers(); };
     reader.bindCloseWatcher();

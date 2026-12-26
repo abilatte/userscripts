@@ -69,8 +69,14 @@
         };
 
         return new MutationObserver((mutations) => {
+            const menus = new Set();
             mutations.forEach(mutation => {
                 if (isManagedMutation(mutation.target)) return;
+                // 移动菜单可能单独挂载，左侧菜单的指纹不会随之变化。
+                if (mutation.type === 'childList' || mutation.attributeName === 'href') {
+                    const menu = mutation.target.closest?.('nav, .menu, .dropdown-menu');
+                    if (menu) menus.add(menu);
+                }
                 if (mutation.type === 'childList' && mutation.target.matches?.('.acc-page .tag-list')) {
                     pendingNodes.add(mutation.target.closest('.acc-page'));
                 }
@@ -121,12 +127,14 @@
                     // 无限滚动追加的节点已在 appendLoadedPage 中增强过，避免每追加一页都触发整页全量刷新。
                     if (node.dataset?.nhInfiniteAppended === '1') return;
                     if (isManagedMutation(node)) return;
+                    if (node.matches?.('.dropdown-menu, ul.menu')) menus.add(node);
                     if (node.nodeType === 1 && isGalleryRelatedNode(node)) {
                         pendingNodes.add(node);
                     }
                 });
             });
 
+            for (const menu of menus) hideNavbarPromotions(menu);
             if (!pendingNodes.size) return;
             clearTimeout(observerTimeout);
             observerTimeout = setTimeout(() => {
@@ -312,7 +320,7 @@
     }
 
     function bindGlobalInteractions() {
-        const refresh = debounce(remountPreviews, 40);
+        const refresh = debounce(refreshPreviewLayout, 40);
         previewWide.addEventListener('change', refresh);
         previewPointer.addEventListener('change', refresh);
         document.addEventListener('keydown', handlePreviewKeyNavigation);
@@ -416,6 +424,7 @@
 
     const Bootstrap = {
         runSyncPhase() {
+            bindPreviewOwnership();
             initCoreUI();
             initPageMetaFeatures();
             initRouteWatcher();

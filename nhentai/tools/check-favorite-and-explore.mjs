@@ -116,15 +116,17 @@ function fixture(pathname = '/g/42/') {
     const data = {};
     Object.assign(window, { location, nhentai_data_v1: data, scrollTo() {}, scrollY: 0, scrollX: 0 });
     const calls = [], replies = [], storage = new Map(), toasts = [];
+    const clock = { now: Date.now() };
     const config = { settingsLanguage: 'zh', apiKey: '' };
     const env = vm.createContext({
         document: doc, window, location, console, crypto, URL, setTimeout, clearTimeout, AbortController,
+        Date: class extends Date { static now() { return clock.now; } },
         Config: { get: key => config[key] }, GMCompat: { watchValues() {}, getValue: key => storage.get(key),
             async refreshValues() {}, hasReadError: () => false,
             async updateValue(key, edit) { storage.set(key, edit(storage.get(key))); return true; } },
         async fetch(endpoint, options) {
             const { method, headers, credentials, signal } = options;
-            calls.push({ endpoint, method, auth: headers.Authorization, credentials, signal });
+            calls.push({ endpoint, method, auth: headers?.Authorization, credentials, signal, mode: options.mode });
             const reply = replies.shift();
             if (!reply) throw new Error('Unexpected request');
             return await reply;
@@ -137,13 +139,18 @@ function fixture(pathname = '/g/42/') {
         ResizeObserver: class { observe() {} unobserve() {} },
         requestAnimationFrame: fn => fn(),
         getUIText: key => key, getSettingsLanguage: () => config.settingsLanguage,
-        GALLERY_SELECTORS: { coverLink: 'a.cover' },
+        GALLERY_SELECTORS: { coverLink: 'a.cover', gallery: '.gallery', listContainer: '.index-container, #favcontainer, .gallery-grid',
+            pagination: '.pagination, section.pagination' },
+        API_ENDPOINTS: { blacklist: '/api/v2/blacklist', blacklistIds: '/api/v2/blacklist/ids' },
+        LANG_IDS: { CHINESE: 1, ENGLISH: 2, JAPANESE: 3 },
+        LANG_CLASS_MAP: { 1: ['lang-cn'], 2: ['lang-gb', 'lang-en'], 3: ['lang-jp'] },
         readerCss: '', previewCss: '', diagnosticsCss: '', exploreCss: read('styles/explore.css'),
         ReadingMode: { isEnabled: () => false, isOpen: () => false },
-        GalleryMeta: { get: async () => null }, supportsPopupPreview: () => true, releasePreviewImages() {}
+        supportsPopupPreview: () => true, releasePreviewImages() {}
     });
     for (const name of ['core-cache', 'dom-utils', 'nhentai-bridge', 'gallery-normalize', 'styles-utils',
-        'detail-blacklist', 'search-ui', 'content-translation', 'reader-progress', 'favorite-service', 'detail-explore', 'preview-modal']) {
+        'detail-blacklist', 'search-ui', 'content-translation', 'reader-progress', 'cdn-utils', 'infinite-scroll',
+        'gallery-meta-queue-policy', 'gallery-meta', 'favorite-service', 'detail-explore', 'preview-modal']) {
         const filename = 'modules/' + name + '.js';
         vm.runInContext(read(filename), env, { filename });
     }
@@ -152,8 +159,9 @@ function fixture(pathname = '/g/42/') {
         toasts.push(text);
         return new Element('div', 'nh-toast', text);
     };
-    const { service, explore, modal, cache } = vm.runInContext(
-        '({ service: FavoriteService, explore: DetailExplore, modal: PreviewModal, cache: galleryListMetaCache })', env);
+    const { service, explore, modal, cache, scroll } = vm.runInContext(
+        '({ service: FavoriteService, explore: DetailExplore, modal: PreviewModal, cache: galleryListMetaCache, scroll: InfiniteScroll })', env);
+    vm.runInContext('GalleryMeta', env).get = async () => null;
     function login(id = 7) {
         doc.cookie = 'access_token=fixture-' + id;
         data.user = { id };
@@ -167,7 +175,7 @@ function fixture(pathname = '/g/42/') {
         return deferred;
     }
     return { doc, $, body, window, data, config, login, env, location, calls, respond, delay, toasts,
-        service, explore, modal, cache, storage };
+        service, explore, modal, cache, storage, clock, replies, scroll };
 }
 
 {
@@ -259,7 +267,7 @@ function fixture(pathname = '/g/42/') {
 }
 
 {
-    const { service, config, delay, calls, respond, toasts } = fixture();
+    const { service, config, delay, calls, respond, toasts, clock } = fixture();
     config.apiKey = 'test-key';
     config.settingsLanguage = 'en';
     respond({ id: 9 });
@@ -281,6 +289,7 @@ function fixture(pathname = '/g/42/') {
     respond({}, 429);
     await a.onclick();
     assert.match(toasts.at(-1), /Too many/);
+    clock.now += 5000;
     respond({}, 403);
     await a.onclick();
     assert.match(toasts.at(-1), /denied/);
@@ -370,6 +379,387 @@ function gallery(id) {
     cover.append(new Element('img'), new Element('div', 'caption', 'Gallery ' + id));
     card.append(cover);
     return card;
+}
+
+const clickEvent = { preventDefault() {}, stopPropagation() {} };
+
+for (const source of ['bridge', 'nav']) {
+    const { service, config, body, calls, respond, login, scroll, toasts } = fixture('/user/favorites/');
+    if (source === 'bridge') login(7);
+    else {
+        const nav = new Element('nav'), link = new Element('a');
+        link.href = '/users/7/name/';
+        nav.append(link);
+        body.append(nav);
+    }
+    config.apiKey = 'other-user';
+    respond({ id: 9 });
+    const button = service.mountButton(42);
+    const card = gallery(42);
+    body.append(card);
+    await tick();
+    assert.equal(button.dataset.state, 'unknown');
+    await button.onclick();
+    await scroll.createRemoveFavoriteButton(card, '42').onclick(clickEvent);
+    assert.ok(card.isConnected);
+    assert.deepEqual(calls.map(c => c.endpoint), ['/api/v2/user']);
+    assert.match(toasts.at(-1), /账号.*不一致/);
+    console.log('[PASS] ' + source + ' 页面身份与 Key 归属不符，灯箱和追加卡片均不能跨账号写入');
+}
+
+{
+    const { service, login, scroll, calls, body, respond, toasts, delay } = fixture('/user/favorites/');
+    login();
+    const container = scroll.buildGalleryListContainerFromEntries([{ id: 42 }, { id: 43 }]);
+    body.append(container);
+    const [first, second] = container.children;
+    const button = first.querySelector('.remove-button');
+    const states = [];
+    service.subscribe(42, state => states.push(state));
+    respond({ error: 'denied' });
+    await button.onclick(clickEvent);
+    assert.ok(!button.disabled && first.isConnected && toasts.length);
+    assert.equal(service.getState(42), 'unknown');
+    const write = delay();
+    const removal = button.onclick(clickEvent);
+    await button.onclick(clickEvent);
+    assert.equal(service.getState(42), 'pending');
+    write.resolve(new Response(null, { status: 204 }));
+    await removal;
+    assert.ok(!first.isConnected);
+    assert.deepEqual(states, ['unknown', 'pending', 'unknown', 'pending', 'unfavorited']);
+    login(8);
+    await second.querySelector('.remove-button').onclick(clickEvent);
+    assert.ok(second.isConnected);
+    assert.match(toasts.at(-1), /切换/);
+    assert.deepEqual(calls.map(c => [c.endpoint, c.method]), [[url(42), 'DELETE'], [url(42), 'DELETE']]);
+    console.log('[PASS] 追加卡片显式取消只发 DELETE，失败保留卡片、成功同步订阅，切号后旧按钮失效');
+}
+
+for (const switchAccount of [false, true]) {
+    const { service, login, scroll, calls, body, respond, delay } = fixture('/user/favorites/');
+    login();
+    const card = gallery(42);
+    body.append(card);
+    const pending = delay();
+    const read = service.refresh(42);
+    await tick();
+    const click = scroll.createRemoveFavoriteButton(card, '42').onclick(clickEvent);
+    if (switchAccount) login(8);
+    else respond(null, 204);
+    pending.resolve(Response.json({ favorited: true }));
+    await Promise.all([read, click]);
+    assert.equal(card.isConnected, switchAccount);
+    assert.deepEqual(calls.map(c => c.method), switchAccount ? ['GET'] : ['GET', 'DELETE']);
+}
+console.log('[PASS] 取消收藏遇到在途查询时先等待，只对同一账号的已收藏结果发送 DELETE');
+
+for (const on of [false, true]) {
+    const { login, service, respond, replies, calls, toasts } = fixture();
+    login();
+    for (const bad of [Response.json({}), Response.json({ error: 'denied', favorited: !on }),
+        Response.json({ favorited: 1 }), new Response('invalid'), new Response(null, { status: 200 })]) {
+        respond({ favorited: on });
+        await service.refresh(42);
+        replies.push(bad);
+        assert.equal(await service.toggle(42), 'unknown');
+        assert.equal(service.getState(42), 'unknown');
+        assert.equal(calls.at(-1).method, on ? 'DELETE' : 'POST');
+    }
+    assert.equal(toasts.length, 5);
+    respond(null, 204);
+    assert.equal(await service.toggle(42), 'unknown');
+    assert.equal(calls.at(-1).method, 'GET');
+    console.log('[PASS] ' + (on ? 'DELETE' : 'POST') + ' 拒绝错误对象、缺字段、非布尔、无效 JSON 与空 200，204 不能确认 GET');
+}
+
+for (const [headers, ms] of [[{ 'Retry-After': '3' }, 3000], [{ 'RateLimit-Reset': '7' }, 7000], [{}, 5000]]) {
+    const { login, service, respond, replies, calls, clock, toasts } = fixture();
+    login();
+    respond({ favorited: true });
+    await service.refresh(42);
+    replies.push(new Response(null, { status: 429, headers }));
+    await service.refresh(43);
+    clock.now += ms - 1;
+    await Promise.all([service.refresh(44), service.remove(42), service.toggle(42)]);
+    assert.equal(calls.length, 2);
+    assert.equal(service.getState(42), 'favorited');
+    assert.equal(toasts.length, 4);
+    assert.ok(toasts.every(t => t.includes('频繁')));
+    clock.now++;
+    respond(null, 204);
+    assert.equal(await service.toggle(42), 'unfavorited');
+    assert.equal(calls.at(-1).method, 'DELETE');
+}
+console.log('[PASS] 收藏服务跨作品共享 Retry-After、RateLimit-Reset 和默认冷却，截止前 GET/写入均无请求');
+
+{
+    const { login, service, respond, delay } = fixture();
+    login();
+    const pending = delay();
+    const first = service.refresh(1);
+    await tick();
+    for (let id = 2; id <= 200; id++) {
+        respond({ favorited: true });
+        await service.refresh(id);
+    }
+    assert.equal(service.getState(2), 'favorited');
+    respond({ favorited: false });
+    await service.refresh(201);
+    assert.equal(service.getState(3), 'unknown');
+    assert.equal(service.getState(2), 'favorited');
+    assert.equal(service.toggle(1), first);
+    pending.resolve(Response.json({ favorited: true }));
+    assert.equal(await first, 'favorited');
+    console.log('[PASS] 收藏 LRU 只保留 200 项，读取提升顺序、在途操作不被淘汰');
+}
+
+function blacklistFixture() {
+    const f = fixture();
+    const { env, login, window, body, toasts } = f;
+    login();
+    window._n_app = { options: { blacklisted_tags: [5] } };
+    vm.runInContext(read('modules/gallery-runtime-bridge.js'), env);
+    const site = vm.runInContext('SiteBlacklist', env);
+    site.scheduleSync = () => {};
+    env.setTimeout = (fn, ms) => ms === 5000 ? 0 : setTimeout(fn, ms);
+    env.showToast = (text, options) => {
+        const el = new Element('div', 'toast', text);
+        body.append(el);
+        if (options.type === 'error') toasts.push(text);
+        return el;
+    };
+    env.bindSiteBlacklist();
+    return { ...f, site };
+}
+
+{
+    const { env, site, login, window, $, respond, calls, toasts, data, doc } = blacklistFixture();
+    await site.sync();
+    assert.deepEqual([...site.tagSet], [5]);
+    respond({});
+    await env.performQuickBlacklistChange(7, true, 'tag');
+    const undo = $('.nh-blacklist-undo');
+    assert.ok(undo.isConnected && site.tagSet.has(7));
+    const oldGeneration = site.accountGeneration;
+    login(8);
+    window.dispatchEvent(new Event('nhentai:update'));
+    assert.ok(!site.hasSyncedOnce && !site.tagSet.size && !undo.isConnected);
+    assert.match(toasts.at(-1), /账号.*失效/);
+    assert.equal(site.syncFromPage(), false, '不可从旧页面选项恢复上个账号的标签');
+    login(7);
+    window.dispatchEvent(new Event('focus'));
+    site.applyDiff([7]);
+    assert.ok(site.accountGeneration > oldGeneration);
+    await undo.onclick();
+    assert.equal(calls.length, 1);
+    assert.ok(site.tagSet.has(7));
+    delete data.user;
+    doc.cookie = '';
+    window.dispatchEvent(new Event('nhentai:update'));
+    assert.ok(!site.hasSyncedOnce && !site.tagSet.size);
+    console.log('[PASS] 账号切换和登出立即清空标签，切回原账号也无法复用旧撤销');
+}
+
+{
+    const { env, site, body, $, login, window, delay, calls, respond, clock } = blacklistFixture();
+    const nav = new Element('nav'), link = new Element('a');
+    link.href = '/users/7/name/';
+    nav.append(link);
+    body.append(nav);
+    respond([5]);
+    await site.sync();
+    assert.ok(site.hasSyncedOnce && site.tagSet.has(5));
+    const late = delay();
+    const change = env.performQuickBlacklistChange(8, true, 'name');
+    await tick();
+    link.href = '/users/8/other/';
+    window.observer.fire([{ target: link, addedNodes: [], removedNodes: [] }]);
+    assert.ok(!site.hasSyncedOnce && !site.tagSet.size);
+    late.resolve(Response.json({}));
+    await change;
+    assert.ok(!site.tagSet.size && !$('.nh-blacklist-undo'));
+    login(8);
+    const read = delay();
+    const oldSync = site.sync();
+    await tick();
+    login(9);
+    window.dispatchEvent(new Event('focus'));
+    read.resolve(Response.json([99]));
+    await oldSync;
+    assert.ok(!site.hasSyncedOnce && !site.tagSet.size);
+    login(8);
+    respond({});
+    await env.performQuickBlacklistChange(8, true, 'name');
+    const undo = $('.nh-blacklist-undo');
+    clock.now += 5000;
+    await undo.onclick();
+    assert.deepEqual(calls.map(c => c.method), ['GET', 'POST', 'GET', 'POST']);
+    assert.ok(site.tagSet.has(8));
+    console.log('[PASS] 导航身份变化、迟到的黑名单 GET/POST、超时撤销均不污染新会话');
+}
+
+{
+    const { env, site, login, calls, respond, $, toasts } = blacklistFixture();
+    await site.sync();
+    respond({});
+    await env.performQuickBlacklistChange(7, true, 'name');
+    respond({});
+    await $('.nh-blacklist-undo').onclick();
+    assert.deepEqual([...site.tagSet], [5]);
+    env.Config.refreshCredentials = async () => login(8);
+    await env.performQuickBlacklistChange(9, true, 'name');
+    assert.equal(calls.length, 2);
+    assert.match(toasts.at(-1), /账号.*失效/);
+    console.log('[PASS] 正常撤销仅反转单项，刷新凭据时切号可在 fetch 前中止');
+}
+
+{
+    const { env, site, data, doc, calls, respond, $, toasts } = blacklistFixture();
+    doc.cookie = '';
+    delete data.user;
+    respond({ id: 7 });
+    respond({});
+    await env.performQuickBlacklistChange(7, true, 'name');
+    assert.ok(site.tagSet.has(7));
+    respond({ id: 8 });
+    await $('.nh-blacklist-undo').onclick();
+    assert.deepEqual(calls.map(c => [c.endpoint, c.method]), [
+        ['/api/v2/user', 'GET'], ['/api/v2/blacklist', 'POST'], ['/api/v2/user', 'GET']
+    ]);
+    assert.ok(!site.hasSyncedOnce && !site.tagSet.size);
+    assert.match(toasts.at(-1), /账号.*失效/);
+    console.log('[PASS] 无页面 ID 或可读会话令牌时重新核实实际用户，撤销不跨号');
+}
+
+function paginationFixture(path = '/list/') {
+    const f = fixture(path);
+    const { env, scroll, body } = f;
+    const root = new Element('div');
+    root.id = 'content';
+    body.append(root);
+    const errors = [];
+    Object.assign(scroll, {
+        nextUrl: origin + path + '?page=2', handleLoadError: e => errors.push(e),
+        finishLoadWithObserver() {}, syncRouteAfterAppend() {}, ensureSentinel() {}
+    });
+    env.runUITranslation = env.refreshGalleryEnhancements = () => {};
+    return { ...f, root, errors };
+}
+
+{
+    const { scroll, cache, delay, env, root, errors } = paginationFixture('/');
+    env.rememberGalleryListEntries([{ id: 77, tag_ids: [3], blacklisted: true }]);
+    const before = cache.get('77');
+    const pending = delay();
+    let builds = 0;
+    scroll.buildGalleryListContainerFromEntries = () => { builds++; };
+    const loading = scroll.loadNextPage();
+    await tick();
+    scroll.nextGeneration();
+    pending.resolve(Response.json({ result: [{ id: 77, tag_ids: [], blacklisted: false }, { id: 78 }] }));
+    await loading;
+    assert.equal(cache.get('77'), before);
+    assert.equal(cache.has('78'), false);
+    assert.equal(builds, 0);
+    assert.equal(root.childElementCount, 0);
+    assert.equal(errors.length, 0);
+    console.log('[PASS] 过期分页响应不构造卡片、不触碰列表缓存和黑名单证据');
+}
+
+{
+    const { scroll, root, env, calls, errors } = paginationFixture();
+    const pagination = new Element('section', 'pagination'), link = new Element('a', 'next');
+    pagination.append(link);
+    root.append(pagination);
+    const card = gallery(42);
+    for (const href of ['https://elsewhere.invalid/g/42/', '//evil.invalid/g/42/', 'javascript:/g/42/',
+        'blob:https://nhentai.net/g/42/', 'data:text/html,/g/42/', 'http://nhentai.net/g/42/']) {
+        link.href = card.children[0].href = href;
+        assert.equal(scroll.getNextUrl(root), '');
+        assert.equal(env.getGalleryNodeId(card), '');
+    }
+    for (const href of ['/other/g/42/', '/g/42/2/', '/g/42', '/g/0/', '/g/42oops/']) {
+        card.children[0].href = href;
+        assert.equal(env.getGalleryNodeId(card), '');
+    }
+    card.children[0].href = origin + '/g/42/?from=home';
+    assert.equal(env.getGalleryNodeId(card), '42');
+    link.href = '?page=2';
+    assert.equal(scroll.getNextUrl(root), origin + '/list/?page=2');
+    scroll.nextUrl = 'https://elsewhere.invalid/list/?page=2';
+    await scroll.loadNextPage();
+    assert.equal(calls.length, 0);
+    assert.match(errors[0].message, /Invalid pagination URL/);
+}
+
+for (const url of ['https://elsewhere.invalid/list/?page=2', 'javascript:alert(1)', '']) {
+    const { replies, scroll, errors, root, calls } = paginationFixture();
+    let reads = 0;
+    replies.push({ ok: true, url, text() { reads++; } });
+    await scroll.loadNextPage();
+    assert.match(errors[0].message, /response URL/);
+    assert.equal(calls[0].mode, 'same-origin');
+    assert.equal(reads, 0);
+    assert.equal(root.childElementCount, 0);
+}
+console.log('[PASS] 详情 URL 严格限同源数字路径，跨源分页请求和无效最终 URL 在读取 HTML 前拒绝');
+
+{
+    const { doc, scroll, root, replies, errors, cache } = paginationFixture();
+    // 模拟 HTML 解析后的惰性片段，检查最终挂载的每个节点和属性。
+    const fragment = new Element('fragment'), grid = new Element('div', 'index-container injected');
+    const pagination = new Element('section', 'pagination');
+    const injected = new Element('script'), evil = new Element('iframe');
+    const unsafe = gallery(99);
+    unsafe.children[0].href = '//evil.invalid/g/99/';
+    const good = gallery(42), invalid = gallery(43), local = gallery(44);
+    good.className = 'gallery blacklisted lang-en injected';
+    good.setAttribute('data-tags', '2 45');
+    good.setAttribute('onclick', 'attack()');
+    good.querySelector('.caption').textContent = '<img src=x onerror=attack()>';
+    good.querySelector('img').setAttribute('data-src', 'https://t2.nhentai.net/galleries/9/thumb.jpg');
+    good.querySelector('img').setAttribute('onerror', 'attack()');
+    invalid.querySelector('img').setAttribute('src', 'https://t2.nhentai.net.evil.invalid/tracker');
+    invalid.querySelector('img').setAttribute('data-src', 'javascript:alert(1)');
+    local.querySelector('img').setAttribute('src', '/assets/thumb.png');
+    grid.append(good, injected, unsafe, invalid, local);
+    pagination.append(evil);
+    for (const href of ['javascript:alert(1)', '//evil.invalid/?page=3', '/logout/?page=3', '?page=oops', '?page=3&x=bad']) {
+        const anchor = new Element('a', 'next injected', 'attack');
+        anchor.href = href;
+        anchor.setAttribute('onclick', 'attack()');
+        pagination.append(anchor);
+    }
+    fragment.append(grid, pagination);
+    const create = doc.createElement;
+    doc.createElement = tag => tag === 'template'
+        ? { set innerHTML(value) { assert.equal(value, 'fixture'); this.content = fragment; } } : create(tag);
+    replies.push({ ok: true, url: scroll.nextUrl, text: async () => 'fixture' });
+    await scroll.loadNextPage();
+    assert.deepEqual(errors, []);
+    assert.equal(scroll.nextUrl, origin + '/list/?page=3');
+    assert.equal(root.querySelectorAll('.gallery').length, 3);
+    assert.equal(root.querySelectorAll('.pagination')[0].childElementCount, 1);
+    assert.equal(root.querySelector('.next').textContent, '3');
+    assert.equal(root.querySelector('.next').href, origin + '/list/?page=3');
+    assert.equal(root.querySelector('.caption').textContent, '<img src=x onerror=attack()>');
+    assert.equal(root.querySelector('.caption').childElementCount, 0);
+    assert.equal(root.querySelector('.cover').href, '/g/42/');
+    assert.ok(root.querySelector('.lang-en') && cache.get('42').blacklisted);
+    assert.deepEqual([...cache.get('42').tag_ids], [2, 45]);
+    assert.ok(!cache.has('99'));
+    assert.deepEqual(root.querySelectorAll('img').map(img => img.src),
+        ['https://t2.nhentai.net/galleries/9/thumb.jpg', undefined, origin + '/assets/thumb.png']);
+    for (const node of [grid, good, invalid, unsafe, injected, pagination, evil]) assert.ok(!root.contains(node));
+    function checkSafe(node) {
+        assert.ok(!node.classList.contains('injected'));
+        assert.ok(!['script', 'iframe'].includes(node.tag));
+        assert.ok(!Object.keys(node.attributes).some(a => a.startsWith('on')));
+        node.children.forEach(checkSafe);
+    }
+    checkSafe(root);
+    console.log('[PASS] HTML 回退仅用白名单字段重建卡片、缩略图与分页，不移植脚本、事件或原节点');
 }
 
 for (const desktop of [true, false]) {
@@ -516,6 +906,11 @@ function chip(path, name, modern = true) {
     assert.ok(!started.classList.contains('nh-explore-read') && !unknown.classList.contains('nh-explore-read'));
     assert.ok(finished.querySelector('.nh-related-badge') && started.querySelector('.nh-related-badge'));
     assert.equal(doc.querySelectorAll('.nh-related-badge').length, 2);
+    const badgeStyle = read('styles/explore.css').match(/\.nh-related-badge\s*\{([^}]+)\}/)[1];
+    assert.match(badgeStyle, /top:\s*auto/);
+    assert.match(badgeStyle, /bottom:\s*42px/);
+    assert.match(badgeStyle, /left:\s*6px/);
+    assert.match(badgeStyle, /pointer-events:\s*none/);
     $('.nh-related-read').click();
     $('.nh-related-artist').click();
     assert.ok(!finished.classList.contains('nh-explore-read') && unknown.classList.contains('nh-helper-hidden'));

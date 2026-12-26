@@ -55,8 +55,10 @@
             this.scrollContainer = view.scrollContainer;
             this.view = view;
             this.pending = new Map();
+            this.mountTimers = new Map();
             this.retention = new ReaderImageRetention(this);
             this.failures = new Map();
+            this.manual = { waiting: new Set(), running: new Set() };
             this.batch = null;
             this.paused = false;
             this.preload = Config.get('readingModePreloadAhead');
@@ -77,9 +79,14 @@
             this.lazyObserver?.disconnect();
             this.lazyObserver = null;
             this.retention?.dispose();
+            for (const timer of this.mountTimers.values()) clearTimeout(timer);
+            this.mountTimers.clear();
+            this.manual.waiting.clear();
+            this.manual.running.clear();
             this.batch = null;
             this.failures?.clear();
             this.releasePending();
+            if (this.paused) ImageLoader.setReaderPaused(false);
             ImageLoader.setReaderLimit(0);
         }
 
@@ -91,6 +98,7 @@
         setPaused(paused) {
             if (this.paused === paused) return;
             this.paused = paused;
+            ImageLoader.setReaderPaused(paused);
             if (paused) {
                 this.retention?.cancelTimer();
                 this.lazyObserver?.disconnect();
@@ -101,6 +109,10 @@
         }
 
         setImageState(img, loadState) {
+            if (loadState !== 'loading' && this.mountTimers.has(img)) {
+                clearTimeout(this.mountTimers.get(img));
+                this.mountTimers.delete(img);
+            }
             img.dataset.loadState = loadState;
             if (loadState === 'wait' || loadState === 'evicted') delete img.dataset.loaded;
             else img.dataset.loaded = loadState === 'loaded' ? 'true' : loadState;
@@ -127,7 +139,9 @@
             else if (loadState === 'loaded') this.failures.delete(page);
 
             // 重试中仍计入未解决页，直到 DOM 图片真正加载完成。
-            if (loadState !== 'loading' && this.batch?.running.delete(figure)) this.pumpRetries();
+            if (loadState !== 'loading' && (this.manual.running.delete(figure) || this.batch?.running.delete(figure))) {
+                this.pumpRetries();
+            }
             this.view.updateFailures(this.failures, !!this.batch, figure);
         }
 
@@ -139,8 +153,7 @@
         }
 
         isMountedRequest(img) {
-            return img.matches('img[data-page-number]') && img.dataset.loadState === 'loading'
-                && !this.pending.has(img) && img.hasAttribute('src');
+            return this.mountTimers.has(img) && img.dataset.loadState === 'loading' && img.hasAttribute('src');
         }
 
         handleImageLoad(event) {
@@ -159,25 +172,27 @@
         }
 
         // 所有图片服务器都失败后，点击该页从第一个服务器重新加载。
-        retryFigure(figure, priority = 'current') {
+        retryFigure(figure) {
             if (this.paused || figure?.dataset.loadState !== 'error') return;
-            const img = queryOne(figure, 'img');
-            if (!img) return;
-            if (this.batch?.waiting.delete(figure)) this.batch.running.add(figure);
-            img.dataset.loadState = 'wait';
-            this.loadImage(img, priority);
+            // 点击批次中的页只调整顺序。其他单页重试独立于批次取消，共享并发上限。
+            if (this.batch?.waiting.has(figure)) this.batch.waiting = new Set([figure, ...this.batch.waiting]);
+            else this.manual.waiting.add(figure);
+            this.pumpRetries();
         }
 
-        isVisible(figure) {
-            const root = this.scrollContainer;
-            return root && figure.offsetTop < root.scrollTop + root.clientHeight
-                && figure.offsetTop + figure.offsetHeight > root.scrollTop;
+        isVisible(figure, margin = 80) {
+            if (!this.scrollContainer || !figure) return false;
+            // 与 IO 使用同一浮点坐标系。回收边界在观察区外，避免亚像素相交反复触发加载。
+            const root = this.scrollContainer.getBoundingClientRect();
+            const rect = figure.getBoundingClientRect();
+            return rect.top < root.bottom + margin && rect.bottom > root.top - margin;
         }
 
         retryAll() {
             if (this.batch || !this.failures.size) return;
             // 只处理点击瞬间的失败快照。再次失败或后来新增的页不进入本轮。
-            const failed = [...this.failures.values()].filter(figure => figure.dataset.loadState === 'error');
+            const failed = [...this.failures.values()].filter(figure =>
+                figure.dataset.loadState === 'error' && !this.manual.waiting.has(figure));
             if (!failed.length) return;
             this.batch = { waiting: new Set(failed), running: new Set() };
             this.prioritizeVisibleRetries();
@@ -188,20 +203,28 @@
         prioritizeVisibleRetries() {
             if (!this.batch?.waiting.size) return;
             const { waiting } = this.batch;
-            const visible = [...waiting].filter(figure => this.isVisible(figure));
+            const visible = [...waiting].filter(figure => this.isVisible(figure, 0));
             if (visible.length) this.batch.waiting = new Set([...visible, ...waiting]);
         }
 
         pumpRetries() {
             const batch = this.batch;
-            if (!batch) return;
-            if (!batch.waiting.size && !batch.running.size) this.batch = null;
-            if (!batch.waiting.size || this.paused) return;
+            if (batch && !batch.waiting.size && !batch.running.size) this.batch = null;
+            if (this.paused || (!this.manual.waiting.size && !batch?.waiting.size)) return;
             const limit = ImageLoader.snapshot().readerLimit;
-            for (const figure of batch.waiting) {
-                if (batch.running.size >= limit) break;
-                this.retryFigure(figure, this.isVisible(figure) ? 'current' : 'preload');
+            for (const queue of [this.manual, this.batch]) {
+                if (!queue) continue;
+                for (const figure of queue.waiting) {
+                    if (this.manual.running.size + (batch?.running.size || 0) >= limit) return;
+                    queue.waiting.delete(figure);
+                    const img = queryOne(figure, 'img');
+                    if (!img || figure.dataset.loadState !== 'error') continue;
+                    queue.running.add(figure);
+                    img.dataset.loadState = 'wait';
+                    this.loadImage(img, queue === this.manual || this.isVisible(figure, 0) ? 'current' : 'preload');
+                }
             }
+            if (batch && !batch.running.size) this.batch = null;
         }
 
         cancelRetries() {
@@ -215,6 +238,7 @@
                 img.removeAttribute('src');
                 this.setImageState(img, 'error');
             }
+            this.pumpRetries();
             this.view.updateFailures(this.failures, false);
         }
 
@@ -228,11 +252,27 @@
             this.setImageState(img, 'loading');
             request.promise.then(url => {
                 if (this.pending.get(img) !== request) return;
+                if (url && this.paused) {
+                    // 在途下载可以结束，正文挂载等松手后按新窗口重新筛选。
+                    request.readyUrl = url;
+                    return;
+                }
                 this.pending.delete(img);
                 this.lazyObserver?.unobserve?.(img);
-                if (url) img.src = url;
-                else this.setImageState(img, 'error');
+                if (!url) return this.setImageState(img, 'error');
+                this.mountImage(img, url);
             });
+        }
+
+        mountImage(img, url) {
+            // 预加载 Image 成功不代表正文 img 已完成。与捕获阶段的 load/error 共用收口。
+            const timer = setTimeout(() => {
+                if (this.mountTimers.get(img) !== timer) return;
+                img.removeAttribute('src');
+                this.setImageState(img, 'error');
+            }, 25000);
+            this.mountTimers.set(img, timer);
+            img.src = url;
         }
 
         updatePreload(pageIndex) {
@@ -244,7 +284,7 @@
 
         // 优先级只决定调度顺序。即使曾是跳转目标，离开窗口后也只释放本页的排队订阅。
         releaseOutsideWindow(img, request) {
-            if (!request.queued || this.nearby?.has(img)) return;
+            if ((!request.queued && !request.readyUrl) || this.nearby?.has(img)) return;
             const figure = img.closest('.nh-reading-page');
             if (this.isVisible(figure) || this.failures?.has(Number(figure.dataset.pageNumber))) return;
             request.cancel();
@@ -262,7 +302,10 @@
             const offsets = nearbyReadingOffsets(mobile, preload);
             const targets = offsets.map(offset => figures[pageIndex + offset]?.querySelector('img'));
             this.nearby = new Set(targets);
-            for (const [img, request] of this.pending) this.releaseOutsideWindow(img, request);
+            for (const [img, request] of this.pending) {
+                this.releaseOutsideWindow(img, request);
+                if (request.readyUrl && this.pending.delete(img)) this.mountImage(img, request.readyUrl);
+            }
             targets.forEach((img, i) => this.loadImage(img, i === 0 ? priority : 'nearby'));
             this.prioritizeVisibleRetries();
             this.pumpRetries();

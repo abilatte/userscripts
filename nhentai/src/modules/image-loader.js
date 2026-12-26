@@ -7,6 +7,7 @@
         const limit = () => mobile() ? 2 : 4;
         let readerLimit = 0;
         let readerActive = 0;
+        let readerPaused = false;
         let active = 0;
 
         function setReaderLimit(value) {
@@ -16,10 +17,23 @@
             pump();
         }
 
+        function setReaderPaused(paused) {
+            if (readerPaused === paused) return;
+            readerPaused = paused;
+            // 松手后先由阅读器剔除旧窗口的排队订阅，再恢复调度。
+            if (!paused) queueMicrotask(pump);
+        }
+
+        function releaseSlot(job) {
+            if (!job.running) return;
+            job.running = false;
+            active--;
+            if (job.reader) readerActive--;
+        }
+
         function finish(job, url) {
             jobs.delete(job.key);
-            if (job.running) active--;
-            if (job.running && job.reader) readerActive--;
+            releaseSlot(job);
             for (const client of job.clients) client.resolve(url);
             job.clients.clear();
             // 批量释放会话时，先让同批排队订阅全部退出，再补位。
@@ -42,7 +56,10 @@
                 cleanup(true);
                 if (job.index < job.urls.length) {
                     stats.fallbacks++;
-                    attempt(job);
+                    if (readerPaused && job.reader) {
+                        releaseSlot(job);
+                        pump();
+                    } else attempt(job);
                 } else {
                     stats.failed++;
                     finish(job, null);
@@ -63,7 +80,7 @@
             while (readerLimit || active < limit()) {
                 let next;
                 for (const job of jobs.values()) {
-                    if (job.running) continue;
+                    if (job.running || (readerPaused && job.reader)) continue;
                     if (readerLimit && (job.reader ? readerActive >= readerLimit : active - readerActive >= limit())) continue;
                     if (!next || job.rank > next.rank) next = job;
                 }
@@ -85,7 +102,7 @@
                 job = { key, urls: candidates, clients: new Set(), index: 0, rank: 0, reader };
                 jobs.set(key, job);
             }
-            const client = { rank: priorities[priority] || 1 };
+            const client = { rank: priorities[priority] || 1, reader };
             const promise = new Promise(resolve => { client.resolve = resolve; });
             job.clients.add(client);
             job.rank = Math.max(job.rank, client.rank);
@@ -103,7 +120,14 @@
                     if (!job.clients.delete(client)) return;
                     client.resolve(null);
                     if (job.clients.size) {
-                        job.rank = Math.max(...Array.from(job.clients, item => item.rank));
+                        const remaining = [...job.clients];
+                        job.rank = Math.max(...remaining.map(item => item.rank));
+                        // 混合订阅沿用原槽位，最后一个同类订阅退出时才交接。
+                        if (!remaining.some(item => item.reader === job.reader)) {
+                            job.reader = remaining[0].reader;
+                            if (job.running) readerActive += job.reader ? 1 : -1;
+                            queueMicrotask(pump);
+                        }
                         return;
                     }
                     job.abort?.();
@@ -119,5 +143,5 @@
         }
 
         // 不保留已结束的任务，手动重试会从 attempt 0 重新请求。
-        return { subscribe, mobile, snapshot, setReaderLimit };
+        return { subscribe, mobile, snapshot, setReaderLimit, setReaderPaused };
     })();

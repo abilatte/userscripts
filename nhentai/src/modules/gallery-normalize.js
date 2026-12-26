@@ -2,16 +2,15 @@
     const galleryListMetaCache = new LRUCache(1500);
 
     function normalizeGalleryTagIds(data) {
-        const rawTagIds = Array.isArray(data?.tag_ids) ? data.tag_ids : [];
-        const fallbackTagIds = Array.isArray(data?.tags)
-            ? data.tags.map(tag => tag?.id || tag?.tag_id)
-            : [];
-        const source = rawTagIds.length ? rawTagIds : fallbackTagIds;
-        return Array.from(new Set(
+        const source = Array.isArray(data?.tag_ids) ? data.tag_ids
+            : Array.isArray(data?.tags) ? data.tags.map(tag => tag?.id || tag?.tag_id) : null;
+        if (!source) return undefined;
+        const ids = Array.from(new Set(
             source
                 .map(tagId => Number(tagId))
-                .filter(tagId => Number.isFinite(tagId) && tagId > 0)
+                .filter(tagId => Number.isSafeInteger(tagId) && tagId > 0)
         ));
+        return source.length && !ids.length ? undefined : ids;
     }
 
     function normalizeGalleryMeta(data) {
@@ -57,7 +56,7 @@
             total: Number(data.num_pages ?? data.total_pages ?? pages.length),
             tag_ids: tagIds,
             tagIds,
-            blacklisted: data.blacklisted === true,
+            blacklisted: typeof data.blacklisted === 'boolean' ? data.blacklisted : undefined,
             tags: Array.isArray(data.tags) ? data.tags : [],
             thumbnail,
             thumbnailWidth: Number(data.thumbnail_width || data.thumbnail?.width || data.cover?.width) || 0,
@@ -74,21 +73,35 @@
         entries.forEach(entry => {
             const id = String(entry?.id || entry?.galleryId || '');
             if (!id) return;
-            const meta = (entry?.galleryId && Array.isArray(entry?.tag_ids))
-                ? entry
-                : normalizeGalleryMeta(entry);
+            const meta = entry.galleryId ? { ...entry } : normalizeGalleryMeta(entry);
+            const previous = galleryListMetaCache.get(id);
+            // 缺失仅代表这次没有返回，显式的 [] / false 才能清除已有证据。
+            if (!Array.isArray(meta.tag_ids)) meta.tag_ids = previous?.tag_ids;
+            meta.tagIds = meta.tag_ids;
+            if (typeof meta.blacklisted !== 'boolean') meta.blacklisted = previous?.blacklisted;
             galleryListMetaCache.set(id, meta);
             normalizedList.push(meta);
         });
         return normalizedList;
     }
 
+    function getSameOriginUrl(href, base = location.origin) {
+        if (typeof href !== 'string' || !href.trim()) return null;
+        try {
+            const url = new URL(href, base);
+            return /^https?:$/.test(url.protocol) && url.origin === location.origin
+                && !url.username && !url.password ? url : null;
+        } catch {
+            return null;
+        }
+    }
+
     function getGalleryNodeId(gallery) {
         if (!gallery) return '';
         const cover = gallery.querySelector?.(GALLERY_SELECTORS.coverLink);
-        const href = cover?.getAttribute?.('href') || cover?.href || '';
-        const match = String(href || '').match(/\/g\/(\d+)\//);
-        return match ? match[1] : '';
+        const href = cover?.getAttribute?.('href') ?? cover?.href ?? '';
+        const match = getSameOriginUrl(href)?.pathname.match(/^\/g\/([1-9]\d*)\/$/);
+        return match && Number.isSafeInteger(Number(match[1])) ? match[1] : '';
     }
 
     function getGalleryNodeListMeta(gallery) {
@@ -112,12 +125,12 @@
 
         if (Array.isArray(meta.tag_ids) && meta.tag_ids.length) {
             gallery.dataset.nhTagIds = meta.tag_ids.join(' ');
-        } else {
+        } else if (Array.isArray(meta.tag_ids)) {
             delete gallery.dataset.nhTagIds;
         }
         if (meta.blacklisted === true) {
             gallery.dataset.nhBlacklisted = 'true';
-        } else if (gallery.dataset.nhBlacklisted === 'true') {
+        } else if (meta.blacklisted === false && gallery.dataset.nhBlacklisted === 'true') {
             delete gallery.dataset.nhBlacklisted;
         }
         return meta;

@@ -79,7 +79,7 @@ function fixture(mobile) {
     };
     const env = vm.createContext({
         window: Object.assign(new Element(), { matchMedia: () => Object.assign(new Element(), { matches: mobile }) }),
-        document, queryOne, queryAll: () => [], getUIText: key => key,
+        document, URL, queryOne, queryAll: (root, selector) => root.querySelectorAll(selector), getUIText: key => key,
         console: { warn: (...args) => warnings.push(args), error: console.error },
         ImageLoader: { mobile: () => mobile, setReaderLimit() {} },
         ReaderImages: class {
@@ -93,7 +93,7 @@ function fixture(mobile) {
         buildThumbCandidateUrls(key) {
             if (key === 'thumb/252') throw Error('CDN unavailable');
             if (key === 'thumb/253') return [];
-            return ['https://offline.invalid/' + key];
+            return ['/' + key];
         },
         buildImageCandidateUrls: assert.fail, resolvePreviewImageUrl: assert.fail,
         requestAnimationFrame: () => 1, cancelAnimationFrame() {},
@@ -104,7 +104,7 @@ function fixture(mobile) {
         OverlayScrollLock: { acquire: key => locks.add(key), release: key => locks.delete(key), ensurePosition() {} },
         Styles: { ensureFeatureStyles() {} }, CDN: { ensure() {} }, GalleryMeta: { get: async () => meta },
         crypto, history: new Proxy({}, { get: () => assert.fail('jump must not access History') }),
-        location: { href: 'https://offline.invalid/search/' },
+        location: { href: 'https://offline.invalid/search/', origin: 'https://offline.invalid' },
         isGalleryDetailRoute: () => false, getCurrentGalleryIdFromLocation: () => '',
         getGalleryNodes: () => [], applyReadingProgressBadges() {}, showToast: assert.fail
     });
@@ -116,6 +116,69 @@ function fixture(mobile) {
 
 const entry = { source: 'library', galleryId: 42, startPage: 250 };
 const escape = mode => mode.handleKeydown({ key: 'Escape', preventDefault() {} });
+{
+    const { mode, env, requests } = fixture(false);
+    const rejected = [
+        'https://example.org/a', 'https://t1.nhentai.net.example.org/a', 'https://t123nhentai.net/a',
+        'http://t1.nhentai.net/a', 'https://t1.nhentai.net:8443/a', 'https://t1.nhentai.net@example.org/a',
+        'https://example.org@t2.nhentai.net/a', 'https://i1.nhentai.net/a', 'https://unknown.nhentai.net/a',
+        '//example.org/a', '/\\example.org/a', 'javascript:alert(1)', 'data:image/gif;base64,AA==',
+        'blob:https://offline.invalid/id', 'https://[', 'https://example.org:bad', null, {}
+    ];
+    env.CDN.thumbServers = ['https://thumbs.nhentai.net/', 'https://example.org'];
+    const valid = ['https://t.nhentai.net/1', 'https://t12.nhentai.net/2', 'https://thumbs.nhentai.net/3',
+        '/thumb/4', 'thumb/5'];
+    env.buildThumbCandidateUrls = path => {
+        const n = Number(path.split('/')[1]);
+        return n <= valid.length ? [...rejected, valid[n - 1]] : rejected;
+    };
+    assert.equal(await mode.openGallery({ ...entry, startPage: 1 }), true);
+    mode.openThumbnails();
+    const panel = mode.view.thumbnails;
+    while (panel.running.size) [...panel.running][0].image.onload();
+    assert.deepEqual(requests.map(r => r.url).sort(), valid.map(value => new URL(value, env.location.href).href).sort());
+    assert.ok(panel.cards.get(6).done && !panel.cards.get(6).image);
+    mode.close();
+    console.log('[PASS] 逐项校验缩略图候选，仅同源相对地址、HTTPS 缩略图主机和站内配置源写入 img.src');
+}
+
+{
+    for (const source of ['detail', 'preview', 'library']) {
+        const { mode, env, opens, locks } = fixture(false);
+        const options = { ...entry, source, previewSessionId: 'current' };
+        env.getCurrentGalleryIdFromLocation = () => '42';
+        env.PreviewModal = { isSessionCurrent: id => id === 'current' };
+        const launch = source === 'detail' ? [] : [{
+            id: source === 'preview' ? 'nh-preview-modal' : 'nh-library-overlay', open: true
+        }];
+        let dialogs = launch, settings;
+        env.document.getElementById = id => id === 'nh-settings-overlay' ? settings : dialogs.find(node => node.id === id);
+        env.document.querySelectorAll = selector => selector === 'dialog[open]' ? dialogs : [];
+        for (const blocker of ['settings', 'nh-library-overlay', 'nh-preview-modal', 'blacklist', 'replacement']) {
+            const pending = Promise.withResolvers();
+            let started = false;
+            env.GalleryMeta.get = () => { started = true; return pending.promise; };
+            const opening = mode.openGallery(options);
+            await Promise.resolve();
+            assert.ok(started && mode.pendingOpen);
+            if (blocker === 'settings') settings = {};
+            else if (blocker === 'replacement') dialogs = [{ id: launch[0]?.id, open: true }];
+            else dialogs = [...launch, { id: blocker, open: true }];
+            pending.resolve(meta);
+            assert.equal(await opening, false);
+            assert.ok(!mode.isOpen() && !mode.pendingOpen && !mode.sessionId && !locks.size && !opens.length);
+            dialogs = launch;
+            settings = null;
+        }
+        env.GalleryMeta.get = async () => meta;
+        assert.equal(await mode.openGallery(options), true);
+        dialogs = [];
+        mode.close();
+        assert.equal(locks.size, 0);
+    }
+    console.log('[PASS] 元数据等待期间弹窗抢占或同 ID 节点替换中止挂载，详情、灯箱和阅读中心正常交接');
+}
+
 for (const mobile of [false, true]) {
     const { mode, env, opens, locks, requests, timers, saves } = fixture(mobile);
     let disposed = 0;
@@ -331,9 +394,9 @@ function installFixture(data) {
         Styles: { ensureFeatureStyles() {} }, CDN: { ensure() {} },
         GalleryMeta: { get: async () => data }, ReadingModeStorage: { get() {}, set() {} },
         getGalleryNodes: () => [], applyReadingProgressBadges() {}, isGalleryDetailRoute: () => false,
-        ImageLoader: { mobile: () => innerWidth <= 900, setReaderLimit() {},
+        ImageLoader: { mobile: () => innerWidth <= 900, setReaderLimit() {}, setReaderPaused() {},
             subscribe: () => ({ promise: Promise.resolve(pixel), cancel() {}, promote() {} }) },
-        buildThumbCandidateUrls: () => [pixel]
+        buildThumbCandidateUrls: key => ['/' + key]
     });
 }
 
@@ -420,8 +483,13 @@ if (process.argv.includes('--browser')) {
         const page = await browser.newPage({ offline: true, serviceWorkers: 'block' });
         const errors = [];
         page.on('pageerror', e => errors.push(e.message));
-        await page.route('**/*', route => route.fulfill({ contentType: 'text/html',
-            body: '<!doctype html><meta charset="utf-8"><title>Offline</title>' }));
+        await page.route('**/*', route => {
+            const url = new URL(route.request().url());
+            if (url.origin !== 'https://offline.invalid') return route.abort();
+            if (url.pathname.startsWith('/thumb/')) return route.fulfill({ contentType: 'image/gif',
+                body: Buffer.from('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==', 'base64') });
+            return route.fulfill({ contentType: 'text/html', body: '<!doctype html><meta charset="utf-8"><title>Offline</title>' });
+        });
         await page.goto('https://offline.invalid/search/');
         await page.addStyleTag({ content: ':root { --nh-font-family: sans-serif; --nh-cinema-bar: #222 }' +
             fs.readFileSync('src/styles/reader.css', 'utf8') });
@@ -470,9 +538,10 @@ if (process.argv.includes('--browser')) {
             assert.ok(await panel.isHidden() && await page.locator('#nh-reading-overlay').isVisible());
             console.log('[PASS] Chrome', width + 'x' + height, dims.rows, '行', dims.height, 'px', result.cells, '格');
         }
-        await page.evaluate(() => {
+        await page.evaluate(async () => {
             const mode = window.mode;
             mode.scrollContainer.scrollTop += 80;
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
             mode.showTools();
         });
         const before = await page.evaluate(() => window.mode.scrollContainer.scrollTop);
