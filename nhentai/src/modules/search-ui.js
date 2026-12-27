@@ -74,17 +74,50 @@
             if (GMCompat.hasReadError(this.key)) throw new Error('Saved searches unavailable');
             return this.parse(raw);
         },
-        async change(transform) {
+        async readSyncSnapshot() {
+            let latest;
+            do {
+                latest = this.pending;
+                await latest;
+                await GMCompat.refreshValues([this.key]);
+            } while (latest !== this.pending);
+            return { items: this.read().map(({ name, raw, query }) => ({ name, raw, query })), removed: [] };
+        },
+        async applyRemoteSync({ items }, { check, refreshBefore } = {}) {
+            this.watch();
+            const error = await this.change(current => {
+                if (check?.(current) === false) return current;
+                // 同步文件按 query 排序，本页保留已有行的位置，新行追加。不可用当前词库重译。
+                const incoming = new Map(items.map(item => [item.query, item]));
+                const ordered = [];
+                for (const { query } of current) {
+                    if (incoming.has(query)) ordered.push(incoming.get(query));
+                    incoming.delete(query);
+                }
+                return [...ordered, ...incoming.values()];
+            }, { origin: 'remote', refreshBefore });
+            if (error) throw new Error(error);
+        },
+        async change(transform, { origin, refreshBefore } = {}) {
             // GMCompat 在实际写入时重读，避免用面板打开时的快照覆盖其他页。
-            let error = '';
-            const saved = await GMCompat.updateValue(this.key, raw => {
-                const items = transform(this.parse(raw));
+            let error = '', changed = false;
+            this.pending = GMCompat.updateValue(this.key, (raw, replay) => {
+                error = '';
+                const current = this.parse(raw);
+                const before = JSON.stringify(current);
+                const items = transform(current);
                 if (items.length > this.limit) {
                     error = 'saved_search_full';
                     return undefined;
                 }
-                return JSON.stringify(items);
-            });
+                const next = JSON.stringify(items);
+                if (!replay || before !== next) changed = before !== next;
+                return before === next ? undefined : next;
+            }, { refreshBefore });
+            const saved = await this.pending;
+            if (saved && !error && changed && origin !== 'remote' && typeof notifyGitHubSyncChange === 'function') {
+                notifyGitHubSyncChange('savedSearches');
+            }
             await GMCompat.flush();
             return saved ? error : 'storage_write_failed';
         },

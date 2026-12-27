@@ -60,6 +60,9 @@ const sourceFiles = [
   'src/modules/preview-seek.js',
   'src/modules/preview-modal.js',
   'src/modules/preview.js',
+  'src/modules/github-sync-data.js',
+  'src/modules/github-sync-state.js',
+  'src/modules/github-sync.js',
   'src/modules/bootstrap.js',
 ];
 

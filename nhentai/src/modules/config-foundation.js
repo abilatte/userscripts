@@ -132,6 +132,17 @@
         apiKey: '',
         apiKeyTestStatus: '',
         apiKeyTestedAt: 0,
+        githubSync: {
+            enabled: false,
+            repo: '',
+            blocklistPath: 'nhentai/blocklist.json',
+            profilePath: 'nhentai/profile.json',
+            syncBlocklist: false,
+            syncReading: false,
+            syncBookmarks: false,
+            syncAliases: false,
+            syncSavedSearches: false
+        },
         translationMode: 'append',
         uploadTimeDisplayMode: 'combined',
         langFilter: [],
@@ -147,6 +158,36 @@
             'pages': true
         }
     };
+
+    function validGitHubRepo(repo) {
+        return typeof repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(repo)
+            && repo.split('/').every(part => part !== '.' && part !== '..');
+    }
+
+    function validGitHubPath(path) {
+        return typeof path === 'string' && /\.json$/i.test(path)
+            && !/[\\?#\x00-\x1f\x7f\ud800-\udfff]/u.test(path) && !/^[a-z]+:/i.test(path)
+            && path.split('/').every(part => part.trim() && !/^(?:\.|\.\.|\.github)$/i.test(part.trim()));
+    }
+
+    function normalizeGitHubSync(raw) {
+        // 逐项取值，导入的额外字段（尤其是凭据）不能随设置保存。
+        const defaults = DEFAULT_CONFIG.githubSync;
+        const result = { ...defaults };
+        for (const [key, fallback] of Object.entries(defaults)) {
+            const value = raw?.[key];
+            if (typeof fallback === 'boolean') result[key] = value === true;
+            else if (typeof value === 'string') {
+                const text = value.trim();
+                if (key === 'repo' ? validGitHubRepo(text) : validGitHubPath(text)) result[key] = text;
+            }
+        }
+        if (result.blocklistPath === result.profilePath) {
+            result.blocklistPath = defaults.blocklistPath;
+            result.profilePath = defaults.profilePath;
+        }
+        return result;
+    }
 
     function normalizePreviewMode(raw) {
         if (['click', 'inline', 'hover', 'off'].includes(raw.previewMode)) return raw.previewMode;
@@ -260,6 +301,17 @@
             // 事件只表示凭据已变化，绝不向页面传递 Key。
             if (typeof Event === 'function') window.dispatchEvent?.(new Event('nhentai:credentials-change'));
         },
+        refreshGitHubSettings() {
+            // 同步开始前只刷新已提交的同步选项，不改动其他设置草稿。
+            const raw = GMCompat.getValue('user_settings', '{}');
+            if (GMCompat.hasReadError('user_settings')) throw new Error('STORAGE');
+            const options = normalizeGitHubSync(parseSettingsRecord(raw).githubSync);
+            if (!this.dirty.has('githubSync')) {
+                this.settings.githubSync = options;
+                this.baseline.githubSync = { ...options };
+            }
+            return options;
+        },
         syncBlocklistBlur() {
             // 只同步独立保存的开关，不能用 load() 覆盖其他表单草稿或重置基线。
             if (this.blurWrite || this.dirty.has('blocklistBlurCovers')) return;
@@ -334,6 +386,7 @@
                 ...DEFAULT_CONFIG,
                 ...parsed,
                 settingsLanguage: parsed.settingsLanguage === 'en' ? 'en' : 'zh',
+                githubSync: normalizeGitHubSync(parsed.githubSync),
                 blocklistBlurCovers: parsed.blocklistBlurCovers === true,
                 previewMode,
                 enableHoverPreview: ['inline', 'hover'].includes(previewMode),

@@ -189,7 +189,7 @@
         return { close, keydown, destroy() { close(); observers.forEach(observer => observer.disconnect()); } };
     }
 
-    // 凭据不进入备份，恢复默认时也保留。
+    // 凭据和同步目标仅属于本机，备份、导入和恢复默认均不触碰。
     function exportableSettings(settings = Config.snapshot()) {
         return pickImportedSettings(settings);
     }
@@ -198,7 +198,7 @@
     const pickImportedSettings = (imported) => {
         const patch = {};
         Object.keys(DEFAULT_CONFIG).forEach(key => {
-            if (CREDENTIAL_FIELDS.includes(key) || !(key in imported)) return;
+            if (key === 'githubSync' || CREDENTIAL_FIELDS.includes(key) || !(key in imported)) return;
             const value = imported[key];
             const fallback = DEFAULT_CONFIG[key];
             if (key === 'readingModePreloadAhead') {
@@ -338,12 +338,228 @@
         ) || []) dialog.close?.();
     }
 
+    // 两个面板共用状态文案。只显示已知错误码的译文，不回显响应、异常或凭据。
+    function githubSyncError(t, code) {
+        const key = 'gh_sync_error_' + code;
+        const message = t(key);
+        return message && message !== key ? message : t('gh_sync_error_unknown');
+    }
+
+    function setGitHubSyncMessage(node, text, state = '') {
+        if (node.textContent !== text) node.textContent = text;
+        if (node.dataset.state !== state) node.dataset.state = state;
+    }
+
+    function renderGitHubSyncStatus(node, t, { busy, lastError, pending, pendingCount, lastSyncTime }) {
+        if (busy) return setGitHubSyncMessage(node, t('gh_sync_busy'));
+        if (lastError) return setGitHubSyncMessage(node, githubSyncError(t, lastError), 'failure');
+        if (pending || pendingCount) return setGitHubSyncMessage(node, t('gh_sync_pending'));
+        if (!lastSyncTime) return setGitHubSyncMessage(node, t('gh_sync_ready'));
+        const time = new Date(lastSyncTime).toTimeString().slice(0, 5);
+        setGitHubSyncMessage(node, t('gh_sync_synced', { time }), 'success');
+    }
+
+    const githubSyncScopes = {
+        syncBlocklist: 'blocklist', syncReading: 'reading', syncBookmarks: 'bookmarks',
+        syncAliases: 'aliases', syncSavedSearches: 'searches'
+    };
+
+    // 同步表单独立于 readSettingsForm。语言切换只传递本次输入，绝不从存储取出令牌回填。
+    function setupGitHubSyncSettings(modal, t, draft, onSaved) {
+        const sync = typeof GitHubSync !== 'undefined' ? GitHubSync : null;
+        const section = modal.querySelector('#nh-github-sync');
+        const field = name => modal.querySelector('#nh-gh-sync-' + name);
+        const enabled = field('enabled'), repo = field('repo'), token = field('token');
+        const tokenState = field('token-state'), tokenMessage = field('token-message');
+        const saveToken = field('token-save'), clearToken = field('token-clear'), test = field('test');
+        const paths = field('paths'), blocklistPath = field('blocklist-path'), profilePath = field('profile-path');
+        const save = field('save'), message = field('message'), now = field('now'), status = field('status');
+        const scopes = Object.entries(githubSyncScopes).map(([key, name]) => [key, field(name)]);
+        let observed = Config.get('githubSync');
+        const initial = draft?.config ?? observed ?? {};
+        enabled.checked = initial.enabled === true;
+        repo.value = initial.repo ?? '';
+        blocklistPath.value = initial.blocklistPath ?? blocklistPath.placeholder ?? '';
+        profilePath.value = initial.profilePath ?? profilePath.placeholder ?? '';
+        for (const [key, input] of scopes) input.checked = initial[key] === true;
+        paths.open = draft?.pathsOpen ?? false;
+        token.value = draft?.token ?? '';
+
+        function readConfig() {
+            return {
+                enabled: enabled.checked, repo: repo.value.trim(),
+                blocklistPath: blocklistPath.value.trim(), profilePath: profilePath.value.trim(),
+                ...Object.fromEntries(scopes.map(([key, input]) => [key, input.checked]))
+            };
+        }
+        let saved = draft?.saved ?? readConfig();
+        const configDirty = () => !isSettingValueEqual(saved, readConfig());
+        const dirtyMessage = () => token.value ? t('gh_sync_token_dirty') : configDirty() ? t('gh_sync_dirty') : '';
+        const isDirty = () => !!dirtyMessage();
+        const events = new AbortController();
+        let task = null, runError = '';
+        let state = {}, credential = {};
+        const saving = () => !!task && task.button !== now && task.button !== test;
+        if (!sync) {
+            for (const input of section.querySelectorAll('input')) {
+                if (input.type === 'checkbox') input.disabled = true;
+                else input.readOnly = true;
+            }
+        }
+
+        function update() {
+            const { configured, readError } = credential;
+            const hint = dirtyMessage();
+            const locked = !sync || !!task;
+            saveToken.disabled = locked || !token.value.trim();
+            // 清除令牌要能立即中断正在进行的连接测试或同步。
+            clearToken.disabled = !configured || saving();
+            test.disabled = locked || state.busy;
+            save.disabled = locked || !configDirty();
+            const hasScope = scopes.some(([key]) => saved[key]);
+            now.disabled = locked || !!hint || readError || !configured || !state.enabled || !hasScope || state.busy;
+            if (!sync) return setGitHubSyncMessage(status, t('gh_sync_unavailable'));
+            if (hint) return setGitHubSyncMessage(status, hint);
+            if (readError) return setGitHubSyncMessage(status, githubSyncError(t, 'STORAGE'), 'failure');
+            if (!state.enabled) return setGitHubSyncMessage(status, t('gh_sync_off'));
+            if (!configured) return setGitHubSyncMessage(status, githubSyncError(t, 'NO_TOKEN'));
+            if (!hasScope) return setGitHubSyncMessage(status, t('gh_sync_no_scope'));
+            renderGitHubSyncStatus(status, t, {
+                ...state, busy: state.busy || task?.button === now, lastError: runError || state.lastError
+            });
+        }
+
+        // 输入时只比较本地草稿，避免每个按键都回读同步日志。
+        function refresh() {
+            if (events.signal.aborted) return;
+            // 其他页面可能已更换仓库。保留眼前的输入，目标不一致时仍需显式保存。
+            const current = Config.get('githubSync');
+            if (current && !isSettingValueEqual(current, observed)) {
+                observed = current;
+                if (task?.button !== save) saved = current;
+            }
+            state = sync?.getStatus() ?? {};
+            credential = sync?.getTokenState() ?? {};
+            const { configured, readError } = credential;
+            const badge = readError ? 'gh_sync_read_failed' : configured ? 'gh_sync_configured' : 'gh_sync_unconfigured';
+            setGitHubSyncMessage(tokenState, t(badge), readError ? 'failure' : configured ? 'success' : '');
+            update();
+        }
+
+        function edit(event) {
+            if (event.target === token || event.target === repo) {
+                if (task?.button === test) task.stale = true;
+                setGitHubSyncMessage(tokenMessage, '');
+            }
+            if (event.target !== token) setGitHubSyncMessage(message, '');
+            update();
+        }
+        section.addEventListener('input', edit, { signal: events.signal });
+        section.addEventListener('change', edit, { signal: events.signal });
+
+        async function perform(button, operation, onSuccess) {
+            if (!sync || events.signal.aborted || button.disabled) return;
+            const request = { button };
+            task = request;
+            runError = '';
+            const output = button === save ? message : tokenMessage;
+            if (button !== now) setGitHubSyncMessage(output, button === test ? t('gh_sync_testing') : '');
+            update();
+            let result;
+            try {
+                result = await operation();
+            } catch {
+                result = { ok: false, errorCode: button === now || button === test ? 'NETWORK' : 'STORAGE' };
+            }
+            // 清除、重建或修改测试输入后，旧请求不能再更新提示。
+            if (events.signal.aborted || task !== request) return;
+            task = null;
+            if (!request.stale) {
+                if (result.ok) onSuccess?.();
+                else if (button === now) runError = result.errorCode || 'unknown';
+                else setGitHubSyncMessage(output, githubSyncError(t, result.errorCode), 'failure');
+            }
+            refresh();
+        }
+
+        function changeToken(button) {
+            const clear = button === clearToken;
+            const value = token.value;
+            return perform(button, () => clear ? sync.clearToken() : sync.saveToken(value.trim()), () => {
+                if (token.value === value) token.value = '';
+                setGitHubSyncMessage(tokenMessage, t(clear ? 'gh_sync_token_cleared' : 'gh_sync_token_saved'), 'success');
+            });
+        }
+        saveToken.onclick = () => changeToken(saveToken);
+        clearToken.onclick = () => changeToken(clearToken);
+        test.onclick = () => perform(test, async () => {
+            const target = repo.value.trim();
+            const valid = sync.validateRepo(target);
+            if (!valid.ok) return valid;
+            const result = await sync.testConnection({ repo: target, token: token.value.trim() });
+            if (result.ok && result.private !== true) return { ok: false, errorCode: 'NOT_PRIVATE' };
+            return result;
+        }, () => setGitHubSyncMessage(tokenMessage, t('gh_sync_connected'), 'success'));
+        save.onclick = () => {
+            const config = readConfig();
+            return perform(save, () => {
+                if (config.enabled || config.repo) {
+                    const valid = sync.validateRepo(config.repo);
+                    if (!valid.ok) return valid;
+                }
+                const valid = sync.validatePaths(config.blocklistPath, config.profilePath);
+                if (!valid.ok) {
+                    paths.open = true;
+                    return valid;
+                }
+                return sync.saveConfig(config);
+            }, () => {
+                saved = config;
+                if (!configDirty()) setGitHubSyncMessage(message, t('gh_sync_saved'), 'success');
+                // saveConfig 可能先通知订阅者再返回，此时黑名单页需要重新比较保存基线。
+                onSaved();
+            });
+        };
+        now.onclick = () => perform(now, async () => {
+            const expectedConfig = readConfig();
+            let committed;
+            try {
+                await GMCompat.refreshValues(['user_settings']);
+                committed = Config.refreshGitHubSettings();
+            } catch {
+                return { ok: false, errorCode: 'STORAGE' };
+            }
+            refresh();
+            if (events.signal.aborted || task?.button !== now || isDirty()
+                || !isSettingValueEqual(committed, expectedConfig)) {
+                return { ok: false, errorCode: 'INVALID_CONFIG' };
+            }
+            // 从点击到取到同步锁之间配置仍可能变化，队首还要核对一次。
+            return sync.run({ force: true, expectedConfig });
+        });
+        refresh();
+        const unsubscribe = sync?.subscribe(() => {
+            runError = '';
+            refresh();
+        });
+        return {
+            isDirty, dirtyMessage,
+            get saving() { return saving(); },
+            draft: () => ({ config: readConfig(), saved, pathsOpen: paths.open, token: token.value }),
+            destroy() {
+                events.abort();
+                unsubscribe?.();
+                token.value = '';
+            }
+        };
+    }
+
     let settingsSession = null;
     const SettingsModal = {
         open(options = {}) {
             if (settingsSession) {
                 if (typeof ShortcutsHelp !== 'undefined') ShortcutsHelp.close();
-                if (options.tab) return SettingsModal.switchTab(options.tab);
+                if (options.tab) return SettingsModal.switchTab(options.tab, options);
                 return true;
             }
             settingsSession = {
@@ -352,13 +568,13 @@
                 // 仅 openManager 新开的会话允许随管理入口关闭，已有设置的草稿始终归用户控制。
                 openedByBlocklistManager: options.tab === 'blocklist' && options.openedByBlocklistManager === true
             };
-            renderSettingsModal(settingsSession, { tab: options.tab });
+            renderSettingsModal(settingsSession, { tab: options.tab, focusSelector: options.focusSelector });
             return true;
         },
         close() { settingsSession?.closeModal?.(); },
         isOpen() { return settingsSession !== null; },
         getActiveTab() { return settingsSession?.activeTab ?? null; },
-        switchTab(tab) { return settingsSession?.switchTab?.(tab) ?? false; },
+        switchTab(tab, options) { return settingsSession?.switchTab?.(tab, options) ?? false; },
         get openedByBlocklistManager() { return settingsSession?.openedByBlocklistManager === true; }
     };
 
@@ -398,7 +614,7 @@
     }
 
     // 切换界面语言时带上尚未保存的表单值，重建后停留在原标签页。
-    function mountSettingsModal(session, { draft = null, tab = 'browse', apiKeyDraft = '' }) {
+    function mountSettingsModal(session, { draft = null, tab = 'browse', focusSelector, apiKeyDraft = '', githubDraft }) {
         const overlay = document.createElement('div');
         overlay.id = 'nh-settings-overlay';
         const pick = (key) => (draft && key in draft ? draft[key] : Config.get(key));
@@ -799,6 +1015,52 @@
                         <input type="file" id="nh-settings-import-file" accept="application/json,.json" hidden>
                     </div>
                     <div id="nh-data-message" class="nh-api-key-message" aria-live="polite"></div>
+                    <section id="nh-github-sync" aria-labelledby="nh-gh-sync-title">
+                        <div class="nh-setting-group-title nh-gh-sync-row">
+                            <label id="nh-gh-sync-title" for="nh-gh-sync-enabled">${t('gh_sync_title')}</label>
+                            <label class="nh-switch">
+                                <input type="checkbox" role="switch" id="nh-gh-sync-enabled" aria-labelledby="nh-gh-sync-title" aria-describedby="nh-gh-sync-notice">
+                                <span class="nh-slider"></span>
+                            </label>
+                        </div>
+                        <div class="nh-api-key-card">
+                            <div class="nh-info-text" id="nh-gh-sync-notice">${t('gh_sync_notice')}</div>
+                            <label class="nh-setting-label" for="nh-gh-sync-repo">${t('gh_sync_repo')}</label>
+                            <input class="nh-password-input" id="nh-gh-sync-repo" type="text" placeholder="owner/repository" autocomplete="off" spellcheck="false" autocapitalize="none">
+                            <div class="nh-gh-sync-row">
+                                <label class="nh-setting-label" for="nh-gh-sync-token">${t('gh_sync_token')}</label>
+                                <span id="nh-gh-sync-token-state"></span>
+                            </div>
+                            <input class="nh-password-input" id="nh-gh-sync-token" type="password" autocomplete="off" spellcheck="false"
+                                aria-describedby="nh-gh-sync-token-state" placeholder="${t('gh_sync_token_placeholder')}">
+                            <div class="nh-api-key-actions">
+                                <button type="button" class="nh-btn nh-btn-secondary" id="nh-gh-sync-token-save">${t('gh_sync_token_save')}</button>
+                                <button type="button" class="nh-btn nh-btn-secondary" id="nh-gh-sync-test">${t('gh_sync_test')}</button>
+                                <button type="button" class="nh-btn nh-btn-secondary" id="nh-gh-sync-token-clear">${t('gh_sync_token_clear')}</button>
+                            </div>
+                            <div class="nh-api-key-message" id="nh-gh-sync-token-message" aria-live="polite"></div>
+                            <div class="nh-setting-label" id="nh-gh-sync-scope">${t('gh_sync_scope')}</div>
+                            <div class="nh-gh-sync-scopes" role="group" aria-labelledby="nh-gh-sync-scope">
+                                ${Object.values(githubSyncScopes).map(name => `
+                                    <label><input type="checkbox" id="nh-gh-sync-${name}">${t('gh_sync_scope_' + name)}</label>`).join('')}
+                            </div>
+                            <details id="nh-gh-sync-paths">
+                                <summary tabindex="0">${t('gh_sync_paths')}</summary>
+                                <label class="nh-setting-label" for="nh-gh-sync-blocklist-path">${t('gh_sync_blocklist_path')}</label>
+                                <input class="nh-password-input" type="text" id="nh-gh-sync-blocklist-path" placeholder="nhentai/blocklist.json" autocomplete="off" spellcheck="false" autocapitalize="none">
+                                <label class="nh-setting-label" for="nh-gh-sync-profile-path">${t('gh_sync_profile_path')}</label>
+                                <input class="nh-password-input" type="text" id="nh-gh-sync-profile-path" placeholder="nhentai/profile.json" autocomplete="off" spellcheck="false" autocapitalize="none">
+                            </details>
+                            <div class="nh-gh-sync-row">
+                                <button type="button" class="nh-btn nh-btn-secondary" id="nh-gh-sync-save">${t('gh_sync_save')}</button>
+                                <span class="nh-api-key-message" id="nh-gh-sync-message" aria-live="polite"></span>
+                            </div>
+                            <div class="nh-gh-sync-row">
+                                <span class="nh-sync-status" id="nh-gh-sync-status" role="status" aria-live="polite"></span>
+                                <button type="button" class="nh-btn nh-btn-secondary" id="nh-gh-sync-now">${t('gh_sync_now')}</button>
+                            </div>
+                        </div>
+                    </section>
                     <div class="nh-setting-group-title">${t('grp_api_key')}</div>
                     <div class="nh-api-key-card">
                         <div class="nh-setting-content nh-api-key-content">
@@ -835,7 +1097,7 @@
         const leaveFullscreen = () => {
             if (document.fullscreenElement !== host) document.body.appendChild(overlay);
         };
-        let selects, blocklistPanel, isSaving = false;
+        let selects, blocklistPanel, githubPanel, isSaving = false;
         session.closeModal = closeModal;
         host.appendChild(overlay);
         if (host !== document.body) document.addEventListener('fullscreenchange', leaveFullscreen, { once: true });
@@ -846,6 +1108,7 @@
 
         const modal = overlay.querySelector('#nh-settings-modal');
         selects = setupSettingsSelects(overlay, modal);
+        githubPanel = setupGitHubSyncSettings(modal, t, githubDraft, () => blocklistPanel?.updateSync());
         function bindDependentControls(id, selector) {
             const master = document.getElementById(id);
             const sync = () => {
@@ -901,6 +1164,7 @@
             try {
                 if (typeof ShortcutsHelp !== 'undefined' && ShortcutsHelp.isOpen()) ShortcutsHelp.close();
                 selects?.destroy();
+                githubPanel?.destroy();
                 window.removeEventListener?.('resize', syncDeviceDefaults);
                 document.removeEventListener('fullscreenchange', leaveFullscreen);
                 document.removeEventListener('keydown', handleModalKeydown);
@@ -951,6 +1215,8 @@
                 // 面板随语言重建，检索、排序和选择状态由整个设置会话持有。
                 blocklistPanel ??= BlocklistPanel.mount(panel, {
                     session: session.blocklistSession, t,
+                    onOpenSyncConfig: () => SettingsModal.switchTab('data', { focusSelector: '#nh-github-sync' }),
+                    syncDirtyMessage: githubPanel.dirtyMessage,
                     getBlur: () => Config.get('blocklistBlurCovers'),
                     refreshBlur: () => GMCompat.refreshValues(['user_settings']),
                     setBlur: enabled => confirmPersistence(Config.set('blocklistBlurCovers', enabled))
@@ -961,7 +1227,20 @@
             body.scrollTop = session.scrollPositions.get(name) ?? 0;
             return true;
         };
-        session.switchTab = name => activateTab(name, true);
+        function focusSection(selector) {
+            if (!selector) return;
+            const section = modal.querySelector('.nh-tab-content.active')?.querySelector(selector);
+            if (!section) return;
+            const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+            section.scrollIntoView?.({ block: 'start', behavior: reduced ? 'instant' : 'smooth' });
+            const input = section.querySelector('#nh-gh-sync-repo') || section;
+            input.focus({ preventScroll: true });
+        }
+        session.switchTab = (name, { focusSelector } = {}) => {
+            if (!activateTab(name, true)) return false;
+            focusSection(focusSelector);
+            return true;
+        };
 
         tabs.forEach(tab => {
             const panel = overlay.querySelector('#tab-' + tab.dataset.tab);
@@ -973,6 +1252,7 @@
         });
         if (!activateTab(tab)) activateTab('browse');
         modal.focus({ preventScroll: true });
+        focusSection(focusSelector);
         OverlayScrollLock.ensurePosition();
 
         // Quick Tags Toggle Logic
@@ -1296,12 +1576,13 @@
         // 切换界面语言时带上未保存的表单值和当前标签页，重建后不丢改动。
         const langSwitch = document.getElementById('nh-lang-switch');
         langSwitch.onclick = () => {
-            if (isSaving || session.closeModal !== closeModal) return;
+            if (isSaving || githubPanel.saving || session.closeModal !== closeModal) return;
             rememberScroll();
             renderSettingsModal(session, {
                 draft: { ...readSettingsForm(), settingsLanguage: lang === 'zh' ? 'en' : 'zh' },
                 tab: session.activeTab,
-                apiKeyDraft: apiKeyInput.value
+                apiKeyDraft: apiKeyInput.value,
+                githubDraft: githubPanel.draft()
             });
         };
 

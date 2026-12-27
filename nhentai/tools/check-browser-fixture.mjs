@@ -73,7 +73,11 @@ function install(gm4) {
     const gm = { user_settings: JSON.stringify({ enableMetaPersistentCache:false, langFilter:['29963'] }),
         nh_reading_mode_progress_v1:JSON.stringify({102:{page:7,total:500,updatedAt:1}}),
         tag_db:JSON.stringify(dict) };
-    const stats = window.lab = { gm, requests:[], images:[], readerMounts:[], errors:[], retry:false, attempts:[] };
+    const stats = window.lab = { gm, requests:[], githubRequests:0, images:[], readerMounts:[], errors:[], retry:false, attempts:[] };
+    function rejectExternalRequest(request) {
+        if (new URL(request.url, location.href).hostname === 'api.github.com') stats.githubRequests++;
+        request.onerror?.({status:503});
+    }
     history.replaceState({ site:'kept' }, '', location.href);
     stats.popstateCount = 0;
     stats.historyCalls = [];
@@ -110,7 +114,7 @@ function install(gm4) {
             async getValue(k,d) { await wait(); return gm[k] ?? d; },
             async setValue(k,v) { await wait(); gm[k]=v; },
             async deleteValue(k) { await wait(); delete gm[k]; },
-            async xmlHttpRequest(r) { await wait(); r.onerror?.({status:503}); }
+            async xmlHttpRequest(r) { await wait(); rejectExternalRequest(r); }
         };
         document.querySelector('#content').innerHTML = '<h2>Popular Now</h2>' +
             '<div id="bigcontainer"><div id="info"><h1 class="title">North Line</h1>' +
@@ -132,7 +136,7 @@ function install(gm4) {
             gm[k]=v;
         },
         GM_deleteValue:k => { delete gm[k]; }, GM_registerMenuCommand(){},
-        GM_xmlhttpRequest:r => queueMicrotask(() => r.onerror?.({status:503}))
+        GM_xmlhttpRequest:r => queueMicrotask(() => rejectExternalRequest(r))
     });
     Object.assign(window, {
         fetch: async (input,init={}) => {
@@ -236,6 +240,8 @@ function install(gm4) {
         img.src = bitmap;
     });
     if (location.search === '?blocklist') {
+        // 即使本机已有令牌，默认关闭的同步也不能联网或回填令牌。
+        gm.nh_github_sync_token_v1 = 'synthetic-offline-fixture';
         const records = entries.slice(0,3).map(({id, english_title}, i) => ({
             id:String(id), title:english_title, blockedAt:10-i, cover:[...covers.keys()][i]
         }));
@@ -522,6 +528,9 @@ export async function exercise() {
     check($('#nh-settings-title').textContent.endsWith('设置'),'Chinese');
     check(all('#nh-settings-modal button').every(btn=>getComputedStyle(btn).appearance==='none'),'settings button reset');
     click('#nh-tab-data');
+    check(!$('#nh-gh-sync-enabled').checked && !$('#nh-gh-sync-token').value
+        && $('#nh-gh-sync-token').type==='password' && all('.nh-gh-sync-scopes input').length===5
+        && $('#nh-gh-sync-now').disabled,'cloud sync opt-in and empty token');
     const secret=$('#cfg-api-key');
     const protectedField=()=>{
         const css=getComputedStyle(secret);
@@ -1266,6 +1275,7 @@ export async function exercise() {
     removeFavorite.click();
     await wait(()=>!appended.isConnected,'favorite removed');
     check(lab.removals===2 && !!$('a.cover[href="/g/101/"]'),'remove only selected favorite');
+    check(lab.githubRequests===0,'disabled sync made no GitHub requests');
     check(!lab.errors.length,'no page errors');
     return result;
 }

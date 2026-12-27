@@ -16,8 +16,77 @@
             && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
     }
 
+    // GM4 的 getValue 可能仍是预演值。只等待相关键，重读期间又有编辑则重新取快照。
+    async function committedReadingValue(key, pending) {
+        let latest;
+        do {
+            latest = pending();
+            await latest;
+            await GMCompat.refreshValues([key]);
+        } while (latest !== pending());
+        const raw = GMCompat.getValue(key);
+        if (GMCompat.hasReadError(key)) throw new Error('Reading storage unavailable');
+        return raw;
+    }
+
+    // 只给阅读中心刷新使用。GM4 每次 refreshValues 都会唤醒监听器，比较原值避免刷新自身。
+    function readingRemoteUpdates(key) {
+        const listeners = new Set();
+        let lastRaw, refreshing, watching = false;
+        function currentValue() {
+            const raw = GMCompat.getValue(key);
+            // 旧版对象值在每次 GM4 读取时可能都是新的副本。
+            return raw && typeof raw === 'object' ? JSON.stringify(raw) : raw;
+        }
+        function publish() {
+            if (!listeners.size) return;
+            const raw = currentValue();
+            if (GMCompat.hasReadError(key) || raw === lastRaw) return refreshing;
+            lastRaw = raw;
+            refreshing = Promise.all([...listeners].map(async listener => {
+                try { await listener(); } catch (error) { console.warn('[nHentai Pro] Reading refresh failed', error); }
+            }));
+            return refreshing;
+        }
+        return {
+            subscribe(listener) {
+                // 进度键已有角标监听器，复用它，不能覆盖 GMCompat 的单键回调。
+                if (key === READING_LIBRARY_KEY && !watching) {
+                    GMCompat.watchValues([key], publish);
+                    watching = true;
+                }
+                if (!listeners.size) lastRaw = currentValue();
+                listeners.add(listener);
+                return () => {
+                    listeners.delete(listener);
+                    if (!listeners.size) lastRaw = refreshing = undefined;
+                };
+            },
+            publish
+        };
+    }
+
+    const progressUpdates = readingRemoteUpdates(READING_MODE_PROGRESS_KEY);
     const ReadingModeStorage = {
         lastSave: null,
+        subscribe: progressUpdates.subscribe,
+
+        async readSyncSnapshot() {
+            const raw = await committedReadingValue(READING_MODE_PROGRESS_KEY, () => this.pending);
+            return { _meta: { floor: 0 }, ...this.trim(this.parse(raw, true)) };
+        },
+
+        async applyRemoteSync(data, { check, refreshBefore } = {}) {
+            const next = this.trim(this.parse(data, true));
+            if (!next._meta?.floor) delete next._meta;
+            this.pending = GMCompat.updateValue(READING_MODE_PROGRESS_KEY, raw => {
+                const current = this.parse(raw, true);
+                if (check?.({ _meta: { floor: 0 }, ...current }) === false) return;
+                if (JSON.stringify(current) !== JSON.stringify(next)) return JSON.stringify(next);
+            }, { origin: 'remote', refreshBefore });
+            if (!await this.pending) throw new Error('Reading progress write failed');
+            await progressUpdates.publish();
+        },
 
         getReadingState(progress) {
             const page = readingNumber(progress?.page);
@@ -92,18 +161,19 @@
                 ...deleted.slice(0, READING_RECORD_LIMIT)]);
             // 按时间倒序，首个淘汰项就是本次淘汰的最大删除时间。旧数据没有下界，仍接受时间 0。
             const evicted = deleted[READING_RECORD_LIMIT];
-            if (evicted) kept._meta = { floor: Math.max(all._meta?.floor ?? 0, evicted[1].deletedAt) };
+            if (evicted) kept._meta = { ...all._meta, floor: Math.max(all._meta?.floor ?? 0, evicted[1].deletedAt) };
             else if (all._meta) kept._meta = all._meta;
             return kept;
         },
 
         // 单条和全清沿用 ID 接口，分组清空传入确认时的快照，只返回最终事务实际删除的版本。
-        async erase(targets = null, tab = null) {
+        async erase(targets = null, tab = null, { origin } = {}) {
             const expected = tab === 'finished' ? 'finished' : 'reading';
             let removed;
-            const ok = await GMCompat.updateValue(READING_MODE_PROGRESS_KEY, (raw, replay) => {
+            this.pending = GMCompat.updateValue(READING_MODE_PROGRESS_KEY, (raw, replay) => {
                 const all = this.parse(raw, true);
-                const deletedAt = Date.now();
+                const now = Date.now();
+                const before = JSON.stringify(all);
                 const previous = removed;
                 removed = new Map();
                 let changed = false;
@@ -118,24 +188,33 @@
                     if (tab && (!latest || latest.updatedAt !== target.updatedAt
                         || latest.page !== target.page || latest.total !== target.total
                         || this.getReadingState(latest) !== expected)) continue;
+                    const deletedAt = Math.max(now, (latest?.updatedAt ?? 0) + 1);
                     all[id] = { deletedAt };
                     removed.set(id, deletedAt);
                     changed = true;
                 }
-                if (changed) return JSON.stringify(this.trim(all));
+                if (changed) {
+                    const after = JSON.stringify(this.trim(all));
+                    if (before !== after) return after;
+                    removed.clear();
+                }
             });
-            if (!ok) throw new Error('Reading progress write failed');
+            if (!await this.pending) throw new Error('Reading progress write failed');
+            if (removed.size && origin !== 'remote' && typeof notifyGitHubSyncChange === 'function') {
+                notifyGitHubSyncChange('reading');
+            }
             return removed;
         },
 
         // 只提交本次阅读或导入的记录，避免把旧缓存中已淘汰的作品带回来。
-        merge(records, preserveExisting = false, save = null) {
+        merge(records, preserveExisting = false, save = null, { origin } = {}) {
             if (!records || typeof records !== 'object' || Array.isArray(records)) return 0;
             const incoming = this.parse(records);
             if (!Object.keys(incoming).length) return 0;
-            let merged = 0;
+            let merged = 0, changed = false;
             const result = GMCompat.updateValue(READING_MODE_PROGRESS_KEY, (raw, replay) => {
                 const all = this.parse(raw, true);
+                const before = JSON.stringify(all);
                 const floor = all._meta?.floor;
                 // 上一次保存可能仍在排队。到实际提交时才知道是否需要重试。
                 const repeated = save?.sessionId && this.lastSave?.sessionId === save.sessionId
@@ -153,13 +232,20 @@
                     all[galleryId] = record;
                     merged++;
                 }
-                return merged ? JSON.stringify(this.trim(all)) : undefined;
+                const after = merged ? JSON.stringify(this.trim(all)) : before;
+                if (!replay || after !== before) changed = after !== before;
+                return changed && merged ? after : undefined;
             }, { optimistic: true, keepInMemory: true });
-            if (save) {
-                const committed = ok => { if (ok) this.lastSave = save; };
-                if (typeof result?.then === 'function') result.then(committed);
-                else committed(result);
-            }
+            this.pending = result;
+            const committed = ok => {
+                if (!ok) return;
+                if (save) this.lastSave = save;
+                if (changed && origin !== 'remote' && typeof notifyGitHubSyncChange === 'function') {
+                    notifyGitHubSyncChange('reading');
+                }
+            };
+            if (typeof result?.then === 'function') result.then(committed);
+            else committed(result);
             return merged;
         }
     };
@@ -167,6 +253,7 @@
     // watchValues 统一处理两种 GM 监听器及 focus / visibilitychange 兜底。
     // 阅读中的远端变更只更新缓存，不移动正在看的页面。
     GMCompat.watchValues([READING_MODE_PROGRESS_KEY], () => {
+        void progressUpdates.publish();
         if (typeof ReadingMode === 'undefined' || typeof getGalleryNodes !== 'function' || ReadingMode.isOpen()) return;
         ReadingMode.updateEntryButtonText();
         applyReadingProgressBadges(document);
@@ -176,7 +263,8 @@
     // 摘要与稍后阅读分别按 lastOpenedAt / readLaterAt 合并，取消标记也保留时间。
     const ReadingLibrary = (() => {
         const key = READING_LIBRARY_KEY;
-        let loading;
+        const updates = readingRemoteUpdates(key);
+        let loading, pending;
 
         function normalize(input) {
             if (!validReadingId(input?.galleryId)) return null;
@@ -189,7 +277,7 @@
             const languageIds = Array.isArray(input.languageIds) ? input.languageIds : [];
             return {
                 galleryId,
-                title: typeof input.title === 'string' ? input.title.trim().slice(0, 512) : '',
+                title: typeof input.title === 'string' ? input.title.trim().slice(0, 512).trimEnd() : '',
                 thumbnail: typeof input.thumbnail === 'string' ? input.thumbnail.trim().slice(0, 2048) : '',
                 total,
                 languageIds: [...new Set(languageIds.map(readingNumber)
@@ -200,17 +288,18 @@
             };
         }
 
-        function combine(entries, input) {
+        function combine(entries, input, floor = 0) {
             const next = normalize(input);
             if (!next) return false;
             const current = entries[next.galleryId];
             if (!current) {
+                next.readLaterAt = Math.max(next.readLaterAt, floor);
                 entries[next.galleryId] = next;
                 return true;
             }
             const newer = next.lastOpenedAt >= current.lastOpenedAt;
             const marked = next.readLaterAt > current.readLaterAt
-                || (!current.readLaterAt && !current.readLater && next.readLater);
+                || (next.readLaterAt === current.readLaterAt && current.readLater && !next.readLater);
             if (!newer && !marked) return false;
             const summary = newer ? next : current;
             const flag = marked ? next : current;
@@ -220,14 +309,66 @@
 
         function parse(raw) {
             const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
-            const entries = {};
+            const entries = {}, deleted = {};
             for (const record of Object.values(data?.entries ?? {})) combine(entries, record);
-            return { paused: data?.paused === true, entries };
+            for (const [id, record] of Object.entries(data?.deleted ?? {})) {
+                if (!validReadingId(id) || !validReadingTimestamp(record?.deletedAt) || entries[id]) continue;
+                deleted[id] = { deletedAt: record.deletedAt };
+            }
+            const floor = validReadingTimestamp(data?._meta?.floor) ? data._meta.floor : 0;
+            return { paused: data?.paused === true, entries, deleted, _meta: { floor } };
+        }
+
+        const activity = item => Math.max(item.lastOpenedAt, item.readLaterAt);
+        function nextTime(previous) {
+            const now = Date.now();
+            return Math.min(now + 86400000, Math.max(now, previous + 1));
         }
 
         function recent(state) {
-            const activity = item => Math.max(item.lastOpenedAt, item.readLaterAt);
             return Object.values(state.entries).sort((a, b) => activity(b) - activity(a)).slice(0, READING_RECORD_LIMIT);
+        }
+
+        function forget(state, id) {
+            state.deleted[id] = { deletedAt: nextTime(activity(state.entries[id])) };
+            delete state.entries[id];
+        }
+
+        function trim(state) {
+            for (const id of Object.keys(state.entries)) delete state.deleted[id];
+            state.entries = Object.fromEntries(recent(state).map(item => [item.galleryId, item]));
+            const deleted = Object.entries(state.deleted).sort((a, b) => b[1].deletedAt - a[1].deletedAt);
+            const evicted = deleted[READING_RECORD_LIMIT];
+            if (evicted) {
+                state._meta.floor = Math.max(state._meta.floor, evicted[1].deletedAt);
+                state.deleted = Object.fromEntries(deleted.slice(0, READING_RECORD_LIMIT));
+            }
+            return state;
+        }
+
+        function syncSnapshot({ entries, deleted, _meta }) {
+            const summaries = Object.values(entries).sort((a, b) => Number(a.galleryId) - Number(b.galleryId))
+                .map(({ thumbnail, ...item }) => [item.galleryId, item]);
+            return { entries: Object.fromEntries(summaries), deleted, _meta };
+        }
+
+        async function readSyncSnapshot() {
+            return syncSnapshot(trim(parse(await committedReadingValue(key, () => pending))));
+        }
+
+        async function applyRemoteSync(data, { check, refreshBefore } = {}) {
+            await update(state => {
+                if (check?.(syncSnapshot(state)) === false) return;
+                const next = parse(data);
+                for (const [id, record] of Object.entries(next.entries)) {
+                    record.thumbnail = state.entries[id]?.thumbnail ?? '';
+                }
+                state.entries = next.entries;
+                state.deleted = next.deleted;
+                state._meta = next._meta;
+                return true;
+            }, { origin: 'remote', refreshBefore });
+            await updates.publish();
         }
 
         async function read() {
@@ -239,20 +380,27 @@
             return parse(raw);
         }
 
-        async function update(edit, options) {
-            let result;
-            const ok = await GMCompat.updateValue(key, (raw, replay) => {
+        async function update(edit, options = {}) {
+            let result, changed = false;
+            pending = GMCompat.updateValue(key, (raw, replay) => {
                 const state = parse(raw);
+                const before = JSON.stringify(syncSnapshot(state));
                 result = edit(state, replay);
+                if (!replay) changed = false;
                 if (result === undefined) return;
-                state.entries = Object.fromEntries(recent(state).map(item => [item.galleryId, item]));
+                trim(state);
+                changed ||= before !== JSON.stringify(syncSnapshot(state));
                 return JSON.stringify(state);
             }, options);
-            if (!ok) throw new Error('Reading library write failed');
+            if (!await pending) throw new Error('Reading library write failed');
+            if (changed && options.origin !== 'remote' && typeof notifyGitHubSyncChange === 'function') {
+                notifyGitHubSyncChange('reading');
+            }
             return result;
         }
 
         return {
+            readSyncSnapshot, applyRemoteSync, subscribe: updates.subscribe,
             async getAll() {
                 return recent(await read());
             },
@@ -262,18 +410,25 @@
             },
             async upsert(summary) {
                 const lastOpenedAt = summary?.lastOpenedAt ?? Date.now();
-                return await update(({ entries, paused }) => {
+                return await update(({ entries, deleted, _meta, paused }) => {
                     if (paused) return;
                     const current = entries[summary?.galleryId];
                     const item = { ...current, ...summary, lastOpenedAt };
-                    if (combine(entries, item)) return entries[item.galleryId];
+                    const cutoff = Math.max(deleted[item.galleryId]?.deletedAt ?? 0, _meta.floor);
+                    if (!current && cutoff && item.lastOpenedAt <= cutoff) {
+                        if (summary?.lastOpenedAt != null) return;
+                        item.lastOpenedAt = nextTime(cutoff);
+                    }
+                    // 重新打开只更新摘要，旧摘要附带的标记不能越过删除时间。
+                    if (!current && cutoff && (item.readLaterAt ?? 0) <= cutoff) item.readLater = false;
+                    if (combine(entries, item, cutoff)) return entries[item.galleryId];
                 }) ?? null;
             },
             async remove(galleryId) {
                 if (!validReadingId(galleryId)) return false;
-                return await update(({ entries }) => {
-                    if (!Object.hasOwn(entries, galleryId)) return;
-                    delete entries[galleryId];
+                return await update(state => {
+                    if (!Object.hasOwn(state.entries, galleryId)) return;
+                    forget(state, galleryId);
                     return true;
                 }) ?? false;
             },
@@ -281,7 +436,7 @@
                 if (!['continue', 'finished', 'later'].includes(tab)) return;
                 const removed = tab === 'later' ? null : await ReadingModeStorage.erase(snapshots, tab);
                 if (removed && !removed.size) return;
-                return update(({ entries }) => {
+                return update(state => {
                     // 两个键分开提交。等待阅读库写入期间可能又有翻页，摘要仅随本次墓碑删除。
                     let progress;
                     if (removed) {
@@ -292,16 +447,16 @@
                     let changed = false;
                     for (const { id, lastOpenedAt, readLaterAt } of snapshots) {
                         if (!validReadingId(id)) continue;
-                        const item = entries[id];
+                        const item = state.entries[id];
                         if (!item) continue;
                         if (tab === 'later') {
                             if (!item.readLater || item.readLaterAt !== readLaterAt) continue;
                             item.readLater = false;
-                            item.readLaterAt = Math.max(Date.now(), item.readLaterAt + 1);
+                            item.readLaterAt = nextTime(item.readLaterAt);
                         } else {
                             if (!removed.has(id) || progress[id]?.deletedAt !== removed.get(id)
                                 || item.readLater || item.lastOpenedAt !== lastOpenedAt) continue;
-                            delete entries[id];
+                            forget(state, id);
                         }
                         changed = true;
                     }
@@ -310,16 +465,17 @@
             },
             clear() {
                 return update(state => {
-                    state.entries = {};
+                    for (const id of Object.keys(state.entries)) forget(state, id);
                     return true;
                 });
             },
             async merge(records) {
                 if (!records || typeof records !== 'object') return 0;
-                return await update(({ entries }) => {
+                return await update(({ entries, deleted, _meta }) => {
                     let count = 0;
                     for (const record of Object.values(records)) {
-                        if (combine(entries, record)) count++;
+                        const cutoff = Math.max(deleted[record?.galleryId]?.deletedAt ?? 0, _meta.floor);
+                        if (combine(entries, record, cutoff)) count++;
                     }
                     return count || undefined;
                 }) ?? 0;
@@ -330,15 +486,16 @@
             async toggleReadLater(galleryId, summary = {}) {
                 if (!validReadingId(galleryId)) return null;
                 let change, applied;
-                return await update(({ entries }, replay) => {
+                return await update(({ entries, deleted, _meta }, replay) => {
                     const current = entries[galleryId];
                     // 两次写前读取可以重新决定切换方向，写后重放只能补回同一次操作。
+                    const previous = Math.max(current?.readLaterAt ?? 0, deleted[galleryId]?.deletedAt ?? 0, _meta.floor);
                     if (!replay) change = {
                         readLater: !current?.readLater,
-                        readLaterAt: Math.max(Date.now(), (current?.readLaterAt ?? 0) + 1)
+                        readLaterAt: nextTime(previous)
                     };
-                    if (replay && current?.readLaterAt >= change.readLaterAt) {
-                        applied = current.readLater;
+                    if (replay && previous >= change.readLaterAt) {
+                        applied = current?.readLater;
                         return;
                     }
                     const item = normalize({

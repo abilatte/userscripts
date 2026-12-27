@@ -5,7 +5,7 @@
         const namespaces = new Set(['artist', 'character', 'parody', 'tag', 'group', 'language', 'category']);
         const subscribers = new Set();
         let entries = new Map();
-        let ready, lastRaw;
+        let ready, lastRaw, pending;
 
         function normalizeKey(raw) {
             if (typeof raw !== 'string') return '';
@@ -110,25 +110,26 @@
             return ready;
         }
 
-        async function save(raw, { baseEntries, merge = false } = {}) {
-            let ok = false, limitExceeded = false;
+        async function save(raw, { baseEntries, merge = false, origin, check, refreshBefore } = {}) {
+            let ok = false, limitExceeded = false, changed = false;
             try {
                 const replace = !merge && baseEntries === undefined;
-                const incoming = decode(raw, replace ? MAX_ENTRIES : Infinity);
+                const incoming = decode(raw, replace && origin !== 'remote' ? MAX_ENTRIES : Infinity);
                 const base = baseEntries === undefined ? null : decode(baseEntries);
                 await init();
                 // 不预演写入，拒写时页面始终使用上一次成功提交的值。
                 if (GMCompat.capabilities?.storage !== 'memory') {
-                    ok = await GMCompat.updateValue(key, current => {
-                        if (replace) return JSON.stringify(Object.fromEntries(incoming));
-                        const local = decode(current ?? {});
+                    pending = GMCompat.updateValue(key, (current, replay) => {
+                        const previous = decode(current ?? {});
+                        if (check?.(Object.fromEntries(previous)) === false) return;
+                        const local = replace ? incoming : new Map(previous);
                         if (base) {
                             // 每次重放都只应用编辑器里实际改过的键，保留其他窗口的增删改。
                             for (const name of base.keys()) if (!incoming.has(name)) local.delete(name);
                             for (const [name, alias] of incoming) {
                                 if (base.get(name) !== alias) local.set(name, alias);
                             }
-                        } else {
+                        } else if (merge) {
                             // 导入备份时保留本地同名项。
                             for (const [name, alias] of incoming) {
                                 if (!local.has(name)) local.set(name, alias);
@@ -137,15 +138,39 @@
                         // 每次重放均按合并后的总数判断，超限时跳过整次写入。
                         limitExceeded = local.size > MAX_ENTRIES;
                         if (limitExceeded) return;
+                        const different = previous.size !== local.size
+                            || [...local].some(([name, alias]) => previous.get(name) !== alias);
+                        if (!replay || different) changed = different;
+                        if (!different) return;
                         return JSON.stringify(Object.fromEntries(local));
-                    });
+                    }, { refreshBefore });
+                    ok = await pending;
                     if (ok) read();
                 }
             } catch {
                 ok = false;
             }
             if (ok && limitExceeded) return { ok: false, full: true, limitExceeded, count: entries.size };
+            if (ok && changed && origin !== 'remote' && typeof notifyGitHubSyncChange === 'function') {
+                notifyGitHubSyncChange('aliases');
+            }
             return { ok: !!ok, count: entries.size };
+        }
+
+        async function readSyncSnapshot() {
+            await init();
+            let latest;
+            do {
+                latest = pending;
+                await latest;
+                await GMCompat.refreshValues([key]);
+            } while (latest !== pending);
+            return { items: exportSnapshot(), removed: [] };
+        }
+
+        async function applyRemoteSync({ items }, { check, refreshBefore } = {}) {
+            const result = await save(items, { origin: 'remote', check, refreshBefore });
+            if (!result.ok) throw new Error('Tag aliases write failed');
         }
 
         // 设置备份先 await refresh() 更新 GM4 的缓存。读取异常时不能把旧数据或空表写入备份。
@@ -190,6 +215,7 @@
         }
 
         return {
+            readSyncSnapshot, applyRemoteSync, normalizeKey,
             init, refresh, lookup, getAll, setAll: (values, baseEntries) => save(values, { baseEntries }),
             parseLines, formatLines, search, subscribe,
             exportSnapshot, validateSnapshot(raw) { decode(raw); }, importSnapshot: raw => save(raw, { merge: true }),

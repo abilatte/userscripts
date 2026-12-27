@@ -66,6 +66,32 @@
 .nh-block-blur { flex: none; }
 .nh-block-panel .nh-block-switch:has(input:disabled) { opacity: .48; cursor: not-allowed; }
 .nh-block-panel .nh-block-switch input:focus-visible { outline: none; }
+.nh-block-sync {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    margin-bottom: var(--block-gap);
+    white-space: nowrap;
+}
+.nh-block-sync .nh-sync-status {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.nh-block-sync .nh-sync-status[data-state="local"] { color: var(--block-muted); }
+.nh-block-sync .nh-sync-status[data-state="local"]::before {
+    box-sizing: border-box;
+    border: 1.5px solid currentColor;
+    background: transparent;
+}
+.nh-block-panel .nh-block-sync-action {
+    flex-shrink: 0;
+    min-height: var(--block-control);
+    background: transparent;
+    color: var(--nh-color-accent-ink);
+}
 .nh-block-toolbar {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto auto auto;

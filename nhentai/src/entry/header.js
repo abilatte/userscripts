@@ -11,6 +11,7 @@
 // @icon https://nhentai.net/favicon.png
 // @require https://nhentai.net/userscript/v1.js
 // @connect raw.githubusercontent.com
+// @connect api.github.com
 // @grant GM_setValue
 // @grant GM_getValue
 // @grant GM_addValueChangeListener

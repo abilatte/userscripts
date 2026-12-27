@@ -32,7 +32,12 @@
 
         function parseRecord(id, item, backup) {
             if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
-            if (!backup && id === '_meta') return validReadingTimestamp(item.floor) ? { floor: item.floor } : null;
+            if (id === '_meta') {
+                const { floor, clearedAt = 0 } = item;
+                if (!validReadingTimestamp(floor) || !validReadingTimestamp(clearedAt)) return null;
+                if (backup && !clearedAt) return null;
+                return clearedAt ? { floor, clearedAt } : { floor };
+            }
             if (!validReadingId(id)) return null;
             if (Object.hasOwn(item, 'deletedAt')) {
                 if (backup || !validReadingTimestamp(item.deletedAt)
@@ -57,7 +62,10 @@
                 // 允许从备份中救回有效条目。持久化主键若有损坏，不能用残缺数据覆盖或导出。
                 else if (!backup) throw new Error('Invalid page bookmark record');
             }
-            if (backup && Object.keys(data).length && !Object.keys(all).length) throw new Error('No valid bookmarks');
+            // 只有元数据通过校验时，不能因损坏或格式错误的备份清空本地书签。
+            if (backup && Object.keys(data).length && !Object.values(all).some(item => item.pages)) {
+                throw new Error('No valid bookmarks');
+            }
             return ReadingModeStorage.trim(all);
         }
 
@@ -103,28 +111,63 @@
         }
 
         // 预演、写前重读和冲突重放都只编辑本次操作涉及的记录，不能把缓存写回主键。
-        async function update(edit) {
+        async function update(edit, { origin, refreshBefore } = {}) {
             init();
             const previous = records, previousRaw = lastRaw;
-            let ok = false;
+            let ok = false, changed = false;
             if (GMCompat.capabilities.storage !== 'memory') {
-                pending = GMCompat.updateValue(key, raw => {
+                pending = GMCompat.updateValue(key, (raw, replay) => {
                     const all = parse(raw);
-                    if (edit(all)) return JSON.stringify(ReadingModeStorage.trim(all));
-                }, { optimistic: true });
+                    const before = JSON.stringify(all);
+                    if (!replay) changed = false;
+                    if (!edit(all)) return;
+                    const after = JSON.stringify(ReadingModeStorage.trim(all));
+                    if (before === after) return;
+                    changed = true;
+                    return after;
+                }, { optimistic: origin !== 'remote', refreshBefore });
                 ok = await pending;
             }
             if (!ok) {
                 // GMCompat 已撤销预演。读失败时也以它的缓存为准，操作前的快照可能仍含上一笔预演。
                 if (!read(true) && records !== previous) publish(previous, previousRaw);
                 showBookmarkToast(getUIText('storage_write_failed'), { type: 'error' });
+            } else if (changed && origin !== 'remote' && typeof notifyGitHubSyncChange === 'function') {
+                notifyGitHubSyncChange('bookmarks');
             }
             return ok;
         }
 
+        function syncSnapshot(all) {
+            const items = {}, deleted = {};
+            for (const [id, record] of Object.entries(all)) {
+                if (record.pages) items[id] = { pages: record.pages.slice(), updatedAt: record.updatedAt };
+                else if (record.deletedAt != null) deleted[id] = { deletedAt: record.deletedAt };
+            }
+            return { items, deleted, _meta: { floor: 0, ...all._meta }, removed: [] };
+        }
+
+        async function readSyncSnapshot() {
+            await init();
+            if (!await refresh()) throw new Error('Page bookmarks unavailable');
+            return syncSnapshot(records);
+        }
+
+        async function applyRemoteSync({ items, deleted, _meta }, { check, refreshBefore } = {}) {
+            const next = parse({ ...items, ...deleted, _meta });
+            if (!next._meta?.floor && !next._meta?.clearedAt) delete next._meta;
+            const ok = await update(all => {
+                if (check?.(syncSnapshot(all)) === false) return;
+                for (const id of Object.keys(all)) delete all[id];
+                Object.assign(all, next);
+                return true;
+            }, { origin: 'remote', refreshBefore });
+            if (!ok) throw new Error('Page bookmarks write failed');
+        }
+
         function nextTime(all) {
             // 即使同一毫秒连续操作，也按操作顺序淘汰最旧作品。
-            let now = Date.now();
+            let now = Math.max(Date.now(), (all._meta?.clearedAt ?? 0) + 1);
             for (const item of Object.values(all)) now = Math.max(now, (item.updatedAt ?? item.deletedAt ?? item.floor) + 1);
             return Math.min(now, Date.now() + 86400000);
         }
@@ -148,7 +191,7 @@
                 const current = all[id];
                 pages = sortedPages(current?.pages ?? [], totalPages);
                 full = false;
-                if (current?.deletedAt >= updatedAt || all._meta?.floor >= updatedAt
+                if (current?.deletedAt >= updatedAt || all._meta?.floor >= updatedAt || all._meta?.clearedAt >= updatedAt
                     || current?.updatedAt > updatedAt || pages.includes(page) === add) return;
                 if (add && pages.length >= limit) {
                     full = true;
@@ -166,20 +209,23 @@
             return result(!full && pages.includes(page) === add, pages);
         }
 
+        function applyClear(all, clearedAt) {
+            if (!clearedAt || all._meta?.clearedAt >= clearedAt) return false;
+            for (const [id, item] of Object.entries(all)) {
+                if ((item.updatedAt ?? item.deletedAt) <= clearedAt) delete all[id];
+            }
+            all._meta = { floor: Math.max(all._meta?.floor ?? 0, clearedAt), clearedAt };
+            return true;
+        }
+
         async function clear(id) {
             if (!ready) await init();
             const deletedAt = nextTime(records);
             const ok = await update(all => {
-                if (all._meta?.floor >= deletedAt) return;
-                if (id != null) {
-                    if (all[id]?.updatedAt > deletedAt || all[id]?.deletedAt >= deletedAt) return;
-                    all[id] = { deletedAt };
-                } else {
-                    for (const [galleryId, item] of Object.entries(all)) {
-                        if ((item.updatedAt ?? item.deletedAt) <= deletedAt) delete all[galleryId];
-                    }
-                    all._meta = { floor: deletedAt };
-                }
+                if (id == null) return applyClear(all, deletedAt);
+                if (all._meta?.clearedAt >= deletedAt || all._meta?.floor >= deletedAt) return;
+                if (all[id]?.updatedAt > deletedAt || all[id]?.deletedAt >= deletedAt) return;
+                all[id] = { deletedAt };
                 return true;
             });
             return { ok };
@@ -188,12 +234,16 @@
         async function importSnapshot(raw) {
             let incoming;
             try { incoming = parse(raw, true); } catch { return { ok: false, mergedCount: 0 }; }
+            const { _meta, ...items } = incoming;
             let mergedCount = 0;
             const ok = await update(all => {
+                // 普通备份只有页码。带元数据的快照只传播明确的全清，不把墓碑淘汰当成全清。
+                const cleared = applyClear(all, _meta?.clearedAt);
                 const changed = [];
-                for (const [id, { updatedAt, pages }] of Object.entries(incoming)) {
+                for (const [id, { updatedAt, pages }] of Object.entries(items)) {
                     const current = all[id];
-                    if (all._meta?.floor >= updatedAt || current?.deletedAt >= updatedAt || current?.updatedAt > updatedAt) continue;
+                    if (all._meta?.clearedAt >= updatedAt || (!current && all._meta?.floor >= updatedAt)
+                        || current?.deletedAt >= updatedAt || current?.updatedAt > updatedAt) continue;
                     // 容量不足时保留已有页，备份只补空位。相同版本重复导入不刷新时间。
                     const union = new Set(current?.pages);
                     for (const page of pages) {
@@ -206,13 +256,13 @@
                 }
                 const kept = ReadingModeStorage.trim(all);
                 mergedCount = changed.filter(id => kept[id]).length;
-                return mergedCount;
+                return cleared || mergedCount;
             });
             return { ok, mergedCount: ok ? mergedCount : 0 };
         }
 
         return {
-            init, refresh, getPages, toggle, importSnapshot,
+            init, refresh, getPages, toggle, importSnapshot, readSyncSnapshot, applyRemoteSync,
             validateSnapshot(raw) { parse(raw, true); },
             has: (id, page) => validReadingId(id) && !!records[id]?.pages?.includes(readingNumber(page)),
             count: id => validReadingId(id) ? records[id]?.pages?.length ?? 0 : 0,

@@ -6,6 +6,8 @@
         const fallback = {
             blocklist_tab_title: ['单本黑名单', 'Blocked galleries'],
             blocklist_blur_covers: ['模糊封面', 'Blur covers'],
+            blocklist_sync_local: ['本地保存', 'Saved locally'],
+            blocklist_sync_configure: ['配置云同步', 'Set up cloud sync'],
             blocklist_search_placeholder: ['搜索标题或 ID', 'Search title or ID'],
             blocklist_sort_recent: ['最近拉黑', 'Recently blocked'],
             blocklist_sort_title: ['按标题', 'Title'],
@@ -178,7 +180,7 @@
             return { watch, stop };
         }
 
-        function mount(root, { session = {}, t, getBlur, refreshBlur, setBlur }) {
+        function mount(root, { session = {}, t, getBlur, refreshBlur, setBlur, onOpenSyncConfig, syncDirtyMessage }) {
             mounted?.destroy();
             Styles.appendStyleText('feature-blocklist', blocklistCss);
             session.query ??= '';
@@ -248,6 +250,58 @@
                 if (!document.hidden) syncBlur();
             }
             head.append(heading, blur.label);
+
+            const sync = typeof GitHubSync !== 'undefined' ? GitHubSync : null;
+            const syncBar = element('div', 'nh-block-sync');
+            const syncStatus = element('span', 'nh-sync-status');
+            syncStatus.setAttribute('role', 'status');
+            syncStatus.setAttribute('aria-live', 'polite');
+            const syncAction = button('sync-action', '', syncBlocklist);
+            syncBar.append(syncStatus, syncAction);
+            let syncing = false, syncError = '';
+
+            // 只使用黑名单文件的状态。个人数据的待上传条数和错误不影响本栏。
+            function updateSync() {
+                if (events.signal.aborted) return;
+                const state = sync?.getStatus('blocklist');
+                const enabled = state?.enabled && state.configured && Config.get('githubSync')?.syncBlocklist;
+                const hint = enabled && syncDirtyMessage?.();
+                const label = enabled ? t('gh_sync_now') : tr('blocklist_sync_configure');
+                if (syncAction.textContent !== label) syncAction.textContent = label;
+                syncAction.disabled = enabled ? syncing || state.busy || !!hint : !onOpenSyncConfig;
+                if (!enabled) {
+                    setGitHubSyncMessage(syncStatus, tr('blocklist_sync_local'), 'local');
+                } else if (hint) {
+                    setGitHubSyncMessage(syncStatus, hint);
+                } else {
+                    const file = state.files.blocklist;
+                    renderGitHubSyncStatus(syncStatus, t, {
+                        ...file, busy: syncing || state.busy, lastError: syncError || state.lastError
+                    });
+                }
+                syncStatus.title = syncStatus.textContent;
+                return enabled;
+            }
+
+            async function syncBlocklist() {
+                if (events.signal.aborted) return;
+                if (!updateSync()) return onOpenSyncConfig?.();
+                if (syncAction.disabled) return;
+                syncing = true;
+                syncError = '';
+                updateSync();
+                try {
+                    const result = await sync.run({
+                        force: true, files: ['blocklist'], expectedConfig: Config.get('githubSync')
+                    });
+                    if (!result.ok) syncError = result.errorCode || 'unknown';
+                } catch {
+                    syncError = 'NETWORK';
+                } finally {
+                    syncing = false;
+                    updateSync();
+                }
+            }
 
             const tools = element('div', 'nh-block-toolbar');
             const search = element('input', 'nh-block-search');
@@ -366,7 +420,7 @@
             pager.append(prev, status, next, jump);
             syncMore();
             empty.hidden = pager.hidden = batch.hidden = true;
-            root.replaceChildren(head, tools, batch, actions, confirm, info, grid, empty, pager);
+            root.replaceChildren(head, syncBar, tools, batch, actions, confirm, info, grid, empty, pager);
 
             function makeCard(item, previous) {
                 const { id, title, blockedAt } = item;
@@ -594,9 +648,14 @@
                 session.scrollTop = scroller.scrollTop;
                 render();
             });
+            const unsubscribeSync = sync?.subscribe(() => {
+                syncError = '';
+                updateSync();
+            });
 
             function activate() {
                 if (events.signal.aborted) return;
+                updateSync();
                 syncBlur();
                 syncReveal();
                 if (active) return;
@@ -633,6 +692,7 @@
                 if (events.signal.aborted) return;
                 deactivate();
                 events.abort();
+                unsubscribeSync?.();
                 unsubscribe();
                 cards.clear();
                 root.replaceChildren();
@@ -640,7 +700,7 @@
                 mounted = null;
             }
 
-            mounted = { activate, deactivate, destroy, cancelConfirm, syncBlur, syncReveal };
+            mounted = { activate, deactivate, destroy, cancelConfirm, syncBlur, syncReveal, updateSync };
             return mounted;
         }
 

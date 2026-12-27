@@ -88,12 +88,15 @@
             applyRaw(raw);
             return decode(raw);
         }
-        async function update(edit) {
+        async function update(edit, { origin, onCommit, refreshBefore } = {}) {
             init();
-            pending = GMCompat.updateValue(key, raw => {
+            let changed = false;
+            pending = GMCompat.updateValue(key, (raw, replay) => {
                 const next = edit(decode(raw));
+                // 写前重读取代预演；写后重放可能已经看见本次编辑。
+                if (!replay || next !== undefined) changed = next !== undefined;
                 return next === undefined ? undefined : JSON.stringify(next);
-            }, { optimistic: true });
+            }, { optimistic: origin !== 'remote', refreshBefore });
             const ok = await pending;
             if (!ok) {
                 await GMCompat.refreshValues([key]);
@@ -101,6 +104,7 @@
             }
             // GMCompat 已撤回本次预演。即使回读失败，仍可用已提交的值或失败前的快照。
             applyRaw(GMCompat.getValue(key));
+            if (ok && changed && origin !== 'remote') onCommit?.();
             return ok;
         }
         return { init, update, snapshot, get: () => value };

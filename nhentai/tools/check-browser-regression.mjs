@@ -258,6 +258,19 @@ async function checkBlocklist(page, report, width) {
     assert.deepEqual(await tabs.evaluateAll(nodes => nodes.map(node => node.dataset.tab)),
         ['browse','reading','blocklist','translate','search','data']);
     await page.locator('#nh-tab-blocklist[aria-selected="true"]').waitFor();
+    const bar = page.locator('#tab-blocklist .nh-block-sync');
+    assert.equal(await bar.count(), 1);
+    const configure = bar.getByRole('button', {name:'配置云同步', exact:true});
+    await configure.waitFor();
+    assert.equal(await bar.locator('.nh-sync-status').innerText(), '本地保存');
+    assert.ok(await bar.evaluate(node => {
+        const [label, button] = [...node.children].map(el => el.getBoundingClientRect());
+        const rect = node.getBoundingClientRect();
+        return rect.left >= 0 && rect.right <= innerWidth && rect.left <= label.left && button.right <= rect.right
+            && label.width > 0 && button.width > 0 && label.right <= button.left
+            && Math.abs(label.top + label.height / 2 - button.top - button.height / 2) < 1
+            && [node, ...node.children].every(el => el.scrollWidth <= el.clientWidth);
+    }), 'single-row sync bar at ' + width);
     const cards = page.locator('#tab-blocklist .nh-block-card');
     await cards.first().waitFor();
     assert.equal(await cards.count(), 4);
@@ -281,7 +294,7 @@ async function checkBlocklist(page, report, width) {
         const rects = [...grid.children].map(card => card.getBoundingClientRect());
         const columns = rects.filter(rect => rect.top === rects[0].top).length;
         const boxes = [document.documentElement, ...document.querySelectorAll(
-            '#nh-settings-overlay, #nh-settings-modal, .nh-modal-body, #tab-blocklist, .nh-block-toolbar, .nh-block-grid, .nh-block-card')];
+            '#nh-settings-overlay, #nh-settings-modal, .nh-modal-body, #tab-blocklist, .nh-block-sync, .nh-block-toolbar, .nh-block-grid, .nh-block-card')];
         const overflow = boxes.filter(node => node.scrollWidth > node.clientWidth).map(node => node.id || node.className || node.tagName);
         return { width:innerWidth, columns, overflow, inside:rects.every(r => r.width > 0 && r.left >= 0 && r.right <= innerWidth) };
     });
@@ -298,6 +311,30 @@ async function checkBlocklist(page, report, width) {
     assert.equal(await filter(), 'none');
     await page.locator('.nh-modal-body').evaluate(body => { body.scrollTop = 0; });
     await takeShot(page, report, (mobile ? 'mobile-' : 'desktop-') + width + '-blocklist.png');
+    await configure.click();
+    await page.locator('#nh-tab-data[aria-selected="true"]').waitFor();
+    await page.waitForFunction(() => {
+        const section = document.querySelector('#tab-data.active #nh-github-sync');
+        const body = document.querySelector('.nh-modal-body').getBoundingClientRect();
+        const focus = document.activeElement;
+        if (!section?.contains(focus) || !focus.matches('#nh-gh-sync-repo, #nh-gh-sync-enabled')) return false;
+        const input = focus.getBoundingClientRect();
+        return section.getBoundingClientRect().top >= body.top - 1 && input.bottom <= body.bottom
+            && input.left >= 0 && input.right <= innerWidth;
+    });
+    assert.equal(await page.locator('#nh-gh-sync-token').inputValue(), '');
+    assert.equal(await page.locator('#nh-gh-sync-token-state').innerText(), '已配置');
+    assert.equal(await page.locator('.nh-select-trigger').count(), 7);
+    const token = page.locator('#nh-gh-sync-token');
+    await token.fill('offline-temporary');
+    assert.ok(await page.locator('#nh-gh-sync-now').isDisabled());
+    assert.ok(await page.locator('#nh-gh-sync-test').isEnabled());
+    assert.match(await page.locator('#nh-gh-sync-status').innerText(), /保存新令牌或清空输入框/);
+    await token.fill('');
+    assert.equal(await page.locator('#nh-gh-sync-status').innerText(), '云同步已关闭');
+    assert.equal(await page.evaluate(() => lab.githubRequests), 0);
+    await page.locator('#nh-tab-blocklist').click();
+    await cards.first().waitFor();
     await cards.first().locator('.nh-block-restore').click();
     await page.waitForFunction(key => !JSON.parse(lab.gm[key])[101] && document.querySelectorAll('.nh-block-card').length === 3, key);
     await page.keyboard.press('Escape');
@@ -305,7 +342,7 @@ async function checkBlocklist(page, report, width) {
     assert.ok(await first.isVisible());
     assert.equal(await page.locator('html.nh-scroll-locked').count(), 0);
     assert.deepEqual(await page.evaluate(() => lab.errors), []);
-    console.log('PASS blocklist grid, covers, placeholder, blur, restore and unlock', JSON.stringify(layout));
+    console.log('PASS blocklist grid, covers, blur, sync bar, settings focus, restore and unlock', JSON.stringify(layout));
     return layout;
 }
 

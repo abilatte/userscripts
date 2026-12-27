@@ -9,7 +9,7 @@
         let undoToast;
         let invalidSnapshot = false;
         const has = id => validReadingId(id) && Object.hasOwn(store.get(), id);
-        const titleOf = text => typeof text === 'string' ? text.trim().slice(0, 512) : '';
+        const titleOf = text => typeof text === 'string' ? text.trim().slice(0, 512).trimEnd() : '';
         const getReadError = () => invalidSnapshot || GMCompat.hasReadError(key);
 
         // 导入数组内去重、跨标签页合并共用同一规则。旧备份可以补缺图，不能替换较新的标题和时间。
@@ -73,10 +73,31 @@
             notify();
         }
 
-        async function restoreTargets(targets, matchTime) {
+        function onCommit() {
+            if (typeof notifyGitHubSyncChange === 'function') notifyGitHubSyncChange('blocklist');
+        }
+
+        function update(edit, { origin, refreshBefore } = {}) {
+            return store.update(edit, { origin, refreshBefore, onCommit });
+        }
+
+        async function readSyncSnapshot() {
+            return { items: await exportData(), removed: [] };
+        }
+
+        async function applyRemoteSync({ items }, { check, refreshBefore } = {}) {
+            const next = normalize(items);
+            const ok = await update(records => {
+                if (check?.(records) === false) return;
+                if (JSON.stringify(records) !== JSON.stringify(next)) return next;
+            }, { origin: 'remote', refreshBefore });
+            if (!ok) throw new Error('Gallery blocklist write failed');
+        }
+
+        async function restoreTargets(targets, matchTime, options) {
             if (!targets.length) return { ok: true, restoredCount: 0 };
             let restoredCount = 0;
-            const ok = await store.update(records => {
+            const ok = await update(records => {
                 // 预演和写前重读可能看到不同版本。每次重放都按当时的记录重新比对、计数。
                 restoredCount = 0;
                 for (const { id, blockedAt } of targets) {
@@ -85,20 +106,20 @@
                     restoredCount++;
                 }
                 return restoredCount ? records : undefined;
-            });
+            }, options);
             return { ok, restoredCount: ok ? restoredCount : 0 };
         }
 
-        function restore(ids) {
+        function restore(ids, options) {
             const targets = (Array.isArray(ids) ? ids : [ids]).filter(validReadingId).map(id => ({ id }));
-            return restoreTargets(targets, false);
+            return restoreTargets(targets, false, options);
         }
 
-        function restoreMatching(snapshot) {
+        function restoreMatching(snapshot, options) {
             const targets = (Array.isArray(snapshot) ? snapshot : [])
                 .filter(item => validReadingId(item?.id) && Number.isSafeInteger(item.blockedAt))
                 .map(({ id, blockedAt }) => ({ id, blockedAt }));
-            return restoreTargets(targets, true);
+            return restoreTargets(targets, true, options);
         }
 
         function captureCover(id, { gallery, image, thumbnail }) {
@@ -131,7 +152,7 @@
             const item = { id, title: titleOf(title), blockedAt: Date.now() };
             const cover = captureCover(id, context);
             if (cover) item.cover = cover;
-            const save = store.update(records => mergeRecord(records, item) ? records : undefined);
+            const save = update(records => mergeRecord(records, item) ? records : undefined, context);
             undoToast?.remove();
             const toast = showToast(t('gallery_block_added', '已拉黑 #{id}', 'Blocked #{id}').replace('{id}', id),
                 { duration: 6000 });
@@ -181,17 +202,17 @@
             return incoming;
         }
 
-        async function merge(input) {
+        async function merge(input, options) {
             const incoming = parseImport(input);
             if (!Object.keys(incoming).length) return 0;
             let count;
-            const ok = await store.update(records => {
+            const ok = await update(records => {
                 count = 0;
                 for (const item of Object.values(incoming)) {
                     if (mergeRecord(records, item)) count++;
                 }
                 return count ? records : undefined;
-            });
+            }, options);
             if (!ok) throw new Error('Gallery blocklist write failed');
             return count;
         }
@@ -306,6 +327,7 @@
         }
 
         return {
+            readSyncSnapshot, applyRemoteSync,
             init: store.init, list, count: () => Object.keys(store.get()).length, has, getReadError, refresh, subscribe,
             block, restore, restoreMatching, exportData, merge, apply, syncRoute, mountDetail, openManager, closeManager,
             get revealBlocked() { return isRevealed(); },

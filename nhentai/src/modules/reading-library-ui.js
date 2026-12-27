@@ -521,6 +521,8 @@
             active = null;
             window.removeEventListener('focus', s.onFocus);
             try {
+                s.unsubscribeProgress?.();
+                s.unsubscribeLibrary?.();
                 s.unsubscribeBookmarks?.();
                 if (s.launching && ReadingMode.pendingOpen?.source === 'library') ReadingMode.cancelOpen();
                 if (s.root.open) s.root.close?.();
@@ -553,6 +555,9 @@
                 choose(s, tab);
                 OverlayScrollLock.ensurePosition();
                 window.addEventListener('focus', s.onFocus);
+                const refreshReading = () => active === s && s.groups !== undefined && refresh(s);
+                s.unsubscribeProgress = ReadingModeStorage.subscribe(refreshReading);
+                s.unsubscribeLibrary = ReadingLibrary.subscribe(refreshReading);
                 if (typeof PageBookmarks !== 'undefined') {
                     // 只更新已有卡片的角标，包含被搜索或页签暂时隐藏的卡片。保留焦点和封面。
                     s.unsubscribeBookmarks = PageBookmarks.subscribe(() => {

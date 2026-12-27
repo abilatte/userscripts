@@ -468,6 +468,102 @@ input:checked + .nh-slider:before { transform: translateX(18px); }
 .nh-api-key-message[data-state="success"] { color: var(--nh-color-success); }
 .nh-api-key-message[data-state="failure"] { color: var(--nh-color-error-text); }
 
+/* 同步状态与黑名单共用圆点，文字也要能独立表达状态。 */
+.nh-sync-status {
+    position: relative;
+    min-width: 0;
+    padding-inline-start: 15px;
+    color: var(--nh-color-text-soft);
+    font-size: var(--nh-font-size-md);
+    font-variant-numeric: tabular-nums;
+}
+.nh-sync-status::before {
+    content: "";
+    position: absolute;
+    inset-inline-start: 0;
+    top: calc(.72em - 4px);
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--nh-color-text-muted);
+}
+.nh-sync-status[data-state="success"]::before { background: var(--nh-color-success); }
+.nh-sync-status[data-state="failure"]::before { background: var(--nh-color-error-text); }
+.nh-sync-status[data-state="failure"], #nh-gh-sync-token-state[data-state="failure"] { color: var(--nh-color-error-text); }
+
+#nh-github-sync { margin: 0; padding: 0; background: transparent; scroll-margin-top: 8px; }
+.nh-gh-sync-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+#nh-github-sync label { margin: 0; }
+#nh-gh-sync-title { cursor: pointer; }
+#nh-github-sync .nh-setting-label { display: block; }
+#nh-github-sync .nh-api-key-card > :is(.nh-setting-label, .nh-gh-sync-row) { margin-top: 14px; }
+#nh-github-sync input.nh-password-input { display: block; min-width: 0; margin: 6px 0 0; }
+#nh-gh-sync-token-state {
+    background: var(--nh-color-bg-elevated);
+    border-radius: var(--nh-radius-sm);
+    padding: 2px 7px;
+    font-size: var(--nh-font-size-sm);
+    font-weight: 600;
+    color: var(--nh-color-text-soft);
+}
+#nh-gh-sync-token-state[data-state="success"] { color: var(--nh-color-success); }
+#nh-github-sync .nh-btn { flex-shrink: 0; margin: 0; }
+#nh-github-sync .nh-btn:disabled { cursor: default; opacity: .55; transform: none; }
+#nh-github-sync .nh-api-key-actions { margin-top: 8px; }
+#nh-github-sync .nh-api-key-message:empty { display: none; }
+#nh-gh-sync-message { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.nh-gh-sync-scopes {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 12px;
+    margin-top: 4px;
+}
+.nh-gh-sync-scopes label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 34px;
+    color: var(--nh-color-text);
+    font: 400 var(--nh-font-size-md)/1.45 var(--nh-font-family);
+    cursor: pointer;
+}
+.nh-gh-sync-scopes input[type="checkbox"] {
+    flex: none;
+    width: 17px;
+    height: 17px;
+    margin: 0;
+    cursor: pointer;
+    accent-color: var(--nh-color-accent);
+}
+#nh-gh-sync-paths { margin-top: 8px; border-block: var(--nh-line); }
+#nh-gh-sync-paths[open] { padding-bottom: 14px; }
+#nh-gh-sync-paths summary {
+    cursor: pointer;
+    padding-block: 10px;
+    color: var(--nh-color-text-soft);
+    font-size: var(--nh-font-size-md);
+    font-weight: 600;
+}
+#nh-gh-sync-paths summary:hover, .nh-gh-sync-scopes label:hover { color: white; }
+#nh-gh-sync-paths input + label { margin-top: 12px; }
+#nh-gh-sync-paths summary:focus-visible, .nh-gh-sync-scopes input:focus-visible {
+    outline: 2px solid var(--nh-focus-color);
+    outline-offset: 2px;
+}
+@media (pointer: coarse), (max-width: 768px) {
+    #nh-github-sync .nh-btn, .nh-gh-sync-scopes label, #nh-gh-sync-paths summary { min-height: 44px; }
+    #nh-github-sync .nh-btn { padding-inline: 10px; }
+    #nh-settings-modal #nh-github-sync input.nh-password-input { font-size: 16px; min-height: 44px; }
+}
+@media (max-width: 768px) {
+    .nh-gh-sync-scopes { grid-template-columns: minmax(0, 1fr); }
+    #nh-github-sync .nh-api-key-actions .nh-btn { flex: 1 0 auto; }
+    #nh-github-sync .nh-api-key-actions { gap: 6px; }
+}
+@media (max-width: 360px) {
+    #nh-github-sync .nh-api-key-actions .nh-btn { padding-inline: 6px; }
+}
+
 .nh-quicktags-list {
     padding: 12px 16px 16px;
     border-bottom: var(--nh-line);

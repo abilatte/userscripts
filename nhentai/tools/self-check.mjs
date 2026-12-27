@@ -161,7 +161,12 @@ const requiredFiles = [
   'src/modules/preview-session.js',
   'src/modules/preview-seek.js',
   'src/modules/preview-modal.js',
+  'src/modules/github-sync-data.js',
+  'src/modules/github-sync-state.js',
+  'src/modules/github-sync.js',
+  'tools/check-github-sync.mjs',
   'tools/check-browser-regression.mjs',
+  'tools/check-browser-fixture.mjs',
   'src/styles/base.css',
   'src/styles/reader.css',
   'src/styles/preview.css',
@@ -254,6 +259,7 @@ await runNodeScriptCheck('tools/check-gm-compat.mjs', 'GM 同步与异步兼容�
 await runNodeScriptCheck('tools/check-config-migration.mjs', '配置与 DOM 兼容性检查', failures);
 await runNodeScriptCheck('tools/check-image-loader.mjs', '图片调度与阅读器检查', failures);
 await runNodeScriptCheck('tools/check-search-behavior.mjs', '搜索表单与联想行为检查', failures);
+await runNodeScriptCheck('tools/check-github-sync.mjs', 'GitHub 私有仓库同步离线检查 G01–G28', failures);
 await runNodeScriptCheck('tools/check-tag-aliases-and-shortcuts.mjs', '个人标签别名与快捷键总览检查', failures);
 await runNodeScriptCheck('tools/check-reading-library-ui.mjs', '阅读中心与续读检查', failures);
 await runNodeScriptCheck('tools/check-gallery-blocklist-filters.mjs', '单本拉黑与列表筛选检查', failures);

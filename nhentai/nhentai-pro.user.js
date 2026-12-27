@@ -11,6 +11,7 @@
 // @icon https://nhentai.net/favicon.png
 // @require https://nhentai.net/userscript/v1.js
 // @connect raw.githubusercontent.com
+// @connect api.github.com
 // @grant GM_setValue
 // @grant GM_getValue
 // @grant GM_addValueChangeListener
@@ -221,7 +222,7 @@
         const commitKey = (key, slot) => 'nh_pro_commit_' + key + (slot ? '_' + slot : '');
         const pendingKey = key => 'nh_pro_pending_' + key;
         const reservationsKey = key => 'nh_pro_reservations_' + key;
-        const isCredential = key => key.startsWith('nh_api_credentials');
+        const isCredential = key => key.startsWith('nh_api_credentials') || key === 'nh_github_sync_token_v1';
         const credentialVersionKey = key => 'nh_pro_credential_version_' + key;
         const confirmedVersionKey = key => credentialVersionKey(key) + '_confirmed';
         const deletedVersionKey = key => credentialVersionKey(key) + '_deleted';
@@ -1335,6 +1336,17 @@
         apiKey: '',
         apiKeyTestStatus: '',
         apiKeyTestedAt: 0,
+        githubSync: {
+            enabled: false,
+            repo: '',
+            blocklistPath: 'nhentai/blocklist.json',
+            profilePath: 'nhentai/profile.json',
+            syncBlocklist: false,
+            syncReading: false,
+            syncBookmarks: false,
+            syncAliases: false,
+            syncSavedSearches: false
+        },
         translationMode: 'append',
         uploadTimeDisplayMode: 'combined',
         langFilter: [],
@@ -1350,6 +1362,36 @@
             'pages': true
         }
     };
+
+    function validGitHubRepo(repo) {
+        return typeof repo === 'string' && /^[\w.-]+\/[\w.-]+$/.test(repo)
+            && repo.split('/').every(part => part !== '.' && part !== '..');
+    }
+
+    function validGitHubPath(path) {
+        return typeof path === 'string' && /\.json$/i.test(path)
+            && !/[\\?#\x00-\x1f\x7f\ud800-\udfff]/u.test(path) && !/^[a-z]+:/i.test(path)
+            && path.split('/').every(part => part.trim() && !/^(?:\.|\.\.|\.github)$/i.test(part.trim()));
+    }
+
+    function normalizeGitHubSync(raw) {
+        // 逐项取值，导入的额外字段（尤其是凭据）不能随设置保存。
+        const defaults = DEFAULT_CONFIG.githubSync;
+        const result = { ...defaults };
+        for (const [key, fallback] of Object.entries(defaults)) {
+            const value = raw?.[key];
+            if (typeof fallback === 'boolean') result[key] = value === true;
+            else if (typeof value === 'string') {
+                const text = value.trim();
+                if (key === 'repo' ? validGitHubRepo(text) : validGitHubPath(text)) result[key] = text;
+            }
+        }
+        if (result.blocklistPath === result.profilePath) {
+            result.blocklistPath = defaults.blocklistPath;
+            result.profilePath = defaults.profilePath;
+        }
+        return result;
+    }
 
     function normalizePreviewMode(raw) {
         if (['click', 'inline', 'hover', 'off'].includes(raw.previewMode)) return raw.previewMode;
@@ -1463,6 +1505,17 @@
             // 事件只表示凭据已变化，绝不向页面传递 Key。
             if (typeof Event === 'function') window.dispatchEvent?.(new Event('nhentai:credentials-change'));
         },
+        refreshGitHubSettings() {
+            // 同步开始前只刷新已提交的同步选项，不改动其他设置草稿。
+            const raw = GMCompat.getValue('user_settings', '{}');
+            if (GMCompat.hasReadError('user_settings')) throw new Error('STORAGE');
+            const options = normalizeGitHubSync(parseSettingsRecord(raw).githubSync);
+            if (!this.dirty.has('githubSync')) {
+                this.settings.githubSync = options;
+                this.baseline.githubSync = { ...options };
+            }
+            return options;
+        },
         syncBlocklistBlur() {
             // 只同步独立保存的开关，不能用 load() 覆盖其他表单草稿或重置基线。
             if (this.blurWrite || this.dirty.has('blocklistBlurCovers')) return;
@@ -1537,6 +1590,7 @@
                 ...DEFAULT_CONFIG,
                 ...parsed,
                 settingsLanguage: parsed.settingsLanguage === 'en' ? 'en' : 'zh',
+                githubSync: normalizeGitHubSync(parsed.githubSync),
                 blocklistBlurCovers: parsed.blocklistBlurCovers === true,
                 previewMode,
                 enableHoverPreview: ['inline', 'hover'].includes(previewMode),
@@ -3317,6 +3371,102 @@ input:checked + .nh-slider:before { transform: translateX(18px); }
 }
 .nh-api-key-message[data-state="success"] { color: var(--nh-color-success); }
 .nh-api-key-message[data-state="failure"] { color: var(--nh-color-error-text); }
+
+/* 同步状态与黑名单共用圆点，文字也要能独立表达状态。 */
+.nh-sync-status {
+    position: relative;
+    min-width: 0;
+    padding-inline-start: 15px;
+    color: var(--nh-color-text-soft);
+    font-size: var(--nh-font-size-md);
+    font-variant-numeric: tabular-nums;
+}
+.nh-sync-status::before {
+    content: "";
+    position: absolute;
+    inset-inline-start: 0;
+    top: calc(.72em - 4px);
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--nh-color-text-muted);
+}
+.nh-sync-status[data-state="success"]::before { background: var(--nh-color-success); }
+.nh-sync-status[data-state="failure"]::before { background: var(--nh-color-error-text); }
+.nh-sync-status[data-state="failure"], #nh-gh-sync-token-state[data-state="failure"] { color: var(--nh-color-error-text); }
+
+#nh-github-sync { margin: 0; padding: 0; background: transparent; scroll-margin-top: 8px; }
+.nh-gh-sync-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+#nh-github-sync label { margin: 0; }
+#nh-gh-sync-title { cursor: pointer; }
+#nh-github-sync .nh-setting-label { display: block; }
+#nh-github-sync .nh-api-key-card > :is(.nh-setting-label, .nh-gh-sync-row) { margin-top: 14px; }
+#nh-github-sync input.nh-password-input { display: block; min-width: 0; margin: 6px 0 0; }
+#nh-gh-sync-token-state {
+    background: var(--nh-color-bg-elevated);
+    border-radius: var(--nh-radius-sm);
+    padding: 2px 7px;
+    font-size: var(--nh-font-size-sm);
+    font-weight: 600;
+    color: var(--nh-color-text-soft);
+}
+#nh-gh-sync-token-state[data-state="success"] { color: var(--nh-color-success); }
+#nh-github-sync .nh-btn { flex-shrink: 0; margin: 0; }
+#nh-github-sync .nh-btn:disabled { cursor: default; opacity: .55; transform: none; }
+#nh-github-sync .nh-api-key-actions { margin-top: 8px; }
+#nh-github-sync .nh-api-key-message:empty { display: none; }
+#nh-gh-sync-message { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.nh-gh-sync-scopes {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 12px;
+    margin-top: 4px;
+}
+.nh-gh-sync-scopes label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 34px;
+    color: var(--nh-color-text);
+    font: 400 var(--nh-font-size-md)/1.45 var(--nh-font-family);
+    cursor: pointer;
+}
+.nh-gh-sync-scopes input[type="checkbox"] {
+    flex: none;
+    width: 17px;
+    height: 17px;
+    margin: 0;
+    cursor: pointer;
+    accent-color: var(--nh-color-accent);
+}
+#nh-gh-sync-paths { margin-top: 8px; border-block: var(--nh-line); }
+#nh-gh-sync-paths[open] { padding-bottom: 14px; }
+#nh-gh-sync-paths summary {
+    cursor: pointer;
+    padding-block: 10px;
+    color: var(--nh-color-text-soft);
+    font-size: var(--nh-font-size-md);
+    font-weight: 600;
+}
+#nh-gh-sync-paths summary:hover, .nh-gh-sync-scopes label:hover { color: white; }
+#nh-gh-sync-paths input + label { margin-top: 12px; }
+#nh-gh-sync-paths summary:focus-visible, .nh-gh-sync-scopes input:focus-visible {
+    outline: 2px solid var(--nh-focus-color);
+    outline-offset: 2px;
+}
+@media (pointer: coarse), (max-width: 768px) {
+    #nh-github-sync .nh-btn, .nh-gh-sync-scopes label, #nh-gh-sync-paths summary { min-height: 44px; }
+    #nh-github-sync .nh-btn { padding-inline: 10px; }
+    #nh-settings-modal #nh-github-sync input.nh-password-input { font-size: 16px; min-height: 44px; }
+}
+@media (max-width: 768px) {
+    .nh-gh-sync-scopes { grid-template-columns: minmax(0, 1fr); }
+    #nh-github-sync .nh-api-key-actions .nh-btn { flex: 1 0 auto; }
+    #nh-github-sync .nh-api-key-actions { gap: 6px; }
+}
+@media (max-width: 360px) {
+    #nh-github-sync .nh-api-key-actions .nh-btn { padding-inline: 6px; }
+}
 
 .nh-quicktags-list {
     padding: 12px 16px 16px;
@@ -5452,6 +5602,32 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 .nh-block-blur { flex: none; }
 .nh-block-panel .nh-block-switch:has(input:disabled) { opacity: .48; cursor: not-allowed; }
 .nh-block-panel .nh-block-switch input:focus-visible { outline: none; }
+.nh-block-sync {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    margin-bottom: var(--block-gap);
+    white-space: nowrap;
+}
+.nh-block-sync .nh-sync-status {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.nh-block-sync .nh-sync-status[data-state="local"] { color: var(--block-muted); }
+.nh-block-sync .nh-sync-status[data-state="local"]::before {
+    box-sizing: border-box;
+    border: 1.5px solid currentColor;
+    background: transparent;
+}
+.nh-block-panel .nh-block-sync-action {
+    flex-shrink: 0;
+    min-height: var(--block-control);
+    background: transparent;
+    color: var(--nh-color-accent-ink);
+}
 .nh-block-toolbar {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto auto auto;
@@ -6611,7 +6787,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         const namespaces = new Set(['artist', 'character', 'parody', 'tag', 'group', 'language', 'category']);
         const subscribers = new Set();
         let entries = new Map();
-        let ready, lastRaw;
+        let ready, lastRaw, pending;
 
         function normalizeKey(raw) {
             if (typeof raw !== 'string') return '';
@@ -6716,25 +6892,26 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             return ready;
         }
 
-        async function save(raw, { baseEntries, merge = false } = {}) {
-            let ok = false, limitExceeded = false;
+        async function save(raw, { baseEntries, merge = false, origin, check, refreshBefore } = {}) {
+            let ok = false, limitExceeded = false, changed = false;
             try {
                 const replace = !merge && baseEntries === undefined;
-                const incoming = decode(raw, replace ? MAX_ENTRIES : Infinity);
+                const incoming = decode(raw, replace && origin !== 'remote' ? MAX_ENTRIES : Infinity);
                 const base = baseEntries === undefined ? null : decode(baseEntries);
                 await init();
                 // 不预演写入，拒写时页面始终使用上一次成功提交的值。
                 if (GMCompat.capabilities?.storage !== 'memory') {
-                    ok = await GMCompat.updateValue(key, current => {
-                        if (replace) return JSON.stringify(Object.fromEntries(incoming));
-                        const local = decode(current ?? {});
+                    pending = GMCompat.updateValue(key, (current, replay) => {
+                        const previous = decode(current ?? {});
+                        if (check?.(Object.fromEntries(previous)) === false) return;
+                        const local = replace ? incoming : new Map(previous);
                         if (base) {
                             // 每次重放都只应用编辑器里实际改过的键，保留其他窗口的增删改。
                             for (const name of base.keys()) if (!incoming.has(name)) local.delete(name);
                             for (const [name, alias] of incoming) {
                                 if (base.get(name) !== alias) local.set(name, alias);
                             }
-                        } else {
+                        } else if (merge) {
                             // 导入备份时保留本地同名项。
                             for (const [name, alias] of incoming) {
                                 if (!local.has(name)) local.set(name, alias);
@@ -6743,15 +6920,39 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                         // 每次重放均按合并后的总数判断，超限时跳过整次写入。
                         limitExceeded = local.size > MAX_ENTRIES;
                         if (limitExceeded) return;
+                        const different = previous.size !== local.size
+                            || [...local].some(([name, alias]) => previous.get(name) !== alias);
+                        if (!replay || different) changed = different;
+                        if (!different) return;
                         return JSON.stringify(Object.fromEntries(local));
-                    });
+                    }, { refreshBefore });
+                    ok = await pending;
                     if (ok) read();
                 }
             } catch {
                 ok = false;
             }
             if (ok && limitExceeded) return { ok: false, full: true, limitExceeded, count: entries.size };
+            if (ok && changed && origin !== 'remote' && typeof notifyGitHubSyncChange === 'function') {
+                notifyGitHubSyncChange('aliases');
+            }
             return { ok: !!ok, count: entries.size };
+        }
+
+        async function readSyncSnapshot() {
+            await init();
+            let latest;
+            do {
+                latest = pending;
+                await latest;
+                await GMCompat.refreshValues([key]);
+            } while (latest !== pending);
+            return { items: exportSnapshot(), removed: [] };
+        }
+
+        async function applyRemoteSync({ items }, { check, refreshBefore } = {}) {
+            const result = await save(items, { origin: 'remote', check, refreshBefore });
+            if (!result.ok) throw new Error('Tag aliases write failed');
         }
 
         // 设置备份先 await refresh() 更新 GM4 的缓存。读取异常时不能把旧数据或空表写入备份。
@@ -6796,6 +6997,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         }
 
         return {
+            readSyncSnapshot, applyRemoteSync, normalizeKey,
             init, refresh, lookup, getAll, setAll: (values, baseEntries) => save(values, { baseEntries }),
             parseLines, formatLines, search, subscribe,
             exportSnapshot, validateSnapshot(raw) { decode(raw); }, importSnapshot: raw => save(raw, { merge: true }),
@@ -6968,6 +7170,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             "blocklist_import_failed": "黑名单导入失败，请检查 JSON 格式",
             "blocklist_write_failed": "黑名单保存失败，请稍后重试",
             "blocklist_export_failed": "读取失败，无法导出黑名单",
+            "blocklist_sync_local": "本地保存",
+            "blocklist_sync_configure": "配置云同步",
             "lbl_dev_panel": "开发者诊断面板",
             "desc_dev_panel": "显示请求、预取与无限滚动实时指标",
             "lbl_meta_cache": "本地缓存画廊信息",
@@ -7002,6 +7206,58 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             "blacklist_filter_category": "分类",
             "blacklist_filter_empty": "当前筛选下没有黑名单标签",
             "grp_data": "数据与调试",
+            "gh_sync_title": "GitHub 云同步",
+            "gh_sync_notice": "仅支持私有仓库。同步内容会保存在 Git 提交历史中。",
+            "gh_sync_repo": "仓库",
+            "gh_sync_token": "GitHub Token",
+            "gh_sync_token_placeholder": "输入新令牌",
+            "gh_sync_configured": "已配置",
+            "gh_sync_unconfigured": "未配置",
+            "gh_sync_read_failed": "读取失败",
+            "gh_sync_token_save": "保存令牌",
+            "gh_sync_token_clear": "清除",
+            "gh_sync_token_saved": "令牌已保存",
+            "gh_sync_token_cleared": "令牌已清除",
+            "gh_sync_test": "测试连接",
+            "gh_sync_testing": "正在测试…",
+            "gh_sync_connected": "已连接到私有仓库",
+            "gh_sync_scope": "同步内容",
+            "gh_sync_scope_blocklist": "单本黑名单",
+            "gh_sync_scope_reading": "阅读进度与稍后阅读",
+            "gh_sync_scope_bookmarks": "页书签",
+            "gh_sync_scope_aliases": "标签别名",
+            "gh_sync_scope_searches": "已保存的搜索",
+            "gh_sync_paths": "文件路径",
+            "gh_sync_blocklist_path": "黑名单",
+            "gh_sync_profile_path": "个人数据",
+            "gh_sync_save": "保存同步设置",
+            "gh_sync_saved": "同步设置已保存",
+            "gh_sync_dirty": "请先保存同步设置",
+            "gh_sync_token_dirty": "请先保存新令牌或清空输入框",
+            "gh_sync_now": "立即同步",
+            "gh_sync_off": "云同步已关闭",
+            "gh_sync_no_scope": "请选择同步内容",
+            "gh_sync_ready": "尚未同步",
+            "gh_sync_busy": "正在同步…",
+            "gh_sync_pending": "有改动等待上传",
+            "gh_sync_synced": "已同步 · {time}",
+            "gh_sync_unavailable": "云同步暂不可用",
+            "gh_sync_error_NOT_PRIVATE": "无法确认私有仓库，已停止同步",
+            "gh_sync_error_401": "令牌无效或已过期",
+            "gh_sync_error_403": "权限不足或访问频率受限",
+            "gh_sync_error_404": "仓库不存在或无权访问",
+            "gh_sync_error_REMOTE_MISSING": "原同步文件已不存在，已停止写入",
+            "gh_sync_error_409": "其他设备正在修改，请稍后重试",
+            "gh_sync_error_422": "文件路径或提交参数无效",
+            "gh_sync_error_INVALID_REMOTE": "云端文件格式异常，未覆盖数据",
+            "gh_sync_error_CAPACITY_EXCEEDED": "数据超出容量限制，已停止同步",
+            "gh_sync_error_SECRET_LEAK_BLOCKED": "检测到敏感信息，已阻止上传",
+            "gh_sync_error_INVALID_CONFIG": "同步设置无效，请检查仓库和文件路径",
+            "gh_sync_error_NO_TOKEN": "请先保存 GitHub 令牌",
+            "gh_sync_error_NETWORK": "无法连接 GitHub",
+            "gh_sync_error_TIMEOUT": "连接 GitHub 超时",
+            "gh_sync_error_STORAGE": "本地存储失败，待同步改动已保留",
+            "gh_sync_error_unknown": "同步失败，请重试",
             "grp_api_key": "API Key",
             "lbl_api_key": "可选 API Key",
             "desc_api_key": "已保存的 API Key 不会回填或明文展示，仅用于本站 /api/v2/* 请求",
@@ -7024,11 +7280,11 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             "confirm_update": "确定要从 EhTagTranslation 重新下载汉化词库吗？将直接拉取社区维护的最新数据。",
             "btn_confirm_again": "再次点击确认",
             "grp_backup": "备份与重置",
-            "desc_backup": "备份包含全部设置（含暂停记录和隐藏封面），不含 API Key。导入时按文件覆盖对应设置，合并阅读进度、页书签、阅读摘要、稍后阅读、单本黑名单、偏好标签、个人标签别名和常用搜索。别名和常用搜索优先保留本地条目，分别最多 500 条和 30 条。",
+            "desc_backup": "备份包含常规设置（含暂停记录和隐藏封面），不含 API Key、GitHub 令牌和云同步设置。导入时按文件覆盖对应设置，合并阅读进度、页书签、阅读摘要、稍后阅读、单本黑名单、偏好标签、个人标签别名和常用搜索。别名和常用搜索优先保留本地条目，分别最多 500 条和 30 条。",
             "btn_export": "导出设置",
             "btn_import": "导入设置",
             "btn_reset": "恢复默认",
-            "confirm_reset": "恢复默认设置并刷新页面。保留界面语言、API Key、阅读记录及独立保存的列表。",
+            "confirm_reset": "恢复默认设置并刷新页面。保留界面语言、API Key、GitHub 令牌、云同步设置、阅读记录及独立保存的列表。",
             "msg_export_done": "已导出设置文件",
             "msg_export_failed": "导出失败，请检查脚本管理器存储后重试。",
             "msg_import_invalid": "导入失败：不是有效的 nHentai Pro 设置文件",
@@ -7401,6 +7657,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             "blocklist_import_failed": "Failed to import blocklist JSON",
             "blocklist_write_failed": "Failed to save blocklist",
             "blocklist_export_failed": "Read error, cannot export blocklist",
+            "blocklist_sync_local": "Saved locally",
+            "blocklist_sync_configure": "Set up cloud sync",
             "lbl_dev_panel": "Developer Diagnostics",
             "desc_dev_panel": "Show request, prefetch, and infinite scroll metrics",
             "lbl_meta_cache": "Cache gallery info locally",
@@ -7435,6 +7693,58 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             "blacklist_filter_category": "Category",
             "blacklist_filter_empty": "No blacklisted tags in this filter",
             "grp_data": "Data & Debug",
+            "gh_sync_title": "GitHub Cloud Sync",
+            "gh_sync_notice": "Private repositories only. Synced data is kept in Git commit history.",
+            "gh_sync_repo": "Repository",
+            "gh_sync_token": "GitHub Token",
+            "gh_sync_token_placeholder": "Enter a new token",
+            "gh_sync_configured": "Configured",
+            "gh_sync_unconfigured": "Not configured",
+            "gh_sync_read_failed": "Read failed",
+            "gh_sync_token_save": "Save token",
+            "gh_sync_token_clear": "Clear",
+            "gh_sync_token_saved": "Token saved",
+            "gh_sync_token_cleared": "Token cleared",
+            "gh_sync_test": "Test connection",
+            "gh_sync_testing": "Testing…",
+            "gh_sync_connected": "Connected to private repository",
+            "gh_sync_scope": "Sync scope",
+            "gh_sync_scope_blocklist": "Blocked galleries",
+            "gh_sync_scope_reading": "Reading progress and Read Later",
+            "gh_sync_scope_bookmarks": "Page bookmarks",
+            "gh_sync_scope_aliases": "Tag aliases",
+            "gh_sync_scope_searches": "Saved searches",
+            "gh_sync_paths": "File paths",
+            "gh_sync_blocklist_path": "Blocklist",
+            "gh_sync_profile_path": "Personal data",
+            "gh_sync_save": "Save sync settings",
+            "gh_sync_saved": "Sync settings saved",
+            "gh_sync_dirty": "Save sync settings first",
+            "gh_sync_token_dirty": "Save the new token or empty the input first.",
+            "gh_sync_now": "Sync now",
+            "gh_sync_off": "Cloud sync is off",
+            "gh_sync_no_scope": "Choose what to sync",
+            "gh_sync_ready": "Not synced yet",
+            "gh_sync_busy": "Syncing…",
+            "gh_sync_pending": "Changes pending upload",
+            "gh_sync_synced": "Synced · {time}",
+            "gh_sync_unavailable": "Cloud sync unavailable",
+            "gh_sync_error_NOT_PRIVATE": "Private repository required. Sync stopped.",
+            "gh_sync_error_401": "Token invalid or expired.",
+            "gh_sync_error_403": "Insufficient permissions or rate limit exceeded.",
+            "gh_sync_error_404": "Repository missing or inaccessible.",
+            "gh_sync_error_REMOTE_MISSING": "Sync file missing. Upload stopped.",
+            "gh_sync_error_409": "Another device is editing. Try again later.",
+            "gh_sync_error_422": "Invalid file path or commit parameters.",
+            "gh_sync_error_INVALID_REMOTE": "Invalid remote file. Data was not overwritten.",
+            "gh_sync_error_CAPACITY_EXCEEDED": "Capacity exceeded. Sync stopped.",
+            "gh_sync_error_SECRET_LEAK_BLOCKED": "Sensitive data detected. Upload blocked.",
+            "gh_sync_error_INVALID_CONFIG": "Invalid sync settings. Check the repository and file paths.",
+            "gh_sync_error_NO_TOKEN": "Save a GitHub token first.",
+            "gh_sync_error_NETWORK": "Cannot connect to GitHub.",
+            "gh_sync_error_TIMEOUT": "GitHub request timed out.",
+            "gh_sync_error_STORAGE": "Local storage failed. Changes remain pending.",
+            "gh_sync_error_unknown": "Sync failed. Try again.",
             "grp_api_key": "API Key",
             "lbl_api_key": "Optional API Key",
             "desc_api_key": "Your saved API Key is never autofilled or shown in plain text. It is used only for /api/v2/* requests on this site",
@@ -7457,11 +7767,11 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             "confirm_update": "Redownload translation database from EhTagTranslation?",
             "btn_confirm_again": "Click again to confirm",
             "grp_backup": "Backup & Reset",
-            "desc_backup": "Backups include all settings (including Pause history and Hide covers) and exclude the API key. Import replaces only the settings in the file and merges reading progress, page bookmarks, gallery summaries, Read Later, blocked galleries, preferred tags, custom tag aliases and saved searches. Local entries take priority for aliases (up to 500) and saved searches (up to 30).",
+            "desc_backup": "Backups include general settings (including Pause history and Hide covers) and exclude the API key, GitHub token and cloud sync settings. Import replaces only the settings in the file and merges reading progress, page bookmarks, gallery summaries, Read Later, blocked galleries, preferred tags, custom tag aliases and saved searches. Local entries take priority for aliases (up to 500) and saved searches (up to 30).",
             "btn_export": "Export Settings",
             "btn_import": "Import Settings",
             "btn_reset": "Restore Defaults",
-            "confirm_reset": "Restore defaults and reload. Your interface language, API key, reading history and separately saved lists will be kept.",
+            "confirm_reset": "Restore defaults and reload. Your interface language, API key, GitHub token, cloud sync settings, reading history and separately saved lists will be kept.",
             "msg_export_done": "Settings file exported",
             "msg_export_failed": "Export failed. Check your userscript manager’s storage and try again.",
             "msg_import_invalid": "Import failed: not a valid nHentai Pro settings file",
@@ -8155,7 +8465,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         return { close, keydown, destroy() { close(); observers.forEach(observer => observer.disconnect()); } };
     }
 
-    // 凭据不进入备份，恢复默认时也保留。
+    // 凭据和同步目标仅属于本机，备份、导入和恢复默认均不触碰。
     function exportableSettings(settings = Config.snapshot()) {
         return pickImportedSettings(settings);
     }
@@ -8164,7 +8474,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
     const pickImportedSettings = (imported) => {
         const patch = {};
         Object.keys(DEFAULT_CONFIG).forEach(key => {
-            if (CREDENTIAL_FIELDS.includes(key) || !(key in imported)) return;
+            if (key === 'githubSync' || CREDENTIAL_FIELDS.includes(key) || !(key in imported)) return;
             const value = imported[key];
             const fallback = DEFAULT_CONFIG[key];
             if (key === 'readingModePreloadAhead') {
@@ -8304,12 +8614,228 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         ) || []) dialog.close?.();
     }
 
+    // 两个面板共用状态文案。只显示已知错误码的译文，不回显响应、异常或凭据。
+    function githubSyncError(t, code) {
+        const key = 'gh_sync_error_' + code;
+        const message = t(key);
+        return message && message !== key ? message : t('gh_sync_error_unknown');
+    }
+
+    function setGitHubSyncMessage(node, text, state = '') {
+        if (node.textContent !== text) node.textContent = text;
+        if (node.dataset.state !== state) node.dataset.state = state;
+    }
+
+    function renderGitHubSyncStatus(node, t, { busy, lastError, pending, pendingCount, lastSyncTime }) {
+        if (busy) return setGitHubSyncMessage(node, t('gh_sync_busy'));
+        if (lastError) return setGitHubSyncMessage(node, githubSyncError(t, lastError), 'failure');
+        if (pending || pendingCount) return setGitHubSyncMessage(node, t('gh_sync_pending'));
+        if (!lastSyncTime) return setGitHubSyncMessage(node, t('gh_sync_ready'));
+        const time = new Date(lastSyncTime).toTimeString().slice(0, 5);
+        setGitHubSyncMessage(node, t('gh_sync_synced', { time }), 'success');
+    }
+
+    const githubSyncScopes = {
+        syncBlocklist: 'blocklist', syncReading: 'reading', syncBookmarks: 'bookmarks',
+        syncAliases: 'aliases', syncSavedSearches: 'searches'
+    };
+
+    // 同步表单独立于 readSettingsForm。语言切换只传递本次输入，绝不从存储取出令牌回填。
+    function setupGitHubSyncSettings(modal, t, draft, onSaved) {
+        const sync = typeof GitHubSync !== 'undefined' ? GitHubSync : null;
+        const section = modal.querySelector('#nh-github-sync');
+        const field = name => modal.querySelector('#nh-gh-sync-' + name);
+        const enabled = field('enabled'), repo = field('repo'), token = field('token');
+        const tokenState = field('token-state'), tokenMessage = field('token-message');
+        const saveToken = field('token-save'), clearToken = field('token-clear'), test = field('test');
+        const paths = field('paths'), blocklistPath = field('blocklist-path'), profilePath = field('profile-path');
+        const save = field('save'), message = field('message'), now = field('now'), status = field('status');
+        const scopes = Object.entries(githubSyncScopes).map(([key, name]) => [key, field(name)]);
+        let observed = Config.get('githubSync');
+        const initial = draft?.config ?? observed ?? {};
+        enabled.checked = initial.enabled === true;
+        repo.value = initial.repo ?? '';
+        blocklistPath.value = initial.blocklistPath ?? blocklistPath.placeholder ?? '';
+        profilePath.value = initial.profilePath ?? profilePath.placeholder ?? '';
+        for (const [key, input] of scopes) input.checked = initial[key] === true;
+        paths.open = draft?.pathsOpen ?? false;
+        token.value = draft?.token ?? '';
+
+        function readConfig() {
+            return {
+                enabled: enabled.checked, repo: repo.value.trim(),
+                blocklistPath: blocklistPath.value.trim(), profilePath: profilePath.value.trim(),
+                ...Object.fromEntries(scopes.map(([key, input]) => [key, input.checked]))
+            };
+        }
+        let saved = draft?.saved ?? readConfig();
+        const configDirty = () => !isSettingValueEqual(saved, readConfig());
+        const dirtyMessage = () => token.value ? t('gh_sync_token_dirty') : configDirty() ? t('gh_sync_dirty') : '';
+        const isDirty = () => !!dirtyMessage();
+        const events = new AbortController();
+        let task = null, runError = '';
+        let state = {}, credential = {};
+        const saving = () => !!task && task.button !== now && task.button !== test;
+        if (!sync) {
+            for (const input of section.querySelectorAll('input')) {
+                if (input.type === 'checkbox') input.disabled = true;
+                else input.readOnly = true;
+            }
+        }
+
+        function update() {
+            const { configured, readError } = credential;
+            const hint = dirtyMessage();
+            const locked = !sync || !!task;
+            saveToken.disabled = locked || !token.value.trim();
+            // 清除令牌要能立即中断正在进行的连接测试或同步。
+            clearToken.disabled = !configured || saving();
+            test.disabled = locked || state.busy;
+            save.disabled = locked || !configDirty();
+            const hasScope = scopes.some(([key]) => saved[key]);
+            now.disabled = locked || !!hint || readError || !configured || !state.enabled || !hasScope || state.busy;
+            if (!sync) return setGitHubSyncMessage(status, t('gh_sync_unavailable'));
+            if (hint) return setGitHubSyncMessage(status, hint);
+            if (readError) return setGitHubSyncMessage(status, githubSyncError(t, 'STORAGE'), 'failure');
+            if (!state.enabled) return setGitHubSyncMessage(status, t('gh_sync_off'));
+            if (!configured) return setGitHubSyncMessage(status, githubSyncError(t, 'NO_TOKEN'));
+            if (!hasScope) return setGitHubSyncMessage(status, t('gh_sync_no_scope'));
+            renderGitHubSyncStatus(status, t, {
+                ...state, busy: state.busy || task?.button === now, lastError: runError || state.lastError
+            });
+        }
+
+        // 输入时只比较本地草稿，避免每个按键都回读同步日志。
+        function refresh() {
+            if (events.signal.aborted) return;
+            // 其他页面可能已更换仓库。保留眼前的输入，目标不一致时仍需显式保存。
+            const current = Config.get('githubSync');
+            if (current && !isSettingValueEqual(current, observed)) {
+                observed = current;
+                if (task?.button !== save) saved = current;
+            }
+            state = sync?.getStatus() ?? {};
+            credential = sync?.getTokenState() ?? {};
+            const { configured, readError } = credential;
+            const badge = readError ? 'gh_sync_read_failed' : configured ? 'gh_sync_configured' : 'gh_sync_unconfigured';
+            setGitHubSyncMessage(tokenState, t(badge), readError ? 'failure' : configured ? 'success' : '');
+            update();
+        }
+
+        function edit(event) {
+            if (event.target === token || event.target === repo) {
+                if (task?.button === test) task.stale = true;
+                setGitHubSyncMessage(tokenMessage, '');
+            }
+            if (event.target !== token) setGitHubSyncMessage(message, '');
+            update();
+        }
+        section.addEventListener('input', edit, { signal: events.signal });
+        section.addEventListener('change', edit, { signal: events.signal });
+
+        async function perform(button, operation, onSuccess) {
+            if (!sync || events.signal.aborted || button.disabled) return;
+            const request = { button };
+            task = request;
+            runError = '';
+            const output = button === save ? message : tokenMessage;
+            if (button !== now) setGitHubSyncMessage(output, button === test ? t('gh_sync_testing') : '');
+            update();
+            let result;
+            try {
+                result = await operation();
+            } catch {
+                result = { ok: false, errorCode: button === now || button === test ? 'NETWORK' : 'STORAGE' };
+            }
+            // 清除、重建或修改测试输入后，旧请求不能再更新提示。
+            if (events.signal.aborted || task !== request) return;
+            task = null;
+            if (!request.stale) {
+                if (result.ok) onSuccess?.();
+                else if (button === now) runError = result.errorCode || 'unknown';
+                else setGitHubSyncMessage(output, githubSyncError(t, result.errorCode), 'failure');
+            }
+            refresh();
+        }
+
+        function changeToken(button) {
+            const clear = button === clearToken;
+            const value = token.value;
+            return perform(button, () => clear ? sync.clearToken() : sync.saveToken(value.trim()), () => {
+                if (token.value === value) token.value = '';
+                setGitHubSyncMessage(tokenMessage, t(clear ? 'gh_sync_token_cleared' : 'gh_sync_token_saved'), 'success');
+            });
+        }
+        saveToken.onclick = () => changeToken(saveToken);
+        clearToken.onclick = () => changeToken(clearToken);
+        test.onclick = () => perform(test, async () => {
+            const target = repo.value.trim();
+            const valid = sync.validateRepo(target);
+            if (!valid.ok) return valid;
+            const result = await sync.testConnection({ repo: target, token: token.value.trim() });
+            if (result.ok && result.private !== true) return { ok: false, errorCode: 'NOT_PRIVATE' };
+            return result;
+        }, () => setGitHubSyncMessage(tokenMessage, t('gh_sync_connected'), 'success'));
+        save.onclick = () => {
+            const config = readConfig();
+            return perform(save, () => {
+                if (config.enabled || config.repo) {
+                    const valid = sync.validateRepo(config.repo);
+                    if (!valid.ok) return valid;
+                }
+                const valid = sync.validatePaths(config.blocklistPath, config.profilePath);
+                if (!valid.ok) {
+                    paths.open = true;
+                    return valid;
+                }
+                return sync.saveConfig(config);
+            }, () => {
+                saved = config;
+                if (!configDirty()) setGitHubSyncMessage(message, t('gh_sync_saved'), 'success');
+                // saveConfig 可能先通知订阅者再返回，此时黑名单页需要重新比较保存基线。
+                onSaved();
+            });
+        };
+        now.onclick = () => perform(now, async () => {
+            const expectedConfig = readConfig();
+            let committed;
+            try {
+                await GMCompat.refreshValues(['user_settings']);
+                committed = Config.refreshGitHubSettings();
+            } catch {
+                return { ok: false, errorCode: 'STORAGE' };
+            }
+            refresh();
+            if (events.signal.aborted || task?.button !== now || isDirty()
+                || !isSettingValueEqual(committed, expectedConfig)) {
+                return { ok: false, errorCode: 'INVALID_CONFIG' };
+            }
+            // 从点击到取到同步锁之间配置仍可能变化，队首还要核对一次。
+            return sync.run({ force: true, expectedConfig });
+        });
+        refresh();
+        const unsubscribe = sync?.subscribe(() => {
+            runError = '';
+            refresh();
+        });
+        return {
+            isDirty, dirtyMessage,
+            get saving() { return saving(); },
+            draft: () => ({ config: readConfig(), saved, pathsOpen: paths.open, token: token.value }),
+            destroy() {
+                events.abort();
+                unsubscribe?.();
+                token.value = '';
+            }
+        };
+    }
+
     let settingsSession = null;
     const SettingsModal = {
         open(options = {}) {
             if (settingsSession) {
                 if (typeof ShortcutsHelp !== 'undefined') ShortcutsHelp.close();
-                if (options.tab) return SettingsModal.switchTab(options.tab);
+                if (options.tab) return SettingsModal.switchTab(options.tab, options);
                 return true;
             }
             settingsSession = {
@@ -8318,13 +8844,13 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 // 仅 openManager 新开的会话允许随管理入口关闭，已有设置的草稿始终归用户控制。
                 openedByBlocklistManager: options.tab === 'blocklist' && options.openedByBlocklistManager === true
             };
-            renderSettingsModal(settingsSession, { tab: options.tab });
+            renderSettingsModal(settingsSession, { tab: options.tab, focusSelector: options.focusSelector });
             return true;
         },
         close() { settingsSession?.closeModal?.(); },
         isOpen() { return settingsSession !== null; },
         getActiveTab() { return settingsSession?.activeTab ?? null; },
-        switchTab(tab) { return settingsSession?.switchTab?.(tab) ?? false; },
+        switchTab(tab, options) { return settingsSession?.switchTab?.(tab, options) ?? false; },
         get openedByBlocklistManager() { return settingsSession?.openedByBlocklistManager === true; }
     };
 
@@ -8364,7 +8890,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
     }
 
     // 切换界面语言时带上尚未保存的表单值，重建后停留在原标签页。
-    function mountSettingsModal(session, { draft = null, tab = 'browse', apiKeyDraft = '' }) {
+    function mountSettingsModal(session, { draft = null, tab = 'browse', focusSelector, apiKeyDraft = '', githubDraft }) {
         const overlay = document.createElement('div');
         overlay.id = 'nh-settings-overlay';
         const pick = (key) => (draft && key in draft ? draft[key] : Config.get(key));
@@ -8765,6 +9291,52 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                         <input type="file" id="nh-settings-import-file" accept="application/json,.json" hidden>
                     </div>
                     <div id="nh-data-message" class="nh-api-key-message" aria-live="polite"></div>
+                    <section id="nh-github-sync" aria-labelledby="nh-gh-sync-title">
+                        <div class="nh-setting-group-title nh-gh-sync-row">
+                            <label id="nh-gh-sync-title" for="nh-gh-sync-enabled">${t('gh_sync_title')}</label>
+                            <label class="nh-switch">
+                                <input type="checkbox" role="switch" id="nh-gh-sync-enabled" aria-labelledby="nh-gh-sync-title" aria-describedby="nh-gh-sync-notice">
+                                <span class="nh-slider"></span>
+                            </label>
+                        </div>
+                        <div class="nh-api-key-card">
+                            <div class="nh-info-text" id="nh-gh-sync-notice">${t('gh_sync_notice')}</div>
+                            <label class="nh-setting-label" for="nh-gh-sync-repo">${t('gh_sync_repo')}</label>
+                            <input class="nh-password-input" id="nh-gh-sync-repo" type="text" placeholder="owner/repository" autocomplete="off" spellcheck="false" autocapitalize="none">
+                            <div class="nh-gh-sync-row">
+                                <label class="nh-setting-label" for="nh-gh-sync-token">${t('gh_sync_token')}</label>
+                                <span id="nh-gh-sync-token-state"></span>
+                            </div>
+                            <input class="nh-password-input" id="nh-gh-sync-token" type="password" autocomplete="off" spellcheck="false"
+                                aria-describedby="nh-gh-sync-token-state" placeholder="${t('gh_sync_token_placeholder')}">
+                            <div class="nh-api-key-actions">
+                                <button type="button" class="nh-btn nh-btn-secondary" id="nh-gh-sync-token-save">${t('gh_sync_token_save')}</button>
+                                <button type="button" class="nh-btn nh-btn-secondary" id="nh-gh-sync-test">${t('gh_sync_test')}</button>
+                                <button type="button" class="nh-btn nh-btn-secondary" id="nh-gh-sync-token-clear">${t('gh_sync_token_clear')}</button>
+                            </div>
+                            <div class="nh-api-key-message" id="nh-gh-sync-token-message" aria-live="polite"></div>
+                            <div class="nh-setting-label" id="nh-gh-sync-scope">${t('gh_sync_scope')}</div>
+                            <div class="nh-gh-sync-scopes" role="group" aria-labelledby="nh-gh-sync-scope">
+                                ${Object.values(githubSyncScopes).map(name => `
+                                    <label><input type="checkbox" id="nh-gh-sync-${name}">${t('gh_sync_scope_' + name)}</label>`).join('')}
+                            </div>
+                            <details id="nh-gh-sync-paths">
+                                <summary tabindex="0">${t('gh_sync_paths')}</summary>
+                                <label class="nh-setting-label" for="nh-gh-sync-blocklist-path">${t('gh_sync_blocklist_path')}</label>
+                                <input class="nh-password-input" type="text" id="nh-gh-sync-blocklist-path" placeholder="nhentai/blocklist.json" autocomplete="off" spellcheck="false" autocapitalize="none">
+                                <label class="nh-setting-label" for="nh-gh-sync-profile-path">${t('gh_sync_profile_path')}</label>
+                                <input class="nh-password-input" type="text" id="nh-gh-sync-profile-path" placeholder="nhentai/profile.json" autocomplete="off" spellcheck="false" autocapitalize="none">
+                            </details>
+                            <div class="nh-gh-sync-row">
+                                <button type="button" class="nh-btn nh-btn-secondary" id="nh-gh-sync-save">${t('gh_sync_save')}</button>
+                                <span class="nh-api-key-message" id="nh-gh-sync-message" aria-live="polite"></span>
+                            </div>
+                            <div class="nh-gh-sync-row">
+                                <span class="nh-sync-status" id="nh-gh-sync-status" role="status" aria-live="polite"></span>
+                                <button type="button" class="nh-btn nh-btn-secondary" id="nh-gh-sync-now">${t('gh_sync_now')}</button>
+                            </div>
+                        </div>
+                    </section>
                     <div class="nh-setting-group-title">${t('grp_api_key')}</div>
                     <div class="nh-api-key-card">
                         <div class="nh-setting-content nh-api-key-content">
@@ -8801,7 +9373,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         const leaveFullscreen = () => {
             if (document.fullscreenElement !== host) document.body.appendChild(overlay);
         };
-        let selects, blocklistPanel, isSaving = false;
+        let selects, blocklistPanel, githubPanel, isSaving = false;
         session.closeModal = closeModal;
         host.appendChild(overlay);
         if (host !== document.body) document.addEventListener('fullscreenchange', leaveFullscreen, { once: true });
@@ -8812,6 +9384,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 
         const modal = overlay.querySelector('#nh-settings-modal');
         selects = setupSettingsSelects(overlay, modal);
+        githubPanel = setupGitHubSyncSettings(modal, t, githubDraft, () => blocklistPanel?.updateSync());
         function bindDependentControls(id, selector) {
             const master = document.getElementById(id);
             const sync = () => {
@@ -8867,6 +9440,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             try {
                 if (typeof ShortcutsHelp !== 'undefined' && ShortcutsHelp.isOpen()) ShortcutsHelp.close();
                 selects?.destroy();
+                githubPanel?.destroy();
                 window.removeEventListener?.('resize', syncDeviceDefaults);
                 document.removeEventListener('fullscreenchange', leaveFullscreen);
                 document.removeEventListener('keydown', handleModalKeydown);
@@ -8917,6 +9491,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 // 面板随语言重建，检索、排序和选择状态由整个设置会话持有。
                 blocklistPanel ??= BlocklistPanel.mount(panel, {
                     session: session.blocklistSession, t,
+                    onOpenSyncConfig: () => SettingsModal.switchTab('data', { focusSelector: '#nh-github-sync' }),
+                    syncDirtyMessage: githubPanel.dirtyMessage,
                     getBlur: () => Config.get('blocklistBlurCovers'),
                     refreshBlur: () => GMCompat.refreshValues(['user_settings']),
                     setBlur: enabled => confirmPersistence(Config.set('blocklistBlurCovers', enabled))
@@ -8927,7 +9503,20 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             body.scrollTop = session.scrollPositions.get(name) ?? 0;
             return true;
         };
-        session.switchTab = name => activateTab(name, true);
+        function focusSection(selector) {
+            if (!selector) return;
+            const section = modal.querySelector('.nh-tab-content.active')?.querySelector(selector);
+            if (!section) return;
+            const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+            section.scrollIntoView?.({ block: 'start', behavior: reduced ? 'instant' : 'smooth' });
+            const input = section.querySelector('#nh-gh-sync-repo') || section;
+            input.focus({ preventScroll: true });
+        }
+        session.switchTab = (name, { focusSelector } = {}) => {
+            if (!activateTab(name, true)) return false;
+            focusSection(focusSelector);
+            return true;
+        };
 
         tabs.forEach(tab => {
             const panel = overlay.querySelector('#tab-' + tab.dataset.tab);
@@ -8939,6 +9528,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         });
         if (!activateTab(tab)) activateTab('browse');
         modal.focus({ preventScroll: true });
+        focusSection(focusSelector);
         OverlayScrollLock.ensurePosition();
 
         // Quick Tags Toggle Logic
@@ -9262,12 +9852,13 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         // 切换界面语言时带上未保存的表单值和当前标签页，重建后不丢改动。
         const langSwitch = document.getElementById('nh-lang-switch');
         langSwitch.onclick = () => {
-            if (isSaving || session.closeModal !== closeModal) return;
+            if (isSaving || githubPanel.saving || session.closeModal !== closeModal) return;
             rememberScroll();
             renderSettingsModal(session, {
                 draft: { ...readSettingsForm(), settingsLanguage: lang === 'zh' ? 'en' : 'zh' },
                 tab: session.activeTab,
-                apiKeyDraft: apiKeyInput.value
+                apiKeyDraft: apiKeyInput.value,
+                githubDraft: githubPanel.draft()
             });
         };
 
@@ -10426,17 +11017,50 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             if (GMCompat.hasReadError(this.key)) throw new Error('Saved searches unavailable');
             return this.parse(raw);
         },
-        async change(transform) {
+        async readSyncSnapshot() {
+            let latest;
+            do {
+                latest = this.pending;
+                await latest;
+                await GMCompat.refreshValues([this.key]);
+            } while (latest !== this.pending);
+            return { items: this.read().map(({ name, raw, query }) => ({ name, raw, query })), removed: [] };
+        },
+        async applyRemoteSync({ items }, { check, refreshBefore } = {}) {
+            this.watch();
+            const error = await this.change(current => {
+                if (check?.(current) === false) return current;
+                // 同步文件按 query 排序，本页保留已有行的位置，新行追加。不可用当前词库重译。
+                const incoming = new Map(items.map(item => [item.query, item]));
+                const ordered = [];
+                for (const { query } of current) {
+                    if (incoming.has(query)) ordered.push(incoming.get(query));
+                    incoming.delete(query);
+                }
+                return [...ordered, ...incoming.values()];
+            }, { origin: 'remote', refreshBefore });
+            if (error) throw new Error(error);
+        },
+        async change(transform, { origin, refreshBefore } = {}) {
             // GMCompat 在实际写入时重读，避免用面板打开时的快照覆盖其他页。
-            let error = '';
-            const saved = await GMCompat.updateValue(this.key, raw => {
-                const items = transform(this.parse(raw));
+            let error = '', changed = false;
+            this.pending = GMCompat.updateValue(this.key, (raw, replay) => {
+                error = '';
+                const current = this.parse(raw);
+                const before = JSON.stringify(current);
+                const items = transform(current);
                 if (items.length > this.limit) {
                     error = 'saved_search_full';
                     return undefined;
                 }
-                return JSON.stringify(items);
-            });
+                const next = JSON.stringify(items);
+                if (!replay || before !== next) changed = before !== next;
+                return before === next ? undefined : next;
+            }, { refreshBefore });
+            const saved = await this.pending;
+            if (saved && !error && changed && origin !== 'remote' && typeof notifyGitHubSyncChange === 'function') {
+                notifyGitHubSyncChange('savedSearches');
+            }
             await GMCompat.flush();
             return saved ? error : 'storage_write_failed';
         },
@@ -12279,12 +12903,15 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             applyRaw(raw);
             return decode(raw);
         }
-        async function update(edit) {
+        async function update(edit, { origin, onCommit, refreshBefore } = {}) {
             init();
-            pending = GMCompat.updateValue(key, raw => {
+            let changed = false;
+            pending = GMCompat.updateValue(key, (raw, replay) => {
                 const next = edit(decode(raw));
+                // 写前重读取代预演；写后重放可能已经看见本次编辑。
+                if (!replay || next !== undefined) changed = next !== undefined;
                 return next === undefined ? undefined : JSON.stringify(next);
-            }, { optimistic: true });
+            }, { optimistic: origin !== 'remote', refreshBefore });
             const ok = await pending;
             if (!ok) {
                 await GMCompat.refreshValues([key]);
@@ -12292,6 +12919,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             }
             // GMCompat 已撤回本次预演。即使回读失败，仍可用已提交的值或失败前的快照。
             applyRaw(GMCompat.getValue(key));
+            if (ok && changed && origin !== 'remote') onCommit?.();
             return ok;
         }
         return { init, update, snapshot, get: () => value };
@@ -15919,8 +16547,77 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value));
     }
 
+    // GM4 的 getValue 可能仍是预演值。只等待相关键，重读期间又有编辑则重新取快照。
+    async function committedReadingValue(key, pending) {
+        let latest;
+        do {
+            latest = pending();
+            await latest;
+            await GMCompat.refreshValues([key]);
+        } while (latest !== pending());
+        const raw = GMCompat.getValue(key);
+        if (GMCompat.hasReadError(key)) throw new Error('Reading storage unavailable');
+        return raw;
+    }
+
+    // 只给阅读中心刷新使用。GM4 每次 refreshValues 都会唤醒监听器，比较原值避免刷新自身。
+    function readingRemoteUpdates(key) {
+        const listeners = new Set();
+        let lastRaw, refreshing, watching = false;
+        function currentValue() {
+            const raw = GMCompat.getValue(key);
+            // 旧版对象值在每次 GM4 读取时可能都是新的副本。
+            return raw && typeof raw === 'object' ? JSON.stringify(raw) : raw;
+        }
+        function publish() {
+            if (!listeners.size) return;
+            const raw = currentValue();
+            if (GMCompat.hasReadError(key) || raw === lastRaw) return refreshing;
+            lastRaw = raw;
+            refreshing = Promise.all([...listeners].map(async listener => {
+                try { await listener(); } catch (error) { console.warn('[nHentai Pro] Reading refresh failed', error); }
+            }));
+            return refreshing;
+        }
+        return {
+            subscribe(listener) {
+                // 进度键已有角标监听器，复用它，不能覆盖 GMCompat 的单键回调。
+                if (key === READING_LIBRARY_KEY && !watching) {
+                    GMCompat.watchValues([key], publish);
+                    watching = true;
+                }
+                if (!listeners.size) lastRaw = currentValue();
+                listeners.add(listener);
+                return () => {
+                    listeners.delete(listener);
+                    if (!listeners.size) lastRaw = refreshing = undefined;
+                };
+            },
+            publish
+        };
+    }
+
+    const progressUpdates = readingRemoteUpdates(READING_MODE_PROGRESS_KEY);
     const ReadingModeStorage = {
         lastSave: null,
+        subscribe: progressUpdates.subscribe,
+
+        async readSyncSnapshot() {
+            const raw = await committedReadingValue(READING_MODE_PROGRESS_KEY, () => this.pending);
+            return { _meta: { floor: 0 }, ...this.trim(this.parse(raw, true)) };
+        },
+
+        async applyRemoteSync(data, { check, refreshBefore } = {}) {
+            const next = this.trim(this.parse(data, true));
+            if (!next._meta?.floor) delete next._meta;
+            this.pending = GMCompat.updateValue(READING_MODE_PROGRESS_KEY, raw => {
+                const current = this.parse(raw, true);
+                if (check?.({ _meta: { floor: 0 }, ...current }) === false) return;
+                if (JSON.stringify(current) !== JSON.stringify(next)) return JSON.stringify(next);
+            }, { origin: 'remote', refreshBefore });
+            if (!await this.pending) throw new Error('Reading progress write failed');
+            await progressUpdates.publish();
+        },
 
         getReadingState(progress) {
             const page = readingNumber(progress?.page);
@@ -15995,18 +16692,19 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 ...deleted.slice(0, READING_RECORD_LIMIT)]);
             // 按时间倒序，首个淘汰项就是本次淘汰的最大删除时间。旧数据没有下界，仍接受时间 0。
             const evicted = deleted[READING_RECORD_LIMIT];
-            if (evicted) kept._meta = { floor: Math.max(all._meta?.floor ?? 0, evicted[1].deletedAt) };
+            if (evicted) kept._meta = { ...all._meta, floor: Math.max(all._meta?.floor ?? 0, evicted[1].deletedAt) };
             else if (all._meta) kept._meta = all._meta;
             return kept;
         },
 
         // 单条和全清沿用 ID 接口，分组清空传入确认时的快照，只返回最终事务实际删除的版本。
-        async erase(targets = null, tab = null) {
+        async erase(targets = null, tab = null, { origin } = {}) {
             const expected = tab === 'finished' ? 'finished' : 'reading';
             let removed;
-            const ok = await GMCompat.updateValue(READING_MODE_PROGRESS_KEY, (raw, replay) => {
+            this.pending = GMCompat.updateValue(READING_MODE_PROGRESS_KEY, (raw, replay) => {
                 const all = this.parse(raw, true);
-                const deletedAt = Date.now();
+                const now = Date.now();
+                const before = JSON.stringify(all);
                 const previous = removed;
                 removed = new Map();
                 let changed = false;
@@ -16021,24 +16719,33 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                     if (tab && (!latest || latest.updatedAt !== target.updatedAt
                         || latest.page !== target.page || latest.total !== target.total
                         || this.getReadingState(latest) !== expected)) continue;
+                    const deletedAt = Math.max(now, (latest?.updatedAt ?? 0) + 1);
                     all[id] = { deletedAt };
                     removed.set(id, deletedAt);
                     changed = true;
                 }
-                if (changed) return JSON.stringify(this.trim(all));
+                if (changed) {
+                    const after = JSON.stringify(this.trim(all));
+                    if (before !== after) return after;
+                    removed.clear();
+                }
             });
-            if (!ok) throw new Error('Reading progress write failed');
+            if (!await this.pending) throw new Error('Reading progress write failed');
+            if (removed.size && origin !== 'remote' && typeof notifyGitHubSyncChange === 'function') {
+                notifyGitHubSyncChange('reading');
+            }
             return removed;
         },
 
         // 只提交本次阅读或导入的记录，避免把旧缓存中已淘汰的作品带回来。
-        merge(records, preserveExisting = false, save = null) {
+        merge(records, preserveExisting = false, save = null, { origin } = {}) {
             if (!records || typeof records !== 'object' || Array.isArray(records)) return 0;
             const incoming = this.parse(records);
             if (!Object.keys(incoming).length) return 0;
-            let merged = 0;
+            let merged = 0, changed = false;
             const result = GMCompat.updateValue(READING_MODE_PROGRESS_KEY, (raw, replay) => {
                 const all = this.parse(raw, true);
+                const before = JSON.stringify(all);
                 const floor = all._meta?.floor;
                 // 上一次保存可能仍在排队。到实际提交时才知道是否需要重试。
                 const repeated = save?.sessionId && this.lastSave?.sessionId === save.sessionId
@@ -16056,13 +16763,20 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                     all[galleryId] = record;
                     merged++;
                 }
-                return merged ? JSON.stringify(this.trim(all)) : undefined;
+                const after = merged ? JSON.stringify(this.trim(all)) : before;
+                if (!replay || after !== before) changed = after !== before;
+                return changed && merged ? after : undefined;
             }, { optimistic: true, keepInMemory: true });
-            if (save) {
-                const committed = ok => { if (ok) this.lastSave = save; };
-                if (typeof result?.then === 'function') result.then(committed);
-                else committed(result);
-            }
+            this.pending = result;
+            const committed = ok => {
+                if (!ok) return;
+                if (save) this.lastSave = save;
+                if (changed && origin !== 'remote' && typeof notifyGitHubSyncChange === 'function') {
+                    notifyGitHubSyncChange('reading');
+                }
+            };
+            if (typeof result?.then === 'function') result.then(committed);
+            else committed(result);
             return merged;
         }
     };
@@ -16070,6 +16784,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
     // watchValues 统一处理两种 GM 监听器及 focus / visibilitychange 兜底。
     // 阅读中的远端变更只更新缓存，不移动正在看的页面。
     GMCompat.watchValues([READING_MODE_PROGRESS_KEY], () => {
+        void progressUpdates.publish();
         if (typeof ReadingMode === 'undefined' || typeof getGalleryNodes !== 'function' || ReadingMode.isOpen()) return;
         ReadingMode.updateEntryButtonText();
         applyReadingProgressBadges(document);
@@ -16079,7 +16794,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
     // 摘要与稍后阅读分别按 lastOpenedAt / readLaterAt 合并，取消标记也保留时间。
     const ReadingLibrary = (() => {
         const key = READING_LIBRARY_KEY;
-        let loading;
+        const updates = readingRemoteUpdates(key);
+        let loading, pending;
 
         function normalize(input) {
             if (!validReadingId(input?.galleryId)) return null;
@@ -16092,7 +16808,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             const languageIds = Array.isArray(input.languageIds) ? input.languageIds : [];
             return {
                 galleryId,
-                title: typeof input.title === 'string' ? input.title.trim().slice(0, 512) : '',
+                title: typeof input.title === 'string' ? input.title.trim().slice(0, 512).trimEnd() : '',
                 thumbnail: typeof input.thumbnail === 'string' ? input.thumbnail.trim().slice(0, 2048) : '',
                 total,
                 languageIds: [...new Set(languageIds.map(readingNumber)
@@ -16103,17 +16819,18 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             };
         }
 
-        function combine(entries, input) {
+        function combine(entries, input, floor = 0) {
             const next = normalize(input);
             if (!next) return false;
             const current = entries[next.galleryId];
             if (!current) {
+                next.readLaterAt = Math.max(next.readLaterAt, floor);
                 entries[next.galleryId] = next;
                 return true;
             }
             const newer = next.lastOpenedAt >= current.lastOpenedAt;
             const marked = next.readLaterAt > current.readLaterAt
-                || (!current.readLaterAt && !current.readLater && next.readLater);
+                || (next.readLaterAt === current.readLaterAt && current.readLater && !next.readLater);
             if (!newer && !marked) return false;
             const summary = newer ? next : current;
             const flag = marked ? next : current;
@@ -16123,14 +16840,66 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 
         function parse(raw) {
             const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
-            const entries = {};
+            const entries = {}, deleted = {};
             for (const record of Object.values(data?.entries ?? {})) combine(entries, record);
-            return { paused: data?.paused === true, entries };
+            for (const [id, record] of Object.entries(data?.deleted ?? {})) {
+                if (!validReadingId(id) || !validReadingTimestamp(record?.deletedAt) || entries[id]) continue;
+                deleted[id] = { deletedAt: record.deletedAt };
+            }
+            const floor = validReadingTimestamp(data?._meta?.floor) ? data._meta.floor : 0;
+            return { paused: data?.paused === true, entries, deleted, _meta: { floor } };
+        }
+
+        const activity = item => Math.max(item.lastOpenedAt, item.readLaterAt);
+        function nextTime(previous) {
+            const now = Date.now();
+            return Math.min(now + 86400000, Math.max(now, previous + 1));
         }
 
         function recent(state) {
-            const activity = item => Math.max(item.lastOpenedAt, item.readLaterAt);
             return Object.values(state.entries).sort((a, b) => activity(b) - activity(a)).slice(0, READING_RECORD_LIMIT);
+        }
+
+        function forget(state, id) {
+            state.deleted[id] = { deletedAt: nextTime(activity(state.entries[id])) };
+            delete state.entries[id];
+        }
+
+        function trim(state) {
+            for (const id of Object.keys(state.entries)) delete state.deleted[id];
+            state.entries = Object.fromEntries(recent(state).map(item => [item.galleryId, item]));
+            const deleted = Object.entries(state.deleted).sort((a, b) => b[1].deletedAt - a[1].deletedAt);
+            const evicted = deleted[READING_RECORD_LIMIT];
+            if (evicted) {
+                state._meta.floor = Math.max(state._meta.floor, evicted[1].deletedAt);
+                state.deleted = Object.fromEntries(deleted.slice(0, READING_RECORD_LIMIT));
+            }
+            return state;
+        }
+
+        function syncSnapshot({ entries, deleted, _meta }) {
+            const summaries = Object.values(entries).sort((a, b) => Number(a.galleryId) - Number(b.galleryId))
+                .map(({ thumbnail, ...item }) => [item.galleryId, item]);
+            return { entries: Object.fromEntries(summaries), deleted, _meta };
+        }
+
+        async function readSyncSnapshot() {
+            return syncSnapshot(trim(parse(await committedReadingValue(key, () => pending))));
+        }
+
+        async function applyRemoteSync(data, { check, refreshBefore } = {}) {
+            await update(state => {
+                if (check?.(syncSnapshot(state)) === false) return;
+                const next = parse(data);
+                for (const [id, record] of Object.entries(next.entries)) {
+                    record.thumbnail = state.entries[id]?.thumbnail ?? '';
+                }
+                state.entries = next.entries;
+                state.deleted = next.deleted;
+                state._meta = next._meta;
+                return true;
+            }, { origin: 'remote', refreshBefore });
+            await updates.publish();
         }
 
         async function read() {
@@ -16142,20 +16911,27 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             return parse(raw);
         }
 
-        async function update(edit, options) {
-            let result;
-            const ok = await GMCompat.updateValue(key, (raw, replay) => {
+        async function update(edit, options = {}) {
+            let result, changed = false;
+            pending = GMCompat.updateValue(key, (raw, replay) => {
                 const state = parse(raw);
+                const before = JSON.stringify(syncSnapshot(state));
                 result = edit(state, replay);
+                if (!replay) changed = false;
                 if (result === undefined) return;
-                state.entries = Object.fromEntries(recent(state).map(item => [item.galleryId, item]));
+                trim(state);
+                changed ||= before !== JSON.stringify(syncSnapshot(state));
                 return JSON.stringify(state);
             }, options);
-            if (!ok) throw new Error('Reading library write failed');
+            if (!await pending) throw new Error('Reading library write failed');
+            if (changed && options.origin !== 'remote' && typeof notifyGitHubSyncChange === 'function') {
+                notifyGitHubSyncChange('reading');
+            }
             return result;
         }
 
         return {
+            readSyncSnapshot, applyRemoteSync, subscribe: updates.subscribe,
             async getAll() {
                 return recent(await read());
             },
@@ -16165,18 +16941,25 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             },
             async upsert(summary) {
                 const lastOpenedAt = summary?.lastOpenedAt ?? Date.now();
-                return await update(({ entries, paused }) => {
+                return await update(({ entries, deleted, _meta, paused }) => {
                     if (paused) return;
                     const current = entries[summary?.galleryId];
                     const item = { ...current, ...summary, lastOpenedAt };
-                    if (combine(entries, item)) return entries[item.galleryId];
+                    const cutoff = Math.max(deleted[item.galleryId]?.deletedAt ?? 0, _meta.floor);
+                    if (!current && cutoff && item.lastOpenedAt <= cutoff) {
+                        if (summary?.lastOpenedAt != null) return;
+                        item.lastOpenedAt = nextTime(cutoff);
+                    }
+                    // 重新打开只更新摘要，旧摘要附带的标记不能越过删除时间。
+                    if (!current && cutoff && (item.readLaterAt ?? 0) <= cutoff) item.readLater = false;
+                    if (combine(entries, item, cutoff)) return entries[item.galleryId];
                 }) ?? null;
             },
             async remove(galleryId) {
                 if (!validReadingId(galleryId)) return false;
-                return await update(({ entries }) => {
-                    if (!Object.hasOwn(entries, galleryId)) return;
-                    delete entries[galleryId];
+                return await update(state => {
+                    if (!Object.hasOwn(state.entries, galleryId)) return;
+                    forget(state, galleryId);
                     return true;
                 }) ?? false;
             },
@@ -16184,7 +16967,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 if (!['continue', 'finished', 'later'].includes(tab)) return;
                 const removed = tab === 'later' ? null : await ReadingModeStorage.erase(snapshots, tab);
                 if (removed && !removed.size) return;
-                return update(({ entries }) => {
+                return update(state => {
                     // 两个键分开提交。等待阅读库写入期间可能又有翻页，摘要仅随本次墓碑删除。
                     let progress;
                     if (removed) {
@@ -16195,16 +16978,16 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                     let changed = false;
                     for (const { id, lastOpenedAt, readLaterAt } of snapshots) {
                         if (!validReadingId(id)) continue;
-                        const item = entries[id];
+                        const item = state.entries[id];
                         if (!item) continue;
                         if (tab === 'later') {
                             if (!item.readLater || item.readLaterAt !== readLaterAt) continue;
                             item.readLater = false;
-                            item.readLaterAt = Math.max(Date.now(), item.readLaterAt + 1);
+                            item.readLaterAt = nextTime(item.readLaterAt);
                         } else {
                             if (!removed.has(id) || progress[id]?.deletedAt !== removed.get(id)
                                 || item.readLater || item.lastOpenedAt !== lastOpenedAt) continue;
-                            delete entries[id];
+                            forget(state, id);
                         }
                         changed = true;
                     }
@@ -16213,16 +16996,17 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             },
             clear() {
                 return update(state => {
-                    state.entries = {};
+                    for (const id of Object.keys(state.entries)) forget(state, id);
                     return true;
                 });
             },
             async merge(records) {
                 if (!records || typeof records !== 'object') return 0;
-                return await update(({ entries }) => {
+                return await update(({ entries, deleted, _meta }) => {
                     let count = 0;
                     for (const record of Object.values(records)) {
-                        if (combine(entries, record)) count++;
+                        const cutoff = Math.max(deleted[record?.galleryId]?.deletedAt ?? 0, _meta.floor);
+                        if (combine(entries, record, cutoff)) count++;
                     }
                     return count || undefined;
                 }) ?? 0;
@@ -16233,15 +17017,16 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             async toggleReadLater(galleryId, summary = {}) {
                 if (!validReadingId(galleryId)) return null;
                 let change, applied;
-                return await update(({ entries }, replay) => {
+                return await update(({ entries, deleted, _meta }, replay) => {
                     const current = entries[galleryId];
                     // 两次写前读取可以重新决定切换方向，写后重放只能补回同一次操作。
+                    const previous = Math.max(current?.readLaterAt ?? 0, deleted[galleryId]?.deletedAt ?? 0, _meta.floor);
                     if (!replay) change = {
                         readLater: !current?.readLater,
-                        readLaterAt: Math.max(Date.now(), (current?.readLaterAt ?? 0) + 1)
+                        readLaterAt: nextTime(previous)
                     };
-                    if (replay && current?.readLaterAt >= change.readLaterAt) {
-                        applied = current.readLater;
+                    if (replay && previous >= change.readLaterAt) {
+                        applied = current?.readLater;
                         return;
                     }
                     const item = normalize({
@@ -16337,7 +17122,12 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 
         function parseRecord(id, item, backup) {
             if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
-            if (!backup && id === '_meta') return validReadingTimestamp(item.floor) ? { floor: item.floor } : null;
+            if (id === '_meta') {
+                const { floor, clearedAt = 0 } = item;
+                if (!validReadingTimestamp(floor) || !validReadingTimestamp(clearedAt)) return null;
+                if (backup && !clearedAt) return null;
+                return clearedAt ? { floor, clearedAt } : { floor };
+            }
             if (!validReadingId(id)) return null;
             if (Object.hasOwn(item, 'deletedAt')) {
                 if (backup || !validReadingTimestamp(item.deletedAt)
@@ -16362,7 +17152,10 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 // 允许从备份中救回有效条目。持久化主键若有损坏，不能用残缺数据覆盖或导出。
                 else if (!backup) throw new Error('Invalid page bookmark record');
             }
-            if (backup && Object.keys(data).length && !Object.keys(all).length) throw new Error('No valid bookmarks');
+            // 只有元数据通过校验时，不能因损坏或格式错误的备份清空本地书签。
+            if (backup && Object.keys(data).length && !Object.values(all).some(item => item.pages)) {
+                throw new Error('No valid bookmarks');
+            }
             return ReadingModeStorage.trim(all);
         }
 
@@ -16408,28 +17201,63 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         }
 
         // 预演、写前重读和冲突重放都只编辑本次操作涉及的记录，不能把缓存写回主键。
-        async function update(edit) {
+        async function update(edit, { origin, refreshBefore } = {}) {
             init();
             const previous = records, previousRaw = lastRaw;
-            let ok = false;
+            let ok = false, changed = false;
             if (GMCompat.capabilities.storage !== 'memory') {
-                pending = GMCompat.updateValue(key, raw => {
+                pending = GMCompat.updateValue(key, (raw, replay) => {
                     const all = parse(raw);
-                    if (edit(all)) return JSON.stringify(ReadingModeStorage.trim(all));
-                }, { optimistic: true });
+                    const before = JSON.stringify(all);
+                    if (!replay) changed = false;
+                    if (!edit(all)) return;
+                    const after = JSON.stringify(ReadingModeStorage.trim(all));
+                    if (before === after) return;
+                    changed = true;
+                    return after;
+                }, { optimistic: origin !== 'remote', refreshBefore });
                 ok = await pending;
             }
             if (!ok) {
                 // GMCompat 已撤销预演。读失败时也以它的缓存为准，操作前的快照可能仍含上一笔预演。
                 if (!read(true) && records !== previous) publish(previous, previousRaw);
                 showBookmarkToast(getUIText('storage_write_failed'), { type: 'error' });
+            } else if (changed && origin !== 'remote' && typeof notifyGitHubSyncChange === 'function') {
+                notifyGitHubSyncChange('bookmarks');
             }
             return ok;
         }
 
+        function syncSnapshot(all) {
+            const items = {}, deleted = {};
+            for (const [id, record] of Object.entries(all)) {
+                if (record.pages) items[id] = { pages: record.pages.slice(), updatedAt: record.updatedAt };
+                else if (record.deletedAt != null) deleted[id] = { deletedAt: record.deletedAt };
+            }
+            return { items, deleted, _meta: { floor: 0, ...all._meta }, removed: [] };
+        }
+
+        async function readSyncSnapshot() {
+            await init();
+            if (!await refresh()) throw new Error('Page bookmarks unavailable');
+            return syncSnapshot(records);
+        }
+
+        async function applyRemoteSync({ items, deleted, _meta }, { check, refreshBefore } = {}) {
+            const next = parse({ ...items, ...deleted, _meta });
+            if (!next._meta?.floor && !next._meta?.clearedAt) delete next._meta;
+            const ok = await update(all => {
+                if (check?.(syncSnapshot(all)) === false) return;
+                for (const id of Object.keys(all)) delete all[id];
+                Object.assign(all, next);
+                return true;
+            }, { origin: 'remote', refreshBefore });
+            if (!ok) throw new Error('Page bookmarks write failed');
+        }
+
         function nextTime(all) {
             // 即使同一毫秒连续操作，也按操作顺序淘汰最旧作品。
-            let now = Date.now();
+            let now = Math.max(Date.now(), (all._meta?.clearedAt ?? 0) + 1);
             for (const item of Object.values(all)) now = Math.max(now, (item.updatedAt ?? item.deletedAt ?? item.floor) + 1);
             return Math.min(now, Date.now() + 86400000);
         }
@@ -16453,7 +17281,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 const current = all[id];
                 pages = sortedPages(current?.pages ?? [], totalPages);
                 full = false;
-                if (current?.deletedAt >= updatedAt || all._meta?.floor >= updatedAt
+                if (current?.deletedAt >= updatedAt || all._meta?.floor >= updatedAt || all._meta?.clearedAt >= updatedAt
                     || current?.updatedAt > updatedAt || pages.includes(page) === add) return;
                 if (add && pages.length >= limit) {
                     full = true;
@@ -16471,20 +17299,23 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             return result(!full && pages.includes(page) === add, pages);
         }
 
+        function applyClear(all, clearedAt) {
+            if (!clearedAt || all._meta?.clearedAt >= clearedAt) return false;
+            for (const [id, item] of Object.entries(all)) {
+                if ((item.updatedAt ?? item.deletedAt) <= clearedAt) delete all[id];
+            }
+            all._meta = { floor: Math.max(all._meta?.floor ?? 0, clearedAt), clearedAt };
+            return true;
+        }
+
         async function clear(id) {
             if (!ready) await init();
             const deletedAt = nextTime(records);
             const ok = await update(all => {
-                if (all._meta?.floor >= deletedAt) return;
-                if (id != null) {
-                    if (all[id]?.updatedAt > deletedAt || all[id]?.deletedAt >= deletedAt) return;
-                    all[id] = { deletedAt };
-                } else {
-                    for (const [galleryId, item] of Object.entries(all)) {
-                        if ((item.updatedAt ?? item.deletedAt) <= deletedAt) delete all[galleryId];
-                    }
-                    all._meta = { floor: deletedAt };
-                }
+                if (id == null) return applyClear(all, deletedAt);
+                if (all._meta?.clearedAt >= deletedAt || all._meta?.floor >= deletedAt) return;
+                if (all[id]?.updatedAt > deletedAt || all[id]?.deletedAt >= deletedAt) return;
+                all[id] = { deletedAt };
                 return true;
             });
             return { ok };
@@ -16493,12 +17324,16 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         async function importSnapshot(raw) {
             let incoming;
             try { incoming = parse(raw, true); } catch { return { ok: false, mergedCount: 0 }; }
+            const { _meta, ...items } = incoming;
             let mergedCount = 0;
             const ok = await update(all => {
+                // 普通备份只有页码。带元数据的快照只传播明确的全清，不把墓碑淘汰当成全清。
+                const cleared = applyClear(all, _meta?.clearedAt);
                 const changed = [];
-                for (const [id, { updatedAt, pages }] of Object.entries(incoming)) {
+                for (const [id, { updatedAt, pages }] of Object.entries(items)) {
                     const current = all[id];
-                    if (all._meta?.floor >= updatedAt || current?.deletedAt >= updatedAt || current?.updatedAt > updatedAt) continue;
+                    if (all._meta?.clearedAt >= updatedAt || (!current && all._meta?.floor >= updatedAt)
+                        || current?.deletedAt >= updatedAt || current?.updatedAt > updatedAt) continue;
                     // 容量不足时保留已有页，备份只补空位。相同版本重复导入不刷新时间。
                     const union = new Set(current?.pages);
                     for (const page of pages) {
@@ -16511,13 +17346,13 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 }
                 const kept = ReadingModeStorage.trim(all);
                 mergedCount = changed.filter(id => kept[id]).length;
-                return mergedCount;
+                return cleared || mergedCount;
             });
             return { ok, mergedCount: ok ? mergedCount : 0 };
         }
 
         return {
-            init, refresh, getPages, toggle, importSnapshot,
+            init, refresh, getPages, toggle, importSnapshot, readSyncSnapshot, applyRemoteSync,
             validateSnapshot(raw) { parse(raw, true); },
             has: (id, page) => validReadingId(id) && !!records[id]?.pages?.includes(readingNumber(page)),
             count: id => validReadingId(id) ? records[id]?.pages?.length ?? 0 : 0,
@@ -16547,7 +17382,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         let undoToast;
         let invalidSnapshot = false;
         const has = id => validReadingId(id) && Object.hasOwn(store.get(), id);
-        const titleOf = text => typeof text === 'string' ? text.trim().slice(0, 512) : '';
+        const titleOf = text => typeof text === 'string' ? text.trim().slice(0, 512).trimEnd() : '';
         const getReadError = () => invalidSnapshot || GMCompat.hasReadError(key);
 
         // 导入数组内去重、跨标签页合并共用同一规则。旧备份可以补缺图，不能替换较新的标题和时间。
@@ -16611,10 +17446,31 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             notify();
         }
 
-        async function restoreTargets(targets, matchTime) {
+        function onCommit() {
+            if (typeof notifyGitHubSyncChange === 'function') notifyGitHubSyncChange('blocklist');
+        }
+
+        function update(edit, { origin, refreshBefore } = {}) {
+            return store.update(edit, { origin, refreshBefore, onCommit });
+        }
+
+        async function readSyncSnapshot() {
+            return { items: await exportData(), removed: [] };
+        }
+
+        async function applyRemoteSync({ items }, { check, refreshBefore } = {}) {
+            const next = normalize(items);
+            const ok = await update(records => {
+                if (check?.(records) === false) return;
+                if (JSON.stringify(records) !== JSON.stringify(next)) return next;
+            }, { origin: 'remote', refreshBefore });
+            if (!ok) throw new Error('Gallery blocklist write failed');
+        }
+
+        async function restoreTargets(targets, matchTime, options) {
             if (!targets.length) return { ok: true, restoredCount: 0 };
             let restoredCount = 0;
-            const ok = await store.update(records => {
+            const ok = await update(records => {
                 // 预演和写前重读可能看到不同版本。每次重放都按当时的记录重新比对、计数。
                 restoredCount = 0;
                 for (const { id, blockedAt } of targets) {
@@ -16623,20 +17479,20 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                     restoredCount++;
                 }
                 return restoredCount ? records : undefined;
-            });
+            }, options);
             return { ok, restoredCount: ok ? restoredCount : 0 };
         }
 
-        function restore(ids) {
+        function restore(ids, options) {
             const targets = (Array.isArray(ids) ? ids : [ids]).filter(validReadingId).map(id => ({ id }));
-            return restoreTargets(targets, false);
+            return restoreTargets(targets, false, options);
         }
 
-        function restoreMatching(snapshot) {
+        function restoreMatching(snapshot, options) {
             const targets = (Array.isArray(snapshot) ? snapshot : [])
                 .filter(item => validReadingId(item?.id) && Number.isSafeInteger(item.blockedAt))
                 .map(({ id, blockedAt }) => ({ id, blockedAt }));
-            return restoreTargets(targets, true);
+            return restoreTargets(targets, true, options);
         }
 
         function captureCover(id, { gallery, image, thumbnail }) {
@@ -16669,7 +17525,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             const item = { id, title: titleOf(title), blockedAt: Date.now() };
             const cover = captureCover(id, context);
             if (cover) item.cover = cover;
-            const save = store.update(records => mergeRecord(records, item) ? records : undefined);
+            const save = update(records => mergeRecord(records, item) ? records : undefined, context);
             undoToast?.remove();
             const toast = showToast(t('gallery_block_added', '已拉黑 #{id}', 'Blocked #{id}').replace('{id}', id),
                 { duration: 6000 });
@@ -16719,17 +17575,17 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             return incoming;
         }
 
-        async function merge(input) {
+        async function merge(input, options) {
             const incoming = parseImport(input);
             if (!Object.keys(incoming).length) return 0;
             let count;
-            const ok = await store.update(records => {
+            const ok = await update(records => {
                 count = 0;
                 for (const item of Object.values(incoming)) {
                     if (mergeRecord(records, item)) count++;
                 }
                 return count ? records : undefined;
-            });
+            }, options);
             if (!ok) throw new Error('Gallery blocklist write failed');
             return count;
         }
@@ -16844,6 +17700,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         }
 
         return {
+            readSyncSnapshot, applyRemoteSync,
             init: store.init, list, count: () => Object.keys(store.get()).length, has, getReadError, refresh, subscribe,
             block, restore, restoreMatching, exportData, merge, apply, syncRoute, mountDetail, openManager, closeManager,
             get revealBlocked() { return isRevealed(); },
@@ -17318,6 +18175,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         const fallback = {
             blocklist_tab_title: ['单本黑名单', 'Blocked galleries'],
             blocklist_blur_covers: ['模糊封面', 'Blur covers'],
+            blocklist_sync_local: ['本地保存', 'Saved locally'],
+            blocklist_sync_configure: ['配置云同步', 'Set up cloud sync'],
             blocklist_search_placeholder: ['搜索标题或 ID', 'Search title or ID'],
             blocklist_sort_recent: ['最近拉黑', 'Recently blocked'],
             blocklist_sort_title: ['按标题', 'Title'],
@@ -17490,7 +18349,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             return { watch, stop };
         }
 
-        function mount(root, { session = {}, t, getBlur, refreshBlur, setBlur }) {
+        function mount(root, { session = {}, t, getBlur, refreshBlur, setBlur, onOpenSyncConfig, syncDirtyMessage }) {
             mounted?.destroy();
             Styles.appendStyleText('feature-blocklist', blocklistCss);
             session.query ??= '';
@@ -17560,6 +18419,58 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 if (!document.hidden) syncBlur();
             }
             head.append(heading, blur.label);
+
+            const sync = typeof GitHubSync !== 'undefined' ? GitHubSync : null;
+            const syncBar = element('div', 'nh-block-sync');
+            const syncStatus = element('span', 'nh-sync-status');
+            syncStatus.setAttribute('role', 'status');
+            syncStatus.setAttribute('aria-live', 'polite');
+            const syncAction = button('sync-action', '', syncBlocklist);
+            syncBar.append(syncStatus, syncAction);
+            let syncing = false, syncError = '';
+
+            // 只使用黑名单文件的状态。个人数据的待上传条数和错误不影响本栏。
+            function updateSync() {
+                if (events.signal.aborted) return;
+                const state = sync?.getStatus('blocklist');
+                const enabled = state?.enabled && state.configured && Config.get('githubSync')?.syncBlocklist;
+                const hint = enabled && syncDirtyMessage?.();
+                const label = enabled ? t('gh_sync_now') : tr('blocklist_sync_configure');
+                if (syncAction.textContent !== label) syncAction.textContent = label;
+                syncAction.disabled = enabled ? syncing || state.busy || !!hint : !onOpenSyncConfig;
+                if (!enabled) {
+                    setGitHubSyncMessage(syncStatus, tr('blocklist_sync_local'), 'local');
+                } else if (hint) {
+                    setGitHubSyncMessage(syncStatus, hint);
+                } else {
+                    const file = state.files.blocklist;
+                    renderGitHubSyncStatus(syncStatus, t, {
+                        ...file, busy: syncing || state.busy, lastError: syncError || state.lastError
+                    });
+                }
+                syncStatus.title = syncStatus.textContent;
+                return enabled;
+            }
+
+            async function syncBlocklist() {
+                if (events.signal.aborted) return;
+                if (!updateSync()) return onOpenSyncConfig?.();
+                if (syncAction.disabled) return;
+                syncing = true;
+                syncError = '';
+                updateSync();
+                try {
+                    const result = await sync.run({
+                        force: true, files: ['blocklist'], expectedConfig: Config.get('githubSync')
+                    });
+                    if (!result.ok) syncError = result.errorCode || 'unknown';
+                } catch {
+                    syncError = 'NETWORK';
+                } finally {
+                    syncing = false;
+                    updateSync();
+                }
+            }
 
             const tools = element('div', 'nh-block-toolbar');
             const search = element('input', 'nh-block-search');
@@ -17678,7 +18589,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             pager.append(prev, status, next, jump);
             syncMore();
             empty.hidden = pager.hidden = batch.hidden = true;
-            root.replaceChildren(head, tools, batch, actions, confirm, info, grid, empty, pager);
+            root.replaceChildren(head, syncBar, tools, batch, actions, confirm, info, grid, empty, pager);
 
             function makeCard(item, previous) {
                 const { id, title, blockedAt } = item;
@@ -17906,9 +18817,14 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 session.scrollTop = scroller.scrollTop;
                 render();
             });
+            const unsubscribeSync = sync?.subscribe(() => {
+                syncError = '';
+                updateSync();
+            });
 
             function activate() {
                 if (events.signal.aborted) return;
+                updateSync();
                 syncBlur();
                 syncReveal();
                 if (active) return;
@@ -17945,6 +18861,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 if (events.signal.aborted) return;
                 deactivate();
                 events.abort();
+                unsubscribeSync?.();
                 unsubscribe();
                 cards.clear();
                 root.replaceChildren();
@@ -17952,7 +18869,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 mounted = null;
             }
 
-            mounted = { activate, deactivate, destroy, cancelConfirm, syncBlur, syncReveal };
+            mounted = { activate, deactivate, destroy, cancelConfirm, syncBlur, syncReveal, updateSync };
             return mounted;
         }
 
@@ -19019,6 +19936,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             active = null;
             window.removeEventListener('focus', s.onFocus);
             try {
+                s.unsubscribeProgress?.();
+                s.unsubscribeLibrary?.();
                 s.unsubscribeBookmarks?.();
                 if (s.launching && ReadingMode.pendingOpen?.source === 'library') ReadingMode.cancelOpen();
                 if (s.root.open) s.root.close?.();
@@ -19051,6 +19970,9 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 choose(s, tab);
                 OverlayScrollLock.ensurePosition();
                 window.addEventListener('focus', s.onFocus);
+                const refreshReading = () => active === s && s.groups !== undefined && refresh(s);
+                s.unsubscribeProgress = ReadingModeStorage.subscribe(refreshReading);
+                s.unsubscribeLibrary = ReadingLibrary.subscribe(refreshReading);
                 if (typeof PageBookmarks !== 'undefined') {
                     // 只更新已有卡片的角标，包含被搜索或页签暂时隐藏的卡片。保留焦点和封面。
                     s.unsubscribeBookmarks = PageBookmarks.subscribe(() => {
@@ -23781,6 +24703,1564 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         }, { signal });
     }
 
+    // 只由各存储的提交完成路径调用。watchValues、预演和 UI 订阅均不参与写日志。
+    const gitHubSyncListeners = new Set();
+    function notifyGitHubSyncChange(domain) {
+        const failed = () => console.warn('[nHentai Pro] Sync listener failed');
+        for (const listener of gitHubSyncListeners) {
+            try { Promise.resolve(listener(domain)).catch(failed); } catch (error) { failed(error); }
+        }
+    }
+
+    const GitHubSyncData = (() => {
+        const DOMAINS = Object.freeze(['blocklist', 'reading', 'bookmarks', 'aliases', 'savedSearches']);
+        const FILE_DOMAINS = Object.freeze({
+            blocklist: Object.freeze(['blocklist']),
+            profile: Object.freeze(DOMAINS.slice(1))
+        });
+        const compare = (a, b) => a < b ? -1 : a > b ? 1 : 0;
+        const numeric = (a, b) => Number(a) - Number(b);
+        const byQuery = (a, b) => compare(a.query, b.query);
+        const byHash = (a, b) => compare(a.hash, b.hash);
+        const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+        const union = (...sets) => new Set(sets.flatMap(set => Array.from(set)));
+        const idKeys = (...tables) => [...union(...tables.map(Object.keys))].filter(key => key !== '_meta').sort(numeric);
+        const limit = 200;
+        const capacity = 'CAPACITY_EXCEEDED';
+
+        function bindLocalChanges(callback) {
+            gitHubSyncListeners.add(callback);
+            return () => gitHubSyncListeners.delete(callback);
+        }
+
+        function requireValid(ok) {
+            if (!ok) throw Object.assign(new Error('INVALID_REMOTE'), { code: 'INVALID_REMOTE' });
+        }
+
+        // JSON.parse 负责语法；另外按对象作用域核对原文。先解码键再比较，不能用转义绕过重复检查。
+        function parseUnique(text) {
+            const parsed = JSON.parse(text);
+            const scopes = [];
+            const tokens = /[{}]|"(?:[^"\\]|\\.)*"(?:\s*:)?/g;
+            for (const [token] of text.matchAll(tokens)) {
+                if (token === '{') scopes.push(new Set());
+                else if (token === '}') scopes.pop();
+                else if (token.endsWith(':')) {
+                    const key = JSON.parse(token.slice(0, -1));
+                    const names = scopes.at(-1);
+                    requireValid(!names.has(key));
+                    names.add(key);
+                }
+            }
+            return parsed;
+        }
+
+        function keys(value) {
+            requireValid(value && typeof value === 'object' && !Array.isArray(value));
+            const proto = Object.getPrototypeOf(value);
+            requireValid(proto === null || (Object.getPrototypeOf(proto) === null && Object.hasOwn(proto, 'constructor')));
+            const names = Object.keys(value);
+            requireValid(Reflect.ownKeys(value).length === names.length
+                && names.every(name => Object.hasOwn(Object.getOwnPropertyDescriptor(value, name), 'value')));
+            return names;
+        }
+
+        function fields(value, expected) {
+            requireValid(keys(value).length === expected.length && expected.every(key => Object.hasOwn(value, key)));
+        }
+
+        function array(value, max = Infinity) {
+            requireValid(Array.isArray(value) && value.length <= max && Reflect.ownKeys(value).length === value.length + 1);
+            for (let i = 0; i < value.length; i++) requireValid(Object.hasOwn(value, i));
+            return value;
+        }
+
+        function id(value) {
+            requireValid(typeof value === 'string' && /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)));
+            return value;
+        }
+
+        function integer(value, min = 0) {
+            requireValid(Number.isSafeInteger(value) && value >= min);
+            return value;
+        }
+
+        function time(value) {
+            requireValid(integer(value) <= Date.now() + 86400000);
+            return value;
+        }
+
+        function meta(value, bookmarks = false) {
+            const hasClear = bookmarks && Object.hasOwn(value, 'clearedAt');
+            fields(value, hasClear ? ['floor', 'clearedAt'] : ['floor']);
+            const floor = time(value.floor);
+            const clearedAt = hasClear ? time(value.clearedAt) : 0;
+            return clearedAt ? { floor, clearedAt } : { floor };
+        }
+
+        function tombstone(record) {
+            fields(record, ['deletedAt']);
+            return { deletedAt: time(record.deletedAt) };
+        }
+
+        function title(text) {
+            requireValid(typeof text === 'string' && text.length <= 512 && text === text.trim());
+            return text;
+        }
+
+        function removals(input, writing) {
+            const result = array(input).map(item => {
+                fields(item, ['hash', 'deletedAt']);
+                requireValid(typeof item.hash === 'string' && /^[0-9a-f]{64}$/.test(item.hash));
+                return { hash: item.hash, deletedAt: time(item.deletedAt) };
+            });
+            if (writing) result.sort(byHash);
+            for (let i = 1; i < result.length; i++) requireValid(result[i - 1].hash < result[i].hash);
+            return result;
+        }
+
+        function blocks(values, writing) {
+            const items = {};
+            for (const key of keys(values).sort(numeric)) {
+                const record = values[key];
+                const names = ['id', 'title', 'blockedAt'];
+                const hasCover = Object.hasOwn(record, 'cover');
+                if (hasCover) names.push('cover');
+                fields(record, names);
+                requireValid(id(key) === record.id);
+                const item = { id: key, title: title(record.title), blockedAt: time(record.blockedAt) };
+                if (hasCover) {
+                    const cover = normalizeBlockCover(record.cover);
+                    requireValid(writing || (cover && cover === record.cover));
+                    if (cover) item.cover = cover;
+                }
+                items[key] = item;
+            }
+            return items;
+        }
+
+        function progress(values) {
+            const names = keys(values);
+            requireValid(names.includes('_meta'));
+            const all = { _meta: meta(values._meta) };
+            let active = 0, deleted = 0;
+            for (const key of names.filter(key => key !== '_meta').sort(numeric)) {
+                const record = values[id(key)];
+                if (Object.hasOwn(record, 'deletedAt')) {
+                    requireValid(++deleted <= limit);
+                    all[key] = tombstone(record);
+                } else {
+                    requireValid(++active <= limit);
+                    fields(record, ['page', 'total', 'updatedAt']);
+                    const page = integer(record.page, 1), total = integer(record.total);
+                    requireValid(!total || page <= total);
+                    all[key] = { page, total, updatedAt: time(record.updatedAt) };
+                }
+            }
+            return all;
+        }
+
+        function summary(record, key) {
+            fields(record, ['galleryId', 'title', 'total', 'languageIds', 'lastOpenedAt', 'readLater', 'readLaterAt']);
+            requireValid(key === record.galleryId && typeof record.readLater === 'boolean');
+            const languageIds = array(record.languageIds, 32).map(id);
+            requireValid(new Set(languageIds).size === languageIds.length);
+            return {
+                galleryId: key, title: title(record.title), total: integer(record.total), languageIds,
+                lastOpenedAt: time(record.lastOpenedAt), readLater: record.readLater, readLaterAt: time(record.readLaterAt)
+            };
+        }
+
+        function bookmark(record) {
+            fields(record, ['pages', 'updatedAt']);
+            const pages = array(record.pages, 50).map((page, i) => {
+                requireValid(integer(page, 1) > (i ? record.pages[i - 1] : 0));
+                return page;
+            });
+            requireValid(pages.length);
+            return { pages, updatedAt: time(record.updatedAt) };
+        }
+
+        function records(data, name, clean) {
+            const items = {}, deleted = {};
+            const activeIds = keys(data[name]), deletedIds = keys(data.deleted);
+            requireValid(activeIds.length <= limit && deletedIds.length <= limit);
+            for (const key of activeIds.sort(numeric)) items[id(key)] = clean(data[name][key], key);
+            for (const key of deletedIds.sort(numeric)) {
+                requireValid(!Object.hasOwn(items, key));
+                deleted[id(key)] = tombstone(data.deleted[key]);
+            }
+            return { [name]: items, deleted, _meta: meta(data._meta, clean === bookmark) };
+        }
+
+        function aliases(items) {
+            const names = keys(items).sort(compare);
+            requireValid(names.length <= 500);
+            if (names.length) TagAliases.validateSnapshot(items);
+            return Object.fromEntries(names.map(key => {
+                requireValid(key && TagAliases.normalizeKey(key) === key && items[key] === items[key].trim());
+                return [key, items[key]];
+            }));
+        }
+
+        function searches(items, preserveOrder = false) {
+            const seen = new Set();
+            const result = array(items, 30).map(item => {
+                const names = ['name', 'raw', 'query'];
+                fields(item, names);
+                requireValid(names.every(key => typeof item[key] === 'string' && item[key].trim()));
+                requireValid(!seen.has(item.query));
+                seen.add(item.query);
+                return { name: item.name, raw: item.raw, query: item.query };
+            });
+            return preserveOrder ? result : result.sort(byQuery);
+        }
+
+        // 文件头后直接列出同名域。进度沿用 parse(raw, true) 的内联墓碑；
+        // 阅读库及书签将整本删除单列，removed 只存无本地时间戳的身份或单页删除。
+        function cleanDomain(domain, data, { writing = false, preserveOrder = false } = {}) {
+            requireValid(DOMAINS.includes(domain));
+            if (domain === 'reading') {
+                fields(data, ['progress', 'library']);
+                fields(data.library, ['entries', 'deleted', '_meta']);
+                return { progress: progress(data.progress), library: records(data.library, 'entries', summary) };
+            }
+            if (domain === 'bookmarks') {
+                fields(data, ['items', 'deleted', '_meta', 'removed']);
+                return { ...records(data, 'items', bookmark), removed: removals(data.removed, writing) };
+            }
+            fields(data, ['items', 'removed']);
+            const items = domain === 'blocklist' ? blocks(data.items, writing)
+                : domain === 'aliases' ? aliases(data.items) : searches(data.items, preserveOrder);
+            return { items, removed: removals(data.removed, writing) };
+        }
+
+        function validate(file, rawTextOrObject) {
+            try {
+                requireValid(typeof file === 'string' && Object.hasOwn(FILE_DOMAINS, file));
+                const data = typeof rawTextOrObject === 'string' ? parseUnique(rawTextOrObject) : rawTextOrObject;
+                fields(data, ['app', 'kind', 'schema', ...FILE_DOMAINS[file]]);
+                requireValid(data.app === 'nhentai-pro' && data.kind === file && data.schema === 1);
+                const result = { app: data.app, kind: file, schema: 1 };
+                // 先完整校验，保留云端数组顺序。只有实际参与合并的域才能重新排序。
+                for (const domain of FILE_DOMAINS[file]) {
+                    result[domain] = cleanDomain(domain, data[domain], { preserveOrder: true });
+                }
+                return result;
+            } catch {
+                requireValid(false);
+            }
+        }
+
+        // 每行只放一个记录。不能依赖 JSON.stringify 对整数形键的枚举顺序：
+        // 数字别名仍按 UTF-16 码元排序，作品 ID 按数字排序（包括 > 2^32 的 ID）。
+        function format(value, depth = 0, field = '', domain = '') {
+            const list = Array.isArray(value);
+            if (!value || typeof value !== 'object' || field === '_meta') return JSON.stringify(value);
+            const indent = '  '.repeat(depth);
+            const rows = ['items', 'entries', 'deleted', 'removed', 'progress'].includes(field);
+            const names = Object.keys(value);
+            if (rows && !list) {
+                if (domain === 'aliases') names.sort(compare);
+                else names.sort((a, b) => a === '_meta' ? -1 : b === '_meta' ? 1 : numeric(a, b));
+            }
+            const body = names.map(name => {
+                const text = rows ? JSON.stringify(value[name]) : format(value[name], depth + 1, name, domain || name);
+                return indent + '  ' + (list ? '' : JSON.stringify(name) + ': ') + text;
+            });
+            const content = body.length ? '\n' + body.join(',\n') + '\n' + indent : '';
+            return list ? '[' + content + ']' : '{' + content + '}';
+        }
+
+        function serialize(file, data, activeDomains = FILE_DOMAINS[file]) {
+            requireValid(typeof file === 'string' && Object.hasOwn(FILE_DOMAINS, file));
+            const result = { app: 'nhentai-pro', kind: file, schema: 1 };
+            for (const domain of FILE_DOMAINS[file]) {
+                const value = file === 'blocklist' && !Object.hasOwn(data, domain) ? data : data[domain];
+                const active = activeDomains.includes(domain);
+                result[domain] = cleanDomain(domain, value, { writing: active, preserveOrder: !active });
+            }
+            return format(result) + '\n';
+        }
+
+        // 非安全上下文、部分用户脚本沙箱和无 Web Crypto 的离线 VM 使用标准 SHA-256。
+        const roundConstants = new Uint32Array([
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+        ]);
+
+        function sha256(bytes) {
+            const h = new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]);
+            const data = new Uint8Array(Math.ceil((bytes.length + 9) / 64) * 64);
+            const view = new DataView(data.buffer);
+            data.set(bytes);
+            data[bytes.length] = 0x80;
+            view.setUint32(data.length - 8, Math.floor(bytes.length / 0x20000000));
+            view.setUint32(data.length - 4, bytes.length * 8);
+            const rotate = (x, n) => (x >>> n) | (x << (32 - n));
+            const w = new Uint32Array(64);
+            for (let offset = 0; offset < data.length; offset += 64) {
+                for (let i = 0; i < 16; i++) w[i] = view.getUint32(offset + 4 * i);
+                for (let i = 16; i < 64; i++) {
+                    const x = w[i - 15], y = w[i - 2];
+                    const s0 = rotate(x, 7) ^ rotate(x, 18) ^ (x >>> 3);
+                    const s1 = rotate(y, 17) ^ rotate(y, 19) ^ (y >>> 10);
+                    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+                }
+                let [a, b, c, d, e, f, g, z] = h;
+                for (let i = 0; i < 64; i++) {
+                    const s1 = rotate(e, 6) ^ rotate(e, 11) ^ rotate(e, 25);
+                    const t1 = z + s1 + ((e & f) ^ (~e & g)) + roundConstants[i] + w[i];
+                    const s0 = rotate(a, 2) ^ rotate(a, 13) ^ rotate(a, 22);
+                    const t2 = s0 + ((a & b) ^ (a & c) ^ (b & c));
+                    z = g; g = f; f = e; e = (d + t1) >>> 0;
+                    d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+                }
+                const state = [a, b, c, d, e, f, g, z];
+                for (let i = 0; i < h.length; i++) h[i] += state[i];
+            }
+            return Array.from(h, n => n.toString(16).padStart(8, '0')).join('');
+        }
+
+        async function hashIdentity(domain, identity) {
+            const text = JSON.stringify([domain, identity]);
+            const bytes = typeof TextEncoder === 'function' ? new TextEncoder().encode(text)
+                : Uint8Array.from(encodeURIComponent(text).replace(/%([0-9A-F]{2})/g,
+                    (_, hex) => String.fromCharCode(parseInt(hex, 16))), char => char.charCodeAt(0));
+            if (!globalThis.crypto?.subtle?.digest) return sha256(bytes);
+            const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+            return Array.from(new Uint8Array(digest), n => n.toString(16).padStart(2, '0')).join('');
+        }
+
+        function empty(domain) {
+            const meta = () => ({ floor: 0 });
+            if (domain === 'reading') return {
+                progress: { _meta: meta() }, library: { entries: {}, deleted: {}, _meta: meta() }
+            };
+            if (domain === 'bookmarks') return { items: {}, deleted: {}, _meta: meta(), removed: [] };
+            return { items: domain === 'savedSearches' ? [] : {}, removed: [] };
+        }
+
+        function normalized(domain, data) {
+            return cleanDomain(domain, data ?? empty(domain), { writing: true });
+        }
+
+        function keyed(domain, data) {
+            return domain === 'savedSearches' ? new Map(data.items.map(item => [item.query, item]))
+                : new Map(Object.entries(data.items));
+        }
+
+        // 日志仅含字符串。单页身份在日志中作 JSON 元组往返，计算哈希时恢复成数组。
+        function identities(domain, data) {
+            if (domain === 'bookmarks') {
+                const result = new Map();
+                for (const [id, item] of Object.entries(data.items)) {
+                    for (const page of item.pages) result.set(JSON.stringify([id, page]), true);
+                }
+                return result;
+            }
+            if (domain !== 'reading') return keyed(domain, data);
+            const { progress, library } = data;
+            const result = new Map();
+            for (const id of idKeys(progress, library.entries, library.deleted)) {
+                result.set(id, [progress[id], library.entries[id] ?? library.deleted[id]]);
+            }
+            return result;
+        }
+
+        // removed 由远端和基线保存，不能因本地存储没有该字段就重复生成变更。
+        function localPart(domain, data) {
+            if (domain === 'reading') return data;
+            if (domain === 'bookmarks') return { items: data.items, deleted: data.deleted, _meta: data._meta };
+            return data.items;
+        }
+
+        function diff(domain, before, after) {
+            const previous = normalized(domain, before), next = normalized(domain, after);
+            const changed = !same(localPart(domain, previous), localPart(domain, next));
+            const upsert = [], remove = [];
+            if (changed) {
+                const left = identities(domain, previous), right = identities(domain, next);
+                for (const key of union(left.keys(), right.keys())) {
+                    const value = right.get(key);
+                    if (same(left.get(key), value)) continue;
+                    const deleted = domain === 'reading' && value?.every(item => !item || item.deletedAt != null);
+                    if (value === undefined || deleted) remove.push(key);
+                    else upsert.push(key);
+                }
+            }
+            return { upsert, remove, changed };
+        }
+
+        // 只保留哈希和删除时间。未见过该墓碑的离线设备不能用旧副本复活条目；
+        // 看过墓碑后重新添加的条目会在成功同步时撤销对应哈希。
+        function deletionLog(domain, base, local, remote, journal) {
+            const known = new Map(base.removed.map(item => [item.hash, item.deletedAt]));
+            const removed = new Map(known);
+            const now = Date.now();
+            for (const list of [local.removed, remote.removed]) {
+                for (const { hash, deletedAt } of list) removed.set(hash, Math.max(deletedAt, removed.get(hash) ?? 0));
+            }
+            const deletes = new Set(journal?.remove ?? []);
+            const identity = key => domain === 'bookmarks' ? JSON.parse(key) : key;
+
+            async function keep(key, had, left, right, blockedAt) {
+                const erase = deletes.has(key) || (had && (!left || !right));
+                if (!erase && !removed.size) return true;
+                const id = identity(key);
+                const hash = await hashIdentity(domain, id);
+                if (erase) {
+                    // 慢钟设备的删除也必须晚于它见过的记录。已有墓碑在重试时不随墙钟漂移。
+                    const previous = domain === 'bookmarks' ? base.items[id[0]]?.updatedAt
+                        : domain === 'blocklist' ? base.items[key]?.blockedAt : 0;
+                    const last = Math.max(previous ?? 0, blockedAt ?? 0);
+                    removed.set(hash, Math.max(removed.get(hash) ?? now, last + 1));
+                    return false;
+                }
+                if (!removed.has(hash)) return true;
+                const deletedAt = removed.get(hash);
+                const readded = known.get(hash) === deletedAt && !had && (left || right);
+                if (readded || blockedAt > deletedAt) {
+                    removed.delete(hash);
+                    return true;
+                }
+                return false;
+            }
+
+            return { deletes, keep, entries: () => Array.from(removed, ([hash, deletedAt]) => ({ hash, deletedAt })).sort(byHash) };
+        }
+
+        // 有明确的本地 upsert 时按日志写入，删除在 keep 中优先裁决。
+        // 缺少日志时，先采用相对基线有变化的一侧；双方都有编辑时固定裁决顺序。
+        function choose(base, left, right, upsert = false) {
+            if (upsert && left !== undefined) return left;
+            if (left === undefined || same(left, base)) return right ?? left;
+            if (right === undefined || same(right, base)) return left;
+            return JSON.stringify(left) >= JSON.stringify(right) ? left : right;
+        }
+
+        function blockRecord(base, left, right, upsert) {
+            let item = choose(base, left, right, upsert);
+            if (left && right && left.blockedAt !== right.blockedAt) {
+                item = left.blockedAt > right.blockedAt ? left : right;
+            }
+            if (!item || item.cover) return item;
+            const cover = left?.cover || right?.cover || base?.cover;
+            return cover ? { ...item, cover } : item;
+        }
+
+        async function mergeItems(domain, base, local, remote, journal) {
+            const previous = keyed(domain, base), left = keyed(domain, local), right = keyed(domain, remote);
+            const log = deletionLog(domain, base, local, remote, journal);
+            const upserts = new Set(journal?.upsert ?? []);
+            const result = new Map();
+            const pick = domain === 'blocklist' ? blockRecord : choose;
+            for (const key of union(previous.keys(), left.keys(), right.keys(), log.deletes)) {
+                const value = pick(previous.get(key), left.get(key), right.get(key), upserts.has(key));
+                if (!await log.keep(key, previous.has(key), left.has(key), right.has(key), value?.blockedAt)) continue;
+                if (value !== undefined) result.set(key, value);
+            }
+            if ((domain === 'aliases' && result.size > 500) || (domain === 'savedSearches' && result.size > 30)) {
+                return null;
+            }
+            const items = domain === 'savedSearches' ? [...result.values()].sort(byQuery) : Object.fromEntries(result);
+            return { items, removed: log.entries() };
+        }
+
+        // 三种按作品留存的数据各保留 200 条活动记录和 200 条墓碑。只用淘汰的墓碑抬高下界。
+        function retain(rows, floor, activity) {
+            const recent = list => list.sort((a, b) => activity(b[1]) - activity(a[1]) || numeric(a[0], b[0]));
+            const active = recent(rows.filter(([, item]) => item.deletedAt == null));
+            const deleted = recent(rows.filter(([, item]) => item.deletedAt != null));
+            if (deleted.length > limit) floor = Math.max(floor, deleted[limit][1].deletedAt);
+            return {
+                items: Object.fromEntries(active.slice(0, limit)),
+                deleted: Object.fromEntries(deleted.slice(0, limit)),
+                _meta: { floor }
+            };
+        }
+
+        const version = item => item.deletedAt ?? item.updatedAt;
+        const activity = item => item.deletedAt ?? Math.max(item.lastOpenedAt, item.readLaterAt);
+        // 取消稍后阅读可以更新标记，但不能凭这一操作重新创建已经删除的摘要。
+        const summaryVersion = item => item.deletedAt ?? Math.max(item.lastOpenedAt, item.readLater ? item.readLaterAt : 0);
+        const maxFloor = (...states) => Math.max(...states.map(state => state._meta.floor));
+        // 0 表示尚无下界，允许旧版时间未知的记录。
+        const aboveFloor = (item, floor, stamp) => item && (!floor || stamp(item) > floor) ? item : undefined;
+
+        function newest(base, left, right, stamp) {
+            if (!left || !right) return left ?? right;
+            const delta = stamp(left) - stamp(right);
+            if (delta) return delta > 0 ? left : right;
+            if (left.deletedAt != null || right.deletedAt != null) return left.deletedAt != null ? left : right;
+            return choose(base, left, right);
+        }
+
+        function libraryCutoff(entry, floor) {
+            if (!entry) return floor;
+            // 旧版重开摘要可能没有写入取消标记的时间。已有标记不能被其他作品的淘汰下界覆盖。
+            if (entry.readLater === false && !entry.readLaterAt && entry.lastOpenedAt > floor) return floor;
+            return entry.deletedAt ?? 0;
+        }
+
+        function mergeLibraryEntry(base, left, right, localFloor, remoteFloor) {
+            const cutoff = Math.max(base?.deletedAt ?? 0, libraryCutoff(left, localFloor), libraryCutoff(right, remoteFloor));
+            if (!left || !right || left.deletedAt != null || right.deletedAt != null) {
+                const entry = newest(base, left, right, summaryVersion);
+                if (!entry || entry.deletedAt != null || !cutoff || entry.readLaterAt > cutoff) return entry;
+                return { ...entry, readLater: false, readLaterAt: cutoff };
+            }
+            // 同毫秒内一端修改标题，另一端只切换标记时，后者不算改过摘要。
+            const stripFlag = ({ readLater, readLaterAt, ...summary }) => summary;
+            const summary = newest(base && stripFlag(base), stripFlag(left), stripFlag(right), item => item.lastOpenedAt);
+            const readLaterAt = Math.max(left.readLaterAt, right.readLaterAt, cutoff);
+            if (cutoff && readLaterAt === cutoff) return { ...summary, readLater: false, readLaterAt };
+            const readLater = left.readLaterAt === right.readLaterAt ? left.readLater && right.readLater
+                : left.readLaterAt === readLaterAt ? left.readLater : right.readLater;
+            return { ...summary, readLater, readLaterAt };
+        }
+
+        function mergeReadingTable(previous, local, remote, library) {
+            const table = state => library ? { ...state.entries, ...state.deleted } : state;
+            const base = table(previous), left = table(local), right = table(remote);
+            const stamp = library ? summaryVersion : version;
+            const floor = maxFloor(previous, local, remote);
+            const rows = [];
+            for (const key of idKeys(left, right)) {
+                // 进度与摘要的下界来自墓碑淘汰，双方仍有记录时按各自版本裁决。
+                const a = right[key] ? left[key] : aboveFloor(left[key], remote._meta.floor, stamp);
+                const b = left[key] ? right[key] : aboveFloor(right[key], local._meta.floor, stamp);
+                const value = library ? mergeLibraryEntry(base[key], a, b, local._meta.floor, remote._meta.floor)
+                    : newest(base[key], a, b, stamp);
+                if (value) rows.push([key, value]);
+            }
+            const { items, deleted, _meta } = retain(rows, floor, library ? activity : version);
+            return library ? { entries: items, deleted, _meta } : { ...items, ...deleted, _meta };
+        }
+
+        function mergeReading(base, local, remote) {
+            return {
+                progress: mergeReadingTable(base.progress, local.progress, remote.progress, false),
+                library: mergeReadingTable(base.library, local.library, remote.library, true)
+            };
+        }
+
+        function bookmarkCutoff({ floor, clearedAt = 0 }, entry) {
+            // 全清对所有作品生效。只有本侧缺少该作品时，才用淘汰下界代替可能已丢弃的墓碑。
+            return entry ? clearedAt : Math.max(clearedAt, floor);
+        }
+
+        async function mergeBookmarks(base, local, remote, journal) {
+            const log = deletionLog('bookmarks', base, local, remote, journal);
+            const rows = [];
+            const table = state => ({ ...state.items, ...state.deleted });
+            const left = table(local), right = table(remote);
+            const ids = idKeys(base.items, left, right);
+            const pending = new Set(log.deletes);
+            for (const id of ids) {
+                // 清空后可以再次收藏同一本。另一侧清空前的整组页码不能参与并集。
+                const localFloor = bookmarkCutoff(local._meta, left[id]);
+                const remoteFloor = bookmarkCutoff(remote._meta, right[id]);
+                const a = aboveFloor(left[id], remoteFloor, version);
+                const b = aboveFloor(right[id], localFloor, version);
+                const latest = newest(base.items[id], a, b, version);
+                const before = new Set(aboveFloor(base.items[id], Math.max(localFloor, remoteFloor), version)?.pages);
+                const l = new Set(a?.pages), r = new Set(b?.pages);
+                const pages = [];
+                // 旧页必须两边都保留，新页取并集。整本已删除时不再接收旧页。
+                for (const page of union(before, l, r)) {
+                    const key = JSON.stringify([id, page]);
+                    pending.delete(key);
+                    if (await log.keep(key, before.has(page), l.has(page), r.has(page))
+                        && latest?.pages && (l.has(page) || r.has(page))) pages.push(page);
+                }
+                if (pages.length > 50) return null;
+                if (!latest) continue;
+                const item = pages.length ? { pages: pages.sort(numeric), updatedAt: latest.updatedAt }
+                    : { deletedAt: latest.deletedAt ?? Math.max(Date.now(), latest.updatedAt + 1) };
+                rows.push([id, item]);
+            }
+            // 基线生成前添加又取消的页，三份快照中可能都没有。
+            for (const key of pending) await log.keep(key, false, false, false);
+            const result = retain(rows, maxFloor(base, local, remote), version);
+            const clearedAt = Math.max(local._meta.clearedAt ?? 0, remote._meta.clearedAt ?? 0);
+            if (clearedAt) result._meta.clearedAt = clearedAt;
+            return { ...result, removed: log.entries() };
+        }
+
+        const mergeInputs = new WeakMap();
+        async function merge(domain, base, local, remote, journal) {
+            const previous = normalized(domain, base);
+            const left = normalized(domain, local);
+            const right = remote == null ? previous : normalized(domain, remote);
+            let result;
+            if (domain === 'reading') result = mergeReading(previous, left, right);
+            else if (domain === 'bookmarks') result = await mergeBookmarks(previous, left, right, journal);
+            else result = await mergeItems(domain, previous, left, right, journal);
+            if (!result) {
+                return { merged: null, changedLocal: false, changedRemote: false, nextBase: base, errorCode: capacity };
+            }
+            const merged = cleanDomain(domain, result);
+            mergeInputs.set(merged, left);
+            return {
+                merged,
+                changedLocal: !same(localPart(domain, left), localPart(domain, merged)),
+                changedRemote: remote == null || !same(right, merged),
+                nextBase: cleanDomain(domain, merged)
+            };
+        }
+
+        function store(domain) {
+            switch (domain) {
+                case 'blocklist': return GalleryBlocklist;
+                case 'bookmarks': return PageBookmarks;
+                case 'aliases': return TagAliases;
+                case 'savedSearches': return SavedSearches;
+                default: throw new Error('Unknown sync domain');
+            }
+        }
+
+        async function snapshot(domain) {
+            if (typeof GMCompat !== 'undefined' && GMCompat.capabilities?.storage === 'memory') {
+                throw new Error('Persistent storage unavailable');
+            }
+            if (domain === 'reading') {
+                const [progress, library] = await Promise.all([
+                    ReadingModeStorage.readSyncSnapshot(), ReadingLibrary.readSyncSnapshot()
+                ]);
+                return cleanDomain(domain, { progress, library });
+            }
+            return cleanDomain(domain, await store(domain).readSyncSnapshot());
+        }
+
+        async function applyRemote(domain, mergedData, { shouldApply, refreshBefore } = {}) {
+            const next = cleanDomain(domain, mergedData);
+            const before = mergeInputs.get(mergedData);
+            let cancelled = false;
+            // 网络请求期间的本地编辑不能被旧合并结果覆盖。每次重读及重放都在对应键内核对，
+            // 已是目标值也可安全重放。对比不含暂停、缩略图、搜索排列等本地信息。
+            function options(key) {
+                const project = data => key ? data[key] : localPart(domain, data);
+                return { origin: 'remote', refreshBefore, check(current) {
+                    // 这里在各业务键的 updater 内执行。过期时跳过写入，避免把取消误报成存储故障。
+                    if (cancelled || (shouldApply && !shouldApply())) {
+                        cancelled = true;
+                        return false;
+                    }
+                    if (!before) return;
+                    if (key === 'progress') current = progress(current);
+                    else if (key === 'library') current = records(current, 'entries', summary);
+                    else if (domain === 'blocklist') current = blocks(current);
+                    else if (domain === 'savedSearches') current = searches(current);
+                    else if (domain === 'aliases') current = aliases(current);
+                    else if (domain === 'bookmarks') current = records(current, 'items', bookmark);
+                    if (!same(current, project(before)) && !same(current, project(next))) {
+                        throw new Error('Local sync data changed');
+                    }
+                } };
+            }
+            if (domain === 'reading') {
+                // 在同一调用栈内将两笔写入都排队。并发快照会等待两个键，不会在第一笔
+                // 提交后读到尚未入队的旧摘要。即使其中一键失败，也要等待另一键结束。
+                const writes = [];
+                if (!before || !same(before.progress, next.progress)) {
+                    writes.push(ReadingModeStorage.applyRemoteSync(next.progress, options('progress')));
+                }
+                if (!before || !same(before.library, next.library)) {
+                    writes.push(ReadingLibrary.applyRemoteSync(next.library, options('library')));
+                }
+                const failed = (await Promise.allSettled(writes)).find(result => result.status === 'rejected');
+                if (failed) throw failed.reason;
+            } else {
+                await store(domain).applyRemoteSync(next, options());
+            }
+            if (cancelled) throw new Error('INVALID_CONFIG');
+        }
+
+        return {
+            DOMAINS, FILE_DOMAINS, bindLocalChanges, snapshot, validate, hashIdentity, merge, applyRemote, serialize, diff
+        };
+    })();
+
+    // 同步元数据单独提交。业务键已有各自的监听器，不能覆盖 GMCompat 的单键回调。
+    const GitHubSyncState = (() => {
+        const key = 'nh_github_sync_state_v1';
+        const domains = GitHubSyncData.FILE_DOMAINS;
+        const targetKey = (config, file) => config.repo.toLowerCase() + '|' + config[file + 'Path'];
+        const enabledDomains = (config, file) => domains[file].filter(domain =>
+            config['sync' + domain[0].toUpperCase() + domain.slice(1)] === true);
+        const fileFor = domain => Object.keys(domains).find(file => domains[file].includes(domain));
+
+        function emptyDomainState() {
+            return { initialized: false, base: null, upsert: [], remove: [], revision: 0, needsFullPull: false };
+        }
+
+        function emptyFileState(targetKey = '') {
+            return {
+                targetKey, repoId: null, sha: '', etag: '', lastCheckTime: 0, lastSyncTime: 0,
+                lastError: '', revision: 0, domains: {}, inFlight: null
+            };
+        }
+
+        function decode(raw) {
+            if (raw === undefined) {
+                return {
+                    schema: 1, configRevision: 0,
+                    files: { blocklist: emptyFileState(), profile: emptyFileState() }
+                };
+            }
+            // 损坏的状态不能按首次同步处理，否则可能重建用户在远端删除的文件。
+            const state = JSON.parse(typeof raw === 'string' ? raw : JSON.stringify(raw));
+            const record = value => value && typeof value === 'object' && !Array.isArray(value);
+            const counter = value => Number.isSafeInteger(value) && value >= 0;
+            if (state?.schema !== 1 || !counter(state.configRevision)) throw new Error('STORAGE');
+            for (const [file, names] of Object.entries(domains)) {
+                const data = state.files?.[file];
+                if (!record(data) || typeof data.targetKey !== 'string' || !counter(data.revision)
+                    || !record(data.domains) || typeof data.sha !== 'string' || typeof data.etag !== 'string'
+                    || !counter(data.lastCheckTime) || !counter(data.lastSyncTime)
+                    || (data.repoId !== null && !counter(data.repoId))
+                    || (data.inFlight !== null && !record(data.inFlight))) throw new Error('STORAGE');
+                for (const [name, item] of Object.entries(data.domains)) {
+                    if (!names.includes(name) || !record(item) || !counter(item.revision)
+                        || typeof item.initialized !== 'boolean' || (item.initialized && !record(item.base))
+                        || !Array.isArray(item.upsert) || !Array.isArray(item.remove)) throw new Error('STORAGE');
+                }
+            }
+            return state;
+        }
+
+        function load() {
+            try {
+                const raw = GMCompat.getValue(key);
+                if (!GMCompat.hasReadError(key)) return decode(raw);
+            } catch { /* 不传播底层异常或记录内容 */ }
+            throw new Error('STORAGE');
+        }
+
+        // updater 在最新快照上原地编辑，可被 GMCompat 重放。返回 false 表示版本已过期。
+        async function update(updater, options) {
+            let accepted = false;
+            const ok = await GMCompat.updateValue(key, raw => {
+                const state = decode(raw);
+                const next = updater(state);
+                accepted = next !== false;
+                if (accepted) return JSON.stringify(next?.schema === 1 ? next : state);
+            }, options);
+            if (!ok) throw new Error('STORAGE');
+            return accepted;
+        }
+
+        function alignTarget(state, config, file) {
+            const target = targetKey(config, file);
+            const previous = state.files[file];
+            if (previous.targetKey !== target) {
+                state.files[file] = emptyFileState(target);
+                // 文件路径可以改，同仓库已核实的身份不能随之丢失。
+                if (previous.targetKey.startsWith(config.repo.toLowerCase() + '|')) {
+                    state.files[file].repoId = previous.repoId;
+                }
+            }
+            return state.files[file];
+        }
+
+        // 先使旧任务失效。等新配置真正提交、首次认领文件或记日志时再切换目标，
+        // 否则设置键拒写会让原目标丢失基线、待删除项及仓库 ID。
+        function prepareConfig(config, previous) {
+            return update(state => {
+                state.configRevision++;
+                for (const name of Object.keys(domains)) {
+                    const file = state.files[name];
+                    if (!config.enabled || file.targetKey !== targetKey(config, name)) continue;
+                    const active = previous.enabled ? enabledDomains(previous, name) : [];
+                    for (const domain of enabledDomains(config, name)) {
+                        const item = file.domains[domain];
+                        if (item && !active.includes(domain)) item.needsFullPull = true;
+                    }
+                }
+            });
+        }
+
+        function recordLocalChange(domain, config = Config.get('githubSync'), local) {
+            const file = fileFor(domain);
+            if (!file) return false;
+            const expected = load().configRevision;
+            return update(state => {
+                if (state.configRevision !== expected) return false;
+                const committed = Config.refreshGitHubSettings();
+                if (!committed.enabled || !enabledDomains(committed, file).includes(domain)
+                    || targetKey(committed, file) !== targetKey(config, file)) return false;
+                const data = alignTarget(state, config, file);
+                const item = data.domains[domain] ??= emptyDomainState();
+                // 已落库的合并结果就是本次 PUT 的快照。等待响应期间的编辑相对它记账。
+                item.revision++;
+                const plan = data.inFlight?.domains[domain];
+                if (!local || (plan && !plan.applied)) item.needsFullPull = true;
+                else {
+                    const needsFullPull = item.needsFullPull || !item.initialized || !!plan;
+                    setDiff(item, journal(domain, plan?.merged ?? item.base, local, item));
+                    if (needsFullPull) item.needsFullPull = true;
+                }
+            }, { refreshBefore: ['user_settings'] });
+        }
+
+        function journal(domain, base, local, item, applied) {
+            const diff = GitHubSyncData.diff(domain, base, local);
+            // PUT 结果未知时，即使远端已再次修改、只能用旧远端作三方基线，也要重放落库后的删除。
+            if (applied && applied !== base) {
+                const after = GitHubSyncData.diff(domain, applied, local);
+                diff.remove = [...new Set([...diff.remove, ...after.remove])];
+            }
+            if (item && (item.upsert.length || item.remove.length)) {
+                // 两次同步之间先新增再删除，基线和当前快照都可能没有这一项。
+                const present = new Set(GitHubSyncData.diff(domain, null, local).upsert);
+                const removed = new Set([...diff.remove, ...item.upsert, ...item.remove]);
+                diff.remove = [...removed].filter(key => !present.has(key));
+            }
+            if (diff.remove.length) diff.changed = true;
+            return diff;
+        }
+
+        function setDiff(item, diff) {
+            item.upsert = diff.upsert;
+            item.remove = diff.remove;
+            item.needsFullPull = diff.changed && !diff.upsert.length && !diff.remove.length;
+        }
+
+        function hasPending(fileState, enabledDomains) {
+            return [...enabledDomains].some(name => {
+                const item = fileState.domains[name];
+                return item && (item.needsFullPull || item.upsert.length || item.remove.length);
+            });
+        }
+
+        return {
+            key, domains, targetKey, enabledDomains, fileFor, emptyFileState, emptyDomainState,
+            load, update, alignTarget, prepareConfig, recordLocalChange, journal, setDiff, hasPending
+        };
+    })();
+
+    const GitHubSync = (() => {
+        const State = GitHubSyncState;
+        const TOKEN_KEY = 'nh_github_sync_token_v1';
+        const liveKeys = [State.key, TOKEN_KEY, 'user_settings'];
+        const FILES = ['blocklist', 'profile'];
+        const ERRORS = new Set([
+            'NOT_PRIVATE', '401', '403', '404', 'REMOTE_MISSING', '409', '422', 'INVALID_REMOTE',
+            'CAPACITY_EXCEEDED', 'SECRET_LEAK_BLOCKED', 'INVALID_CONFIG', 'NO_TOKEN',
+            'NETWORK', 'TIMEOUT', 'STORAGE'
+        ]);
+        const listeners = new Set();
+        const controllers = new Set();
+        const scheduled = new Set();
+        const timeoutMs = 30000;
+        const pullInterval = 120_000;
+        let generation = 0, retryAfter = 0;
+        let changes = Promise.resolve(), queue = Promise.resolve();
+        let started = false, destroyed = false, activeFiles = [], pushTimer, pullTask, unbindLocal;
+        // 文件的常规错误保存在 State 内。只有连错误状态都无法提交时才需要本页记录。
+        const storageErrors = new Set();
+
+        function fail(code) {
+            throw new Error(code);
+        }
+
+        function errorCode(error, fallback = 'STORAGE') {
+            const code = error?.errorCode ?? error?.code ?? error?.message;
+            return ERRORS.has(code) ? code : fallback;
+        }
+
+        const invalid = () => ({ ok: false, errorCode: 'INVALID_CONFIG' });
+        const trim = value => typeof value === 'string' ? value.trim() : '';
+        const sameSyncConfig = (current, expected) => Object.keys(DEFAULT_CONFIG.githubSync)
+            .every(key => current[key] === expected[key]);
+
+        function validateRepo(repo) {
+            return validGitHubRepo(trim(repo)) ? { ok: true } : invalid();
+        }
+
+        function validatePaths(blocklistPath, profilePath) {
+            const a = trim(blocklistPath), b = trim(profilePath);
+            return a !== b && validGitHubPath(a) && validGitHubPath(b) ? { ok: true } : invalid();
+        }
+
+        function readToken() {
+            const token = GMCompat.getValue(TOKEN_KEY, '');
+            if (GMCompat.hasReadError(TOKEN_KEY) || typeof token !== 'string' || /[\r\n]/.test(token)) fail('STORAGE');
+            return token.trim();
+        }
+
+        function getTokenState() {
+            try {
+                return { configured: !!readToken(), readError: false };
+            } catch {
+                return { configured: false, readError: true };
+            }
+        }
+
+        function assertNoSecret(text, token) {
+            if (/(?:gh[pous]|github_pat)_/i.test(text)) fail('SECRET_LEAK_BLOCKED');
+            for (const secret of [token, Config.get('apiKey')]) {
+                if (secret && (text.includes(secret) || text.includes(JSON.stringify(secret).slice(1, -1)))) {
+                    fail('SECRET_LEAK_BLOCKED');
+                }
+            }
+        }
+
+        function emit() {
+            if (destroyed || !listeners.size) return;
+            const status = getStatus();
+            for (const listener of listeners) {
+                try { listener(status); } catch { /* 单个面板不能中断同步 */ }
+            }
+        }
+
+        function subscribe(listener) {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+        }
+
+        function cancel(clearScheduled = false) {
+            generation++;
+            if (clearScheduled) {
+                clearTimeout(pushTimer);
+                scheduled.clear();
+            }
+            for (const controller of controllers) controller.abort();
+        }
+
+        // 配置与凭据操作可以中断正在等待网络的同步，不排在同步队列尾部。
+        function change(operation, clearScheduled = false) {
+            cancel(clearScheduled);
+            changes = changes.then(async () => {
+                try {
+                    await operation();
+                    storageErrors.clear();
+                    return { ok: true };
+                } catch (error) {
+                    const code = errorCode(error);
+                    if (code === 'STORAGE') for (const name of FILES) storageErrors.add(name);
+                    return { ok: false, errorCode: code };
+                } finally {
+                    emit();
+                }
+            });
+            return changes;
+        }
+
+        function writeToken(token) {
+            return change(async () => {
+                if (GMCompat.capabilities.storage === 'memory') fail('STORAGE');
+                let ok;
+                try {
+                    // 仅在管理器没有删除能力时写空串。拒写或失去租约不能触发第二次盲写。
+                    const canDelete = typeof GM_deleteValue === 'function'
+                        || (typeof GM !== 'undefined' && typeof GM?.deleteValue === 'function');
+                    ok = !token && canDelete && typeof GMCompat.deleteValue === 'function'
+                        ? await GMCompat.deleteValue(TOKEN_KEY) : await GMCompat.setValue(TOKEN_KEY, token);
+                } finally {
+                    // GM4 的 setValue 会预写缓存，拒写时也要恢复真实的已提交值。
+                    await GMCompat.refreshValues([TOKEN_KEY]);
+                }
+                if (!ok || readToken() !== token) fail('STORAGE');
+                await State.update(state => { state.configRevision++; });
+            }, !token);
+        }
+
+        async function saveToken(value) {
+            const token = trim(value);
+            if (!token) return { ok: false, errorCode: 'NO_TOKEN' };
+            if (/[\r\n]/.test(token)) return invalid();
+            return writeToken(token);
+        }
+
+        function clearToken() {
+            return writeToken('');
+        }
+
+        async function saveConfig(partial) {
+            if (!partial || typeof partial !== 'object' || Array.isArray(partial)) return invalid();
+            return change(async () => {
+                await GMCompat.refreshValues(['user_settings', TOKEN_KEY]);
+                const previous = Config.refreshGitHubSettings();
+                const options = { ...previous, ...partial };
+                if (typeof options.repo !== 'string' || ((options.enabled || options.repo.trim()) && !validateRepo(options.repo).ok)
+                    || !validatePaths(options.blocklistPath, options.profilePath).ok) fail('INVALID_CONFIG');
+                const config = normalizeGitHubSync(options);
+                assertNoSecret([config.repo, config.blocklistPath, config.profilePath].join('\n'), readToken());
+                // enabled 是自动同步的开关。状态键提交成功后才允许其他页面看见新配置。
+                await State.prepareConfig(config, previous);
+                const draft = new Map();
+                try {
+                    if (!await Config.setMany({ githubSync: config }, draft)) fail('STORAGE');
+                } catch {
+                    Config.rollbackDraft(draft);
+                    fail('STORAGE');
+                }
+            });
+        }
+
+        function header(response, key) {
+            const headers = response.responseHeaders;
+            if (typeof headers?.get === 'function') return headers.get(key) || '';
+            const line = String(headers || '').split(/\r?\n/).find(item => item.toLowerCase().startsWith(key + ':'));
+            return line ? line.slice(key.length + 1).trim() : '';
+        }
+
+        function rememberRateLimit(response) {
+            const value = header(response, 'retry-after');
+            const until = /^\d+$/.test(value) ? Date.now() + Number(value) * 1000 : Date.parse(value);
+            if (Number.isFinite(until)) retryAfter = Math.max(retryAfter, until);
+        }
+
+        // 只向固定 API 主机发请求。超时、取消、GM 回调和迟到的响应共享一个终态。
+        function request(context, endpoint = '', { etag, body } = {}) {
+            const { repo, token, signal } = context;
+            if (signal.aborted) fail('INVALID_CONFIG');
+            if (Date.now() < retryAfter) fail('403');
+            const url = 'https://api.github.com/repos/' + repo + endpoint;
+            const headers = {
+                Authorization: 'Bearer ' + token,
+                Accept: endpoint.startsWith('/contents/') && !body
+                    ? 'application/vnd.github.object+json' : 'application/vnd.github+json'
+            };
+            if (etag) headers['If-None-Match'] = etag;
+            if (body) headers['Content-Type'] = 'application/json';
+            return new Promise((resolve, reject) => {
+                let handle, timer, settled = false;
+                function finish(error, response, abort = false) {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    signal.removeEventListener('abort', cancelRequest);
+                    if (error) reject(new Error(error));
+                    else resolve(response);
+                    if (abort) {
+                        try { handle?.abort?.(); } catch { /* 请求已结算 */ }
+                    }
+                }
+                const cancelRequest = () => finish('INVALID_CONFIG', null, true);
+                const timeout = () => finish('TIMEOUT', null, true);
+                signal.addEventListener('abort', cancelRequest, { once: true });
+                timer = setTimeout(timeout, timeoutMs);
+                try {
+                    handle = GMCompat.xmlhttpRequest({
+                        url, method: body ? 'PUT' : 'GET', headers, data: body,
+                        anonymous: true, nocache: true, redirect: 'error', timeout: timeoutMs,
+                        onload(response) {
+                            if (settled) return;
+                            if (!response || (response.finalUrl && response.finalUrl !== url)) return finish('NETWORK');
+                            if (response.status === 403 || response.status === 429) {
+                                rememberRateLimit(response);
+                                return finish('403');
+                            }
+                            finish(null, response);
+                        },
+                        onerror: () => finish('NETWORK'), onabort: () => finish('NETWORK'), ontimeout: timeout
+                    });
+                } catch { finish('NETWORK'); }
+            });
+        }
+
+        function json(response, statuses = [200]) {
+            if (!statuses.includes(response.status)) {
+                if ([401, 403, 404, 409, 422].includes(response.status)) fail(String(response.status));
+                fail('NETWORK');
+            }
+            try {
+                return typeof response.responseText === 'string' ? JSON.parse(response.responseText) : response.response;
+            } catch { fail('INVALID_REMOTE'); }
+        }
+
+        async function verifyRepo(context, expectedId) {
+            const data = json(await request(context));
+            if (data?.private !== true || !Number.isSafeInteger(data.id) || data.id <= 0 || typeof data.full_name !== 'string'
+                || data.full_name.toLowerCase() !== context.repo.toLowerCase()
+                || (data.visibility && data.visibility !== 'private')
+                || (expectedId != null && expectedId !== data.id)) fail('NOT_PRIVATE');
+            return { ok: true, private: true, fullName: data.full_name, repoId: data.id };
+        }
+
+        // 仓库名可被复用。测试连接和两份文件的同步都必须核对同一份已确认的仓库 ID。
+        function pinnedRepoId(state, repo) {
+            const prefix = repo.toLowerCase() + '|';
+            return Object.values(state.files).find(file => file.repoId && file.targetKey.startsWith(prefix))?.repoId;
+        }
+
+        async function testConnection({ repo = Config.get('githubSync').repo, token } = {}) {
+            if (!validateRepo(repo).ok) return { ...invalid(), private: false };
+            const controller = new AbortController();
+            controllers.add(controller);
+            try {
+                const supplied = trim(token);
+                await GMCompat.refreshValues(supplied ? [State.key] : [State.key, TOKEN_KEY]);
+                const secret = supplied || readToken();
+                if (!secret) fail('NO_TOKEN');
+                if (/[\r\n]/.test(secret)) fail('INVALID_CONFIG');
+                assertNoSecret(repo, secret);
+                const target = repo.trim();
+                return await verifyRepo({ repo: target, token: secret, signal: controller.signal },
+                    pinnedRepoId(State.load(), target));
+            } catch (error) {
+                return { ok: false, private: false, errorCode: errorCode(error, 'NETWORK') };
+            } finally {
+                controllers.delete(controller);
+            }
+        }
+
+        function encode(text) {
+            const bytes = new TextEncoder().encode(text);
+            let binary = '';
+            for (let i = 0; i < bytes.length; i += 0x4000) {
+                binary += String.fromCharCode(...bytes.subarray(i, i + 0x4000));
+            }
+            return btoa(binary);
+        }
+
+        function decode(blob) {
+            if (blob.encoding !== 'base64' || typeof blob.content !== 'string') fail('INVALID_REMOTE');
+            try {
+                // GitHub 会给 Base64 换行。atob 也接受缺失填充及非规范尾位，不能把它们当成完整文件。
+                const content = blob.content.replace(/\r?\n/g, '');
+                const binary = atob(content);
+                if (btoa(binary) !== content) fail('INVALID_REMOTE');
+                const bytes = new Uint8Array(binary.length);
+                for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+                return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+            } catch { fail('INVALID_REMOTE'); }
+        }
+
+        const validSha = value => typeof value === 'string' && /^[\w-]+$/.test(value);
+
+        async function download(context, file, etag) {
+            const response = await request(context, context.endpoint, { etag });
+            if (response.status === 304 && etag) return { unchanged: true };
+            if (response.status === 404) {
+                if (file.sha || file.inFlight?.sha || Object.values(file.domains).some(d => d.initialized)) {
+                    fail('REMOTE_MISSING');
+                }
+                return { missing: true, sha: '', etag: '' };
+            }
+            const data = json(response);
+            if (data?.type !== 'file' || !validSha(data.sha) || data.submodule_git_url) fail('INVALID_REMOTE');
+            assertNoSecret(data.sha, context.token);
+            let blob = data;
+            if (data.size > 1024 * 1024 || data.encoding === 'none') {
+                blob = json(await request(context, '/git/blobs/' + data.sha));
+                if (blob?.sha !== data.sha) fail('INVALID_REMOTE');
+            }
+            return { sha: data.sha, etag: header(response, 'etag'), text: decode(blob) };
+        }
+
+        function missingSha(response) {
+            if (response.status !== 422) return false;
+            try {
+                const data = json(response, [422]);
+                return (/\bsha\b/i.test(data.message) && /supplied|missing|required|provide/i.test(data.message))
+                    || data.errors?.some(item => item.field === 'sha' && /missing|required/.test(item.code));
+            } catch { return false; }
+        }
+
+        async function upload(context, sha, text, round) {
+            const body = JSON.stringify({
+                message: 'Update nhentai Pro sync data', content: encode(text), ...(sha ? { sha } : {})
+            });
+            await checkCurrent(context);
+            await verifyRepo(context, context.repoId);
+            await checkCurrent(context);
+            assertNoSecret(text, context.token);
+            const response = await request(context, context.endpoint, { body });
+            if (round < 2 && (response.status === 409 || (!sha && missingSha(response)))) return null;
+            const next = json(response, [200, 201])?.content?.sha;
+            if (!validSha(next)) fail('INVALID_REMOTE');
+            return next;
+        }
+
+        async function readLocal(domains) {
+            return Object.fromEntries(await Promise.all(domains.map(async domain =>
+                [domain, await GitHubSyncData.snapshot(domain)])));
+        }
+
+        async function mergeDomain(domain, file, local, remote) {
+            const item = file.domains[domain];
+            let base = item?.base, applied;
+            const previous = file.inFlight?.domains[domain];
+            if (previous && (previous.applied || !GitHubSyncData.diff(domain, previous.merged, local).changed)) {
+                applied = previous.merged;
+                // 远端可以在 PUT 后继续追加。若仍缺少上传项或墓碑，保留旧远端基线，
+                // 防止将 409 或未送达的 PUT 中的本地新增误判为远端删除。
+                const tombstones = new Map(remote?.removed?.map(item => [item.hash, item.deletedAt]));
+                const uploaded = remote && !GitHubSyncData.diff(domain, remote, applied).upsert.length
+                    && (applied.removed ?? []).every(item => tombstones.get(item.hash) >= item.deletedAt);
+                base = uploaded ? applied : previous.remote;
+            }
+            const journal = State.journal(domain, base, local, item, applied);
+            const result = await GitHubSyncData.merge(domain, base, local, remote, journal);
+            if (result.errorCode) fail(result.errorCode);
+            return result;
+        }
+
+        async function settle(context, uploaded, sha, etag) {
+            // 网络等待期间发生的本地编辑，必须相对于本轮真正上传的内容重新计算。
+            const seen = await checkCurrent(context);
+            const local = await readLocal(context.domains);
+            const changes = {};
+            for (const domain of context.domains) {
+                changes[domain] = GitHubSyncData.diff(domain, uploaded[domain], local[domain]);
+            }
+            let pending;
+            await commit(context, file => {
+                for (const domain of context.domains) {
+                    const revision = seen.domains[domain]?.revision ?? 0;
+                    const item = file.domains[domain] ??= State.emptyDomainState();
+                    item.base = uploaded[domain];
+                    item.initialized = true;
+                    State.setDiff(item, changes[domain]);
+                    if (item.revision !== revision) item.needsFullPull = true;
+                }
+                // 同一个 profile 的 ETag 已经前移，未勾选域恢复启用后需要一次完整读取。
+                for (const [domain, item] of Object.entries(file.domains)) {
+                    if (file.sha !== sha && !context.domains.includes(domain)) item.needsFullPull = true;
+                }
+                file.inFlight = null;
+                file.sha = sha;
+                file.etag = etag;
+                file.lastSyncTime = file.lastCheckTime = Date.now();
+                file.lastError = '';
+                pending = State.hasPending(file, context.domains);
+            });
+            context.planId = undefined;
+            if (pending && !context.signal.aborted) schedule(context.name);
+        }
+
+        async function syncFile(context, force) {
+            const { name, domains } = context;
+            for (let round = 0; round < 3; round++) {
+                const file = await checkCurrent(context);
+                const conditional = !force && !round && file.sha && !file.inFlight
+                    && domains.every(domain => file.domains[domain]?.initialized)
+                    && !State.hasPending(file, domains);
+                let remote = await download(context, file, conditional ? file.etag : '');
+                const local = await readLocal(domains);
+                if (remote.unchanged) {
+                    if (domains.every(domain => !GitHubSyncData.diff(domain, file.domains[domain].base, local[domain]).changed)) {
+                        await commit(context, data => {
+                            data.lastCheckTime = Date.now();
+                            data.lastError = '';
+                        });
+                        return;
+                    }
+                    // 未收到通知的编辑也要推送。304 没有未勾选的域，写入前必须重新取得整个文件。
+                    remote = await download(context, file, '');
+                }
+
+                const original = remote.missing ? {} : GitHubSyncData.validate(name, remote.text);
+                const next = JSON.parse(JSON.stringify(original));
+                const plan = { runId: context.runId, sha: remote.sha, domains: {} };
+                const apply = [];
+                let changed = remote.missing;
+                for (const domain of State.domains[name]) {
+                    if (!domains.includes(domain)) {
+                        // 创建时用数据模块的空域，绝不读取未授权的本地数据。
+                        if (remote.missing) next[domain] = (await GitHubSyncData.merge(domain, null, null, null)).merged;
+                        continue;
+                    }
+                    const before = local[domain];
+                    const { merged, changedLocal, changedRemote } = await mergeDomain(domain, file, before, original[domain]);
+                    if (changedRemote) changed = true;
+                    if (changedLocal) apply.push(domain);
+                    next[domain] = merged;
+                    plan.domains[domain] = { applied: !changedLocal, merged, remote: original[domain] ?? null };
+                }
+                const text = GitHubSyncData.serialize(name, next, domains);
+                assertNoSecret(text, context.token);
+                if (changed || apply.length) {
+                    // 先记恢复计划，再落业务键。冲突重试和崩溃重启都不能把远端刚带来的条目当成本地新增。
+                    assertNoSecret(JSON.stringify(plan), context.token);
+                    await commit(context, data => { data.inFlight = plan; });
+                    context.planId = plan.runId;
+                    for (const domain of apply) {
+                        await checkCurrent(context);
+                        await GitHubSyncData.applyRemote(domain, next[domain], {
+                            refreshBefore: liveKeys, shouldApply: () => !!currentFile(context)
+                        });
+                        await commit(context, data => { data.inFlight.domains[domain].applied = true; });
+                    }
+                }
+                let sha = remote.sha;
+                if (changed) {
+                    sha = await upload(context, remote.sha, text, round);
+                    if (!sha) continue;
+                }
+                return settle(context, next, sha, changed ? '' : remote.etag);
+            }
+        }
+
+        function current(context, state) {
+            const file = state.files[context.name];
+            return !context.signal.aborted && context.configRevision === state.configRevision
+                && context.targetKey === file.targetKey && context.fileRevision === file.revision
+                && context.planId === file.inFlight?.runId;
+        }
+
+        // GM4 由事务的 refreshBefore 在取锁后重读，同步 GM 在此直接读取已提交值。
+        function currentFile(context) {
+            if (context.signal.aborted) return;
+            const config = Config.refreshGitHubSettings();
+            const state = State.load();
+            if (!config.enabled || !sameSyncConfig(config, context.options)
+                || !current(context, state) || context.token !== readToken()) return;
+            return state.files[context.name];
+        }
+
+        async function checkCurrent(context) {
+            if (context.signal.aborted) fail('INVALID_CONFIG');
+            await GMCompat.refreshValues(liveKeys);
+            return currentFile(context) ?? fail('INVALID_CONFIG');
+        }
+
+        async function commit(context, edit) {
+            const accepted = await State.update(state => {
+                if (!current(context, state)) return false;
+                edit(state.files[context.name]);
+            });
+            if (!accepted) fail('INVALID_CONFIG');
+        }
+
+        // 只在认领文件时增加文件版本。PUT 期间的本地修改只增加域版本，结算时仍可重算差异。
+        async function claim(config, names, snapshot, token, signal) {
+            const contexts = [];
+            const runId = globalThis.crypto?.randomUUID?.() ?? Date.now() + '-' + Math.random();
+            const accepted = await State.update(state => {
+                if (signal.aborted || snapshot.configRevision !== state.configRevision) return false;
+                contexts.length = 0;
+                const pinned = pinnedRepoId(state, config.repo);
+                for (const name of names) {
+                    const file = State.alignTarget(state, config, name);
+                    const path = config[name + 'Path'].split('/').map(encodeURIComponent).join('/');
+                    contexts.push({
+                        name, runId, signal, token, repo: config.repo, repoId: file.repoId ?? pinned,
+                        options: { ...config }, domains: State.enabledDomains(config, name),
+                        endpoint: '/contents/' + path, targetKey: file.targetKey, planId: file.inFlight?.runId,
+                        configRevision: state.configRevision, fileRevision: ++file.revision
+                    });
+                }
+            });
+            if (!accepted) fail('INVALID_CONFIG');
+            return contexts;
+        }
+
+        async function synchronize(contexts, force) {
+            let firstError = '';
+            let repo;
+            for (const context of contexts) {
+                try {
+                    await checkCurrent(context);
+                    repo ??= await verifyRepo(context, context.repoId);
+                    if (!repo.repoId || (context.repoId && context.repoId !== repo.repoId)) fail('NOT_PRIVATE');
+                    context.repoId = repo.repoId;
+                    await commit(context, file => { file.repoId = repo.repoId; });
+                    await syncFile(context, force);
+                    storageErrors.delete(context.name);
+                } catch (error) {
+                    const code = errorCode(error);
+                    if (context.signal.aborted || code === 'INVALID_CONFIG') return invalid();
+                    try {
+                        await commit(context, file => {
+                            file.lastCheckTime = Date.now();
+                            file.lastError = code;
+                        });
+                        storageErrors.delete(context.name);
+                    } catch (writeError) {
+                        const errorCodeOnWrite = errorCode(writeError);
+                        if (errorCodeOnWrite === 'STORAGE') storageErrors.add(context.name);
+                        return { ok: false, errorCode: errorCodeOnWrite };
+                    }
+                    firstError ||= code;
+                    if (!repo || ['NOT_PRIVATE', '401', '403', 'STORAGE'].includes(code)) break;
+                }
+            }
+            return firstError ? { ok: false, errorCode: firstError } : { ok: true };
+        }
+
+        async function execute({ force, pushOnly, files, smart, expectedConfig }, signal) {
+            await GMCompat.refreshValues(liveKeys);
+            if (signal.aborted) return invalid();
+            const config = Config.refreshGitHubSettings();
+            if (expectedConfig && !sameSyncConfig(config, expectedConfig)) return invalid();
+            const state = State.load();
+            const names = FILES.filter(name => {
+                const domains = State.enabledDomains(config, name);
+                if (!files.includes(name) || !domains.length || (smart && scheduled.has(name))) return false;
+                const file = state.files[name];
+                const sameTarget = file.targetKey === State.targetKey(config, name);
+                const pending = sameTarget && (file.inFlight || State.hasPending(file, domains));
+                if (pushOnly && !pending) return false;
+                return !smart || pending || !sameTarget
+                    || domains.some(domain => !file.domains[domain]?.initialized)
+                    || Date.now() - file.lastCheckTime >= pullInterval;
+            });
+            if (!config.enabled || !names.length) return { ok: true };
+            const token = readToken();
+            if (!token) return smart ? { ok: true } : { ok: false, errorCode: 'NO_TOKEN' };
+            if (!validateRepo(config.repo).ok || !validatePaths(config.blocklistPath, config.profilePath).ok) return invalid();
+            assertNoSecret([config.repo, config.blocklistPath, config.profilePath].join('\n'), token);
+            const contexts = await claim(config, names, state, token, signal);
+            activeFiles = names;
+            emit();
+            return synchronize(contexts, force);
+        }
+
+        // 无 Web Locks 时，页内按顺序执行，跨页由 GM 读改写中的版本检查和 GitHub sha 兜底。
+        function run({ force = false, pushOnly = false, files = FILES, smart = false, expectedConfig } = {}) {
+            const version = generation;
+            const options = {
+                force, pushOnly, files: Array.isArray(files) ? [...files] : [], smart,
+                expectedConfig: expectedConfig && { ...expectedConfig }
+            };
+            queue = queue.then(async () => {
+                await changes;
+                if (destroyed || version !== generation) return invalid();
+                const controller = new AbortController();
+                controllers.add(controller);
+                const task = () => execute(options, controller.signal);
+                try {
+                    const locks = globalThis.navigator?.locks;
+                    let result;
+                    if (typeof locks?.request !== 'function') result = await task();
+                    else if (typeof LockManager !== 'undefined' && locks instanceof LockManager) {
+                        result = await locks.request('nh-pro:github-sync', { signal: controller.signal }, task);
+                    } else result = await locks.request('nh-pro:github-sync', task);
+                    return result;
+                } catch (error) {
+                    const code = controller.signal.aborted ? 'INVALID_CONFIG' : errorCode(error);
+                    if (code === 'STORAGE') for (const name of options.files) storageErrors.add(name);
+                    return { ok: false, errorCode: code };
+                } finally {
+                    controllers.delete(controller);
+                    activeFiles = [];
+                    emit();
+                }
+            });
+            return queue;
+        }
+
+        function schedule(name) {
+            if (destroyed) return;
+            scheduled.add(name);
+            clearTimeout(pushTimer);
+            const delay = Math.max(30_000, retryAfter - Date.now());
+            pushTimer = setTimeout(() => {
+                const files = [...scheduled];
+                scheduled.clear();
+                void run({ files, pushOnly: true });
+            }, delay);
+        }
+
+        async function notifyLocalChange(domain) {
+            const name = State.fileFor(domain);
+            const config = Config.get('githubSync');
+            if (destroyed || !name || !config.enabled || !getTokenState().configured
+                || !State.enabledDomains(config, name).includes(domain)) return;
+            const version = generation;
+            try {
+                let local;
+                try {
+                    const snapshot = await GitHubSyncData.snapshot(domain);
+                    // 搜索词和别名本身也可能是变更身份，不能把凭据复制到状态日志。
+                    assertNoSecret(JSON.stringify(snapshot), readToken());
+                    local = snapshot;
+                } catch { /* 只记待重读标志 */ }
+                if (version !== generation) return;
+                if (await State.recordLocalChange(domain, config, local) && version === generation) schedule(name);
+            } catch { storageErrors.add(name); }
+            emit();
+        }
+
+        function getStatus(file) {
+            const config = Config.get('githubSync');
+            const token = getTokenState();
+            let state;
+            try { state = State.load(); } catch { /* 仅读取失败标志，不能返回损坏的数据 */ }
+            const files = {};
+            for (const name of FILES) {
+                const stored = state?.files[name];
+                const data = stored?.targetKey === State.targetKey(config, name) ? stored : null;
+                const domains = State.enabledDomains(config, name);
+                let pendingCount = 0;
+                for (const domain of domains) {
+                    const item = data?.domains[domain];
+                    if (item) pendingCount += (item.upsert.length + item.remove.length) || Number(!!item.needsFullPull);
+                }
+                files[name] = {
+                    enabled: config.enabled && !!domains.length, busy: activeFiles.includes(name), pendingCount,
+                    lastSyncTime: data?.lastSyncTime || 0, lastCheckTime: data?.lastCheckTime || 0,
+                    lastError: storageErrors.has(name) ? 'STORAGE' : ERRORS.has(data?.lastError) ? data.lastError : ''
+                };
+            }
+            const selected = FILES.includes(file) ? [files[file]] : Object.values(files);
+            return {
+                enabled: FILES.includes(file) ? files[file].enabled : config.enabled,
+                configured: token.configured, busy: selected.some(item => item.busy), files,
+                pendingCount: selected.reduce((count, item) => count + item.pendingCount, 0),
+                lastSyncTime: Math.max(...selected.map(item => item.lastSyncTime)),
+                lastCheckTime: Math.max(...selected.map(item => item.lastCheckTime)),
+                lastError: token.readError || !state ? 'STORAGE'
+                    : selected.find(item => item.lastError && (FILES.includes(file) || item.enabled))?.lastError || ''
+            };
+        }
+
+        function smartPull() {
+            if (destroyed || globalThis.document?.hidden) return;
+            if (!pullTask) {
+                const task = run({ smart: true });
+                pullTask = task;
+                task.finally(() => { if (pullTask === task) pullTask = null; });
+            }
+            return pullTask;
+        }
+
+        async function init(unbind) {
+            if (started) {
+                unbind?.();
+                return pullTask;
+            }
+            started = true;
+            destroyed = false;
+            unbindLocal = unbind ?? GitHubSyncData.bindLocalChanges(notifyLocalChange);
+            window.addEventListener('focus', smartPull);
+            globalThis.document?.addEventListener?.('visibilitychange', smartPull);
+            if (globalThis.document?.hidden) {
+                await GMCompat.refreshValues([State.key, TOKEN_KEY]);
+                emit();
+            } else return smartPull();
+        }
+
+        function destroy() {
+            destroyed = true;
+            started = false;
+            pullTask = null;
+            cancel(true);
+            unbindLocal?.();
+            unbindLocal = null;
+            listeners.clear();
+            window.removeEventListener?.('focus', smartPull);
+            globalThis.document?.removeEventListener?.('visibilitychange', smartPull);
+        }
+
+        return {
+            init, hasToken: getTokenState, getTokenState, saveToken, clearToken, saveConfig,
+            validateRepo, validatePaths, testConnection, notifyLocalChange, run, getStatus, subscribe, destroy
+        };
+    })();
+
     // ===== 7. 启动流程与动态观察器 =====
     const managedObserverSelector = [
         '#nh-reading-overlay', '#nh-settings-overlay', '#nh-preview-modal', '.nh-preview-popup',
@@ -24247,6 +26727,11 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         },
 
         async runAsyncPhase() {
+            // 云同步独立启动。存储、锁和网络的等待或失败都不能挡住搜索表单和词库。
+            void Promise.resolve().then(() => {
+                const unbind = GitHubSyncData.bindLocalChanges(domain => GitHubSync.notifyLocalChange(domain));
+                return GitHubSync.init(unbind);
+            }).catch(() => console.warn('[nHentai Pro] GitHub sync initialization failed'));
             await initSearchAndTranslation();
         },
 

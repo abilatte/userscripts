@@ -188,7 +188,7 @@
         const commitKey = (key, slot) => 'nh_pro_commit_' + key + (slot ? '_' + slot : '');
         const pendingKey = key => 'nh_pro_pending_' + key;
         const reservationsKey = key => 'nh_pro_reservations_' + key;
-        const isCredential = key => key.startsWith('nh_api_credentials');
+        const isCredential = key => key.startsWith('nh_api_credentials') || key === 'nh_github_sync_token_v1';
         const credentialVersionKey = key => 'nh_pro_credential_version_' + key;
         const confirmedVersionKey = key => credentialVersionKey(key) + '_confirmed';
         const deletedVersionKey = key => credentialVersionKey(key) + '_deleted';

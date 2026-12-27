@@ -204,6 +204,18 @@ try {
     console.log('PASS custom selects, native sync, keyboard, language rebuild, save and cancel');
     const tabs = ['browse','reading','blocklist','translate','search','data'];
     assert.deepEqual([...doc.querySelectorAll('.nh-tab-btn')].map(el => el.dataset.tab),tabs);
+    $('#nh-tab-blocklist').click();
+    const configure = $('.nh-block-sync button');
+    assert.equal(configure.textContent,'配置云同步');
+    configure.click();
+    assert.equal($('.nh-tab-btn.active').dataset.tab,'data');
+    assert.ok($('#nh-github-sync').contains(doc.activeElement) && doc.activeElement.id==='nh-gh-sync-repo');
+    assert.equal($('#nh-gh-sync-token').value,'');
+    assert.equal(count('.nh-gh-sync-scopes input'),5);
+    assert.equal(win.lab.githubRequests,0);
+    $('#nh-tab-browse').click();
+    $('#nh-tab-browse').focus();
+    console.log('PASS blocklist → sync settings focus, five scopes, blank token and offline default');
     for (const tab of tabs.slice(1)) {
         key(doc.activeElement,'ArrowRight');
         assert.equal($('.nh-tab-btn.active').dataset.tab,tab);
@@ -711,6 +723,58 @@ try {
     assert.equal($(cover777).getAttribute('href'),new URL('/g/777/',win.location.origin).href);
     assert.equal(win.lab.errors.length,0);
     console.log('PASS favorites 429 backoff ms',backoff);
+
+    // 在最后一轮启用模拟同步。设置和快捷栏都走产物的真实控制器，任何联网尝试均算失败。
+    settings.click();
+    $('#nh-tab-data').click();
+    const gh = name => $('#nh-gh-sync-'+name);
+    const typeSync = (name,value) => {
+        gh(name).value = value;
+        gh(name).dispatchEvent(new win.Event('input',{bubbles:true}));
+    };
+    typeSync('repo','offline/synthetic');
+    typeSync('token','offline-saved');
+    await gh('token-save').onclick();
+    gh('enabled').click();
+    gh('blocklist').click();
+    gh('aliases').click();
+    win.lab.rejectKey = 'nh_github_sync_state_v1';
+    await gh('save').onclick();
+    assert.equal(gh('message').dataset.state,'failure');
+    assert.ok(!JSON.parse(win.lab.gm.user_settings).githubSync?.enabled);
+    win.lab.rejectKey = null;
+    await gh('save').onclick();
+    assert.ok(!gh('now').disabled);
+    typeSync('token','offline-temporary');
+    assert.ok(gh('now').disabled && !gh('test').disabled);
+    assert.match(gh('status').textContent,/保存新令牌或清空输入框/);
+    $('#nh-tab-blocklist').click();
+    assert.ok($('.nh-block-sync button').disabled);
+    assert.equal($('.nh-block-sync .nh-sync-status').textContent,gh('status').textContent);
+    $('#nh-tab-data').click();
+    typeSync('token','');
+    assert.ok(!gh('now').disabled);
+    $('#nh-tab-translate').click();
+    win.lab.rejectKey = 'nh_github_sync_state_v1';
+    editAliases('tag:sky = 天空');
+    $('#nh-tag-alias-save').click();
+    await pause(0);
+    win.lab.rejectKey = null;
+    assert.match(gh('status').textContent,/本地存储失败/);
+    $('#nh-tab-blocklist').click();
+    assert.equal($('.nh-block-sync .nh-sync-status').textContent,'尚未同步');
+    assert.ok(!$('.nh-block-sync button').disabled);
+    $('#nh-tab-data').click();
+    const external = JSON.parse(win.lab.gm.user_settings);
+    external.githubSync.blocklistPath = 'another/path.json';
+    win.lab.gm.user_settings = JSON.stringify(external);
+    await gh('now').onclick();
+    assert.equal(gh('status').textContent,'请先保存同步设置');
+    assert.ok(gh('now').disabled);
+    assert.equal(win.lab.githubRequests,0);
+    assert.equal(win.lab.errors.length,0);
+    $('#nh-settings-cancel').click();
+    console.log('PASS sync save failure, token draft, scoped storage error and stale Settings, zero requests');
 } catch(error) {
     console.error(win.lab?.errors,win.lab?.requests.slice(-5));
     throw error;

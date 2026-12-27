@@ -435,10 +435,11 @@ async function failedReadbacks(web, cleanupFails = false, refresh = false) {
         }
     }
     if (refresh) assert.deepEqual(abandoned.map(item => item.at), [1002, 1003, 1004]);
-    assert.equal((await reader.erase([11])).get(11), now);
+    // 最后一次保存与删除同毫秒，墓碑必须比该版本晚一刻。
+    assert.equal((await reader.erase([11])).get(11), now + 1);
     assert.equal(await gm.flush(), true);
     assert.equal(reader.get(11), null);
-    assert.deepEqual(JSON.parse(store.get(progress)), { 11: { deletedAt: now } });
+    assert.deepEqual(JSON.parse(store.get(progress)), { 11: { deletedAt: now + 1 } });
     assert.equal(snapshot(store, progress).value, store.get(progress));
 }
 

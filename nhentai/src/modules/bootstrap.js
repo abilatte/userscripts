@@ -464,6 +464,11 @@
         },
 
         async runAsyncPhase() {
+            // 云同步独立启动。存储、锁和网络的等待或失败都不能挡住搜索表单和词库。
+            void Promise.resolve().then(() => {
+                const unbind = GitHubSyncData.bindLocalChanges(domain => GitHubSync.notifyLocalChange(domain));
+                return GitHubSync.init(unbind);
+            }).catch(() => console.warn('[nHentai Pro] GitHub sync initialization failed'));
             await initSearchAndTranslation();
         },
 
