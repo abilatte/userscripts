@@ -1,5 +1,6 @@
     const GalleryFilters = (() => {
         const t = galleryUIText;
+        const delimiter = /[,，、;\r\n；]/;
         const preferred = createGalleryStore('nh_preferred_tags_v1', keywords, () => {
             if (state.onlyPreferred) suppressAutoRefill();
             if (!preferred.get().length) state.onlyPreferred = false;
@@ -13,6 +14,11 @@
         const resumeEvents = ['wheel', 'touchmove', 'pointerdown', 'keydown'];
 
         function cleanup() {
+            bar?.closeSuggestions();
+            clearRefillPause();
+        }
+
+        function clearRefillPause() {
             if (!refillPaused) return;
             refillPaused = false;
             for (const type of resumeEvents) window.removeEventListener(type, onBrowse);
@@ -21,7 +27,7 @@
 
         function resumeRefill() {
             if (!refillPaused) return;
-            cleanup();
+            clearRefillPause();
             // 也可能从视口扫描的暂停检查进入，等本轮回调结束再唤醒延迟的角标和预取。
             queueMicrotask(() => {
                 if (refillPaused || !bar?.root.isConnected) return;
@@ -68,7 +74,7 @@
         }
 
         function keywords(input) {
-            const parts = typeof input === 'string' ? input.split(/[,，、;\n；]/) : Array.isArray(input) ? input : [];
+            const parts = typeof input === 'string' ? input.split(delimiter) : Array.isArray(input) ? input : [];
             return [...new Set(parts.filter(word => typeof word === 'string')
                 .map(word => word.trim().toLowerCase()).filter(Boolean))];
         }
@@ -76,6 +82,41 @@
         function setPreferredTags(input) {
             const words = keywords(input);
             return preferred.update(() => words);
+        }
+
+        function preferredSegment(tags) {
+            const value = tags.value;
+            const index = value.slice(0, tags.selectionEnd ?? value.length).split(delimiter).length - 1;
+            const parts = value.split(delimiter).map(part => part.trim());
+            return { value, parts, index, query: parts[index] };
+        }
+
+        function insertPreferredTag(tags, { parts, index }, name) {
+            // 已有同名标签保留在原位，只去掉正在输入的片段。
+            const existing = parts.some((part, i) => i !== index && part.toLowerCase() === name.toLowerCase());
+            parts[index] = existing ? '' : name;
+            const before = parts.slice(0, index + 1).filter(Boolean);
+            const after = parts.slice(index + 1).filter(Boolean);
+            const head = before.length ? before.join(', ') + ', ' : '';
+            tags.value = head + after.join(', ');
+            tags.setSelectionRange(head.length, head.length);
+        }
+
+        function preferredSuggestions(results, seen, alias = false) {
+            const items = [];
+            for (const item of results) {
+                const raw = alias ? item.name || item.raw : item.value || item.finalValue;
+                if (!raw || (alias && raw.trimStart().startsWith('-'))) continue;
+                // Worker 通常直接给出 value，兼容只提供搜索语法 finalValue 的结果。
+                const term = raw.trim().replace(/^-/, '');
+                const prefix = term.match(/^(female|male|tags?|artists?|parody|parodies|characters?|groups?|languages?|category|categories):/i);
+                const name = term.slice(prefix?.[0].length || 0).trim().replace(/^"|"$/g, '').trim();
+                const key = name.toLowerCase();
+                if (!name || delimiter.test(name) || seen.has(key)) continue;
+                seen.add(key);
+                items.push({ name, namespace: item.namespace || prefix?.[1] || 'tag', cn: alias ? item.alias : item.cn });
+            }
+            return items;
         }
 
         function matchPreferred(gallery, meta) {
@@ -193,6 +234,7 @@
                 const removed = new Set();
                 for (const mutation of mutations) {
                     const target = mutation.target;
+                    if (target === bar?.panel && target.hidden) bar.closeSuggestions();
                     if (target.closest?.('#nh-settings-overlay, #nh-gallery-filters, #nh-toast-root, #nh-reading-overlay')) continue;
                     if (mutation.type === 'attributes') {
                         if (target.getAttribute(mutation.attributeName) === mutation.oldValue) continue;
@@ -295,6 +337,224 @@
             return field(panel, name, input);
         }
 
+        function bindPreferredTags(tags, panel) {
+            tags.autocomplete = 'off';
+            tags.setAttribute('role', 'combobox');
+            tags.setAttribute('aria-autocomplete', 'list');
+            tags.setAttribute('aria-expanded', 'false');
+            let composing = false, timer, snapshot, box, active = -1;
+            let committed;
+            const focused = () => tags.isConnected && !panel.hidden && document.activeElement === tags;
+
+            // Enter 触发 blur 时浏览器还会派发 change，同一次编辑只提交一次。
+            function commit() {
+                const value = tags.value;
+                if (committed === value) return;
+                committed = value;
+                void setPreferredTags(value).then(ok => {
+                    if (!ok && committed === value) committed = undefined;
+                });
+            }
+
+            function reset() {
+                clearTimeout(timer);
+                snapshot = null;
+                active = -1;
+                if (!box) return;
+                box.remove();
+                box = null;
+                tags.setAttribute('aria-expanded', 'false');
+                tags.removeAttribute('aria-controls');
+                tags.removeAttribute('aria-activedescendant');
+            }
+
+            function close() {
+                composing = false;
+                reset();
+                document.removeEventListener('pointerdown', outside, { capture: true });
+                if (typeof DB !== 'undefined') DB?.workerListeners?.delete(onWorkerState);
+            }
+
+            function outside(event) {
+                if (event.target !== tags && !box?.contains(event.target)) close();
+            }
+
+            function current(segment) {
+                return snapshot === segment && focused() && !composing
+                    && segment.value === tags.value && segment.index === preferredSegment(tags).index;
+            }
+
+            function showAliases() {
+                reset();
+                if (!focused() || composing) return;
+                const segment = preferredSegment(tags);
+                if (!segment.query) return;
+                snapshot = segment;
+                segment.aliasNames = new Set();
+                if (typeof TagAliases !== 'undefined' && TagAliases?.search) {
+                    render(segment, preferredSuggestions(TagAliases.search(segment.query), segment.aliasNames, true));
+                }
+            }
+
+            function onWorkerState(ready = DB.indexReady) {
+                const segment = snapshot;
+                if (!segment || !current(segment)) return reset();
+                clearTimeout(timer);
+                if (!ready) {
+                    // 索引重建只撤下 Worker 追加的行，别名节点和高亮保持原位。
+                    const count = segment.aliasNames.size;
+                    if (!count) return showAliases();
+                    segment.seen = null;
+                    while (box.childElementCount > count) box.children[count].remove();
+                    if (active >= count) {
+                        active = -1;
+                        tags.removeAttribute('aria-activedescendant');
+                    }
+                    return;
+                }
+                // 每次重建从别名开始去重，旧索引的迟到响应不能追加到新列表。
+                const seen = segment.seen ??= new Set(segment.aliasNames);
+                timer = setTimeout(async () => {
+                    if (!current(segment) || !DB.indexReady) return;
+                    const results = await DB.search(segment.query);
+                    if (!current(segment) || !DB.indexReady || segment.seen !== seen) return;
+                    render(segment, preferredSuggestions(results, seen));
+                }, 180);
+            }
+
+            function refresh(event) {
+                if (event.type === 'input' || event.type === 'focus') committed = undefined;
+                if (composing || event.isComposing || !focused()) return reset();
+                document.addEventListener('pointerdown', outside, { capture: true });
+                showAliases();
+                if (typeof DB === 'undefined' || !DB?.search) return;
+                if (DB.ensureSearchWorker) DB.ensureSearchWorker();
+                else DB.ensureWorker?.();
+                DB.workerListeners?.add(onWorkerState);
+                if (DB.indexReady) onWorkerState();
+            }
+
+            function openBox() {
+                box = document.createElement('div');
+                box.id = 'nh-pref-suggestions';
+                box.className = 'nh-pref-suggestion-box';
+                box.setAttribute('role', 'listbox');
+                box.setAttribute('aria-label', t('gallery_preferred', '偏好标签', 'Preferred tags'));
+                // 在列表内滚动不代表继续浏览画廊，避免唤醒 window 上的自动补页。
+                for (const type of ['wheel', 'touchmove']) {
+                    box.addEventListener(type, event => event.stopPropagation(), { passive: true });
+                }
+                tags.closest('.nh-preference-field').appendChild(box);
+                tags.setAttribute('aria-controls', box.id);
+                tags.setAttribute('aria-expanded', 'true');
+            }
+
+            function render(segment, items) {
+                if (!items.length) return;
+                // Worker 结果只追加，保留已高亮的别名和绑定到本次输入的点击处理器。
+                if (!box) openBox();
+                for (const { name, namespace, cn } of items) {
+                    const option = document.createElement('div');
+                    option.id = box.id + '-' + box.childElementCount;
+                    option.setAttribute('role', 'option');
+                    option.setAttribute('aria-selected', 'false');
+                    const badge = document.createElement('span');
+                    badge.textContent = namespace;
+                    const label = document.createElement('span');
+                    label.textContent = cn || name;
+                    option.append(badge, label);
+                    if (cn && cn !== name) {
+                        const original = document.createElement('span');
+                        original.textContent = name;
+                        option.appendChild(original);
+                    }
+                    option.addEventListener('pointerdown', event => event.preventDefault());
+                    option.onclick = () => {
+                        if (!option.isConnected || !current(segment)) return;
+                        close();
+                        insertPreferredTag(tags, segment, name);
+                        commit();
+                    };
+                    box.appendChild(option);
+                }
+            }
+
+            tags.addEventListener('paste', event => {
+                const text = event.clipboardData?.getData('text');
+                if (!text || !delimiter.test(text)) return;
+                // 单行输入框会吞掉换行。先合并空行和相邻分隔符。
+                const start = tags.selectionStart ?? tags.value.length;
+                const end = tags.selectionEnd ?? start;
+                const parts = text.split(delimiter).map(part => part.trim());
+                const words = parts.filter(Boolean);
+                const before = tags.value.slice(0, start).trimEnd();
+                const after = tags.value.slice(end).trimStart();
+                const collapse = !words.length && delimiter.test(before.at(-1)) && delimiter.test(after[0]);
+                if (!collapse && !/[\r\n]/.test(text)) return;
+                event.preventDefault();
+                if (collapse) {
+                    // 空片段两侧各有一个分隔符，一并替换，光标落在下一词前。
+                    const left = before.slice(0, -1).trimEnd();
+                    const right = after.slice(1).trimStart();
+                    tags.setRangeText(', ', left.length, tags.value.length - right.length, 'end');
+                } else {
+                    if (!parts[0] && before && !delimiter.test(before.at(-1))) words.unshift('');
+                    if (!parts.at(-1) && after && !delimiter.test(after[0])) words.push('');
+                    tags.setRangeText(words.join(', '), start, end, 'end');
+                }
+                tags.dispatchEvent(new Event('input', { bubbles: true }));
+                // setRangeText 不保证失焦时派发原生 change。
+                tags.addEventListener('blur', commit, { once: true });
+            });
+            tags.addEventListener('focus', refresh);
+            tags.addEventListener('input', refresh);
+            tags.addEventListener('click', refresh);
+            tags.addEventListener('keyup', event => {
+                if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) refresh(event);
+            });
+            tags.addEventListener('compositionstart', () => {
+                composing = true;
+                reset();
+            });
+            tags.addEventListener('compositionend', event => {
+                composing = false;
+                refresh(event);
+            });
+            tags.addEventListener('blur', close);
+            tags.onchange = commit;
+            tags.onkeydown = event => {
+                if (composing || event.isComposing || event.keyCode === 229) return;
+                if (event.key === 'Escape') {
+                    if (box) {
+                        event.preventDefault();
+                        event.stopPropagation();
+                    }
+                    close();
+                    return;
+                }
+                if (box && !current(snapshot)) reset();
+                if (event.key === 'Enter') {
+                    event.preventDefault();
+                    if (active >= 0) box.children[active].click();
+                    else {
+                        commit();
+                        tags.blur();
+                    }
+                } else if (box && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) {
+                    event.preventDefault();
+                    const options = box.children;
+                    if (active >= 0) options[active].setAttribute('aria-selected', 'false');
+                    active = event.key === 'ArrowDown' ? (active + 1) % options.length
+                        : active <= 0 ? options.length - 1 : active - 1;
+                    const option = options[active];
+                    option.setAttribute('aria-selected', 'true');
+                    tags.setAttribute('aria-activedescendant', option.id);
+                    option.scrollIntoView({ block: 'nearest' });
+                }
+            };
+            return close;
+        }
+
         function createBar() {
             const root = document.createElement('section');
             root.id = 'nh-gallery-filters';
@@ -307,9 +567,11 @@
             const panel = document.createElement('div');
             panel.id = 'nh-filter-panel';
             panel.hidden = true;
+            observer.observe(panel, { attributes: true, attributeFilter: ['hidden'] });
             const toggle = galleryButton('nh-filter-toggle', t('gallery_filter', '筛选', 'Filters'), () => {
                 suppressAutoRefill();
                 panel.hidden = !panel.hidden;
+                if (panel.hidden) closeSuggestions();
                 syncVisibility();
             });
             toggle.setAttribute('aria-controls', panel.id);
@@ -353,17 +615,12 @@
                 quickBlock = value;
                 document.documentElement.classList.toggle('nh-quick-block', quickBlock);
             });
-            const tags = field(panel, t('gallery_preferred', '偏好标签', 'Preferred tags'), document.createElement('input'));
-            tags.parentElement.className = 'nh-preference-field';
+            const preference = panel.appendChild(document.createElement('div'));
+            preference.className = 'nh-preference-field';
+            const tags = field(preference, t('gallery_preferred', '偏好标签', 'Preferred tags'), document.createElement('input'));
             tags.type = 'text';
             tags.placeholder = t('gallery_keywords', '用逗号分隔关键词', 'Comma-separated keywords');
-            tags.onchange = () => void setPreferredTags(tags.value);
-            tags.onkeydown = event => {
-                if (event.key === 'Enter' && !event.isComposing) {
-                    event.preventDefault();
-                    tags.blur();
-                }
-            };
+            const closeSuggestions = bindPreferredTags(tags, panel);
             const onlyText = t('gallery_only_preferred', '仅看命中', 'Matches only');
             const only = check(panel, onlyText, onlyPreferred => change({ onlyPreferred }));
             const note = document.createElement('small');
@@ -420,7 +677,7 @@
                 if (state.onlyPreferred) chip('onlyPreferred', onlyText);
                 syncVisibility();
             }
-            return { root, sync, syncCounts };
+            return { root, panel, sync, syncCounts, closeSuggestions };
         }
 
         const detailGroups = new WeakMap();

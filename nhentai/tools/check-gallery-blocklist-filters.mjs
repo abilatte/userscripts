@@ -125,7 +125,15 @@ class Element extends EventTarget {
     querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
     getElementById(id) { return this.querySelector('#' + id); }
     setAttribute(key, value) { this[key] = value; }
+    removeAttribute(key) { delete this[key]; }
     getAttribute(key) { return key === 'data-tags' ? this.dataset.tags : this[key]; }
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
+    setRangeText(text, start, end, mode) {
+        assert.equal(mode, 'end');
+        this.value = this.value.slice(0, start) + text.replace(/[\r\n]/g, '') + this.value.slice(end);
+        this.setSelectionRange(start + text.length, start + text.length);
+    }
+    scrollIntoView(options) { this.scrolled = options.block; }
     emit(type) {
         const event = new Event(type, { bubbles:true });
         Object.defineProperty(event, 'target', { value:this });
@@ -138,7 +146,16 @@ class Element extends EventTarget {
     }
     focus() {
         const doc = this.closest('document');
-        if (doc) doc.activeElement = this;
+        if (!doc || doc.activeElement === this) return;
+        doc.activeElement?.blur();
+        doc.activeElement = this;
+        this.dispatchEvent(new Event('focus'));
+    }
+    blur() {
+        const doc = this.closest('document');
+        if (doc?.activeElement !== this) return;
+        doc.activeElement = null;
+        this.dispatchEvent(new Event('blur'));
     }
     showModal() { this.open = true; }
     close() { this.open = false; this.dispatchEvent(new Event('close')); }
@@ -157,6 +174,13 @@ async function searchFor(input, query) {
     input.value = query;
     input.emit('input');
     await new Promise(resolve => setTimeout(resolve, 150));
+}
+
+function pasteText(input, text) {
+    const event = new Event('paste', { bubbles: true, cancelable: true });
+    event.clipboardData = { getData: type => type === 'text' ? text : '' };
+    input.dispatchEvent(event);
+    return event.defaultPrevented;
 }
 
 function checkBox(input, checked) {
@@ -227,7 +251,7 @@ async function tab(gm4, gm, lang = 'zh', { locks, noListener = false } = {}) {
             unobserve() {}
             disconnect() {}
         },
-        window, document, location: window.location, AbortController, URL, queueMicrotask, requestAnimationFrame: fn => fn(),
+        window, document, location: window.location, AbortController, Event, URL, queueMicrotask, requestAnimationFrame: fn => fn(),
         history: { replaceState(_, __, href) { window.location.href = new URL(href, window.location).href; } },
         console: { ...console, warn: (...args) => stats.warnings.push(args) },
         setTimeout(fn, delay) {
@@ -263,7 +287,7 @@ async function tab(gm4, gm, lang = 'zh', { locks, noListener = false } = {}) {
         'gallery-normalize', 'gallery-runtime-bridge', 'reader-progress',
         'infinite-scroll', 'gallery-blocklist', 'gallery-filters', 'blocklist-panel', 'detail-explore'];
     for (const name of modules) vm.runInContext(source(name), env, { filename: name + '.js' });
-    const api = vm.runInContext('({ GMCompat, Config, SettingsModal, GalleryBlocklist, GalleryFilters, GalleryRuntimeBridge, SiteBlacklist, InfiniteScroll, '
+    const api = vm.runInContext('({ GMCompat, Config, TagAliases, SettingsModal, GalleryBlocklist, GalleryFilters, GalleryRuntimeBridge, SiteBlacklist, InfiniteScroll, '
         + 'ReadingLibrary, ReadingModeStorage, OverlayScrollLock, remember: entries => rememberGalleryListEntries(entries), runLanguageFilter, '
         + 'resetSingleGalleryEnhancementState, refreshGalleryEnhancements, applyReadingProgressBadges })', env);
     await api.GMCompat.init();
@@ -286,6 +310,418 @@ async function tab(gm4, gm, lang = 'zh', { locks, noListener = false } = {}) {
     const deliver = (key, value) => events.get(key)(key, undefined, value, true);
     return { ...api, scope: env, document, grid, cards, stats, window, remote, deliver, $: sel => document.querySelector(sel),
         visible: () => cards.map(node => !!node.offsetParent) };
+}
+
+{
+    const gm = {};
+    const env = await tab(true, gm);
+    const { $, scope, document, stats, GalleryFilters, GMCompat, TagAliases } = env;
+    const tags = $('.nh-preference-field input');
+    const toggle = $('.nh-filter-toggle');
+    const menu = () => $('.nh-pref-suggestion-box');
+    const key = (key, props) => {
+        const event = Object.assign(new Event('keydown', { cancelable: true }), { key }, props);
+        tags.onkeydown(event);
+        return event;
+    };
+    const type = (value, caret = value.length, isComposing = false) => {
+        tags.value = value;
+        tags.setSelectionRange(caret, caret);
+        tags.dispatchEvent(Object.assign(new Event('input'), { isComposing }));
+    };
+    toggle.click();
+    tags.focus();
+    type('手填');
+    assert(key('Enter').defaultPrevented);
+    assert.notEqual(document.activeElement, tags);
+    await GMCompat.flush();
+    assert.deepEqual(JSON.parse(gm[preferredKey]), ['手填'], '没有 DB 仍可手动提交');
+    gm.nh_tag_aliases_v1 = JSON.stringify({
+        'tag:star map': '星图', '-moon': '星月', 'artist:north': '星北', 'sky': '星空'
+    });
+    assert(await TagAliases.refresh());
+    tags.focus();
+    type('星图');
+    assert.equal(menu().firstChild.textContent, 'tag星图star map');
+    key('ArrowDown');
+    key('Enter');
+    assert.equal(tags.value, 'star map, ');
+    assert(!menu());
+    tags.blur();
+    await GMCompat.flush();
+    assert.deepEqual(JSON.parse(gm[preferredKey]), ['star map'], '无 DB 也能选择并保存本地别名');
+
+    // 手动推进防抖计时，不依赖机器速度。异步结果可以单独延后交付。
+    const timers = new Set();
+    const { setTimeout, clearTimeout } = scope;
+    scope.setTimeout = (fn, delay) => {
+        if (delay < 160 || delay > 200) return setTimeout(fn, delay);
+        timers.add(fn);
+        return fn;
+    };
+    scope.clearTimeout = timer => { if (!timers.delete(timer)) clearTimeout(timer); };
+    const advance = async () => {
+        assert(timers.size <= 1);
+        for (const timer of timers) { timers.delete(timer); void timer(); }
+        await tick();
+    };
+    const queries = [];
+    let starts = 0, pending;
+    const results = [
+        { finalValue: 'female:"big breasts"', cn: '巨乳' },
+        { finalValue: 'tags:"BIG BREASTS"' },
+        { finalValue: '-tag:"sole female"', cn: '单女主' }
+    ];
+    const db = scope.DB = {
+        indexReady: false, workerListeners: new Set(),
+        ensureWorker() { starts++; },
+        setReady(ready) {
+            this.indexReady = ready;
+            this.workerListeners.forEach(listener => listener(ready));
+        },
+        async search(query) {
+            queries.push(query);
+            if (pending) return pending.promise;
+            if (query === '星') return [
+                { namespace: 'tag', value: 'sky', cn: '天空' },
+                { namespace: 'tag', value: 'starlight', cn: '星光' }
+            ];
+            return results;
+        }
+    };
+    const outsideCount = () => getEventListeners(document, 'pointerdown').length;
+    const baseline = outsideCount();
+    function assertClosed() {
+        assert(!menu());
+        assert.equal(tags.getAttribute('aria-expanded'), 'false');
+        assert(!tags.getAttribute('aria-activedescendant'));
+        assert.equal(db.workerListeners.size, 0);
+        assert.equal(outsideCount(), baseline);
+        assert.equal(timers.size, 0);
+    }
+    assert.equal(starts, 0);
+    tags.focus();
+    assert.equal(starts, 1);
+    assert.equal(db.workerListeners.size, 1);
+    type('Ocean， 星北');
+    menu().firstChild.click();
+    assert.equal(tags.value, 'Ocean, north, ');
+    assertClosed();
+    await GMCompat.flush();
+    assert.deepEqual(JSON.parse(gm[preferredKey]), ['ocean', 'north']);
+    pass('偏好联想 · 无 DB 或索引未就绪时直接显示、选择和保存本地别名');
+
+    type('Ocean， 星 ');
+    const firstAlias = menu().firstChild;
+    assert.deepEqual(menu().children.map(item => item.textContent), ['tag星图star map', 'artist星北north', 'tag星空sky']);
+    key('ArrowDown');
+    await advance();
+    assert(!queries.length);
+    db.setReady(true);
+    await advance();
+    assert.deepEqual(queries, ['星']);
+    assert.deepEqual(menu().children.map(item => item.textContent),
+        ['tag星图star map', 'artist星北north', 'tag星空sky', 'tag星光starlight']);
+    assert.equal(menu().firstChild, firstAlias);
+    assert.equal(firstAlias.getAttribute('aria-selected'), 'true');
+    assert.equal(tags.getAttribute('aria-activedescendant'), firstAlias.id);
+    assert.equal(new Set(menu().children.map(item => item.id)).size, 4);
+    assert(!$('.nh-helper-suggestion-box'));
+    assert.equal(tags.getAttribute('aria-controls'), menu().id);
+    assert.equal(menu().getAttribute('role'), 'listbox');
+    for (const type of ['wheel', 'touchmove']) {
+        const scroll = new Event(type, { bubbles: true });
+        menu().dispatchEvent(scroll);
+        assert(scroll.cancelBubble && !scroll.defaultPrevented, '菜单滚动不能冒泡到自动补页监听器');
+    }
+    const option = menu().firstChild;
+    assert(!option.dispatchEvent(new Event('pointerdown', { cancelable: true })));
+    option.click();
+    assert.equal(tags.value, 'Ocean, star map, ');
+    assert.equal(tags.selectionEnd, tags.value.length);
+    assert.equal(document.activeElement, tags);
+    assertClosed();
+    await GMCompat.flush();
+    assert.deepEqual(JSON.parse(gm[preferredKey]), ['ocean', 'star map']);
+    pass('偏好联想 · 无 DB 手动提交、延迟初始化、中文末段、别名正词与排除、去重和指针选择');
+
+    type('one、 big br ；two', 7);
+    type('one、 big bre ；two', 7);
+    assert(!menu());
+    await advance();
+    assert.deepEqual(queries, ['星', 'big bre']);
+    assert.equal(menu().childElementCount, 2);
+    assert.equal(menu().firstChild.textContent, 'female巨乳big breasts');
+    assert.equal(tags.getAttribute('aria-expanded'), 'true');
+    assert(key('ArrowUp').defaultPrevented);
+    assert.equal(menu().children[1].getAttribute('aria-selected'), 'true');
+    assert(key('ArrowDown').defaultPrevented);
+    assert.equal(menu().children[1].getAttribute('aria-selected'), 'false');
+    assert.equal(menu().firstChild.getAttribute('aria-selected'), 'true');
+    assert.equal(menu().firstChild.scrolled, 'nearest');
+    assert.equal(tags.getAttribute('aria-activedescendant'), menu().firstChild.id);
+    assert(key('Enter').defaultPrevented);
+    assertClosed();
+    assert.equal(tags.value, 'one, big breasts, two');
+    assert.equal(tags.selectionStart, tags.value.indexOf('two'));
+    assert.equal(document.activeElement, tags);
+    await GMCompat.flush();
+    assert.deepEqual(JSON.parse(gm[preferredKey]), ['one', 'big breasts', 'two']);
+    const sample = card(55, 'Unknown');
+    GalleryFilters.apply(sample, '55', { tags: [{ name: 'big breasts' }] }, {});
+    assert(sample.querySelector('.nh-preferred-badge'), '原始标签应能被 matchPreferred 命中');
+    GalleryFilters.change({ onlyPreferred: true });
+    assert.equal(GalleryFilters.apply(sample, '55', { tags: ['other'] }, {}), true);
+    type('BIG BREASTS; two， bi');
+    tags.selectionEnd = null;
+    await advance();
+    assert.equal(queries.at(-1), 'bi');
+    menu().firstChild.click();
+    assert.equal(tags.value, 'BIG BREASTS, two, ');
+    type('solo');
+    await advance();
+    menu().children[1].click();
+    assert.equal(tags.value, 'sole female, ');
+    assert(GalleryFilters.isSuppressingAutoRefill());
+    assert.equal(stats.requests, 0);
+    pass('偏好联想 · 英文中段、方向键与 ARIA、Enter 即时保存、去命名空间与引号、实际星标和仅看命中');
+
+    type('星');
+    key('ArrowDown');
+    const highlighted = menu().firstChild;
+    const checkHighlight = () => {
+        assert(menu().firstChild === highlighted, '重建索引时保留同一别名节点');
+        assert.equal(highlighted.getAttribute('aria-selected'), 'true');
+        assert.equal(tags.getAttribute('aria-activedescendant'), highlighted.id);
+    };
+    await advance();
+    assert.equal(menu().childElementCount, 4);
+    const oldWorkerOption = menu().children[3];
+    db.setReady(false);
+    checkHighlight();
+    assert.equal(menu().childElementCount, 3, '索引失效时只移除旧 Worker 选项');
+    oldWorkerOption.click();
+    assert.equal(tags.value, '星');
+    db.setReady(true);
+    checkHighlight();
+    pending = Promise.withResolvers();
+    await advance();
+    db.setReady(false);
+    db.setReady(true);
+    pending.resolve(results);
+    pending = null;
+    await tick();
+    assert.equal(menu().childElementCount, 3, '重建前已发出的搜索不能回填旧选项');
+    await advance();
+    checkHighlight();
+    assert.deepEqual(menu().children.map(item => item.textContent),
+        ['tag星图star map', 'artist星北north', 'tag星空sky', 'tag星光starlight']);
+    key('Enter');
+    assert.equal(tags.value, 'star map, ');
+    assertClosed();
+    pass('偏好联想 · Worker 重建保留别名节点、键盘高亮与 Enter 选择，重新合并索引结果');
+
+    type('sky, old, moon');
+    tags.setSelectionRange(5, 8);
+    let inputs = 0;
+    const countInputs = event => { assert(event.bubbles); inputs++; };
+    tags.addEventListener('input', countInputs);
+    assert(!pasteText(tags, 'single line'), '普通粘贴仍交给浏览器');
+    assert.equal(inputs, 0);
+    assert(pasteText(tags, 'big breasts\nsole female\r\n巨乳'));
+    tags.removeEventListener('input', countInputs);
+    assert.equal(inputs, 1);
+    assert.equal(tags.value, 'sky, big breasts, sole female, 巨乳, moon');
+    assert.equal(tags.selectionStart, tags.value.indexOf(', moon'));
+    assert.equal(tags.selectionEnd, tags.selectionStart);
+    await advance();
+    assert.equal(queries.at(-1), '巨乳');
+    assert.equal(menu().firstChild.textContent, 'female巨乳big breasts');
+    tags.blur();
+    assertClosed();
+    await GMCompat.flush();
+    assert.deepEqual(JSON.parse(gm[preferredKey]), ['sky', 'big breasts', 'sole female', '巨乳', 'moon']);
+    tags.focus();
+    type('前，旧、后');
+    tags.setSelectionRange(2, 3);
+    assert(pasteText(tags, '\n first,\r\n \n、second\rthird；\n'));
+    assert.equal(tags.value, '前，first, second, third、后');
+    assert.equal(tags.selectionEnd, tags.value.indexOf('、'));
+    key('Enter');
+    await GMCompat.flush();
+    assert.deepEqual(JSON.parse(gm[preferredKey]), ['前', 'first', 'second', 'third', '后']);
+    pass('偏好联想 · 多行粘贴替换选区、折叠空行和分隔符、光标联想、失焦及 Enter 持久化');
+
+    for (const [value, text] of [
+        ['sky, old, moon', '\n\n'],
+        ['sky, old, moon', ',\r\n;'],
+        ['sky, old, moon', ',;'],
+        ['sky，  old  ；  moon', ' \n 、\r\n ']
+    ]) {
+        tags.focus();
+        type(value);
+        const start = value.indexOf('old');
+        tags.setSelectionRange(start, start + 3);
+        assert(pasteText(tags, text));
+        assert.equal(tags.value, 'sky, moon');
+        assert.equal(tags.selectionStart, tags.value.indexOf('moon'));
+        assert.equal(tags.selectionEnd, tags.selectionStart);
+        await advance();
+        assert.equal(queries.at(-1), 'moon');
+        tags.blur();
+        assertClosed();
+        await GMCompat.flush();
+        assert.deepEqual(JSON.parse(gm[preferredKey]), ['sky', 'moon']);
+    }
+    pass('偏好联想 · 粘贴空行或纯分隔符时合并选区两侧的分隔符，光标停在下一词前');
+
+    tags.focus();
+    type('abc');
+    await advance();
+    const esc = key('Escape');
+    assert(esc.defaultPrevented && esc.cancelBubble);
+    assert.equal(document.activeElement, tags);
+    assertClosed();
+    type('abc、  ');
+    await advance();
+    assert(!menu());
+    tags.emit('compositionstart');
+    type('拼');
+    assert(!key('Enter').defaultPrevented);
+    assert(!key('ArrowDown').defaultPrevented);
+    await advance();
+    assert(!menu());
+    tags.emit('compositionend');
+    await advance();
+    assert.equal(queries.at(-1), '拼');
+    assert(!key('Enter', { isComposing: true }).defaultPrevented);
+    type('未完成', 2, true);
+    await advance();
+    assert(!menu() && !queries.includes('未完成'));
+    type('manual');
+    await advance();
+    assert(menu() && key('Enter').defaultPrevented);
+    assert.notEqual(document.activeElement, tags);
+    assertClosed();
+    await GMCompat.flush();
+    assert.deepEqual(JSON.parse(gm[preferredKey]), ['manual']);
+    pass('偏好联想 · Escape 保持焦点、空段、IME 组字保护与未选中时 Enter 提交失焦');
+
+    tags.focus();
+    pending = Promise.withResolvers();
+    type('late');
+    await advance();
+    const late = pending;
+    pending = null;
+    type('星');
+    await advance();
+    late.resolve(results);
+    await tick();
+    assert.equal(menu().firstChild.textContent, 'tag星图star map');
+    const obsolete = menu().firstChild;
+    tags.blur();
+    obsolete.click();
+    assert.equal(tags.value, '星');
+    assertClosed();
+    tags.focus();
+    await advance();
+    assert(menu());
+    document.body.emit('pointerdown');
+    assertClosed();
+    type('close');
+    await advance();
+    assert(menu());
+    toggle.click();
+    assertClosed();
+    toggle.click();
+    type('open');
+    await advance();
+    assert(menu());
+    const panel = $('#nh-filter-panel');
+    panel.hidden = true;
+    stats.mutate([{ type: 'attributes', target: panel, attributeName: 'hidden' }]);
+    assertClosed();
+    panel.hidden = false;
+    for (const action of ['blur', 'collapse', 'remove']) {
+        tags.focus();
+        pending = Promise.withResolvers();
+        type(action);
+        await advance();
+        assert.equal(queries.at(-1), action);
+        if (action === 'blur') tags.blur();
+        if (action === 'collapse') toggle.click();
+        if (action === 'remove') {
+            const root = $('#nh-gallery-filters');
+            root.remove();
+            stats.mutate([{ type: 'childList', target: document.body, removedNodes: [root], addedNodes: [] }]);
+        }
+        assertClosed();
+        pending.resolve(results);
+        await tick();
+        assertClosed();
+        assert(!tags.closest('.nh-preference-field').querySelector('.nh-pref-suggestion-box'));
+        if (action === 'collapse') toggle.click();
+    }
+    assert.equal(stats.requests, 0);
+    pass('偏好联想 · 乱序响应、过期点击、外部按下、失焦、折叠与卸载取消查询并移除监听');
+}
+
+{
+    // 运行 DB 生成的真实索引代码，用本地消息替代浏览器 Worker 传输。
+    const { $, scope, stats, GMCompat, document } = await tab(false, {});
+    let script;
+    scope.Blob = class { constructor(parts) { script = parts.join(''); } };
+    scope.URL = class extends URL {
+        static createObjectURL() { return 'blob:offline'; }
+        static revokeObjectURL() {}
+    };
+    scope.Worker = class {
+        constructor() {
+            this.self = { postMessage: data => queueMicrotask(() => this.onmessage({ data })) };
+            vm.runInNewContext(script, { self: this.self });
+        }
+        postMessage(data) { this.self.onmessage({ data }); }
+        terminate() {}
+    };
+    for (const name of ['db', 'search-ui']) vm.runInContext(source(name), scope, { filename: name + '.js' });
+    const db = vm.runInContext('DB', scope);
+    db.data = { tag: { sky: '天空', 'star map': '星图' } };
+    $('.nh-filter-toggle').click();
+    const tags = $('.nh-preference-field input');
+    assert(!db.worker);
+    tags.focus();
+    await tick();
+    assert(db.indexReady);
+    await searchPreferred('sky、star m');
+    assert.equal(tags.value, 'sky, star map, ');
+    await searchPreferred('天空');
+    assert.equal(tags.value, 'sky, ');
+    assert.equal(document.activeElement, tags);
+    await GMCompat.flush();
+    assert.deepEqual(JSON.parse(GMCompat.getValue(preferredKey)), ['sky']);
+    assert($('.gallery .nh-preferred-badge'));
+    tags.setSelectionRange(0, tags.value.length);
+    assert(pasteText(tags, 'sky,\r\n\n tag:"star m"'));
+    assert.equal(tags.value, 'sky, tag:"star m"');
+    assert.equal(tags.selectionEnd, tags.value.length);
+    await new Promise(resolve => setTimeout(resolve, 210));
+    const option = $('.nh-pref-suggestion-box').firstChild;
+    assert.equal(option.textContent, 'tag星图star map');
+    option.click();
+    assert.equal(tags.value, 'sky, star map, ');
+    await GMCompat.flush();
+    assert.deepEqual(JSON.parse(GMCompat.getValue(preferredKey)), ['sky', 'star map']);
+    assert.equal(stats.requests, 0);
+    db.terminateWorker();
+    pass('偏好联想 · 真实 DB.search 中英文查询、多行粘贴、命名空间检索与原名回填');
+
+    async function searchPreferred(value) {
+        tags.value = value;
+        tags.setSelectionRange(value.length, value.length);
+        tags.emit('input');
+        await new Promise(resolve => setTimeout(resolve, 210));
+        $('.nh-pref-suggestion-box').firstChild.click();
+    }
 }
 
 for (const gm4 of [false, true]) {
@@ -1445,6 +1881,24 @@ async function browserCheck() {
             assert.deepEqual(await page.locator('.nh-filters-row button:visible').allTextContents(), ['筛选']);
             assert.ok(await page.locator('.nh-filter-count').isHidden());
             await page.click('.nh-filter-toggle');
+            const preferred = page.locator('.nh-preference-field input');
+            const suggestion = page.locator('.nh-pref-suggestion-box [role=option]').first();
+            await preferred.fill('ocean，star m');
+            await suggestion.waitFor();
+            assert.match(await suggestion.textContent(), /星图star map/);
+            assert(await suggestion.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth));
+            if (mobile) await suggestion.tap();
+            else await suggestion.click();
+            assert.equal(await preferred.inputValue(), 'ocean, star map, ');
+            assert(await preferred.evaluate(el => document.activeElement === el && el.selectionEnd === el.value.length));
+            await preferred.fill('星空');
+            await suggestion.waitFor();
+            await preferred.press('ArrowDown');
+            await preferred.press('Enter');
+            assert.equal(await preferred.inputValue(), 'sky, ');
+            await page.waitForFunction(() => window.lab.gm.nh_preferred_tags_v1 === '["sky"]');
+            assert.equal(await suggestion.count(), 0);
+            pass(width + 'px · 本地 Worker 中英文偏好联想、点击或触摸、键盘与即时存储');
             await page.locator('#nh-filter-panel select').nth(1).selectOption('custom');
             const custom = page.locator('#nh-filter-panel input[type=number]');
             await custom.fill('600');
