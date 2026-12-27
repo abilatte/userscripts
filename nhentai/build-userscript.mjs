@@ -45,6 +45,7 @@ const sourceFiles = [
   'src/modules/reader-progress.js',
   'src/modules/page-bookmarks.js',
   'src/modules/gallery-blocklist.js',
+  'src/modules/preferred-tag-ids.js',
   'src/modules/gallery-filters.js',
   'src/modules/blocklist-panel.js',
   'src/modules/favorite-service.js',

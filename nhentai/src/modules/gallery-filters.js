@@ -3,7 +3,12 @@
         const delimiter = /[,，、;\r\n；]/;
         const preferred = createGalleryStore('nh_preferred_tags_v1', keywords, () => {
             if (state.onlyPreferred) suppressAutoRefill();
-            if (!preferred.get().length) state.onlyPreferred = false;
+            if (!preferred.get().length) {
+                state.onlyPreferred = false;
+                clearTimeout(warmTimer);
+                warmTimer = null;
+                tagIndex.cancel();
+            }
             runLanguageFilter();
         });
         const defaults = { reading: 'all', minPages: 0, later: false, onlyPreferred: false };
@@ -11,10 +16,17 @@
         let bar, observer, laterIds, lastLibrary, libraryRevision = 0;
         let quickBlock = false;
         let refillPaused = false;
+        const tagIndex = createPreferredTagIndex(runLanguageFilter, () => bar?.root.isConnected && preferred.get().length);
+        const missingTags = new Set();
+        let currentPage, warmedPage, warmTimer;
         const resumeEvents = ['wheel', 'touchmove', 'pointerdown', 'keydown'];
 
         function cleanup() {
             bar?.closeSuggestions();
+            tagIndex.cancel();
+            clearTimeout(warmTimer);
+            warmTimer = null;
+            missingTags.clear();
             clearRefillPause();
         }
 
@@ -31,6 +43,7 @@
             // 也可能从视口扫描的暂停检查进入，等本轮回调结束再唤醒延迟的角标和预取。
             queueMicrotask(() => {
                 if (refillPaused || !bar?.root.isConnected) return;
+                if (preferred.get().length) runLanguageFilter();
                 if (typeof GalleryMeta !== 'undefined' && typeof GalleryMeta.refresh === 'function') GalleryMeta.refresh(document);
                 else if (typeof pageObserver !== 'undefined' && Config.get('showPageNumbers')) {
                     for (const card of getGalleryNodes()) {
@@ -119,30 +132,75 @@
             return items;
         }
 
-        function matchPreferred(gallery, meta) {
+        function retryWarmAfter(delay) {
+            warmTimer ??= setTimeout(() => {
+                warmTimer = null;
+                if (bar?.root.isConnected && preferred.get().length) runLanguageFilter();
+            }, delay);
+        }
+
+        function prewarmTags() {
+            const page = location.pathname + location.search;
+            if (!missingTags.size || warmedPage === page || !preferred.get().length || isSuppressingAutoRefill()
+                || typeof GalleryMeta === 'undefined' || !GalleryMeta.prewarmListTags) return;
+            const delay = GalleryMeta.getRateLimitRemainingMs?.();
+            if (delay > 0) return retryWarmAfter(delay);
+            // 一次路由只自动尝试一次。即便遇到 429 或同页重挂载，也不能循环预热。
+            warmedPage = page;
+            void GalleryMeta.prewarmListTags([...missingTags], () => bar?.root.isConnected
+                && preferred.get().length > 0 && page === location.pathname + location.search);
+        }
+
+        function translatedName(tag, name) {
+            if (typeof lookupTagTranslation === 'function') return lookupTagTranslation(name, tag.type, tag.url)?.cnName;
+        }
+
+        function learnTags(meta) {
+            for (const tag of meta?.tags || []) {
+                if (tag?.id && typeof tag.name === 'string') tagIndex.learn(tag, translatedName(tag, tag.name));
+            }
+        }
+
+        function matchPreferred(gallery, meta, id) {
             const words = preferred.get();
-            if (!words.length) return null;
+            if (!words.length) {
+                learnTags(meta);
+                return null;
+            }
+            const cardTagIds = new Set();
+            function addId(value) {
+                if (/^[1-9]\d*$/.test(value)) cardTagIds.add(String(value));
+            }
+            const raw = gallery.dataset.tags || '';
+            for (const value of [raw, gallery.dataset.nhTagIds || '']) value.split(/[\s,]+/).forEach(addId);
+            for (const value of meta?.tag_ids || []) addId(value);
+            if (meta?.tagIds !== meta?.tag_ids) for (const value of meta?.tagIds || []) addId(value);
             const names = [];
             for (const tag of meta?.tags || []) {
+                addId(tag?.id);
                 const name = typeof tag === 'string' ? tag : tag?.name;
                 if (typeof name !== 'string' || !name) continue;
                 names.push(name);
-                if (typeof lookupTagTranslation === 'function') {
-                    const translation = lookupTagTranslation(name, tag.type, tag.url);
-                    if (translation?.cnName) names.push(translation.cnName);
-                }
+                const cn = translatedName(tag, name);
+                if (cn) names.push(cn);
+                tagIndex.learn(tag, cn);
             }
             for (const item of gallery.querySelectorAll('.tag, .tagchip, .tag-pill, [data-tag-name]')) {
                 names.push(item.dataset.tagName || item.textContent, item.title);
             }
-            const raw = gallery.dataset.tags || '';
             if (/[^\d,\s]/.test(raw)) names.push(raw);
+            const hasNames = names.some(Boolean);
+            if (!hasNames && gallery.isConnected && id) {
+                if (cardTagIds.size) tagIndex.needIds();
+                else missingTags.add(id);
+            }
+            for (const value of cardTagIds) if (tagIndex.ids.has(value)) return true;
             const text = [...names, gallery.querySelector('.caption')?.textContent,
                 gallery.querySelector('a.cover img')?.alt, meta?.title, meta?.englishTitle, meta?.japaneseTitle]
                 .filter(Boolean).join('\n').toLowerCase();
             if (words.some(word => text.includes(word))) return true;
-            // 只有数字 ID 或标题，无法断言标签未命中。
-            return names.some(Boolean) ? false : null;
+            // 404 可能只是标题词或其他命名空间，不能据此排除仅有数字 ID 的卡片。
+            return hasNames || (cardTagIds.size && tagIndex.complete) ? false : null;
         }
 
         function progress() {
@@ -150,7 +208,7 @@
         }
 
         function apply(gallery, id, meta, records) {
-            const match = matchPreferred(gallery, meta);
+            const match = matchPreferred(gallery, meta, id);
             let badge = gallery.querySelector('.nh-preferred-badge');
             if (match && !badge) {
                 badge = document.createElement('span');
@@ -209,6 +267,7 @@
             observeGalleryListEntries(entries => {
                 const scheduled = pending.size > 0;
                 for (const entry of entries) {
+                    learnTags(entry);
                     const cards = cardsById.get(String(entry.galleryId));
                     if (cards) for (const card of cards) pending.set(card, counted.get(card));
                 }
@@ -313,6 +372,9 @@
             if (blocked === 0 && GalleryBlocklist.revealBlocked) GalleryBlocklist.setReveal(false);
             else bar.syncCounts();
             if (hadBlocked !== (blocked > 0) && typeof BlocklistPanel !== 'undefined') BlocklistPanel.syncReveal();
+            if (missingTags.size) prewarmTags();
+            missingTags.clear();
+            tagIndex.resolve();
         }
 
         function field(parent, name, control) {
@@ -472,6 +534,7 @@
                     option.onclick = () => {
                         if (!option.isConnected || !current(segment)) return;
                         close();
+                        tagIndex.hint(name, namespace);
                         insertPreferredTag(tags, segment, name);
                         commit();
                     };
@@ -624,8 +687,7 @@
             const onlyText = t('gallery_only_preferred', '仅看命中', 'Matches only');
             const only = check(panel, onlyText, onlyPreferred => change({ onlyPreferred }));
             const note = document.createElement('small');
-            note.textContent = t('gallery_local_note', '仅筛选已加载的数据，页数或标签未知时保留显示。',
-                'Uses loaded data only. Unknown page counts or tags stay visible.');
+            note.setAttribute('aria-live', 'polite');
             panel.appendChild(note);
 
             function syncVisibility() {
@@ -637,6 +699,14 @@
 
             // 追加、移除和跨标签拉黑只更新计数，不重建用户正在操作的筛选条件。
             function syncCounts() {
+                const message = preferred.get().length && tagIndex.resolving
+                    ? t('gallery_resolving_tags', '正在解析偏好标签 ID…', 'Resolving preferred tag IDs…')
+                    : preferred.get().length && tagIndex.unresolved
+                        ? t('gallery_unresolved_tags', '部分关键词未匹配到站内标签 ID，仅按标题或已加载标签匹配。',
+                            'Some keywords have no site tag ID and only match titles or loaded tags.')
+                        : t('gallery_local_note', '仅筛选已加载的数据，页数或标签未知时保留显示。',
+                            'Uses loaded data only. Unknown page counts or tags stay visible.');
+                if (note.textContent !== message) note.textContent = message;
                 const summary = t('gallery_filter_summary', '已加载 {total} 本 · 显示 {shown} 本', '{total} loaded · {shown} shown')
                     .replace('{total}', total).replace('{shown}', shown);
                 if (count.textContent !== summary) count.textContent = summary;
@@ -682,6 +752,12 @@
 
         const detailGroups = new WeakMap();
         function mount() {
+            const page = location.pathname + location.search;
+            if (currentPage !== page) {
+                currentPage = page;
+                clearTimeout(warmTimer);
+                warmTimer = warmedPage = null;
+            }
             const detail = /^\/g\/\d+/.test(location.pathname);
             const first = !detail && document.querySelector(GALLERY_SELECTORS.listContainer);
             if (!first) {
@@ -697,6 +773,7 @@
                 return;
             }
             preferred.init();
+            tagIndex.prepare(preferred.get());
             if (!observer) observe();
             bar ??= createBar();
             if (!bar.root.isConnected || bar.root.parentElement !== first.parentElement) {

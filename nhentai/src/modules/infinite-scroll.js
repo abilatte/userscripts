@@ -87,7 +87,6 @@
         consecutiveEmptyPages: 0,
         pausedForEmptyPages: false,
         offscreenObserver: null,
-        tagIdBySlugCache: new Map(),
 
         isListPage() {
             if (!Config.get('enableInfiniteScroll')) return false;
@@ -724,7 +723,7 @@
 
         async resolveApiTagId(namespace, slug, requestToken, beforeFetch) {
             const key = `${namespace}:${slug}`;
-            if (this.tagIdBySlugCache.has(key)) return this.tagIdBySlugCache.get(key);
+            if (resolvedTagIds.has(key)) return resolvedTagIds.get(key);
             const currentTag = NhentaiUserscriptBridge.getCurrentTag();
             if (
                 currentTag
@@ -732,20 +731,10 @@
                 && String(currentTag.slug || '') === String(slug)
                 && Number(currentTag.id) > 0
             ) {
-                const tagId = Number(currentTag.id);
-                this.tagIdBySlugCache.set(key, tagId);
-                return tagId;
+                return rememberNhentaiTagId(key, currentTag.id);
             }
-            const payload = await requestNhentaiApiJson(`/api/v2/tags/${encodeURIComponent(namespace)}/${encodeURIComponent(slug)}`, {
-                method: 'GET', beforeFetch
-            });
-            if (!this.isRequestTokenActive(requestToken)) return 0;
-            const tagId = Number(payload?.id || payload?.result?.id || payload?.data?.id || 0);
-            if (tagId > 0) {
-                this.tagIdBySlugCache.set(key, tagId);
-                return tagId;
-            }
-            return 0;
+            const tagId = await requestNhentaiTagId(namespace, slug, beforeFetch);
+            return this.isRequestTokenActive(requestToken) ? tagId : 0;
         },
 
         createRemoveFavoriteButton(gallery, id) {
@@ -1132,6 +1121,22 @@
             this.setStatus('loading');
 
             try {
+                // 首页无分页控件时 page=2 只是推测。短首屏可能在首批列表返回前就触发哨兵。
+                if (!manual && requestUrl === this.deriveImplicitNextUrl() && !this.getNextUrl(contentRoot)
+                    && !this.deriveUserscriptNextUrl() && GalleryMeta.isSinglePageHome) {
+                    const onlyPage = await GalleryMeta.isSinglePageHome();
+                    if (!this.isRequestTokenActive(requestToken)) return;
+                    if (this.nextUrl !== requestUrl || location.href !== initialUrl) {
+                        this.syncStatusByNextUrl();
+                        return;
+                    }
+                    if (onlyPage && !this.getNextUrl(contentRoot) && !this.deriveUserscriptNextUrl()) {
+                        this.nextUrl = '';
+                        this.setStatus('done');
+                        this.disconnectObserver();
+                        return;
+                    }
+                }
                 const target = new URL(requestUrl, location.origin);
                 if (target.origin !== location.origin || !/^https?:$/.test(target.protocol) || target.username || target.password) {
                     throw new Error('Invalid pagination URL');

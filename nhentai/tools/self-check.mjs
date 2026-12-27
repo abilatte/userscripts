@@ -137,6 +137,7 @@ const requiredFiles = [
   'src/modules/favorite-service.js',
   'src/modules/detail-explore.js',
   'src/modules/gallery-blocklist.js',
+  'src/modules/preferred-tag-ids.js',
   'src/modules/gallery-filters.js',
   'src/modules/blocklist-panel.js',
   'src/modules/reader-thumbnails.js',

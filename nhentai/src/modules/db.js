@@ -91,6 +91,7 @@
         revision: 0,
         cnToItem: Object.create(null),
         cnByNs: Object.create(null),
+        dataListeners: new Set(),
         indexReady: false,
         workerListeners: new Set(),
         notifyWorkerState() {
@@ -146,6 +147,7 @@
 
             if (needsFirstInit) {
                 await this.update();
+                if (!this.data.tag) this.dataListeners.forEach(listener => listener());
                 return;
             }
 
@@ -522,11 +524,13 @@
                     if (!key) return;
                     const item = { value: en, namespace: ns, cn };
                     if (!nsMap[key]) nsMap[key] = item;
+                    else (nsMap[key].alternatives ??= []).push(en);
                     if (!map[key]) map[key] = item;
                 });
             });
             this.cnToItem = map;
             this.cnByNs = byNs;
+            this.dataListeners.forEach(listener => listener());
         },
         lookupCnItem(term, nsHint = '', strictNs = false) {
             const key = String(term || '').trim().toLowerCase();

@@ -100,6 +100,12 @@ function install(gm4) {
     const entries = [...document.querySelectorAll('.caption')].map((el,i) => ({
         id:101+i, media_id:String(101+i), english_title:el.textContent, num_pages:500, tag_ids:[29963], tags
     }));
+    if (location.search === '?numeric') {
+        gm.user_settings = JSON.stringify({ enableMetaPersistentCache:false, showPageNumbers:false, previewMode:'off' });
+        gm.nh_preferred_tags_v1 = JSON.stringify(['big breasts']);
+        for (const entry of entries) delete entry.tags;
+        entries[1].tag_ids = [2937, 29963];
+    }
     const landscape = page => page % 7 === 0;
     const pages = Array.from({length:500},(_,i) => ({
         t:'p', w:landscape(i+1)?2100:1500, h:landscape(i+1)?1500:2100
@@ -143,6 +149,7 @@ function install(gm4) {
             const url = new URL(input.url || input, location.href);
             const route = url.pathname;
             stats.requests.push(route + url.search);
+            if (route === '/api/v2/tags/tag/big-breasts') return Response.json({ id:2937 });
             if(route==='/api/v2/galleries/777/favorite'){
                 if(init.method!=='DELETE' || init.credentials!=='same-origin') throw Error('unexpected favorite request');
                 stats.removals=(stats.removals||0)+1;

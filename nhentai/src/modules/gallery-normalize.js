@@ -21,6 +21,7 @@
 
     function normalizeGalleryTagIds(data) {
         const source = Array.isArray(data?.tag_ids) ? data.tag_ids
+            : Array.isArray(data?.tagIds) ? data.tagIds
             : Array.isArray(data?.tags) ? data.tags.map(tag => tag?.id || tag?.tag_id) : null;
         if (!source) return undefined;
         const ids = Array.from(new Set(
@@ -94,7 +95,7 @@
             const meta = entry.galleryId ? { ...entry, blacklisted: galleryBlacklistFlag(entry) } : normalizeGalleryMeta(entry);
             const previous = galleryListMetaCache.get(id);
             // 缺失仅代表这次没有返回，显式的 [] / false 才能清除已有证据。
-            if (!Array.isArray(meta.tag_ids)) meta.tag_ids = previous?.tag_ids;
+            if (!Array.isArray(meta.tag_ids)) meta.tag_ids = Array.isArray(meta.tagIds) ? meta.tagIds : previous?.tag_ids;
             meta.tagIds = meta.tag_ids;
             if (typeof meta.blacklisted !== 'boolean') meta.blacklisted = previous?.blacklisted;
             galleryListMetaCache.set(id, meta);

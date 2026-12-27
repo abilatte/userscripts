@@ -4,10 +4,11 @@
         generation: 0,
         inFlightSignature: '',
         inFlightPromise: null,
+        inFlightTagTargets: null,
         popularInFlightPromise: null,
         popularFetchedAt: 0,
         popularCacheTtlMs: 60 * 1000,
-        tagIdCache: new Map(),
+        tagIdCache: resolvedTagIds,
         failedSignature: '',
         failedAt: 0,
         cacheTtlMs: 20 * 1000,
@@ -53,11 +54,13 @@
 
             const namespaceMatch = pathname.match(/^\/(tag|artist|group|parody|character|language|category)\/([^/]+)\/?$/);
             if (namespaceMatch) {
+                let slug;
+                try { slug = decodeURIComponent(namespaceMatch[2]); } catch { return null; }
                 return {
                     type: 'namespace',
                     signature: `namespace:${namespaceMatch[1]}:${namespaceMatch[2]}:${page}:${sort}`,
                     namespace: namespaceMatch[1],
-                    slug: namespaceMatch[2],
+                    slug,
                     page,
                     sort
                 };
@@ -95,12 +98,9 @@
             return [];
         },
 
-        unwrapObject(payload) {
-            if (!payload || typeof payload !== 'object') return null;
-            if (payload.id) return payload;
-            if (payload.result && typeof payload.result === 'object') return payload.result;
-            if (payload.data && typeof payload.data === 'object') return payload.data;
-            return null;
+        pendingList(signature) {
+            return this.inFlightSignature === signature && this.inFlightGeneration === this.generation
+                ? this.inFlightPromise : null;
         },
 
         hasAllTargets(entry, targetIds = []) {
@@ -159,17 +159,28 @@
             if (!context) return null;
             const entries = NhentaiUserscriptBridge.getCurrentListEntries(context, data);
             if (!entries.length) return null;
+            // 启动时筛选可能先于 Bridge 刷新。缺目标或缺标签的同页种子可先显示，
+            // 但不能推进代次并丢弃正在补齐这些 ID 的列表。完整种子仍优先。
+            if (this.inFlightTagTargets && this.pendingList(context.signature)) {
+                const covered = new Set(entries.filter(entry => normalizeGalleryTagIds(entry)?.length)
+                    .map(entry => String(entry.id || entry.galleryId)));
+                if (this.inFlightTagTargets.some(id => !covered.has(String(id)))) {
+                    return this.storeEntries(context.signature, entries, this.generation);
+                }
+            }
             return this.storeEntries(context.signature, entries);
         },
 
-        async fetchJson(endpoint, session, { passive = false, privateFavorites = false } = {}) {
-            const beforeFetch = () => {
-                assertPageSession(session);
-                if (passive && isViewportNetworkPaused()) {
-                    throw Object.assign(new Error('Passive metadata paused'), { paused: true });
-                }
-                if (RequestQueue.isRateLimited()) throw Object.assign(new Error('Gallery metadata cooldown'), { paused: true });
-            };
+        checkFetch(session, passive, stillNeeded) {
+            assertPageSession(session);
+            if ((passive && isViewportNetworkPaused()) || (stillNeeded && !stillNeeded())) {
+                throw Object.assign(new Error('Passive metadata paused'), { paused: true });
+            }
+            if (RequestQueue.isRateLimited()) throw Object.assign(new Error('Gallery metadata cooldown'), { paused: true });
+        },
+
+        async fetchJson(endpoint, session, { passive = false, privateFavorites = false, stillNeeded } = {}) {
+            const beforeFetch = () => this.checkFetch(session, passive, stillNeeded);
             beforeFetch();
             if (privateFavorites) return requestPrivateFavoritesPage(endpoint, session, { beforeFetch });
             const payload = await requestNhentaiApiJson(endpoint, { method: 'GET', beforeFetch });
@@ -177,30 +188,25 @@
             return payload;
         },
 
-        async resolveNamespaceTagId(context, session, passive) {
+        async resolveNamespaceTagId(context, session, passive, stillNeeded) {
             const key = `${context.namespace}:${context.slug}`;
             if (this.tagIdCache.has(key)) return this.tagIdCache.get(key);
             const userscriptTagId = NhentaiUserscriptBridge.getCurrentTagId(context);
-            if (userscriptTagId > 0) {
-                this.tagIdCache.set(key, userscriptTagId);
-                return userscriptTagId;
-            }
-            const endpoint = `/api/v2/tags/${context.namespace}/${context.slug}`;
-            const payload = await this.fetchJson(endpoint, session, { passive });
-            const tagInfo = this.unwrapObject(payload);
-            const tagId = Number(tagInfo?.id || 0);
-            if (tagId > 0) {
-                this.tagIdCache.set(key, tagId);
-                return tagId;
-            }
-            return 0;
+            if (userscriptTagId > 0) return rememberNhentaiTagId(key, userscriptTagId);
+            const beforeFetch = () => this.checkFetch(session, passive, stillNeeded);
+            beforeFetch();
+            const tagId = await requestNhentaiTagId(context.namespace, context.slug, beforeFetch);
+            assertPageSession(session);
+            return tagId;
         },
 
-        async fetchPageEntries(context, session = currentPageSession(), passive = false) {
-            if (!context) return [];
-            const fetchList = async endpoint => this.unwrapList(await this.fetchJson(endpoint, session, {
-                passive, privateFavorites: context.type === 'favorites'
-            }));
+        async fetchPageEntries(context, session = currentPageSession(), passive = false, stillNeeded) {
+            const fetchList = async endpoint => {
+                const payload = await this.fetchJson(endpoint, session, {
+                    passive, stillNeeded, privateFavorites: context.type === 'favorites'
+                });
+                return { entries: this.unwrapList(payload), numPages: Number(payload?.num_pages) };
+            };
             if (context.type === 'home') {
                 return fetchList(`/api/v2/galleries?page=${context.page}`);
             }
@@ -215,12 +221,12 @@
                 return fetchList(`/api/v2/favorites?q=${query}&sort=${sort}&page=${context.page}`);
             }
             if (context.type === 'namespace') {
-                const tagId = await this.resolveNamespaceTagId(context, session, passive);
-                if (!tagId) return [];
+                const tagId = await this.resolveNamespaceTagId(context, session, passive, stillNeeded);
+                if (!tagId) return { entries: [] };
                 const sort = encodeURIComponent(context.sort || 'date');
                 return fetchList(`/api/v2/galleries/tagged?tag_id=${tagId}&sort=${sort}&page=${context.page}`);
             }
-            return [];
+            return { entries: [] };
         },
 
         storeInlineEntries(entries = [], byId = null) {
@@ -281,7 +287,7 @@
             return request;
         },
 
-        async ensureContextEntries(targetIds = [], { passive = false } = {}) {
+        async ensureContextEntries(targetIds = [], { passive = false, requireTagIds = false, stillNeeded } = {}) {
             const session = currentPageSession();
             const sessionGeneration = session.generation;
             const context = this.getContext();
@@ -296,7 +302,12 @@
             // 未验主或上次校验失败时，缺项必须走私人列表入口，不能用旧种子跳过核实。
             const needsVerification = privateFavorites && this.blocksPassiveDetail(session, true);
             const cachedEntry = needsVerification ? null : this.getActiveEntry(context.signature);
-            if (!needsVerification) {
+            if (requireTagIds) {
+                // 筛选已读过 Bridge。只有标题和页数的种子不能代替标签列表。
+                if (this.isFresh(cachedEntry) && targetIds.every(id => cachedEntry.byId.get(String(id))?.meta.tag_ids?.length)) {
+                    return cachedEntry;
+                }
+            } else if (!needsVerification) {
                 if (this.isFresh(cachedEntry) && this.hasAllTargets(cachedEntry, targetIds)) return cachedEntry;
                 // 当前页列表已就绪时缺失的 id 不属于这一页，重复请求同一页也拿不到。
                 const seededEntry = this.seedFromUserscriptContext(context);
@@ -304,17 +315,27 @@
                 if (this.isFresh(cachedEntry)) return cachedEntry;
             }
             if (RequestQueue.isRateLimited() || (passive && isViewportNetworkPaused())) return cachedEntry;
-            if (this.inFlightPromise && this.inFlightSignature === context.signature
-                && this.inFlightGeneration === this.generation) return this.inFlightPromise;
+            const pending = this.pendingList(context.signature);
+            if (pending) {
+                if (requireTagIds) this.inFlightTagTargets = targetIds;
+                return pending;
+            }
 
             RuntimeMetrics.pageListFetch++;
             const generation = ++this.generation;
+            const route = routeRefreshGeneration;
             this.inFlightGeneration = generation;
-            const requestPromise = this.fetchPageEntries(context, session, passive)
-                .then(entries => {
+            this.inFlightTagTargets = requireTagIds ? targetIds : null;
+            const requestPromise = this.fetchPageEntries(context, session, passive, stillNeeded)
+                .then(({ entries, numPages }) => {
                     if (currentPageSession().generation !== sessionGeneration) return null;
                     if (privateFavorites && this.isPrivateAccessBlocked(session)) return null;
-                    return this.storeEntries(context.signature, entries, generation);
+                    const entry = this.storeEntries(context.signature, entries, generation);
+                    if (entry && route === routeRefreshGeneration && Number.isSafeInteger(numPages) && numPages > 0) {
+                        entry.numPages = numPages;
+                        entry.paginationRoute = route;
+                    }
+                    return entry;
                 })
                 .catch(error => {
                     if (privateFavorites && !error.paused && !error.accountChanged) session.privateFavoritesBlocked = true;
@@ -333,6 +354,7 @@
                 })
                 .finally(() => {
                     if (this.inFlightPromise === requestPromise) {
+                        this.inFlightTagTargets = null;
                         this.inFlightSignature = '';
                         this.inFlightPromise = null;
                     }
@@ -437,6 +459,7 @@
         PageMetaResolver.activeEntry = null;
         PageMetaResolver.activeSignature = '';
         PageMetaResolver.inFlightPromise = null;
+        PageMetaResolver.inFlightTagTargets = null;
         PageMetaResolver.inFlightSignature = '';
         PageMetaResolver.popularInFlightPromise = null;
         PageMetaResolver.popularFetchedAt = 0;

@@ -57,6 +57,26 @@
             if (typeof PrefetchManager !== 'undefined') PrefetchManager.pruneDetached();
         },
 
+        knownTagId(key) {
+            return PageMetaResolver.tagIdCache.get(key);
+        },
+
+        // 仅补当前页列表，不走单本详情、热门列表或视口预取。
+        prewarmListTags(ids, stillNeeded) {
+            if (!ids.length || isViewportNetworkPaused() || RequestQueue.isRateLimited()) return;
+            return PageMetaResolver.ensureContextEntries(ids, { passive: true, requireTagIds: true, stillNeeded });
+        },
+
+        // 只复用首页已有请求，不能为了判断是否翻页主动抓取列表。
+        async isSinglePageHome() {
+            const context = PageMetaResolver.getContext();
+            if (context?.type !== 'home' || context.page !== 1) return false;
+            const pending = PageMetaResolver.pendingList(context.signature);
+            if (pending) await pending;
+            const entry = PageMetaResolver.getActiveEntry(context.signature);
+            return entry?.numPages === 1 && entry.paginationRoute === routeRefreshGeneration;
+        },
+
         // 分页、列表和详情共用一个截止时间，调用方不持有队列或时钟。
         getRateLimitRemainingMs() {
             if (typeof RequestQueue !== 'undefined') return RequestQueue.getRateLimitRemainingMs();

@@ -210,7 +210,7 @@ function captureCovers({ document, stats, $ }, broken = new Set()) {
     return { loads, show };
 }
 
-async function tab(gm4, gm, lang = 'zh', { locks, noListener = false } = {}) {
+async function tab(gm4, gm, lang = 'zh', { locks, noListener = false, liveMeta = false } = {}) {
     const document = new Element('document');
     document.cookie = '';
     document.documentElement = document.appendChild(new Element('html'));
@@ -223,7 +223,7 @@ async function tab(gm4, gm, lang = 'zh', { locks, noListener = false } = {}) {
     grid.append(...cards);
     const events = new Map();
     const window = new EventTarget();
-    window.location = new URL('https://local.invalid/');
+    window.location = new URL(liveMeta ? 'https://nhentai.net/' : 'https://local.invalid/');
     window.scrollTo = () => {};
     const stats = { requests: 0, urls: [], refreshes: 0, timers: [], warnings: [] };
     const network = url => {
@@ -251,7 +251,7 @@ async function tab(gm4, gm, lang = 'zh', { locks, noListener = false } = {}) {
             unobserve() {}
             disconnect() {}
         },
-        window, document, location: window.location, AbortController, Event, URL, queueMicrotask, requestAnimationFrame: fn => fn(),
+        window, document, location: window.location, AbortController, Event, URL, URLSearchParams, queueMicrotask, requestAnimationFrame: fn => fn(),
         history: { replaceState(_, __, href) { window.location.href = new URL(href, window.location).href; } },
         console: { ...console, warn: (...args) => stats.warnings.push(args) },
         setTimeout(fn, delay) {
@@ -285,7 +285,13 @@ async function tab(gm4, gm, lang = 'zh', { locks, noListener = false } = {}) {
     const modules = ['gm-compat', 'reader-policy', 'config-foundation', 'core-cache', 'dom-utils',
         'cdn-utils', 'styles-utils', 'tag-aliases', 'settings-navbar', 'settings-modal', 'detail-blacklist',
         'gallery-normalize', 'gallery-runtime-bridge', 'reader-progress',
-        'infinite-scroll', 'gallery-blocklist', 'gallery-filters', 'blocklist-panel', 'detail-explore'];
+        'infinite-scroll', 'gallery-blocklist', 'preferred-tag-ids', 'gallery-filters', 'blocklist-panel', 'detail-explore'];
+    if (liveMeta) {
+        delete env.NhentaiUserscriptBridge;
+        delete env.GalleryMeta;
+        modules.push('nhentai-bridge', 'gallery-meta-core', 'gallery-meta-transport', 'gallery-meta-queue-policy',
+            'gallery-meta-resolver', 'gallery-meta-request-queue', 'gallery-meta-viewport', 'gallery-meta');
+    }
     for (const name of modules) vm.runInContext(source(name), env, { filename: name + '.js' });
     const api = vm.runInContext('({ GMCompat, Config, TagAliases, SettingsModal, GalleryBlocklist, GalleryFilters, GalleryRuntimeBridge, SiteBlacklist, InfiniteScroll, '
         + 'ReadingLibrary, ReadingModeStorage, OverlayScrollLock, remember: entries => rememberGalleryListEntries(entries), runLanguageFilter, '
@@ -293,7 +299,10 @@ async function tab(gm4, gm, lang = 'zh', { locks, noListener = false } = {}) {
     await api.GMCompat.init();
     api.Config.load();
     Object.assign(api.Config.settings, { settingsLanguage: lang, langFilter: [], enableFullBlacklistHide: true });
-    api.remember([
+    if (liveMeta) {
+        api.meta = vm.runInContext('GalleryMeta', env);
+        Object.assign(api.Config.settings, { showPageNumbers: false, previewMode: 'off' });
+    } else api.remember([
         { id: 11, num_pages: 19, tags: [{ name: 'ocean' }] },
         { id: 22, num_pages: 40, tags: [{ name: 'sky', id: 7 }] },
         { id: 33, num_pages: 100, tags: [{ name: 'moon' }] }
@@ -310,6 +319,502 @@ async function tab(gm4, gm, lang = 'zh', { locks, noListener = false } = {}) {
     const deliver = (key, value) => events.get(key)(key, undefined, value, true);
     return { ...api, scope: env, document, grid, cards, stats, window, remote, deliver, $: sel => document.querySelector(sel),
         visible: () => cards.map(node => !!node.offsetParent) };
+}
+
+const tagIdsKey = 'nh_preferred_tag_ids_v1';
+const bigEndpoint = '/api/v2/tags/tag/big-breasts';
+const star = node => node.querySelector('.nh-preferred-badge')?.textContent;
+
+async function numericList(gm = {}, gm4 = false) {
+    const env = await tab(gm4, gm);
+    const { scope, grid, Config } = env;
+    Config.settings.showPageNumbers = false;
+    const list = [card(51, 'A', '2937 29963'), card(52, 'B'), card(53, 'C', '12227'), card(54, 'D')];
+    list[1].dataset.nhTagIds = '2937';
+    grid.append(...list);
+    const requests = [];
+    scope.fetch = async (url, options) => {
+        const path = new URL(url).pathname;
+        requests.push(path);
+        assert.equal(options.method, 'GET');
+        return Response.json({ id: 2937 });
+    };
+    return { ...env, list, requests, filters: env.GalleryFilters };
+}
+
+{
+    const { filters, scope, list, grid, $, runLanguageFilter, stats, remember } = await numericList();
+    const response = Promise.withResolvers();
+    const paths = [];
+    scope.fetch = url => { paths.push(new URL(url).pathname); return response.promise; };
+    await filters.setPreferredTags('Big Breasts');
+    filters.change({ onlyPreferred: true });
+    runLanguageFilter();
+    await tick();
+    assert.match($('#nh-filter-panel').querySelector('small').textContent, /正在解析/);
+    assert(list.every(node => node.offsetParent));
+    assert.deepEqual(paths, [bigEndpoint]);
+    response.resolve(Response.json({ id: 2937 }));
+    await tick();
+    assert.deepEqual(list.map(star), ['★', '★', undefined, undefined]);
+    assert.deepEqual(list.map(node => !!node.offsetParent), [true, true, false, true]);
+    const appended = [card(55, 'E'), card(56, 'F'), card(57, 'G', '1,2937')];
+    grid.append(...appended);
+    remember([{ id: 55, tag_ids: [2937] }, { id: 56, tagIds: ['2937'] }]);
+    runLanguageFilter(appended);
+    assert.deepEqual(appended.map(star), ['★', '★', '★']);
+    remember([{ id: 54, tag_ids: [9] }]);
+    await tick();
+    assert(!list[3].offsetParent);
+    assert.deepEqual(paths, [bigEndpoint]);
+    assert.equal(stats.requests + stats.refreshes, 0);
+    pass('偏好 ID · 未悬停数字卡、单飞、追加页、未知卡补齐、零详情请求');
+}
+
+{
+    const gm = {};
+    const env = await numericList(gm, true);
+    const db = vm.runInContext(source('db') + '\nDB', env.scope);
+    await env.filters.setPreferredTags('巨乳');
+    await tick();
+    assert.deepEqual(env.requests, []);
+    db.data = { female: { 'big breasts': '巨乳' } };
+    db.rebuildCnIndex();
+    await tick();
+    await env.GMCompat.flush();
+    assert.deepEqual(env.requests, [bigEndpoint]);
+    assert.equal(star(env.list[0]), '★');
+    assert(JSON.parse(gm[tagIdsKey]).some(row => row.id === '2937'));
+    const second = await numericList(gm, true);
+    second.scope.DB = { data: db.data };
+    second.runLanguageFilter();
+    await tick();
+    assert.equal(star(second.list[1]), '★');
+    assert.deepEqual(second.requests, []);
+    assert.equal(second.stats.requests, 0);
+    pass('偏好 ID · GM4 冷启动等待词库、中文反查与跨页面缓存命中');
+}
+
+{
+    const { filters, list, requests, remember, scope, runLanguageFilter, stats } = await numericList();
+    await filters.setPreferredTags('chinese');
+    filters.change({ onlyPreferred: true });
+    assert.equal(star(list[0]), '★');
+    assert(!list[2].offsetParent);
+    list[2].dataset.tags = '35762';
+    remember([{ id: 88, tags: [{ id: 35762, name: 'sole female' }] }]);
+    await filters.setPreferredTags('sole female');
+    assert.equal(star(list[2]), '★');
+    await filters.setPreferredTags('天空');
+    list[2].dataset.tags = '7';
+    runLanguageFilter();
+    assert.equal(star(list[2]), '★');
+    scope.GalleryMeta.knownTagId = key => key === 'artist:test-name' ? 2937 : undefined;
+    await filters.setPreferredTags('test name');
+    assert.equal(star(list[0]), '★');
+    await tick();
+    assert.deepEqual(requests, []);
+    assert.equal(stats.requests, 0);
+    pass('偏好 ID · 内置语言、详情标签、译名和页面标签缓存被动学习');
+}
+
+for (const ns of ['artist', 'parody']) {
+    const { $, list, requests, scope, GMCompat } = await numericList();
+    scope.DB = { indexReady: true, workerListeners: new Set(), ensureWorker() {},
+        search: async () => [{ namespace: ns, value: 'blue moon', cn: '蓝月' }] };
+    $('.nh-filter-toggle').click();
+    const input = $('.nh-preference-field input');
+    input.focus();
+    input.value = '蓝';
+    input.dispatchEvent(new Event('input'));
+    await new Promise(resolve => setTimeout(resolve, 220));
+    $('.nh-pref-suggestion-box').firstChild.click();
+    await GMCompat.flush();
+    await tick();
+    assert.deepEqual(requests, ['/api/v2/tags/' + ns + '/blue-moon']);
+    assert.equal(star(list[0]), '★');
+    pass('偏好 ID · 联想选中 ' + ns + ' 仅查询确切命名空间');
+}
+
+{
+    const gm = {};
+    const { filters, scope, list, $, GMCompat } = await numericList(gm);
+    let calls = 0;
+    scope.fetch = async () => { calls++; return new Response(null, { status: 404 }); };
+    await filters.setPreferredTags('missing title');
+    filters.change({ onlyPreferred: true });
+    await tick();
+    await GMCompat.flush();
+    assert.equal(calls, 1);
+    assert(list[2].offsetParent);
+    assert.match($('#nh-filter-panel').querySelector('small').textContent, /仅按标题/);
+    const second = await numericList(gm);
+    second.runLanguageFilter();
+    await tick();
+    assert.deepEqual(second.requests, []);
+    const rows = JSON.parse(gm[tagIdsKey]);
+    rows[0].at -= 86400001;
+    const expired = await numericList({ ...gm, [tagIdsKey]: JSON.stringify(rows) });
+    expired.runLanguageFilter();
+    await tick();
+    assert.deepEqual(expired.requests, ['/api/v2/tags/tag/missing-title']);
+    pass('偏好 ID · 404 负缓存保留未知卡，24 小时过期后重试');
+}
+
+{
+    const gm = {};
+    const { filters, scope, list, requests, stats, runLanguageFilter, GMCompat } = await numericList(gm);
+    await filters.setPreferredTags('无对应译名');
+    await tick();
+    assert.deepEqual(requests, []);
+    const fetch = scope.fetch;
+    scope.fetch = async () => { throw new Error('offline'); };
+    await filters.setPreferredTags('big breasts');
+    filters.change({ onlyPreferred: true });
+    await tick();
+    assert(list[2].offsetParent && !gm[tagIdsKey]);
+    const now = Date.now() + 31000;
+    scope.Date = class extends Date { static now() { return now; } };
+    scope.fetch = fetch;
+    stats.reject = tagIdsKey;
+    runLanguageFilter();
+    await tick();
+    await GMCompat.flush();
+    assert.deepEqual(requests, [bigEndpoint]);
+    assert(!gm[tagIdsKey]);
+    assert.equal(star(list[0]), '★');
+    assert(!list[2].offsetParent);
+    pass('偏好 ID · 无映射中文零请求、断网不写负缓存、存储拒写仍可匹配');
+}
+
+{
+    const { scope, filters, remember, requests, list } = await numericList();
+    remember([{ id: 99, tags: [{ name: 'big breasts', type: 'tag', id: 2937 }] }]);
+    scope.DB = { data: { mixed: { 'big breasts': '巨乳' }, artist: { 'silver wind': '银风' } } };
+    await filters.setPreferredTags('巨乳');
+    assert.equal(star(list[0]), '★');
+    assert.deepEqual(requests, []);
+    await filters.setPreferredTags('银风');
+    await tick();
+    assert.deepEqual(requests, ['/api/v2/tags/artist/silver-wind']);
+    pass('偏好 ID · 先学习英文后获得中文映射，词库限定作者命名空间');
+}
+
+{
+    const { scope, filters, runLanguageFilter, list } = await numericList();
+    const timers = [];
+    let now = Date.now(), until = now + 700, notes = 0, calls = 0;
+    scope.Date = class extends Date { static now() { return now; } };
+    const original = scope.setTimeout;
+    scope.setTimeout = (fn, ms) => [700, 900, 250].includes(ms) ? timers.push({ fn, ms }) : original(fn, ms);
+    const advance = async ms => {
+        assert.deepEqual(timers.map(t => t.ms), [ms]);
+        now += ms;
+        timers.shift().fn();
+        await tick();
+    };
+    scope.GalleryMeta.getRateLimitRemainingMs = () => Math.max(0, until - now);
+    scope.GalleryMeta.noteRateLimit = () => { notes++; until = now + 900; };
+    scope.fetch = async () => ++calls === 1 ? new Response(null, { status: 429 }) : Response.json({ id: 2937 });
+    await filters.setPreferredTags(Array.from({ length: 50 }, (_, i) => 'word ' + i));
+    await tick();
+    assert.equal(calls, 0);
+    await advance(700);
+    runLanguageFilter();
+    assert.equal(calls, 1);
+    assert.equal(notes, 1);
+    await advance(900);
+    assert.equal(star(list[0]), '★');
+    for (let i = 1; i < 20; i++) await advance(250);
+    assert.equal(calls, 21);
+    assert.deepEqual(timers, []);
+    filters.change({ onlyPreferred: true });
+    assert(list[2].offsetParent);
+    pass('偏好 ID · 共享冷却、429 仅计一次、串行间隔、最多 20 个词');
+}
+
+{
+    const { scope, filters, list, runLanguageFilter, remember, stats } = await numericList();
+    const pages = [];
+    scope.GalleryMeta.prewarmListTags = ids => {
+        pages.push([...ids]);
+        remember([{ id: 54, tag_ids: [29963] }]);
+    };
+    runLanguageFilter();
+    assert.deepEqual(pages, []);
+    await filters.setPreferredTags('chinese');
+    runLanguageFilter();
+    await tick();
+    assert.deepEqual(pages, [['44', '54']]);
+    assert.equal(star(list[3]), '★');
+    scope.location.pathname = '/search/';
+    filters.change({ onlyPreferred: true });
+    runLanguageFilter();
+    assert.equal(pages.length, 1);
+    assert.equal(stats.requests, 0);
+    pass('偏好 ID · 关闭页数角标后整页仅预热一次，无偏好和筛选暂停时不预热');
+}
+
+// 在同一 VM 里运行实际 Bridge、列表解析、凭据等待和共享冷却，只替换网络。
+{
+    const { scope, cards, GalleryFilters: filters, runLanguageFilter } = await tab(false, {}, 'zh', { liveMeta: true });
+    scope.location.pathname = '/tag/sky/';
+    const paths = [], response = Promise.withResolvers();
+    scope.fetch = async url => {
+        const path = new URL(url).pathname;
+        paths.push(path);
+        if (path === '/api/v2/tags/tag/sky') return response.promise;
+        return Response.json({ result: [{ id: 44, tag_ids: [2937] }] });
+    };
+    cards[0].dataset.tags = '2937';
+    await filters.setPreferredTags('sky');
+    runLanguageFilter();
+    await tick();
+    assert.deepEqual(paths, ['/api/v2/tags/tag/sky']);
+    response.resolve(Response.json({ id: 2937 }));
+    await tick();
+    assert.deepEqual(paths, ['/api/v2/tags/tag/sky', '/api/v2/galleries/tagged']);
+    assert.equal(star(cards[0]), '★');
+    assert.equal(star(cards[3]), '★');
+    pass('偏好 ID · /tag/sky/ 混合卡片与列表预热共用一次标签请求');
+}
+
+async function skyPagination() {
+    const env = await tab(false, {}, 'zh', { liveMeta: true });
+    const { scope, InfiniteScroll: scroll } = env;
+    scope.location.pathname = '/tag/sky/';
+    const paths = [];
+    scope.fetch = async url => {
+        const { pathname, searchParams } = new URL(url);
+        paths.push(pathname);
+        if (pathname === '/api/v2/tags/tag/sky') return Response.json({ id: 2937 });
+        assert.equal(pathname, '/api/v2/galleries/tagged');
+        assert.equal(searchParams.get('tag_id'), '2937');
+        return Response.json({ result: [{ id: Number(searchParams.get('page')), tag_ids: [2937] }] });
+    };
+    const next = () => scroll.fetchNextPageViaApi('/tag/sky/?page=2', scroll.createRequestToken());
+    return { ...env, paths, next };
+}
+
+{
+    const { scope, Config, paths, next } = await skyPagination();
+    const credentials = Promise.withResolvers();
+    Config.refreshCredentials = () => credentials.promise;
+    let active = true;
+    const cancelled = Object.assign(new Error('Preference cleared'), { paused: true });
+    const first = scope.requestNhentaiTagId('tag', 'sky', () => { if (!active) throw cancelled; });
+    const page = next();
+    active = false;
+    assert.deepEqual(paths, []);
+    credentials.resolve();
+    const [a, b] = await Promise.allSettled([first, page]);
+    assert.equal(a.status, 'rejected');
+    assert.equal(a.reason, cancelled);
+    assert.equal(b.status, 'fulfilled');
+    assert.equal(b.value.entries[0].id, 2);
+    assert.deepEqual(paths, ['/api/v2/tags/tag/sky', '/api/v2/galleries/tagged']);
+    pass('共享标签 · 等待凭据时首个调用方取消，后加入的分页仍能成功');
+}
+
+{
+    const { scope, paths, next } = await skyPagination();
+    const errors = [new Error('Preference cleared'), new Error('Stale pagination')];
+    const results = await Promise.allSettled(errors.map(error =>
+        scope.requestNhentaiTagId('tag', 'sky', () => { throw error; })));
+    results.forEach((result, i) => {
+        assert.equal(result.status, 'rejected');
+        assert.equal(result.reason, errors[i]);
+    });
+    assert.deepEqual(paths, []);
+    assert.equal((await next()).entries[0].id, 2);
+    assert.deepEqual(paths, ['/api/v2/tags/tag/sky', '/api/v2/galleries/tagged']);
+    pass('共享标签 · 全部取消时各自收到原错误，零请求且不阻塞后续分页');
+}
+
+{
+    const { scope, paths } = await skyPagination();
+    const sent = Promise.withResolvers(), response = Promise.withResolvers();
+    scope.fetch = url => {
+        paths.push(new URL(url).pathname);
+        sent.resolve();
+        return response.promise;
+    };
+    const lookup = scope.requestNhentaiTagId('tag', 'sky');
+    await sent.promise;
+    const late = scope.requestNhentaiTagId('tag', 'sky', () => { throw new Error('Stale request'); });
+    response.resolve(Response.json({ result: { id: 2937 } }));
+    await assert.rejects(late, /Stale request/);
+    assert.equal(await lookup, 2937);
+    assert.equal(await scope.requestNhentaiTagId('tag', 'sky'), 2937);
+    assert.deepEqual(paths, ['/api/v2/tags/tag/sky']);
+    pass('共享标签 · 发出请求后加入的调用方仍独立检查，成功结果可复用');
+}
+
+for (const source of ['列表预热', '偏好解析']) {
+    const { cards, meta, GalleryFilters: filters, paths, next } = await skyPagination();
+    if (source === '列表预热') {
+        await meta.prewarmListTags(['44']);
+        assert.deepEqual(paths, ['/api/v2/tags/tag/sky', '/api/v2/galleries/tagged']);
+    } else {
+        // 全部卡片已有数字 ID，只有偏好解析会查询标签。
+        cards[3].dataset.tags = '2937';
+        await filters.setPreferredTags('sky');
+        await tick();
+        assert.equal(star(cards[3]), '★');
+        assert.deepEqual(paths, ['/api/v2/tags/tag/sky']);
+    }
+    const page = await next();
+    assert.equal(page.entries[0].id, 2);
+    assert.equal(paths.filter(path => path === '/api/v2/tags/tag/sky').length, 1);
+    assert.equal(meta.knownTagId('tag:sky'), 2937);
+    pass('共享标签 · ' + source + '结束后分页复用已解析 ID');
+}
+
+{
+    const env = await tab(false, {}, 'zh', { liveMeta: true });
+    const { scope, meta, cards, GalleryFilters: filters, runLanguageFilter } = env;
+    const response = Promise.withResolvers(), paths = [];
+    scope.fetch = url => { paths.push(new URL(url).search); return response.promise; };
+    await filters.setPreferredTags('chinese');
+    await tick();
+    assert.deepEqual(paths, ['?page=1']);
+    const onlyPage = meta.isSinglePageHome();
+    // 模拟同步初始化阶段在列表请求之后再次注入不含标签的 Bridge 数据。
+    scope.window.nhentai_data_v1 = { page: 'homepage', galleries: [{ id: 44, num_pages: 20 }] };
+    meta.refresh();
+    runLanguageFilter();
+    response.resolve(Response.json({ result: [{ id: 44, num_pages: 20, tag_ids: [29963] }], num_pages: 1 }));
+    assert.equal(await onlyPage, true);
+    await tick();
+    assert.equal(cards[3].dataset.nhTagIds, '29963');
+    assert.equal(star(cards[3]), '★');
+    assert.deepEqual(paths, ['?page=1']);
+    pass('偏好 ID · 不完整 Bridge 种子不覆盖同页在途标签，首页复用总页数');
+}
+
+{
+    const { scope, meta, GalleryFilters: filters, runLanguageFilter, grid, stats } = await tab(false, {}, 'zh', { liveMeta: true });
+    let now = Date.now();
+    scope.Date = class extends Date { static now() { return now; } };
+    const requests = [];
+    scope.fetch = async url => {
+        requests.push(new URL(url).pathname);
+        return new Response(null, { status: 429, headers: { 'Retry-After': '2' } });
+    };
+    await filters.setPreferredTags('chinese');
+    await tick();
+    assert(meta.getRateLimitRemainingMs() >= 2000);
+    assert(!stats.timers.includes(2000), '429 不得安排列表重试');
+    for (let i = 0; i < 3; i++) {
+        now += 10000;
+        envRemount();
+        await tick();
+    }
+    function envRemount() {
+        grid.parentElement.querySelector('#nh-gallery-filters').remove();
+        filters.cleanup();
+        runLanguageFilter();
+    }
+    assert.deepEqual(requests, ['/api/v2/galleries']);
+    scope.location.pathname = '/search/';
+    runLanguageFilter();
+    await tick();
+    now += 10000;
+    runLanguageFilter();
+    await tick();
+    assert.deepEqual(requests, ['/api/v2/galleries', '/api/v2/search']);
+    pass('偏好 ID · 持续 429 时冷却结束、同页重挂载均不重试，换页仅一次');
+}
+
+{
+    const { scope, Config, GalleryFilters: filters, stats } = await tab(false, {}, 'zh', { liveMeta: true });
+    const wait = Promise.withResolvers();
+    let checks = 0;
+    Config.refreshCredentials = () => { checks++; return wait.promise; };
+    await filters.setPreferredTags('english');
+    await tick();
+    assert.equal(checks, 1);
+    await filters.setPreferredTags('');
+    wait.resolve();
+    await tick();
+    assert.deepEqual(stats.urls, []);
+    pass('偏好 ID · 等待凭据期间清空偏好，实际发送前取消预热');
+}
+
+{
+    const { scope, list, filters, requests } = await numericList();
+    const db = vm.runInContext(source('db') + '\nDB', scope);
+    db.data = { tag: { 'blue sky': '晴空', 'clear sky': '晴空' } };
+    db.rebuildCnIndex();
+    scope.fetch = async url => {
+        requests.push(new URL(url).pathname);
+        return Response.json({ id: requests.length === 1 ? 2937 : 12227 });
+    };
+    await filters.setPreferredTags('晴空');
+    filters.change({ onlyPreferred: true });
+    await tick();
+    assert.equal(star(list[0]), '★');
+    assert(list[2].offsetParent && !star(list[2]), '另一候选未完成时不能隐藏');
+    await new Promise(resolve => setTimeout(resolve, 310));
+    assert.equal(star(list[2]), '★');
+    assert.deepEqual(requests, ['/api/v2/tags/tag/blue-sky', '/api/v2/tags/tag/clear-sky']);
+    pass('偏好 ID · 一个译名的多个站内标签全部参与匹配');
+}
+
+{
+    const now = Date.now();
+    const rows = Array.from({ length: 500 }, (_, i) => ({ key: 'tag:old-' + i, id: String(i + 1), at: now }));
+    const gm = { [tagIdsKey]: JSON.stringify(rows) };
+    const { filters, GMCompat, requests } = await numericList(gm);
+    await filters.setPreferredTags('big breasts');
+    await tick();
+    await GMCompat.flush();
+    const stored = JSON.parse(gm[tagIdsKey]);
+    assert.equal(stored.length, 500);
+    assert.equal(stored[0].key, 'tag:old-1');
+    assert.equal(stored.at(-1).key, 'tag:big-breasts');
+    stored.at(-1).at = now - 30 * 86400000;
+    const fresh = await numericList({ [tagIdsKey]: JSON.stringify(stored) });
+    await fresh.filters.setPreferredTags('big breasts');
+    await tick();
+    assert.deepEqual(requests, [bigEndpoint]);
+    assert.deepEqual(fresh.requests, [bigEndpoint]);
+    pass('偏好 ID · 500 条缓存淘汰最早记录，正缓存 30 天过期');
+}
+
+{
+    const gm = {};
+    const { filters, scope, GMCompat, list } = await numericList(gm);
+    scope.fetch = async () => new Response(null, { status: 503 });
+    await filters.setPreferredTags('big breasts');
+    filters.change({ onlyPreferred: true });
+    await tick();
+    await GMCompat.flush();
+    assert(list[2].offsetParent && !gm[tagIdsKey]);
+    const fresh = await numericList(gm);
+    fresh.runLanguageFilter();
+    await tick();
+    assert.deepEqual(fresh.requests, [bigEndpoint]);
+    pass('偏好 ID · 503 不持久化，后续页面可以重新请求');
+}
+
+{
+    const { scope, filters, requests } = await numericList();
+    const timer = {}, original = scope.setTimeout, cancel = scope.clearTimeout;
+    let scheduled = 0, cancelled = 0;
+    scope.setTimeout = (fn, ms) => {
+        if (ms !== 12345) return original(fn, ms);
+        scheduled++;
+        return timer;
+    };
+    scope.clearTimeout = task => task === timer ? cancelled++ : cancel(task);
+    scope.GalleryMeta.getRateLimitRemainingMs = () => 12345;
+    await filters.setPreferredTags('big breasts');
+    filters.cleanup();
+    assert.equal(scheduled, 1);
+    assert.equal(cancelled, 1);
+    assert.deepEqual(requests, []);
+    pass('偏好 ID · 离开列表释放解析冷却定时器');
 }
 
 {
@@ -1865,12 +2370,24 @@ async function browserCheck() {
             await page.route('**/*', route => {
                 const url = new URL(route.request().url());
                 if (url.pathname === '/bundle.js') return route.fulfill({ contentType: 'application/javascript', body: bundle });
+                if (url.search === '?numeric') return route.fulfill({ contentType: 'text/html', body: fixture() });
                 if (url.pathname === '/') return route.fulfill({ contentType: 'text/html', body: fixture()
                     .replace('enableMetaPersistentCache:false, langFilter', "enableMetaPersistentCache:false, previewMode:'inline', langFilter")
                     .replace('aspect-ratio:5/7', 'height:460px') });
                 if (url.pathname === '/user/favorites') return route.fulfill({ contentType: 'text/html', body: favoritesFixture() });
                 return route.abort();
             });
+            await page.goto('https://local.invalid/?numeric');
+            await page.waitForSelector('.nh-preferred-badge');
+            await page.click('.nh-filter-toggle');
+            await page.getByLabel('仅看命中').check();
+            assert.equal(await page.locator('.gallery:visible').count(), 1);
+            assert.equal(await page.locator('.gallery:visible a.cover').getAttribute('href'), '/g/102/');
+            assert.equal(await page.locator('.nh-page-number').count(), 0);
+            assert.deepEqual(await page.evaluate(() => lab.requests.filter(r => /\/(galleries|gallery|tags)[/?]/.test(r))),
+                ['/api/v2/galleries?page=1', bigEndpoint]);
+            assert.deepEqual(await page.evaluate(() => lab.errors), []);
+            pass('Chrome ' + width + ' · 页数关闭、一次列表与一次标签请求、零详情筛选');
             await page.goto('https://local.invalid/user/favorites');
             const card = page.locator('.gallery:has(a.cover[href="/g/102/"])'); // 夹具已有进度 7/500。
             const block = card.locator('.nh-block-gallery-btn');

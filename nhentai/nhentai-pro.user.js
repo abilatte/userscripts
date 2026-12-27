@@ -2720,6 +2720,7 @@
 
     function normalizeGalleryTagIds(data) {
         const source = Array.isArray(data?.tag_ids) ? data.tag_ids
+            : Array.isArray(data?.tagIds) ? data.tagIds
             : Array.isArray(data?.tags) ? data.tags.map(tag => tag?.id || tag?.tag_id) : null;
         if (!source) return undefined;
         const ids = Array.from(new Set(
@@ -2793,7 +2794,7 @@
             const meta = entry.galleryId ? { ...entry, blacklisted: galleryBlacklistFlag(entry) } : normalizeGalleryMeta(entry);
             const previous = galleryListMetaCache.get(id);
             // 缺失仅代表这次没有返回，显式的 [] / false 才能清除已有证据。
-            if (!Array.isArray(meta.tag_ids)) meta.tag_ids = previous?.tag_ids;
+            if (!Array.isArray(meta.tag_ids)) meta.tag_ids = Array.isArray(meta.tagIds) ? meta.tagIds : previous?.tag_ids;
             meta.tagIds = meta.tag_ids;
             if (typeof meta.blacklisted !== 'boolean') meta.blacklisted = previous?.blacklisted;
             galleryListMetaCache.set(id, meta);
@@ -6068,6 +6069,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         revision: 0,
         cnToItem: Object.create(null),
         cnByNs: Object.create(null),
+        dataListeners: new Set(),
         indexReady: false,
         workerListeners: new Set(),
         notifyWorkerState() {
@@ -6123,6 +6125,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 
             if (needsFirstInit) {
                 await this.update();
+                if (!this.data.tag) this.dataListeners.forEach(listener => listener());
                 return;
             }
 
@@ -6499,11 +6502,13 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                     if (!key) return;
                     const item = { value: en, namespace: ns, cn };
                     if (!nsMap[key]) nsMap[key] = item;
+                    else (nsMap[key].alternatives ??= []).push(en);
                     if (!map[key]) map[key] = item;
                 });
             });
             this.cnToItem = map;
             this.cnByNs = byNs;
+            this.dataListeners.forEach(listener => listener());
         },
         lookupCnItem(term, nsHint = '', strictNs = false) {
             const key = String(term || '').trim().toLowerCase();
@@ -7418,6 +7423,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             "gallery_block_more": "显示更多",
             "gallery_block_empty": "没有符合条件的作品",
             "gallery_preferred": "偏好标签",
+            "gallery_resolving_tags": "正在解析偏好标签 ID…",
+            "gallery_unresolved_tags": "部分关键词未匹配到站内标签 ID，仅按标题或已加载标签匹配。",
             "gallery_later_error": "无法读取稍后阅读列表",
             "gallery_filter_count": "已加载 {total} 本 · 显示 {shown} 本（已拉黑 {blocked} 本）",
             "gallery_filter_summary": "已加载 {total} 本 · 显示 {shown} 本",
@@ -7907,6 +7914,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             "gallery_block_more": "Show more",
             "gallery_block_empty": "No matching galleries",
             "gallery_preferred": "Preferred tags",
+            "gallery_resolving_tags": "Resolving preferred tag IDs…",
+            "gallery_unresolved_tags": "Some keywords have no site tag ID and only match titles or loaded tags.",
             "gallery_later_error": "Could not load Read later",
             "gallery_filter_count": "{total} loaded · {shown} shown ({blocked} blocked)",
             "gallery_filter_summary": "{total} loaded · {shown} shown",
@@ -10216,6 +10225,63 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             throw error;
         }
         return withResponse ? result : payload;
+    }
+
+    // 列表、偏好词和分页共用公开的标签 ID，失败和无效响应不入缓存。
+    const resolvedTagIds = new Map();
+    function rememberNhentaiTagId(key, value) {
+        const id = typeof value === 'string' ? Number(value) : value;
+        if (!Number.isSafeInteger(id) || id <= 0) return 0;
+        resolvedTagIds.set(key, id);
+        if (resolvedTagIds.size > 500) resolvedTagIds.delete(resolvedTagIds.keys().next().value);
+        return id;
+    }
+
+    // 共享查询，但每个调用方独立判断凭据刷新后是否仍需发送请求。
+    const pendingTagIds = new Map();
+    function requestNhentaiTagId(namespace, slug, beforeFetch) {
+        const key = `${namespace}:${slug}`;
+        if (resolvedTagIds.has(key)) return Promise.resolve(resolvedTagIds.get(key));
+        const endpoint = `/api/v2/tags/${encodeURIComponent(namespace)}/${encodeURIComponent(slug)}`;
+        return new Promise((resolve, reject) => {
+            const caller = { beforeFetch, resolve, reject };
+            const active = pendingTagIds.get(key);
+            if (active) {
+                if (active.sent) beforeFetch?.();
+                active.callers.add(caller);
+                return;
+            }
+            const flight = { sent: false, callers: new Set([caller]) };
+            pendingTagIds.set(key, flight);
+            fetchSharedTagId(key, endpoint, flight);
+        });
+    }
+
+    async function fetchSharedTagId(key, endpoint, flight) {
+        const beforeFetch = () => {
+            for (const caller of flight.callers) {
+                try {
+                    caller.beforeFetch?.();
+                } catch (error) {
+                    flight.callers.delete(caller);
+                    caller.reject(error);
+                }
+            }
+            if (!flight.callers.size) {
+                pendingTagIds.delete(key);
+                throw new Error('No active tag lookup callers');
+            }
+            flight.sent = true;
+        };
+        try {
+            const data = await requestNhentaiApiJson(endpoint, { method: 'GET', beforeFetch });
+            const id = rememberNhentaiTagId(key, data?.id ?? data?.result?.id ?? data?.data?.id);
+            for (const caller of flight.callers) caller.resolve(id);
+        } catch (error) {
+            for (const caller of flight.callers) caller.reject(error);
+        } finally {
+            if (pendingTagIds.get(key) === flight) pendingTagIds.delete(key);
+        }
     }
 
     // 账号私有数据共用同一代次。凭据仅在闭包内比较，不放入 DOM、日志或公共元数据。
@@ -13563,7 +13629,6 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         consecutiveEmptyPages: 0,
         pausedForEmptyPages: false,
         offscreenObserver: null,
-        tagIdBySlugCache: new Map(),
 
         isListPage() {
             if (!Config.get('enableInfiniteScroll')) return false;
@@ -14200,7 +14265,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 
         async resolveApiTagId(namespace, slug, requestToken, beforeFetch) {
             const key = `${namespace}:${slug}`;
-            if (this.tagIdBySlugCache.has(key)) return this.tagIdBySlugCache.get(key);
+            if (resolvedTagIds.has(key)) return resolvedTagIds.get(key);
             const currentTag = NhentaiUserscriptBridge.getCurrentTag();
             if (
                 currentTag
@@ -14208,20 +14273,10 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 && String(currentTag.slug || '') === String(slug)
                 && Number(currentTag.id) > 0
             ) {
-                const tagId = Number(currentTag.id);
-                this.tagIdBySlugCache.set(key, tagId);
-                return tagId;
+                return rememberNhentaiTagId(key, currentTag.id);
             }
-            const payload = await requestNhentaiApiJson(`/api/v2/tags/${encodeURIComponent(namespace)}/${encodeURIComponent(slug)}`, {
-                method: 'GET', beforeFetch
-            });
-            if (!this.isRequestTokenActive(requestToken)) return 0;
-            const tagId = Number(payload?.id || payload?.result?.id || payload?.data?.id || 0);
-            if (tagId > 0) {
-                this.tagIdBySlugCache.set(key, tagId);
-                return tagId;
-            }
-            return 0;
+            const tagId = await requestNhentaiTagId(namespace, slug, beforeFetch);
+            return this.isRequestTokenActive(requestToken) ? tagId : 0;
         },
 
         createRemoveFavoriteButton(gallery, id) {
@@ -14608,6 +14663,22 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             this.setStatus('loading');
 
             try {
+                // 首页无分页控件时 page=2 只是推测。短首屏可能在首批列表返回前就触发哨兵。
+                if (!manual && requestUrl === this.deriveImplicitNextUrl() && !this.getNextUrl(contentRoot)
+                    && !this.deriveUserscriptNextUrl() && GalleryMeta.isSinglePageHome) {
+                    const onlyPage = await GalleryMeta.isSinglePageHome();
+                    if (!this.isRequestTokenActive(requestToken)) return;
+                    if (this.nextUrl !== requestUrl || location.href !== initialUrl) {
+                        this.syncStatusByNextUrl();
+                        return;
+                    }
+                    if (onlyPage && !this.getNextUrl(contentRoot) && !this.deriveUserscriptNextUrl()) {
+                        this.nextUrl = '';
+                        this.setStatus('done');
+                        this.disconnectObserver();
+                        return;
+                    }
+                }
                 const target = new URL(requestUrl, location.origin);
                 if (target.origin !== location.origin || !/^https?:$/.test(target.protocol) || target.username || target.password) {
                     throw new Error('Invalid pagination URL');
@@ -15119,10 +15190,11 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         generation: 0,
         inFlightSignature: '',
         inFlightPromise: null,
+        inFlightTagTargets: null,
         popularInFlightPromise: null,
         popularFetchedAt: 0,
         popularCacheTtlMs: 60 * 1000,
-        tagIdCache: new Map(),
+        tagIdCache: resolvedTagIds,
         failedSignature: '',
         failedAt: 0,
         cacheTtlMs: 20 * 1000,
@@ -15168,11 +15240,13 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 
             const namespaceMatch = pathname.match(/^\/(tag|artist|group|parody|character|language|category)\/([^/]+)\/?$/);
             if (namespaceMatch) {
+                let slug;
+                try { slug = decodeURIComponent(namespaceMatch[2]); } catch { return null; }
                 return {
                     type: 'namespace',
                     signature: `namespace:${namespaceMatch[1]}:${namespaceMatch[2]}:${page}:${sort}`,
                     namespace: namespaceMatch[1],
-                    slug: namespaceMatch[2],
+                    slug,
                     page,
                     sort
                 };
@@ -15210,12 +15284,9 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             return [];
         },
 
-        unwrapObject(payload) {
-            if (!payload || typeof payload !== 'object') return null;
-            if (payload.id) return payload;
-            if (payload.result && typeof payload.result === 'object') return payload.result;
-            if (payload.data && typeof payload.data === 'object') return payload.data;
-            return null;
+        pendingList(signature) {
+            return this.inFlightSignature === signature && this.inFlightGeneration === this.generation
+                ? this.inFlightPromise : null;
         },
 
         hasAllTargets(entry, targetIds = []) {
@@ -15274,17 +15345,28 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             if (!context) return null;
             const entries = NhentaiUserscriptBridge.getCurrentListEntries(context, data);
             if (!entries.length) return null;
+            // 启动时筛选可能先于 Bridge 刷新。缺目标或缺标签的同页种子可先显示，
+            // 但不能推进代次并丢弃正在补齐这些 ID 的列表。完整种子仍优先。
+            if (this.inFlightTagTargets && this.pendingList(context.signature)) {
+                const covered = new Set(entries.filter(entry => normalizeGalleryTagIds(entry)?.length)
+                    .map(entry => String(entry.id || entry.galleryId)));
+                if (this.inFlightTagTargets.some(id => !covered.has(String(id)))) {
+                    return this.storeEntries(context.signature, entries, this.generation);
+                }
+            }
             return this.storeEntries(context.signature, entries);
         },
 
-        async fetchJson(endpoint, session, { passive = false, privateFavorites = false } = {}) {
-            const beforeFetch = () => {
-                assertPageSession(session);
-                if (passive && isViewportNetworkPaused()) {
-                    throw Object.assign(new Error('Passive metadata paused'), { paused: true });
-                }
-                if (RequestQueue.isRateLimited()) throw Object.assign(new Error('Gallery metadata cooldown'), { paused: true });
-            };
+        checkFetch(session, passive, stillNeeded) {
+            assertPageSession(session);
+            if ((passive && isViewportNetworkPaused()) || (stillNeeded && !stillNeeded())) {
+                throw Object.assign(new Error('Passive metadata paused'), { paused: true });
+            }
+            if (RequestQueue.isRateLimited()) throw Object.assign(new Error('Gallery metadata cooldown'), { paused: true });
+        },
+
+        async fetchJson(endpoint, session, { passive = false, privateFavorites = false, stillNeeded } = {}) {
+            const beforeFetch = () => this.checkFetch(session, passive, stillNeeded);
             beforeFetch();
             if (privateFavorites) return requestPrivateFavoritesPage(endpoint, session, { beforeFetch });
             const payload = await requestNhentaiApiJson(endpoint, { method: 'GET', beforeFetch });
@@ -15292,30 +15374,25 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             return payload;
         },
 
-        async resolveNamespaceTagId(context, session, passive) {
+        async resolveNamespaceTagId(context, session, passive, stillNeeded) {
             const key = `${context.namespace}:${context.slug}`;
             if (this.tagIdCache.has(key)) return this.tagIdCache.get(key);
             const userscriptTagId = NhentaiUserscriptBridge.getCurrentTagId(context);
-            if (userscriptTagId > 0) {
-                this.tagIdCache.set(key, userscriptTagId);
-                return userscriptTagId;
-            }
-            const endpoint = `/api/v2/tags/${context.namespace}/${context.slug}`;
-            const payload = await this.fetchJson(endpoint, session, { passive });
-            const tagInfo = this.unwrapObject(payload);
-            const tagId = Number(tagInfo?.id || 0);
-            if (tagId > 0) {
-                this.tagIdCache.set(key, tagId);
-                return tagId;
-            }
-            return 0;
+            if (userscriptTagId > 0) return rememberNhentaiTagId(key, userscriptTagId);
+            const beforeFetch = () => this.checkFetch(session, passive, stillNeeded);
+            beforeFetch();
+            const tagId = await requestNhentaiTagId(context.namespace, context.slug, beforeFetch);
+            assertPageSession(session);
+            return tagId;
         },
 
-        async fetchPageEntries(context, session = currentPageSession(), passive = false) {
-            if (!context) return [];
-            const fetchList = async endpoint => this.unwrapList(await this.fetchJson(endpoint, session, {
-                passive, privateFavorites: context.type === 'favorites'
-            }));
+        async fetchPageEntries(context, session = currentPageSession(), passive = false, stillNeeded) {
+            const fetchList = async endpoint => {
+                const payload = await this.fetchJson(endpoint, session, {
+                    passive, stillNeeded, privateFavorites: context.type === 'favorites'
+                });
+                return { entries: this.unwrapList(payload), numPages: Number(payload?.num_pages) };
+            };
             if (context.type === 'home') {
                 return fetchList(`/api/v2/galleries?page=${context.page}`);
             }
@@ -15330,12 +15407,12 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 return fetchList(`/api/v2/favorites?q=${query}&sort=${sort}&page=${context.page}`);
             }
             if (context.type === 'namespace') {
-                const tagId = await this.resolveNamespaceTagId(context, session, passive);
-                if (!tagId) return [];
+                const tagId = await this.resolveNamespaceTagId(context, session, passive, stillNeeded);
+                if (!tagId) return { entries: [] };
                 const sort = encodeURIComponent(context.sort || 'date');
                 return fetchList(`/api/v2/galleries/tagged?tag_id=${tagId}&sort=${sort}&page=${context.page}`);
             }
-            return [];
+            return { entries: [] };
         },
 
         storeInlineEntries(entries = [], byId = null) {
@@ -15396,7 +15473,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             return request;
         },
 
-        async ensureContextEntries(targetIds = [], { passive = false } = {}) {
+        async ensureContextEntries(targetIds = [], { passive = false, requireTagIds = false, stillNeeded } = {}) {
             const session = currentPageSession();
             const sessionGeneration = session.generation;
             const context = this.getContext();
@@ -15411,7 +15488,12 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             // 未验主或上次校验失败时，缺项必须走私人列表入口，不能用旧种子跳过核实。
             const needsVerification = privateFavorites && this.blocksPassiveDetail(session, true);
             const cachedEntry = needsVerification ? null : this.getActiveEntry(context.signature);
-            if (!needsVerification) {
+            if (requireTagIds) {
+                // 筛选已读过 Bridge。只有标题和页数的种子不能代替标签列表。
+                if (this.isFresh(cachedEntry) && targetIds.every(id => cachedEntry.byId.get(String(id))?.meta.tag_ids?.length)) {
+                    return cachedEntry;
+                }
+            } else if (!needsVerification) {
                 if (this.isFresh(cachedEntry) && this.hasAllTargets(cachedEntry, targetIds)) return cachedEntry;
                 // 当前页列表已就绪时缺失的 id 不属于这一页，重复请求同一页也拿不到。
                 const seededEntry = this.seedFromUserscriptContext(context);
@@ -15419,17 +15501,27 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 if (this.isFresh(cachedEntry)) return cachedEntry;
             }
             if (RequestQueue.isRateLimited() || (passive && isViewportNetworkPaused())) return cachedEntry;
-            if (this.inFlightPromise && this.inFlightSignature === context.signature
-                && this.inFlightGeneration === this.generation) return this.inFlightPromise;
+            const pending = this.pendingList(context.signature);
+            if (pending) {
+                if (requireTagIds) this.inFlightTagTargets = targetIds;
+                return pending;
+            }
 
             RuntimeMetrics.pageListFetch++;
             const generation = ++this.generation;
+            const route = routeRefreshGeneration;
             this.inFlightGeneration = generation;
-            const requestPromise = this.fetchPageEntries(context, session, passive)
-                .then(entries => {
+            this.inFlightTagTargets = requireTagIds ? targetIds : null;
+            const requestPromise = this.fetchPageEntries(context, session, passive, stillNeeded)
+                .then(({ entries, numPages }) => {
                     if (currentPageSession().generation !== sessionGeneration) return null;
                     if (privateFavorites && this.isPrivateAccessBlocked(session)) return null;
-                    return this.storeEntries(context.signature, entries, generation);
+                    const entry = this.storeEntries(context.signature, entries, generation);
+                    if (entry && route === routeRefreshGeneration && Number.isSafeInteger(numPages) && numPages > 0) {
+                        entry.numPages = numPages;
+                        entry.paginationRoute = route;
+                    }
+                    return entry;
                 })
                 .catch(error => {
                     if (privateFavorites && !error.paused && !error.accountChanged) session.privateFavoritesBlocked = true;
@@ -15448,6 +15540,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 })
                 .finally(() => {
                     if (this.inFlightPromise === requestPromise) {
+                        this.inFlightTagTargets = null;
                         this.inFlightSignature = '';
                         this.inFlightPromise = null;
                     }
@@ -15552,6 +15645,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         PageMetaResolver.activeEntry = null;
         PageMetaResolver.activeSignature = '';
         PageMetaResolver.inFlightPromise = null;
+        PageMetaResolver.inFlightTagTargets = null;
         PageMetaResolver.inFlightSignature = '';
         PageMetaResolver.popularInFlightPromise = null;
         PageMetaResolver.popularFetchedAt = 0;
@@ -16389,6 +16483,26 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 
         pruneDetached() {
             if (typeof PrefetchManager !== 'undefined') PrefetchManager.pruneDetached();
+        },
+
+        knownTagId(key) {
+            return PageMetaResolver.tagIdCache.get(key);
+        },
+
+        // 仅补当前页列表，不走单本详情、热门列表或视口预取。
+        prewarmListTags(ids, stillNeeded) {
+            if (!ids.length || isViewportNetworkPaused() || RequestQueue.isRateLimited()) return;
+            return PageMetaResolver.ensureContextEntries(ids, { passive: true, requireTagIds: true, stillNeeded });
+        },
+
+        // 只复用首页已有请求，不能为了判断是否翻页主动抓取列表。
+        async isSinglePageHome() {
+            const context = PageMetaResolver.getContext();
+            if (context?.type !== 'home' || context.page !== 1) return false;
+            const pending = PageMetaResolver.pendingList(context.signature);
+            if (pending) await pending;
+            const entry = PageMetaResolver.getActiveEntry(context.signature);
+            return entry?.numPages === 1 && entry.paginationRoute === routeRefreshGeneration;
         },
 
         // 分页、列表和详情共用一个截止时间，调用方不持有队列或时钟。
@@ -17776,12 +17890,278 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         };
     })();
 
+    // 偏好词与站内标签并非一一对应。按 namespace:slug 缓存，按本轮偏好汇总可匹配的 ID。
+    function createPreferredTagIndex(refresh, mounted) {
+        const storageKey = 'nh_preferred_tag_ids_v1';
+        const day = 86400000;
+        const records = new Map();
+        const learned = new Map(), learnedIds = new Map();
+        const hints = new Map();
+        const attempted = new Set();
+        const failed = new Map();
+        const ids = new Set();
+        const namespaces = ['tag', 'artist', 'group', 'parody', 'character', 'language', 'category'];
+        const candidates = new Set(), pending = new Set();
+        let words = [], dataSource;
+        let complete = false, ready = false, started = false, dirty = true, waitingDB = false;
+        let busy = false, timer, nextAt = 0, scheduled = false, needed = false, expires = Infinity;
+
+        function namespace(raw) {
+            const ns = String(raw || '').toLowerCase();
+            return namespaces.find(name => name === ns || NS_PLURAL_MAP[name] === ns)
+                || (ns === 'categories' ? 'category' : 'tag');
+        }
+
+        function tagKey(ns, name) {
+            const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+            return slug ? namespace(ns) + ':' + slug : '';
+        }
+
+        function valid(id) {
+            return (typeof id === 'string' || typeof id === 'number')
+                && /^[1-9]\d*$/.test(String(id)) && Number.isSafeInteger(Number(id));
+        }
+
+        function invalidate() {
+            dirty = true;
+            if (scheduled) return;
+            scheduled = true;
+            queueMicrotask(() => {
+                scheduled = false;
+                if (mounted()) refresh();
+            });
+        }
+
+        function load(raw) {
+            try {
+                const entries = typeof raw === 'string' ? JSON.parse(raw) : raw;
+                for (const record of Array.isArray(entries) ? entries.slice(-500) : []) {
+                    const { key, id, at } = record || {};
+                    if (typeof key !== 'string' || !/^[a-z]+:[a-z0-9-]+$/.test(key)
+                        || !Number.isFinite(at) || at > Date.now() || (id !== null && !valid(id))) continue;
+                    const until = at + (id === null ? day : 30 * day);
+                    if (until > Date.now()) records.set(key, { key, id, at });
+                }
+            } catch { /* 缓存损坏时按未命中处理。 */ }
+            ready = true;
+            dirty = true;
+        }
+
+        function init() {
+            started = true;
+            if (typeof DB !== 'undefined' && DB.dataListeners) {
+                waitingDB = !DB.initialized && !DB.data?.tag;
+                DB.dataListeners.add(() => {
+                    waitingDB = false;
+                    invalidate();
+                });
+            }
+            try {
+                if (GMCompat.capabilities?.storage === 'async') {
+                    void GMCompat.getValueAsync(storageKey).catch(() => null).then(raw => {
+                        load(raw);
+                        invalidate();
+                    });
+                } else load(GMCompat.getValue(storageKey));
+            } catch { load(null); }
+        }
+
+        function save(key, id) {
+            if (!ready || !key || records.get(key)?.id === id) return;
+            records.delete(key);
+            records.set(key, { key, id, at: Date.now() });
+            expires = Math.min(expires, Date.now() + (id === null ? day : 30 * day));
+            if (records.size > 500) records.delete(records.keys().next().value);
+            try {
+                void Promise.resolve(GMCompat.setValue(storageKey, JSON.stringify([...records.values()]))).catch(() => {});
+            } catch { /* 本页仍可使用内存结果。 */ }
+        }
+
+        function learn(tag, cn) {
+            if (!valid(tag?.id) || typeof tag.name !== 'string') return;
+            const key = tagKey(tag.type, tag.name);
+            if (key && !learnedIds.has(key)) {
+                learnedIds.set(key, String(tag.id));
+                if (learnedIds.size > 2000) learnedIds.delete(learnedIds.keys().next().value);
+            }
+            for (const raw of [tag.name, cn]) {
+                if (!raw || typeof raw !== 'string') continue;
+                const name = raw.trim().toLowerCase();
+                const matches = learned.get(name) || new Map();
+                if (matches.has(key)) continue;
+                matches.set(key, String(tag.id));
+                learned.set(name, matches);
+                if (learned.size > 2000) learned.delete(learned.keys().next().value);
+                if ((candidates.has(name) || pending.has(key)) && !ids.has(String(tag.id))) invalidate();
+            }
+        }
+
+        function keysFor(word) {
+            const hint = hints.get(word);
+            if (hint) return [tagKey(hint, word)];
+            if (typeof LANG_IDS !== 'undefined' && valid(LANG_IDS[word.toUpperCase()])) return ['language:' + word];
+            const keys = new Set();
+            const db = typeof DB !== 'undefined' ? DB : null;
+            for (const [ns, bucket] of Object.entries(db?.data || {})) {
+                if (!bucket) continue;
+                if (Object.hasOwn(bucket, word)) keys.add(tagKey(ns, word));
+                const reverse = db.cnByNs?.[ns];
+                if (reverse) {
+                    const item = reverse[word];
+                    if (item) for (const en of [item.value, ...(item.alternatives || [])]) keys.add(tagKey(ns, en));
+                } else {
+                    // 兼容尚未构建反向索引的词库。
+                    for (const [en, cn] of Object.entries(bucket)) {
+                        if (String(cn?.cnName || cn).trim().toLowerCase() === word) keys.add(tagKey(ns, en));
+                    }
+                }
+            }
+            if (keys.size) return keys;
+            if (learned.has(word)) return learned.get(word).keys();
+            const key = tagKey('tag', word);
+            if (!key) return [];
+            const slug = key.slice(4);
+            // 只查本地已知 ID。没有命名空间线索时，网络请求只尝试 tag。
+            for (const ns of namespaces) {
+                const known = ns + ':' + slug;
+                if (records.get(known)?.id || knownId(known)) keys.add(known);
+            }
+            return keys.size ? keys : [key];
+        }
+
+        function knownId(key) {
+            return learnedIds.get(key) || (typeof GalleryMeta !== 'undefined' && GalleryMeta.knownTagId?.(key));
+        }
+
+        function prepare(next) {
+            if (next.length && !started) init();
+            const data = typeof DB !== 'undefined' && DB.data;
+            if (data !== dataSource) {
+                dataSource = data;
+                dirty = true;
+            }
+            if (words !== next) {
+                attempted.clear();
+                for (const [key, until] of failed) if (until <= Date.now()) failed.delete(key);
+                words = next;
+                dirty = true;
+                needed = false;
+            }
+            if (!dirty && Date.now() < expires) return;
+            dirty = false;
+            expires = Infinity;
+            for (const [key, record] of records) {
+                const until = record.at + (record.id === null ? day : 30 * day);
+                if (until <= Date.now()) {
+                    records.delete(key);
+                    attempted.delete(key);
+                } else expires = Math.min(expires, until);
+            }
+            ids.clear();
+            pending.clear();
+            candidates.clear();
+            complete = true;
+            const languages = typeof LANG_IDS !== 'undefined' ? LANG_IDS : {};
+            for (const word of words) {
+                const keys = keysFor(word);
+                candidates.add(word);
+                let found = false;
+                for (const key of keys) {
+                    const [ns, slug] = key.split(':');
+                    const language = (ns === 'language' || ns === 'tag') && languages[slug?.toUpperCase()];
+                    const local = learned.get(word)?.get(key) || knownId(key);
+                    const id = valid(language) ? language : records.get(key)?.id || local;
+                    if (valid(id)) {
+                        ids.add(String(id));
+                        found = true;
+                        if (local && !valid(language) && !records.get(key)?.id) save(key, String(id));
+                    } else if (key && !records.has(key) && typeof requestNhentaiTagId === 'function') {
+                        complete = false;
+                        const retryAt = failed.get(key) || 0;
+                        if (retryAt > Date.now()) expires = Math.min(expires, retryAt);
+                        else if (ready && !waitingDB && (attempted.has(key) || attempted.size < 20)) {
+                            attempted.add(key);
+                            pending.add(key);
+                        }
+                    }
+                }
+                if (!found) complete = false;
+            }
+        }
+
+        function cooldown() {
+            return typeof GalleryMeta !== 'undefined' && GalleryMeta.getRateLimitRemainingMs?.() || 0;
+        }
+
+        // 整页共用一个串行消费者。等待期间重建候选集，删除的词、刚被动学到的词不再请求。
+        async function pump() {
+            if (busy || timer || !mounted() || !needed || !ready || !pending.size || waitingDB) return;
+            const delay = Math.max(cooldown(), nextAt - Date.now());
+            if (delay > 0) {
+                timer = setTimeout(() => { timer = null; void pump(); }, delay);
+                return;
+            }
+            const key = pending.values().next().value;
+            if (valid(knownId(key))) return invalidate();
+            const beforeFetch = () => {
+                if (!mounted() || !pending.has(key) || cooldown() > 0) throw Object.assign(new Error(), { paused: true });
+            };
+            busy = true;
+            try {
+                const [ns, slug] = key.split(':');
+                const id = await requestNhentaiTagId(ns, slug, beforeFetch);
+                if (!valid(id)) throw new Error('Missing tag ID');
+                save(key, String(id));
+            } catch (error) {
+                if (error?.status === 429) {
+                    if (!error.rateLimitNoted && typeof GalleryMeta !== 'undefined') GalleryMeta.noteRateLimit?.(error.headers, 429);
+                    nextAt = Date.now() + (cooldown() || 5000);
+                } else if (error?.status === 404 && !valid(knownId(key))) save(key, null);
+                else if (!error?.paused) failed.set(key, Date.now() + 30000);
+            } finally {
+                busy = false;
+                nextAt = Math.max(nextAt, Date.now() + 250);
+                invalidate();
+            }
+        }
+
+        return {
+            prepare, learn, ids,
+            hint(name, ns) {
+                const word = name.toLowerCase();
+                hints.delete(word);
+                hints.set(word, namespace(ns));
+                if (hints.size > 200) hints.delete(hints.keys().next().value);
+                invalidate();
+            },
+            cancel() {
+                clearTimeout(timer);
+                timer = null;
+                pending.clear();
+                needed = false;
+                dirty = true;
+            },
+            get complete() { return complete; },
+            get resolving() { return !complete && (!ready || waitingDB || (needed && pending.size > 0)); },
+            get unresolved() { return !complete && needed; },
+            needIds() { needed = true; },
+            resolve() {
+                if (!dirty && needed && pending.size) void pump();
+            }
+        };
+    }
+
     const GalleryFilters = (() => {
         const t = galleryUIText;
         const delimiter = /[,，、;\r\n；]/;
         const preferred = createGalleryStore('nh_preferred_tags_v1', keywords, () => {
             if (state.onlyPreferred) suppressAutoRefill();
-            if (!preferred.get().length) state.onlyPreferred = false;
+            if (!preferred.get().length) {
+                state.onlyPreferred = false;
+                clearTimeout(warmTimer);
+                warmTimer = null;
+                tagIndex.cancel();
+            }
             runLanguageFilter();
         });
         const defaults = { reading: 'all', minPages: 0, later: false, onlyPreferred: false };
@@ -17789,10 +18169,17 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         let bar, observer, laterIds, lastLibrary, libraryRevision = 0;
         let quickBlock = false;
         let refillPaused = false;
+        const tagIndex = createPreferredTagIndex(runLanguageFilter, () => bar?.root.isConnected && preferred.get().length);
+        const missingTags = new Set();
+        let currentPage, warmedPage, warmTimer;
         const resumeEvents = ['wheel', 'touchmove', 'pointerdown', 'keydown'];
 
         function cleanup() {
             bar?.closeSuggestions();
+            tagIndex.cancel();
+            clearTimeout(warmTimer);
+            warmTimer = null;
+            missingTags.clear();
             clearRefillPause();
         }
 
@@ -17809,6 +18196,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             // 也可能从视口扫描的暂停检查进入，等本轮回调结束再唤醒延迟的角标和预取。
             queueMicrotask(() => {
                 if (refillPaused || !bar?.root.isConnected) return;
+                if (preferred.get().length) runLanguageFilter();
                 if (typeof GalleryMeta !== 'undefined' && typeof GalleryMeta.refresh === 'function') GalleryMeta.refresh(document);
                 else if (typeof pageObserver !== 'undefined' && Config.get('showPageNumbers')) {
                     for (const card of getGalleryNodes()) {
@@ -17897,30 +18285,75 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             return items;
         }
 
-        function matchPreferred(gallery, meta) {
+        function retryWarmAfter(delay) {
+            warmTimer ??= setTimeout(() => {
+                warmTimer = null;
+                if (bar?.root.isConnected && preferred.get().length) runLanguageFilter();
+            }, delay);
+        }
+
+        function prewarmTags() {
+            const page = location.pathname + location.search;
+            if (!missingTags.size || warmedPage === page || !preferred.get().length || isSuppressingAutoRefill()
+                || typeof GalleryMeta === 'undefined' || !GalleryMeta.prewarmListTags) return;
+            const delay = GalleryMeta.getRateLimitRemainingMs?.();
+            if (delay > 0) return retryWarmAfter(delay);
+            // 一次路由只自动尝试一次。即便遇到 429 或同页重挂载，也不能循环预热。
+            warmedPage = page;
+            void GalleryMeta.prewarmListTags([...missingTags], () => bar?.root.isConnected
+                && preferred.get().length > 0 && page === location.pathname + location.search);
+        }
+
+        function translatedName(tag, name) {
+            if (typeof lookupTagTranslation === 'function') return lookupTagTranslation(name, tag.type, tag.url)?.cnName;
+        }
+
+        function learnTags(meta) {
+            for (const tag of meta?.tags || []) {
+                if (tag?.id && typeof tag.name === 'string') tagIndex.learn(tag, translatedName(tag, tag.name));
+            }
+        }
+
+        function matchPreferred(gallery, meta, id) {
             const words = preferred.get();
-            if (!words.length) return null;
+            if (!words.length) {
+                learnTags(meta);
+                return null;
+            }
+            const cardTagIds = new Set();
+            function addId(value) {
+                if (/^[1-9]\d*$/.test(value)) cardTagIds.add(String(value));
+            }
+            const raw = gallery.dataset.tags || '';
+            for (const value of [raw, gallery.dataset.nhTagIds || '']) value.split(/[\s,]+/).forEach(addId);
+            for (const value of meta?.tag_ids || []) addId(value);
+            if (meta?.tagIds !== meta?.tag_ids) for (const value of meta?.tagIds || []) addId(value);
             const names = [];
             for (const tag of meta?.tags || []) {
+                addId(tag?.id);
                 const name = typeof tag === 'string' ? tag : tag?.name;
                 if (typeof name !== 'string' || !name) continue;
                 names.push(name);
-                if (typeof lookupTagTranslation === 'function') {
-                    const translation = lookupTagTranslation(name, tag.type, tag.url);
-                    if (translation?.cnName) names.push(translation.cnName);
-                }
+                const cn = translatedName(tag, name);
+                if (cn) names.push(cn);
+                tagIndex.learn(tag, cn);
             }
             for (const item of gallery.querySelectorAll('.tag, .tagchip, .tag-pill, [data-tag-name]')) {
                 names.push(item.dataset.tagName || item.textContent, item.title);
             }
-            const raw = gallery.dataset.tags || '';
             if (/[^\d,\s]/.test(raw)) names.push(raw);
+            const hasNames = names.some(Boolean);
+            if (!hasNames && gallery.isConnected && id) {
+                if (cardTagIds.size) tagIndex.needIds();
+                else missingTags.add(id);
+            }
+            for (const value of cardTagIds) if (tagIndex.ids.has(value)) return true;
             const text = [...names, gallery.querySelector('.caption')?.textContent,
                 gallery.querySelector('a.cover img')?.alt, meta?.title, meta?.englishTitle, meta?.japaneseTitle]
                 .filter(Boolean).join('\n').toLowerCase();
             if (words.some(word => text.includes(word))) return true;
-            // 只有数字 ID 或标题，无法断言标签未命中。
-            return names.some(Boolean) ? false : null;
+            // 404 可能只是标题词或其他命名空间，不能据此排除仅有数字 ID 的卡片。
+            return hasNames || (cardTagIds.size && tagIndex.complete) ? false : null;
         }
 
         function progress() {
@@ -17928,7 +18361,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         }
 
         function apply(gallery, id, meta, records) {
-            const match = matchPreferred(gallery, meta);
+            const match = matchPreferred(gallery, meta, id);
             let badge = gallery.querySelector('.nh-preferred-badge');
             if (match && !badge) {
                 badge = document.createElement('span');
@@ -17987,6 +18420,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             observeGalleryListEntries(entries => {
                 const scheduled = pending.size > 0;
                 for (const entry of entries) {
+                    learnTags(entry);
                     const cards = cardsById.get(String(entry.galleryId));
                     if (cards) for (const card of cards) pending.set(card, counted.get(card));
                 }
@@ -18091,6 +18525,9 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             if (blocked === 0 && GalleryBlocklist.revealBlocked) GalleryBlocklist.setReveal(false);
             else bar.syncCounts();
             if (hadBlocked !== (blocked > 0) && typeof BlocklistPanel !== 'undefined') BlocklistPanel.syncReveal();
+            if (missingTags.size) prewarmTags();
+            missingTags.clear();
+            tagIndex.resolve();
         }
 
         function field(parent, name, control) {
@@ -18250,6 +18687,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                     option.onclick = () => {
                         if (!option.isConnected || !current(segment)) return;
                         close();
+                        tagIndex.hint(name, namespace);
                         insertPreferredTag(tags, segment, name);
                         commit();
                     };
@@ -18402,8 +18840,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             const onlyText = t('gallery_only_preferred', '仅看命中', 'Matches only');
             const only = check(panel, onlyText, onlyPreferred => change({ onlyPreferred }));
             const note = document.createElement('small');
-            note.textContent = t('gallery_local_note', '仅筛选已加载的数据，页数或标签未知时保留显示。',
-                'Uses loaded data only. Unknown page counts or tags stay visible.');
+            note.setAttribute('aria-live', 'polite');
             panel.appendChild(note);
 
             function syncVisibility() {
@@ -18415,6 +18852,14 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 
             // 追加、移除和跨标签拉黑只更新计数，不重建用户正在操作的筛选条件。
             function syncCounts() {
+                const message = preferred.get().length && tagIndex.resolving
+                    ? t('gallery_resolving_tags', '正在解析偏好标签 ID…', 'Resolving preferred tag IDs…')
+                    : preferred.get().length && tagIndex.unresolved
+                        ? t('gallery_unresolved_tags', '部分关键词未匹配到站内标签 ID，仅按标题或已加载标签匹配。',
+                            'Some keywords have no site tag ID and only match titles or loaded tags.')
+                        : t('gallery_local_note', '仅筛选已加载的数据，页数或标签未知时保留显示。',
+                            'Uses loaded data only. Unknown page counts or tags stay visible.');
+                if (note.textContent !== message) note.textContent = message;
                 const summary = t('gallery_filter_summary', '已加载 {total} 本 · 显示 {shown} 本', '{total} loaded · {shown} shown')
                     .replace('{total}', total).replace('{shown}', shown);
                 if (count.textContent !== summary) count.textContent = summary;
@@ -18460,6 +18905,12 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 
         const detailGroups = new WeakMap();
         function mount() {
+            const page = location.pathname + location.search;
+            if (currentPage !== page) {
+                currentPage = page;
+                clearTimeout(warmTimer);
+                warmTimer = warmedPage = null;
+            }
             const detail = /^\/g\/\d+/.test(location.pathname);
             const first = !detail && document.querySelector(GALLERY_SELECTORS.listContainer);
             if (!first) {
@@ -18475,6 +18926,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 return;
             }
             preferred.init();
+            tagIndex.prepare(preferred.get());
             if (!observer) observe();
             bar ??= createBar();
             if (!bar.root.isConnected || bar.root.parentElement !== first.parentElement) {

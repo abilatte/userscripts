@@ -189,6 +189,63 @@
         return withResponse ? result : payload;
     }
 
+    // 列表、偏好词和分页共用公开的标签 ID，失败和无效响应不入缓存。
+    const resolvedTagIds = new Map();
+    function rememberNhentaiTagId(key, value) {
+        const id = typeof value === 'string' ? Number(value) : value;
+        if (!Number.isSafeInteger(id) || id <= 0) return 0;
+        resolvedTagIds.set(key, id);
+        if (resolvedTagIds.size > 500) resolvedTagIds.delete(resolvedTagIds.keys().next().value);
+        return id;
+    }
+
+    // 共享查询，但每个调用方独立判断凭据刷新后是否仍需发送请求。
+    const pendingTagIds = new Map();
+    function requestNhentaiTagId(namespace, slug, beforeFetch) {
+        const key = `${namespace}:${slug}`;
+        if (resolvedTagIds.has(key)) return Promise.resolve(resolvedTagIds.get(key));
+        const endpoint = `/api/v2/tags/${encodeURIComponent(namespace)}/${encodeURIComponent(slug)}`;
+        return new Promise((resolve, reject) => {
+            const caller = { beforeFetch, resolve, reject };
+            const active = pendingTagIds.get(key);
+            if (active) {
+                if (active.sent) beforeFetch?.();
+                active.callers.add(caller);
+                return;
+            }
+            const flight = { sent: false, callers: new Set([caller]) };
+            pendingTagIds.set(key, flight);
+            fetchSharedTagId(key, endpoint, flight);
+        });
+    }
+
+    async function fetchSharedTagId(key, endpoint, flight) {
+        const beforeFetch = () => {
+            for (const caller of flight.callers) {
+                try {
+                    caller.beforeFetch?.();
+                } catch (error) {
+                    flight.callers.delete(caller);
+                    caller.reject(error);
+                }
+            }
+            if (!flight.callers.size) {
+                pendingTagIds.delete(key);
+                throw new Error('No active tag lookup callers');
+            }
+            flight.sent = true;
+        };
+        try {
+            const data = await requestNhentaiApiJson(endpoint, { method: 'GET', beforeFetch });
+            const id = rememberNhentaiTagId(key, data?.id ?? data?.result?.id ?? data?.data?.id);
+            for (const caller of flight.callers) caller.resolve(id);
+        } catch (error) {
+            for (const caller of flight.callers) caller.reject(error);
+        } finally {
+            if (pendingTagIds.get(key) === flight) pendingTagIds.delete(key);
+        }
+    }
+
     // 账号私有数据共用同一代次。凭据仅在闭包内比较，不放入 DOM、日志或公共元数据。
     let pageSession = null;
     const sessionListeners = new Set();

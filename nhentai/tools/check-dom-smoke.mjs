@@ -42,6 +42,10 @@ const mode = async value => {
 };
 function installFixture(win) {
     const doc = win.document;
+    // happy-dom 提供 HTMLOptionElement，但部分版本缺少浏览器的 Option 构造器。
+    win.Option ??= function Option(text, value) {
+        return Object.assign(doc.createElement('option'), { textContent: text, value });
+    };
     const html=fixture();
     doc.write(html.split('<script>')[0]+'</body></html>');
     let index=0;
@@ -56,6 +60,39 @@ function installFixture(win) {
         queueMicrotask(()=>this.dispatchEvent(new win.Event(value.endsWith('AA==')?'error':'load')));
     }});
     win.eval(html.split('<script>')[1].split('</script>')[0]);
+}
+
+async function checkNumericPreferences() {
+    const page = makeWindow('/?numeric');
+    try {
+        installFixture(page);
+        page.eval(exposePagination(bundle));
+        const doc = page.document;
+        const end = performance.now() + 4000;
+        while (!doc.querySelector('.nh-preferred-badge') && performance.now() < end) await pause(20);
+        assert.equal(doc.querySelector('.nh-preferred-badge')?.textContent, '★');
+        // 模拟 1024×900 两行卡片不足一屏，哨兵先于用户点击触发。
+        const scroll = page.lab.infinite;
+        Object.defineProperty(doc.scrollingElement || doc.documentElement, 'scrollHeight', { value: page.innerHeight });
+        assert.ok(scroll.hasUserScrollActivation());
+        scroll.checkSentinelVisibility('short-page');
+        while (scroll.isLoadingState() && performance.now() < end) await pause(10);
+        assert.ok(!scroll.isLoadingState());
+        doc.querySelector('.nh-filter-toggle').click();
+        const only = [...doc.querySelectorAll('#nh-filter-panel label')].find(el => el.textContent === '仅看命中');
+        only.querySelector('input').click();
+        const visible = doc.querySelectorAll('.gallery:not(.nh-helper-hidden)');
+        assert.equal(visible.length, 1, JSON.stringify({ requests: page.lab.requests,
+            visible: [...visible].map(card => card.querySelector('a.cover').getAttribute('href')) }));
+        assert.equal(visible[0].querySelector('a.cover').getAttribute('href'), '/g/102/');
+        assert.equal(doc.querySelectorAll('.nh-page-number').length, 0);
+        assert.deepEqual([...page.lab.requests].filter(r => /\/(galleries|gallery|tags)[/?]/.test(r)),
+            ['/api/v2/galleries?page=1', '/api/v2/tags/tag/big-breasts']);
+        assert.deepEqual([...page.lab.errors], []);
+        console.log('PASS numeric preferences, one list, one tag, zero detail requests');
+    } finally {
+        await page.happyDOM.close();
+    }
 }
 
 async function checkAutoEnter() {
@@ -225,6 +262,7 @@ async function checkAutoEnter() {
 
 try {
     // Layout, drawing and network are deliberately unavailable. Simulate only bitmap load completion.
+    await checkNumericPreferences();
     await checkAutoEnter();
     installFixture(win);
     let index=0;
@@ -254,10 +292,6 @@ try {
             }
         }});
     }
-    // happy-dom 提供 HTMLOptionElement，但部分版本缺少浏览器的 Option 构造器。
-    win.Option ??= function Option(text, value) {
-        return Object.assign(doc.createElement('option'), { textContent: text, value });
-    };
     // Run the actual search Worker source asynchronously in a separate VM context.
     const blobs = new Map();
     win.URL.createObjectURL=blob=>{const id='blob:'+index++;blobs.set(id,blob);return id;};
