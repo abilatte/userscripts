@@ -61,14 +61,70 @@
             }
         }
 
-        // 只取已解码的封面。跨域图仍可绘到 canvas，但浏览器可能不允许导出。
+        const localCover = /^data:image\/(?:jpeg|png|webp|gif|avif);base64,[a-z0-9+/]+={0,2}$/i;
+        const galleryMeta = () => typeof GalleryMeta === 'undefined' ? null : GalleryMeta;
+
+        // 共用校验器也接受同源路径。阅读中心只向已校验的图片 CDN 发请求。
+        function cdnCover(raw, thumbnail = false) {
+            const src = thumbnail && typeof normalizeBlockThumbnail === 'function'
+                ? normalizeBlockThumbnail(raw)
+                : typeof normalizeBlockCover === 'function' && normalizeBlockCover(raw);
+            return src && /^https:\/\/[a-z0-9.-]+\.nhentai\.net\//i.test(src) ? src : '';
+        }
+
+        function snapshotCover(id) {
+            try {
+                return cdnCover(galleryMeta()?.snapshot?.(id)?.cover);
+            } catch {
+                return '';
+            }
+        }
+
+        function coverGalleryId(image) {
+            if (image.closest('#nh-library-overlay') || image.closest('.nh-block-panel')) return '';
+            const href = image.closest('#cover') ? location.href : image.closest('a')?.getAttribute('href');
+            if (!href) return '';
+            try {
+                const url = new URL(href, location.origin);
+                if (url.origin === location.origin) return url.pathname.match(/^\/g\/([1-9]\d*)\/?$/)?.[1] || '';
+            } catch {
+                // 忽略宿主页上的无效链接。
+            }
+            return '';
+        }
+
+        function hostCover(image) {
+            const id = coverGalleryId(image);
+            if (!id) return;
+            const gallery = image.closest('.gallery');
+            const original = gallery && typeof getOriginalCoverUrl === 'function'
+                ? getOriginalCoverUrl(gallery, id) : undefined;
+            // 预览第一页可能没有 is-previewing。空快照也表示 img 已被替换，不能读取内页。
+            if (original !== undefined) return { id, original };
+            if (image.complete && image.naturalWidth && !image.closest('.is-previewing')) return { id, image };
+        }
+
+        function hostCoverUrl(cover) {
+            const image = cover?.image;
+            return cdnCover(image ? image.currentSrc || image.getAttribute('src') : cover?.original);
+        }
+
+        function documentCover(id) {
+            for (const image of document.querySelectorAll('a[href*="/g/' + id + '"] img, #cover img')) {
+                const cover = hostCover(image);
+                if (cover?.id !== id) continue;
+                const src = hostCoverUrl(cover);
+                if (src) return src;
+            }
+            return '';
+        }
+
+        // 只有已解码的原图可绘制。被预览替换的封面仅保留原地址供校验。
         function loadedCovers() {
             const covers = new Map();
-            for (const image of document.querySelectorAll('.gallery:not(.is-previewing) a.cover img, #cover img')) {
-                if (!image.complete || !image.naturalWidth) continue;
-                const href = image.closest('#cover') ? location.pathname : image.closest('a.cover')?.getAttribute('href') || '';
-                const id = href.match(/\/g\/([1-9]\d*)\/?$/)?.[1];
-                if (id) covers.set(id, image);
+            for (const image of document.querySelectorAll('.gallery a.cover img, #cover img')) {
+                const cover = hostCover(image);
+                if (cover && (cover.image || !covers.has(cover.id))) covers.set(cover.id, cover);
             }
             return covers;
         }
@@ -100,15 +156,19 @@
             if (meta.languageIds) summary.languageIds = meta.languageIds;
             else if (Array.isArray(tags)) summary.languageIds = tags.filter(id => Object.hasOwn(LANG_LABELS, id));
             const thumbnail = typeof meta.thumbnail === 'string' ? meta.thumbnail : meta.thumbnail?.path;
-            if (thumbnail && thumbnail.length <= 2048) summary.thumbnail = thumbnail;
-            const image = loadedCovers().get(galleryId);
-            if (image) {
+            const cover = loadedCovers().get(galleryId);
+            const src = (localCover.test(thumbnail) && thumbnail.length <= 2048 ? thumbnail : cdnCover(thumbnail, true))
+                || hostCoverUrl(cover) || snapshotCover(galleryId);
+            if (src && src.length <= 2048) summary.thumbnail = src;
+            if (cover?.image && !active?.hidden) {
                 try {
                     // 适配 W1 的 2048 字符上限，绝不写入截断的 base64。
-                    const local = drawCover(image, 48)?.toDataURL('image/jpeg', 0.55);
-                    if (local && local.length <= 2048) summary.thumbnail = local;
+                    const local = drawCover(cover.image, 48)?.toDataURL('image/jpeg', 0.55);
+                    if (local?.startsWith('data:image/jpeg;base64,') && local.length <= 2048 && localCover.test(local)) {
+                        summary.thumbnail = local;
+                    }
                 } catch {
-                    // 不可导出的封面仅在当前页面复用。
+                    // 跨域画布不可导出，保留已校验的地址。
                 }
             }
             return summary;
@@ -166,24 +226,145 @@
             return formatter.format(-Math.floor(seconds / size), unit);
         }
 
-        function coverLink(row, covers) {
+        function coverLink(row) {
             const cover = element('a', 'cover');
             cover.href = detailUrl(row.galleryId);
             cover.tabIndex = -1;
             cover.setAttribute('aria-label', row.title || '#' + row.galleryId);
-            // 不能把远程 thumbnail 赋给 src，即使 loading=lazy 也会请求可见行。
-            const image = covers.get(row.galleryId);
-            const canvas = image && drawCover(image, 112);
-            if (canvas) {
-                cover.append(canvas);
-            } else if (/^data:image\/(?:jpeg|png|webp|gif|avif);base64,[a-z0-9+/]+=*$/i.test(row.thumbnail)) {
-                const img = element('img');
-                img.alt = '';
-                img.onerror = () => img.remove();
-                img.src = row.thumbnail;
-                cover.append(img);
-            }
             return cover;
+        }
+
+        function concurrencyLimit() {
+            const narrow = (typeof innerWidth !== 'undefined' && innerWidth <= 768)
+                || (typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches);
+            return narrow ? 1 : 2;
+        }
+
+        // 每次渲染独立管理观察器、缓存读取和图片。只有失败地址跨渲染保留到弹窗关闭。
+        function watchCovers(s, rows) {
+            const jobs = new Map(), pending = new Set();
+            // 本地解码也需随弹窗取消，但不占用 CDN 并发名额。
+            const loading = new Set(), decoding = new Set();
+            const remaining = () => galleryMeta()?.getRateLimitRemainingMs?.() || 0;
+            let observer, wake, stopped = false, running = 0;
+            s.stopCovers = () => {
+                stopped = true;
+                observer?.disconnect();
+                clearTimeout(wake);
+                pending.clear();
+                jobs.clear();
+                for (const image of [...loading, ...decoding]) {
+                    image.onload = image.onerror = null;
+                    image.removeAttribute('src');
+                    image.remove();
+                }
+                loading.clear();
+                decoding.clear();
+                s.stopCovers = null;
+            };
+
+            function show(job, src, local) {
+                const image = element('img');
+                image.alt = '';
+                image.decoding = 'async';
+                image.fetchPriority = 'low';
+                const inFlight = local ? decoding : loading;
+                inFlight.add(image);
+                const settle = ok => {
+                    if (!inFlight.delete(image)) return;
+                    image.onload = image.onerror = null;
+                    if (!ok) {
+                        image.remove();
+                        s.failedCovers.add(job.row.galleryId + '\0' + src);
+                        if (local) observer?.observe(job.card);
+                    } else if (!local) job.frame.replaceChildren(image);
+                    if (!local) finish();
+                };
+                image.onload = () => settle(true);
+                image.onerror = () => settle(false);
+                if (local) job.frame.append(image);
+                image.src = src;
+                if (image.complete && image.naturalWidth) settle(true);
+            }
+
+            function finish() {
+                running--;
+                pump();
+            }
+
+            async function load(job) {
+                const { galleryId: id, thumbnail } = job.row;
+                let src;
+                try {
+                    src = cdnCover(thumbnail, true) || documentCover(id) || snapshotCover(id)
+                        || cdnCover(await galleryMeta()?.readCachedCover?.(id));
+                } catch {
+                    // 缓存不可用时保留占位，不查询详情。
+                    src = '';
+                }
+                if (stopped) return;
+                job.resolving = false;
+                // 读缓存期间可能已滚出视口、开始限流或切到窄屏，发请求前重新检查。
+                if (!job.visible) return finish();
+                if (remaining() > 0 || loading.size >= concurrencyLimit()) {
+                    pending.add(job);
+                    return finish();
+                }
+                observer.unobserve(job.card);
+                jobs.delete(job.card);
+                if (!src || s.failedCovers.has(id + '\0' + src)) return finish();
+                show(job, src, false);
+            }
+
+            function pump() {
+                if (stopped) return;
+                clearTimeout(wake);
+                while (pending.size && running < concurrencyLimit()) {
+                    const wait = remaining();
+                    if (wait > 0) {
+                        wake = setTimeout(pump, wait + 20);
+                        return;
+                    }
+                    const job = pending.values().next().value;
+                    pending.delete(job);
+                    job.resolving = true;
+                    running++;
+                    void load(job);
+                }
+            }
+
+            // 无法判断视口时只显示本地封面，避免长列表一次性触发整库请求。
+            if (typeof IntersectionObserver !== 'undefined') {
+                observer = new IntersectionObserver(entries => {
+                    if (stopped) return;
+                    for (const { target, isIntersecting } of entries) {
+                        const job = jobs.get(target);
+                        if (!job) continue;
+                        job.visible = isIntersecting;
+                        if (isIntersecting && !job.resolving) pending.add(job);
+                        else pending.delete(job);
+                    }
+                    pump();
+                }, { root: s.list });
+            }
+            for (const row of rows) {
+                const card = s.cards.get(row);
+                const frame = card.querySelector('.nh-library-cover');
+                if (frame.children.length) continue;
+                // 切换页签时复用的宿主页节点可能已在刷新后被预览替换。
+                const image = s.covers.get(row.galleryId)?.image;
+                const current = image && hostCover(image);
+                const canvas = current?.image && current.id === row.galleryId && drawCover(current.image, 112);
+                if (canvas) {
+                    frame.append(canvas);
+                    continue;
+                }
+                const job = { card, frame, row };
+                if (observer) jobs.set(card, job);
+                if (localCover.test(row.thumbnail) && !s.failedCovers.has(row.galleryId + '\0' + row.thumbnail)) {
+                    show(job, row.thumbnail, true);
+                } else observer?.observe(card);
+            }
         }
 
         function syncBookmarks(meta, galleryId) {
@@ -206,11 +387,11 @@
             badge.setAttribute('aria-label', label);
         }
 
-        function card(s, row, covers) {
+        function card(s, row) {
             const { galleryId, page, total, state } = row;
             const item = element('article', 'card');
             item.dataset.galleryId = galleryId;
-            if (covers) item.append(coverLink(row, covers));
+            if (!s.hidden) item.append(coverLink(row));
             const info = element('div', 'info');
             const title = element('a', 'title', row.title || '#' + galleryId);
             title.href = detailUrl(galleryId);
@@ -246,6 +427,7 @@
         }
 
         function render(s) {
+            s.stopCovers?.();
             const query = s.search.value.trim().toLowerCase();
             const id = query.replace(/^#/, '');
             const matches = row => !query || (id && row.galleryId.includes(id))
@@ -270,9 +452,10 @@
             s.clear.disabled = !s.hasRecords;
             // 同一份记录上的搜索只重排已有节点，避免逐字重新解码封面、解析图标。
             s.list.replaceChildren(...visible.map(row => {
-                if (!s.cards.has(row)) s.cards.set(row, card(s, row, s.covers));
+                if (!s.cards.has(row)) s.cards.set(row, card(s, row));
                 return s.cards.get(row);
             }));
+            if (!s.hidden && !s.refreshing && visible.length) watchCovers(s, visible);
             if (!visible.length) s.list.append(element('p', 'empty', t(query ? 'no_match' : 'empty')));
             if (index >= 0) {
                 const next = s.list.children[Math.min(index, visible.length - 1)];
@@ -281,6 +464,8 @@
         }
 
         async function refresh(s) {
+            s.stopCovers?.();
+            s.refreshing = true;
             const version = ++s.version;
             try {
                 const [items, paused] = await Promise.all([
@@ -296,13 +481,16 @@
                 s.groups = classify(items, progress);
                 s.hasRecords = !!(items.length || Object.keys(progress).length);
                 s.paused = paused;
-                s.hidden = hidden === true;
+                s.hidden = s.hiding || hidden === true;
                 s.covers = s.hidden ? null : loadedCovers();
                 s.cards = new Map();
                 s.pause.disabled = s.hide.disabled = false;
+                s.refreshing = false;
                 render(s);
             } catch {
                 if (s !== active || version !== s.version) return;
+                s.stopCovers?.();
+                s.refreshing = false;
                 s.groups = null;
                 s.cards = s.covers = null;
                 for (const tab of tabs) s.buttons[tab].count.textContent = '–';
@@ -461,8 +649,20 @@
             s.note = element('div', 'note', t('paused'));
             s.note.hidden = true;
             s.hide = button('hide', t('hide'), () => change(s, async () => {
-                const ok = await GMCompat.updateValue(hideKey, () => !s.hidden);
-                if (!ok) throw new Error('Cover preference write failed');
+                const hidden = !s.hidden;
+                if (hidden) {
+                    // 在异步写入偏好前立即撤下封面，写入失败由 refresh 回读实际值。
+                    s.hiding = s.hidden = true;
+                    s.covers = null;
+                    s.cards.clear();
+                    render(s);
+                }
+                try {
+                    const ok = await GMCompat.updateValue(hideKey, () => hidden);
+                    if (!ok) throw new Error('Cover preference write failed');
+                } finally {
+                    s.hiding = false;
+                }
             }));
             buildConfirmation(s);
             s.pause.disabled = s.hide.disabled = s.clear.disabled = true;
@@ -519,6 +719,7 @@
             // close 事件可以晚于下一次 open，旧 dialog 不得释放新实例持有的锁。
             if (active !== s) return;
             active = null;
+            s.stopCovers?.();
             window.removeEventListener('focus', s.onFocus);
             try {
                 s.unsubscribeProgress?.();
@@ -543,7 +744,8 @@
             }
             ensureReadingLibraryStyles();
             const anchor = trigger || document.getElementById('nh-library-nav-btn');
-            const s = { anchor, version: 0, buttons: {}, formatter: new Intl.RelativeTimeFormat(getSettingsLanguage()) };
+            const s = { anchor, version: 0, buttons: {}, failedCovers: new Set(),
+                formatter: new Intl.RelativeTimeFormat(getSettingsLanguage()) };
             build(s);
             active = s;
             s.onFocus = () => { if (active === s && !s.busy) void refresh(s); };

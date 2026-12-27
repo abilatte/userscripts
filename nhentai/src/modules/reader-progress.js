@@ -303,7 +303,8 @@
             if (!newer && !marked) return false;
             const summary = newer ? next : current;
             const flag = marked ? next : current;
-            entries[next.galleryId] = { ...summary, readLater: flag.readLater, readLaterAt: flag.readLaterAt };
+            const thumbnail = summary.thumbnail || (newer ? current : next).thumbnail;
+            entries[next.galleryId] = { ...summary, thumbnail, readLater: flag.readLater, readLaterAt: flag.readLaterAt };
             return true;
         }
 
@@ -500,6 +501,7 @@
                     }
                     const item = normalize({
                         ...summary, ...current, galleryId, ...change,
+                        thumbnail: current?.thumbnail || summary.thumbnail,
                         lastOpenedAt: current?.lastOpenedAt ?? 0
                     });
                     if (!item) return;

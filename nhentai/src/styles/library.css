@@ -88,11 +88,13 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
     position: relative; display: grid; place-items: center; width: 68px; aspect-ratio: 5/7;
     border-radius: 5px; background: #2a2a31; overflow: hidden; flex: none;
 }
-.nh-library-cover::before {
+.nh-library-cover:empty::before {
     content: ""; width: 30%; height: 32%; border: 2px solid #696972;
     border-radius: 3px; box-shadow: inset 4px 0 #696972;
 }
-.nh-library-cover :is(img, canvas) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+.nh-library-cover :is(img, canvas) {
+    position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: cover; border-radius: inherit;
+}
 .nh-library-info { min-width: 0; flex: 1; }
 #nh-library-overlay a.nh-library-title {
     display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
@@ -157,5 +159,5 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
     #nh-library-overlay .nh-library-tab { flex-direction: column; gap: 1px; height: 50px; flex: 1; }
 }
 @media (max-height: 460px) {
-    .nh-library-panel > .nh-library-list { flex: none; overflow: visible; }
+    .nh-library-panel > .nh-library-list { flex: none; height: 50dvh; }
 }

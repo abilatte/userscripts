@@ -37,10 +37,14 @@ function sandbox(asyncGM, store = new Map()) {
             };
         }
         setAttribute(k, v) { this.attrs[k] = String(v); }
+        getAttribute(k) { return this.attrs[k] ?? null; }
         removeAttribute(k) { delete this.attrs[k]; }
         set href(value) { this.attrs.href = value; }
         get href() { return new URL(this.attrs.href, document.head.querySelector('base')?.attrs.href ?? location.href).href; }
-        set src(value) { if (!value.startsWith('data:image/')) requests.push(value); }
+        set src(value) {
+            this.attrs.src = value;
+            if (!value.startsWith('data:image/')) requests.push(value);
+        }
         append(...nodes) { for (const node of nodes) this.appendChild(node); }
         appendChild(node) { node.remove(); this.children.push(node); node.parent = this; }
         replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
@@ -99,6 +103,393 @@ function sandbox(asyncGM, store = new Map()) {
     const api = vm.runInContext(source + '\n({ReadingLibraryUI, ReadingLibrary, ReadingModeStorage, ' +
         'ReadingMode, PageBookmarks, OverlayScrollLock, GMCompat, Config, SettingsUIDict})', context);
     return { ...api, context, document, window, location, store, requests, warnings, errors, reject: key => { rejectKey = key; } };
+}
+
+// 使用生产 CDN 校验器。只模拟视口、图片完成事件、冷却时钟和本地元数据。
+async function coverSandbox({ width = 1200, coarse = false, io = true } = {}) {
+    const env = sandbox(true);
+    const { document, context, requests, ReadingLibrary: db, ReadingLibraryUI: ui } = env;
+    const images = [], observers = [], snapshots = [], reads = [], timers = new Map();
+    const create = document.createElement;
+    document.createElement = tag => {
+        const node = create(tag);
+        if (tag === 'img') images.push(node);
+        return node;
+    };
+    const meta = context.GalleryMeta;
+    Object.assign(meta, {
+        get: id => requests.push('GalleryMeta.get/' + id),
+        snapshot(id) { snapshots.push(id); return null; },
+        async readCachedCover(id) { reads.push(id); return ''; },
+        getRateLimitRemainingMs: () => meta.wait || 0
+    });
+    context.NhentaiUserscriptBridge = { getThumbUrl: () => '' };
+    vm.runInContext(read('modules/cdn-utils.js'), context);
+    context.innerWidth = width;
+    context.matchMedia = query => ({ matches: coarse && query === '(pointer: coarse)' });
+    const { setTimeout, clearTimeout } = context;
+    context.setTimeout = (fn, ms, ...args) => {
+        if (ms !== 1020) return setTimeout(fn, ms, ...args);
+        timers.set(fn, ms);
+        return fn;
+    };
+    context.clearTimeout = timer => { if (!timers.delete(timer)) clearTimeout(timer); };
+    function resume() {
+        assert.equal(timers.size, 1);
+        meta.wait = 0;
+        const [wake] = timers.keys();
+        timers.delete(wake);
+        wake();
+    }
+    const $ = name => document.querySelector('.nh-library-' + name);
+    const card = id => $('list').children.find(node => node.dataset.galleryId === String(id));
+    const search = value => { $('search').value = value; $('search').oninput(); };
+    if (io) context.IntersectionObserver = class {
+        targets = new Set();
+        constructor(callback, { root }) {
+            this.callback = callback;
+            this.root = root;
+            observers.push(this);
+        }
+        observe(target) { this.targets.add(target); }
+        unobserve(target) { this.targets.delete(target); }
+        disconnect() { this.disconnected = true; this.targets.clear(); }
+        emit(...ids) {
+            assert.equal(this.root, $('list'));
+            this.callback(ids.map(id => {
+                const target = card(Math.abs(id));
+                assert(this.targets.has(target), '应观察列表卡片 ' + id);
+                return { target, isIntersecting: id > 0 };
+            }));
+        }
+    };
+    await env.GMCompat.init();
+    async function open(thumbnails) {
+        await db.merge(Object.entries(thumbnails).map(([galleryId, thumbnail]) => ({ galleryId, thumbnail, readLater: true })));
+        await ui.open('later');
+    }
+    return { ...env, ui, db, meta, images, snapshots, reads, timers, resume, $, card, search, open,
+        observer: () => observers.at(-1) };
+}
+
+const tick = () => new Promise(resolve => setImmediate(resolve));
+const thumb = id => 'https://t3.nhentai.net/galleries/' + id + '/thumb.webp';
+const relative = 'galleries/456/thumb.webp';
+const resolved = 'https://t1.nhentai.net/' + relative;
+const untrusted = 'https://offline.invalid/cover.jpg';
+
+{
+    const { open, ui, observer, requests, images, reads, card } = await coverSandbox();
+    const unsafe = 'javascript:alert(1)';
+    assert.equal((await ui.recordOpen({ galleryId: 1, thumbnail: unsafe })).thumbnail, '');
+    await open({ 2: unsafe });
+    observer().emit(2);
+    await tick();
+    assert.deepEqual(reads, ['2']);
+    assert.deepEqual(requests, []);
+    assert(!images.length && !card(2).querySelector('img'));
+    ui.close();
+    console.log('[PASS] javascript: 缩略图不写入摘要，旧记录进入视口也不发请求');
+}
+
+for (const change of ['width', 'pointer']) {
+    const { open, ui, observer, context, meta, reads, requests, images } = await coverSandbox();
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    meta.readCachedCover = async id => {
+        reads.push(id);
+        await gate;
+        return thumb(id);
+    };
+    await open({ 1: '', 2: '' });
+    observer().emit(1, 2);
+    assert.deepEqual(reads, ['1', '2'], '桌面同时开始两次缓存读取');
+    assert.deepEqual(requests, []);
+    if (change === 'width') context.innerWidth = 768;
+    else context.matchMedia = query => ({ matches: query === '(pointer: coarse)' });
+    release();
+    await tick();
+    assert.deepEqual(requests, [thumb(1)], '并发上限降至 1 时第二张必须等待');
+    images[0].onload();
+    await tick();
+    assert.deepEqual(requests, [thumb(1), thumb(2)]);
+    assert.equal(images.filter(image => image.onload).length, 1);
+    images[1].onload();
+    ui.close();
+    console.log('[PASS] 缓存读取中并发从 2 降至 1，空位释放后继续加载 / ' + change);
+}
+
+{
+    const { open, ui, observer, requests, images } = await coverSandbox({ width: 390 });
+    await open({ 1: 'data:image/png;base64,iVBORw0KGgo=', 2: thumb(2), 3: thumb(3) });
+    assert.equal(images.length, 1);
+    observer().emit(2, 3);
+    assert.deepEqual(requests, [thumb(2)]);
+    ui.close();
+    assert.equal(images.length, 2);
+    assert(images.every(image => !image.onload && !image.onerror && !image.getAttribute('src')));
+    console.log('[PASS] 本地解码不占 CDN 名额，关闭时两类图片均取消');
+}
+
+for (const options of [{}, { width: 768 }, { coarse: true }]) {
+    const { open, ui, observer, requests, images, search, card, document, snapshots, reads } = await coverSandbox(options);
+    const limit = options.width || options.coarse ? 1 : 2;
+    await open({ 1: thumb(123), 2: relative, 3: thumb(789), 4: thumb(101) });
+    const io = observer();
+    assert.equal(io.targets.size, 4);
+    assert.deepEqual(requests, []);
+    io.emit(1, 2, 3, 4);
+    assert.deepEqual(requests, [thumb(123), resolved].slice(0, limit));
+    io.emit(-3);
+    const first = card(1);
+    for (const image of images) {
+        assert.equal(image.alt, '');
+        assert.equal(image.decoding, 'async');
+        assert.equal(image.fetchPriority, 'low');
+    }
+    images[0].onload();
+    assert.equal(requests.length, limit + 1);
+    images[1].onerror();
+    assert.deepEqual(requests, [thumb(123), resolved, thumb(101)]);
+    assert(!card(2).querySelector('img'));
+    search('#2');
+    assert(io.disconnected);
+    assert.equal(images[2].getAttribute('src'), null);
+    observer().emit(2);
+    search('');
+    assert.equal(card(1), first);
+    assert.equal(first.querySelector('img'), images[0]);
+    assert(!observer().targets.has(first));
+    observer().emit(2, 3);
+    assert.deepEqual(requests, [thumb(123), resolved, thumb(101), thumb(789)]);
+    const old = observer();
+    document.getElementById('nh-library-tab-continue').click();
+    assert(old.disconnected && !images[3].onload && !images[3].getAttribute('src'));
+    document.getElementById('nh-library-tab-later').click();
+    assert.equal(card(1), first);
+    assert.equal(first.querySelector('img'), images[0]);
+    assert.deepEqual([snapshots, reads], [[], []]);
+    ui.close();
+    await ui.open('later');
+    observer().emit(2);
+    assert.equal(requests.at(-1), resolved, '新会话可重试');
+    ui.close();
+    console.log('[PASS] 仅列表相交时请求、滚出撤队、失败去重、搜索与页签复用 / 并发 ' + limit);
+}
+
+{
+    const { open, ui, observer, meta, requests, images, timers, resume, reads, snapshots, card } = await coverSandbox();
+    let release;
+    meta.snapshot = id => {
+        snapshots.push(id);
+        return { cover: id === '1' ? thumb(1) : untrusted };
+    };
+    meta.readCachedCover = async id => {
+        reads.push(id);
+        if (id === '2' && reads.length === 1) await new Promise(resolve => { release = resolve; });
+        if (id === '4') throw Error('cache unavailable');
+        return id === '2' ? thumb(2) : untrusted;
+    };
+    await open({ 1: '', 2: '', 3: untrusted, 4: 'https://t3.nhentai.net.evil.invalid/cover.png', 5: '' });
+    meta.wait = 1000;
+    observer().emit(1, 2);
+    assert.deepEqual([requests, snapshots, reads], [[], [], []]);
+    resume();
+    assert.deepEqual(requests, [thumb(1)]);
+    assert.deepEqual(reads, ['2']);
+    meta.wait = 1000;
+    release();
+    await tick();
+    assert.deepEqual(requests, [thumb(1)]);
+    resume();
+    await tick();
+    assert.deepEqual(requests, [thumb(1), thumb(2)]);
+    images[0].onload();
+    images[1].onload();
+    assert.equal(card(2).querySelector('img'), images[1]);
+    observer().emit(3, 4, 5);
+    await tick();
+    assert.deepEqual(reads.slice(-3), ['3', '4', '5']);
+    assert.deepEqual(requests, [thumb(1), thumb(2)], '同源非 CDN、伪造域名、缓存异常均不能触发请求');
+    assert.equal(timers.size, 0);
+    ui.close();
+    console.log('[PASS] 快照与本地缓存、出队及异步读取后限流、冷却恢复、非 CDN 和缺失封面零请求');
+}
+
+{
+    const { open, ui, observer, meta, requests, images, timers, $, window, card } = await coverSandbox();
+    await open({ 1: thumb(1), 2: thumb(2), 3: '' });
+    for (const action of ['hide', 'refresh', 'close']) {
+        const io = observer();
+        const target = card(2);
+        io.emit(1);
+        const image = images.at(-1);
+        const late = image.onload;
+        meta.wait = 1000;
+        io.emit(2);
+        assert.equal(timers.size, 1);
+        const result = action === 'hide' ? $('hide').click()
+            : action === 'refresh' ? window.dispatchEvent(new Event('focus')) : ui.close();
+        assert(io.disconnected && !io.targets.size);
+        assert.equal(image.getAttribute('src'), null);
+        assert.equal(image.onload, null);
+        assert.equal(image.onerror, null);
+        assert.equal(timers.size, 0);
+        meta.wait = 0;
+        late();
+        io.callback([{ target, isIntersecting: true }]);
+        await result;
+        await tick();
+        if (action === 'hide') {
+            assert(!$('cover') && !$('list').querySelector('img'));
+            assert.equal(observer(), io);
+            await $('hide').click();
+        }
+    }
+    assert.deepEqual(requests, [thumb(1), thumb(1), thumb(1)]);
+    await ui.open('later');
+    let release;
+    meta.readCachedCover = () => new Promise(resolve => { release = resolve; });
+    observer().emit(3);
+    observer().emit(-3);
+    release(thumb(3));
+    await tick();
+    observer().emit(3);
+    ui.close();
+    release(thumb(3));
+    await tick();
+    assert.equal(requests.length, 3);
+    console.log('[PASS] 隐藏、刷新、关闭同步取消图片、观察器、唤醒计时器，忽略迟到回调和离屏缓存');
+}
+
+{
+    const { open, ui, requests, reads, snapshots } = await coverSandbox({ io: false });
+    await open(Object.fromEntries(Array.from({ length: 150 }, (_, i) => [i + 1, thumb(i + 1)])));
+    await tick();
+    assert.deepEqual([requests, reads, snapshots], [[], [], []]);
+    ui.close();
+    console.log('[PASS] 无 IntersectionObserver 时 150 条可信记录不触发批量请求');
+}
+
+{
+    const { ui, db, meta, requests, document, card, observer, images, context } = await coverSandbox();
+    const inline = 'data:image/png;base64,iVBORw0KGgo=';
+    const gallery = document.createElement('div');
+    gallery.className = 'gallery';
+    const link = document.createElement('a');
+    link.className = 'cover';
+    link.href = '/g/11/';
+    const image = document.createElement('img');
+    Object.assign(image, { complete: true, naturalWidth: 240, currentSrc: thumb(11) + '?token=private' });
+    link.append(image);
+    gallery.append(link);
+    document.body.append(gallery);
+    const query = document.querySelectorAll.bind(document);
+    document.querySelectorAll = selector => {
+        if (selector.startsWith('.gallery a.cover')) return [image];
+        if (selector.startsWith('a[href*=')) return [image];
+        return query(selector);
+    };
+    let exported, attempts = 0, draws = 0;
+    const create = document.createElement;
+    document.createElement = tag => {
+        const node = create(tag);
+        if (tag === 'canvas') {
+            node.getContext = () => ({ drawImage() { draws++; } });
+            node.toDataURL = () => {
+                attempts++;
+                if (!exported) throw new DOMException('Tainted canvas', 'SecurityError');
+                return exported;
+            };
+        }
+        return node;
+    };
+    meta.snapshot = id => id === '12' ? { cover: thumb(12) } : null;
+    assert.equal((await ui.recordOpen({ galleryId: 11 })).thumbnail, thumb(11));
+    assert.equal(attempts, 1);
+    assert.equal((await ui.recordOpen({ galleryId: 11, thumbnail: { path: relative } })).thumbnail, resolved);
+    exported = 'data:image/jpeg;base64,' + 'A'.repeat(2048);
+    image.currentSrc = '';
+    image.setAttribute('src', thumb(11));
+    assert.equal((await ui.recordOpen({ galleryId: 11 })).thumbnail, thumb(11));
+    exported = 'data:image/jpeg;base64,YWJj';
+    assert.equal((await ui.recordOpen({ galleryId: 11 })).thumbnail, exported);
+    await db.upsert({ galleryId: 12, thumbnail: '' });
+    await ui.toggleReadLater(12);
+    assert.equal((await db.get(12)).thumbnail, thumb(12));
+    await db.merge([{ galleryId: 12, title: 'New', lastOpenedAt: Date.now() + 100, thumbnail: '' }]);
+    assert.equal((await db.get(12)).title, 'New');
+    assert.equal((await db.get(12)).thumbnail, thumb(12));
+    await db.merge([{ galleryId: 13, lastOpenedAt: 200 },
+        { galleryId: 13, lastOpenedAt: 100, readLaterAt: 300, thumbnail: thumb(13) }]);
+    assert.equal((await db.get(13)).thumbnail, thumb(13));
+    assert.equal((await ui.recordOpen({ galleryId: 14, thumbnail: untrusted })).thumbnail, '');
+    await ui.toggleReadLater(11);
+    await ui.toggleReadLater(15, { thumbnail: inline });
+    assert.equal((await db.get(15)).thumbnail, inline);
+    const snapshot = await db.readSyncSnapshot();
+    assert(Object.values(snapshot.entries).every(row => !('thumbnail' in row)));
+    await ui.open('later');
+    assert(card(11).querySelector('canvas') && card(15).querySelector('img'));
+    assert.deepEqual([...observer().targets].map(node => node.dataset.galleryId), ['12']);
+    assert.deepEqual(requests, []);
+    ui.close();
+
+    // 列表渲染后才解码的宿主页图片，必须验证作品链接同源且 ID 完整匹配。
+    image.complete = false;
+    await ui.toggleReadLater(16);
+    await ui.toggleReadLater(17);
+    await ui.open('later');
+    image.complete = true;
+    image.currentSrc = thumb(16);
+    link.href = 'https://other.invalid/g/17/';
+    observer().emit(17);
+    await tick();
+    assert.deepEqual(requests, []);
+    link.href = '/g/16/';
+    observer().emit(16);
+    assert.deepEqual(requests, [thumb(16)]);
+    images.at(-1).onload();
+    assert.equal(card(16).querySelector('img'), images.at(-1));
+    ui.close();
+    console.log('[PASS] 跨域画布、长度上限、宿主页同源校验、本地图片、稍后阅读、双向摘要合并与同步剔除封面');
+
+    // 内联预览的第一页没有 is-previewing。分别验证摘要捕获和无缩略图记录的视口回填。
+    const before = draws;
+    const originals = new Map([['18', thumb(18) + '?token=private'], ['19', '']]);
+    context.getOriginalCoverUrl = (node, id) => node === gallery ? originals.get(id) : undefined;
+    for (const id of ['18', '19']) {
+        link.href = '/g/' + id + '/';
+        image.currentSrc = 'https://i1.nhentai.net/galleries/' + id + '/1.webp';
+        assert.equal((await ui.recordOpen({ galleryId: id })).thumbnail, id === '18' ? thumb(id) : '');
+        await db.remove(id);
+        await db.toggleReadLater(id);
+        await ui.open('later');
+        assert(!card(id).querySelector('canvas'));
+        assert.equal(draws, before, '预览内页不得参与绘制或导出');
+        observer().emit(Number(id));
+        await tick();
+        assert.deepEqual(requests, [thumb(16), thumb(18)], '原图快照为空时不能回读预览内页');
+        ui.close();
+    }
+    console.log('[PASS] 内联预览只使用原封面快照，空快照不回读内页');
+}
+
+{
+    const { open, ui, context, observer, requests, images, card } = await coverSandbox();
+    delete context.GalleryMeta;
+    await open({ 1: thumb(1), 2: '', 3: thumb(3) });
+    observer().emit(1, 2);
+    images[0].onload();
+    await tick();
+    assert.equal(card(1).querySelector('img'), images[0]);
+    context.normalizeBlockThumbnail = context.normalizeBlockCover = undefined;
+    observer().emit(3);
+    await tick();
+    assert.deepEqual(requests, [thumb(1)]);
+    assert(!card(2).querySelector('img') && !card(3).querySelector('img'));
+    ui.close();
+    console.log('[PASS] 缺少 GalleryMeta 时仍可显示可信封面，缺少校验器时不使用原始地址');
 }
 
 for (const asyncGM of [false, true]) {
