@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 
@@ -222,6 +223,170 @@ function queryDialogs(dialogs, selector, supportsModal = true) {
         assert.ok(keydown('Escape') && !mode.isOpen());
     }
     console.log('[PASS] 灯箱和阅读中心仅放行原交接节点，新增模态弹窗或同 ID 替换均中止打开');
+
+    vm.runInContext(fs.readFileSync('src/modules/detail-blacklist.js', 'utf8'), context);
+    context.queryOne = () => null;
+    const setLocation = path => {
+        context.window.location = context.location = new URL(path, 'https://offline.invalid');
+    };
+    const navigate = path => {
+        setLocation(path);
+        mode.refresh();
+    };
+    const openGallery = mode.openGallery.bind(mode);
+    const attempts = [];
+    mode.openGallery = options => {
+        const result = openGallery(options);
+        attempts.push(result);
+        return result;
+    };
+    load({ enableReadingMode: false, readingModeAutoEnter: true });
+    navigate('/g/100/');
+    Config.set('enableReadingMode', true);
+    mode.refresh();
+    for (const path of ['/', '/g/111/1/', '/search/?q=test', '/user/favorites', '/user/settings']) navigate(path);
+    assert.equal(attempts.length, 0);
+    store.set(key, JSON.stringify({ 111: { page: 4, total: 10, updatedAt: now } }));
+    navigate('/g/111/');
+    mode.mountGalleryDetail();
+    assert.equal(await attempts[0], true);
+    assert.equal(mode.currentPage, 4);
+    assert.ok(keydown('Escape'));
+    navigate('/g/111/?view=tags#comments');
+    mode.refresh();
+    assert.equal(attempts.length, 1);
+    navigate('/g/222/');
+    assert.equal(await attempts[1], true);
+    navigate('/g/111/');
+    assert.equal(await attempts[2], true);
+    mode.close();
+    navigate('/');
+    navigate('/g/111/');
+    assert.equal(await attempts[3], true);
+    setLocation('/g/111/1/');
+    mode.unmountGalleryDetail();
+    assert.ok(!mode.isOpen() && !mode.detailVisit);
+    console.log('[PASS] 自动进入仅限详情，恢复进度，同页只触发一次，换本和返回时重新进入');
+
+    const nonModal = { open: true, modal: false };
+    const ariaHidden = { ...nonModal, ariaHidden: 'true',
+        closest(selector) { return selector.includes('[aria-hidden="true"]') ? this : null; } };
+    for (const blocker of [host, nonModal, ariaHidden, { ariaModal: true }, ...['nh-settings-overlay', 'nh-library-overlay',
+        'nh-preview-modal', 'nh-shortcuts-modal'].map(id => ({ id, open: true }))]) {
+        navigate('/');
+        dialogs = [blocker];
+        navigate('/g/111/');
+        dialogs = [];
+        mode.refresh();
+        mode.unmountGalleryDetail();
+        assert.equal(attempts.length, 4, '弹窗阻止本次自动进入 ' + JSON.stringify(blocker));
+    }
+    navigate('/');
+    const lock = vm.runInContext('OverlayScrollLock', context);
+    lock.isLocked = () => true;
+    navigate('/g/111/');
+    lock.isLocked = () => false;
+    mode.refresh();
+    assert.equal(attempts.length, 4);
+    console.log('[PASS] 设置、阅读中心、灯箱、快捷键、宿主模态框和独立滚动锁均阻止本次自动进入');
+
+    context.window.getComputedStyle = node => node.style;
+    for (const hidden of [{ hidden: true }, { style: { display: 'none' } }, { style: { visibility: 'hidden' } },
+        { style: { visibility: 'collapse' } }, { parentElement: { hidden: true } },
+        { parentElement: { style: { display: 'none' } } }]) {
+        dialogs = [{ ...nonModal, ...hidden }];
+        assert.equal(mode.canAutoEnter(), true, '隐藏的非模态 dialog 不应阻止自动进入');
+    }
+    dialogs = [{ ...ariaHidden, ariaModal: true }];
+    assert.equal(mode.hasBlockingModalAboveReader(), false, '手动打开仍沿用 ARIA 模态框规则');
+    assert.equal(mode.canAutoEnter(), false, 'aria-hidden 不会隐藏屏幕上可见的 dialog');
+    dialogs = [];
+    console.log('[PASS] 可见 dialog 即使 aria-hidden 也阻止自动进入，视觉隐藏和手动打开规则不变');
+
+    const pending = [];
+    context.GalleryMeta.get = () => new Promise(resolve => pending.push(resolve));
+    const start = async path => {
+        navigate(path);
+        await Promise.resolve();
+        assert.equal(pending.length, 1);
+        return pending.shift();
+    };
+    const stale = await start('/g/333/');
+    navigate('/');
+    const fresh = await start('/g/333/');
+    stale({ pages: children });
+    assert.equal(await attempts[4], false);
+    assert.ok(!mode.overlay && mode.pendingOpen);
+    lock.isLocked = () => true;
+    fresh({ pages: children });
+    assert.equal(await attempts[5], false);
+    lock.isLocked = () => false;
+    mode.refresh();
+    assert.ok(!mode.overlay && !mode.pendingOpen);
+    assert.equal(attempts.length, 6);
+    console.log('[PASS] 快速往返不接管旧请求，加载期间新增的滚动锁阻止自动打开');
+
+    let failures = 0;
+    context.showToast = message => {
+        assert.equal(message, 'reading_mode_open_failed');
+        failures++;
+    };
+    const fail = await start('/g/404/');
+    mode.refresh();
+    fail(null);
+    assert.equal(await attempts[6], false);
+    mode.refresh();
+    mode.mountGalleryDetail();
+    assert.equal(attempts.length, 7);
+    assert.equal(failures, 1);
+    assert.ok(!mode.pendingOpen && !mode.overlay);
+    console.log('[PASS] 详情元数据缺失只提示一次，重绘与重复挂载不重试');
+
+    const finish = await start('/g/555/');
+    dialogs = [nonModal];
+    finish({ pages: children });
+    assert.equal(await attempts[7], false);
+    dialogs = [];
+    mode.refresh();
+    assert.equal(attempts.length, 8);
+    assert.ok(!mode.pendingOpen && !mode.overlay);
+    console.log('[PASS] 加载期间出现非模态 dialog 中止自动进入，关闭后不重试');
+
+    const resolveGallery = await start('/g/222/');
+    const opening = mode.pendingOpen;
+    assert.equal(opening.galleryId, '222');
+    mode.unmountGalleryDetail();
+    mode.mountGalleryDetail();
+    assert.equal(mode.pendingOpen, opening, '同页重挂载应保留原请求');
+    resolveGallery({ pages: children });
+    assert.equal(await attempts[8], true);
+    assert.equal(mode.currentGalleryId, '222');
+    assert.ok(mode.isOpen() && !mode.pendingOpen);
+    const active = mode.overlay;
+    mode.unmountGalleryDetail();
+    assert.equal(mode.overlay, active, '同页卸载不应关闭正在阅读的作品');
+    assert.deepEqual(getEventListeners(context.document, 'keydown'), [mode.keydownHandler]);
+    assert.deepEqual(getEventListeners(context.window, 'popstate'), [mode.popstateHandler]);
+    assert.equal(attempts.length, 9);
+    assert.equal(pending.length, 0);
+    setLocation('/g/333/');
+    mode.unmountGalleryDetail();
+    assert.ok(!mode.overlay && !mode.detailVisit);
+    assert.equal(getEventListeners(context.document, 'keydown').length, 0);
+    assert.equal(getEventListeners(context.window, 'popstate').length, 0);
+    console.log('[PASS] 同页重挂载保留元数据请求，只打开一次，阅读中同页卸载保留会话，换本立即关闭');
+
+    for (const path of ['/', '/g/333/', '/g/222/1/']) {
+        const resolveOld = await start('/g/222/');
+        const oldAttempt = attempts.at(-1);
+        setLocation(path);
+        mode.unmountGalleryDetail();
+        assert.ok(!mode.pendingOpen && !mode.detailVisit, path);
+        resolveOld({ pages: children });
+        assert.equal(await oldAttempt, false);
+        assert.ok(!mode.overlay);
+    }
+    console.log('[PASS] 离开详情到首页、其他作品或单页时，卸载立即取消加载并丢弃迟到结果');
 }
 
 {

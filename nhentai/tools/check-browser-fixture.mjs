@@ -402,7 +402,8 @@ export async function exercise() {
     click('#nh-tab-reading');
     const master=$('#cfg-reading-mode');
     const children=all('[id^="cfg-reading-mode-"]');
-    check(children.length===9 && children.every(el=>master.compareDocumentPosition(el)&Node.DOCUMENT_POSITION_FOLLOWING),
+    check(children.length===10 && children[0].id==='cfg-reading-mode-auto-enter'
+        && children.every(el=>master.compareDocumentPosition(el)&Node.DOCUMENT_POSITION_FOLLOWING),
         'reader master first');
     master.click();
     check(children.every(el=>el.disabled && el.closest('.nh-setting-item').classList.contains('nh-disabled'))

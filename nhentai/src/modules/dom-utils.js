@@ -34,6 +34,19 @@
             && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
     }
 
+    function isDialogVisible(node) {
+        // aria-hidden 只影响无障碍树，不能据此判断 dialog 是否仍显示在屏幕上。
+        if (node.hidden || node.closest?.('[hidden]')) return false;
+        if (node.checkVisibility) return node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+        for (let el = node; el; el = el.parentElement) {
+            if (el.hidden) return false;
+            const style = window.getComputedStyle?.(el);
+            if (style?.display === 'none' || style?.visibility === 'hidden'
+                || style?.visibility === 'collapse' || style?.opacity === '0') return false;
+        }
+        return true;
+    }
+
     // 普通 dialog[open] 不独占键盘。兼容不支持 :modal 的浏览器、脚本弹窗及站点自定义遮罩。
     function hasVisibleModal(ignore = () => false) {
         let native = [];
@@ -45,15 +58,7 @@
         if (native.some(node => !ignore(node))) return true;
         return queryAll(document, '[aria-modal="true"], #nh-settings-modal[open], #nh-preview-modal[open], '
             + '#nh-reading-library[open], #nh-library-overlay[open], #nh-shortcuts-modal[open]')
-            .some(node => {
-                if (ignore(node) || node.hidden || node.closest?.('[hidden], [aria-hidden="true"]')) return false;
-                if (node.checkVisibility) return node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
-                for (let el = node; el; el = el.parentElement) {
-                    const style = window.getComputedStyle?.(el);
-                    if (style?.display === 'none' || style?.visibility === 'hidden' || style?.opacity === '0') return false;
-                }
-                return true;
-            });
+            .some(node => !ignore(node) && !node.closest?.('[aria-hidden="true"]') && isDialogVisible(node));
     }
 
     // 页面内轻提示：替代 alert()，不阻塞操作，到时自动消失；duration 为 0 时常驻，由调用方移除。

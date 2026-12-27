@@ -38,6 +38,7 @@
         currentPage: 1,
         totalPages: 0,
         pendingOpen: null,
+        detailVisit: null,
         saveTimer: null,
         scrollbarRaf: 0,
         dragPrimeTimer: null,
@@ -560,11 +561,11 @@
             this.popstateHandler = () => {
                 if (location.href !== this.route) this.close({ fromNavigation: true });
             };
-            window.addEventListener('popstate', this.popstateHandler, true);
+            window.addEventListener('popstate', this.popstateHandler, { capture: true });
         },
 
         unbindCloseHandlers() {
-            if (this.popstateHandler) window.removeEventListener('popstate', this.popstateHandler, true);
+            if (this.popstateHandler) window.removeEventListener('popstate', this.popstateHandler, { capture: true });
             this.popstateHandler = null;
             const watcher = this.closeWatcher;
             this.closeWatcher = null;
@@ -746,13 +747,42 @@
             button.classList.toggle('is-loading', !!this.pendingOpen);
         },
 
+        canAutoEnter() {
+            return Config.get('enableReadingMode') && Config.get('readingModeAutoEnter')
+                && !OverlayScrollLock.isLocked() && !this.hasBlockingModalAboveReader()
+                && !queryAll(document, 'dialog[open]').some(isDialogVisible);
+        },
+
+        syncDetailVisit() {
+            if (this.isOpen() && this.route !== location.href) this.close({ fromNavigation: true });
+            if (this.pendingOpen && this.pendingOpen.route !== location.href) this.cancelOpen();
+            if (!isGalleryDetailRoute()) {
+                this.detailVisit = null;
+                return;
+            }
+            const galleryId = getCurrentGalleryIdFromLocation();
+            if (galleryId && this.detailVisit?.galleryId !== galleryId) {
+                // 即使开关关闭或有弹窗也记下本次访问，避免保存设置或关闭弹窗后突然打开。
+                this.detailVisit = {
+                    galleryId,
+                    autoEnter: !this.overlay && !this.pendingOpen && this.canAutoEnter()
+                };
+            }
+        },
+
         mountGalleryDetail() {
-            this.ensureEntryButton();
+            this.refresh();
         },
 
         unmountGalleryDetail() {
             document.getElementById('nh-reading-mode-btn')?.remove();
-            if (!this.isExternalEntry(this.pendingOpen?.source || this.source)) this.close();
+            // 桥接层可能在原页短暂卸载详情控件。访问记录和阅读会话各自按作品 ID 判断是否离开。
+            const galleryId = isGalleryDetailRoute() ? getCurrentGalleryIdFromLocation() : '';
+            if (this.detailVisit?.galleryId !== galleryId) this.detailVisit = null;
+            if (!this.pendingOpen && !this.view) return;
+            if (this.isExternalEntry(this.pendingOpen?.source || this.source)) return;
+            const readerId = this.pendingOpen?.galleryId || this.currentGalleryId;
+            if (!galleryId || galleryId !== readerId) this.close({ fromNavigation: true });
         },
 
         scrollbarGeometry() {
@@ -1112,12 +1142,12 @@
 
         bindKeydown() {
             this.keydownHandler = this.handleKeydown.bind(this);
-            document.addEventListener('keydown', this.keydownHandler, true);
+            document.addEventListener('keydown', this.keydownHandler, { capture: true });
         },
 
         unbindKeydown() {
             if (!this.keydownHandler) return;
-            document.removeEventListener('keydown', this.keydownHandler, true);
+            document.removeEventListener('keydown', this.keydownHandler, { capture: true });
             this.keydownHandler = null;
         },
 
@@ -1339,7 +1369,7 @@
             return this.openGallery({ galleryId: getCurrentGalleryIdFromLocation(), source: 'detail' });
         },
 
-        async openGallery({ galleryId, startPage, source = 'detail', returnFocus, previewSessionId }) {
+        async openGallery({ galleryId, startPage, source = 'detail', returnFocus, previewSessionId, autoEnter = false }) {
             galleryId = String(galleryId || '');
             if (!/^\d+$/.test(galleryId) || this.isOpen() || !this.isEnabled()) return false;
             if (!this.isExternalEntry(source) && galleryId !== getCurrentGalleryIdFromLocation()) return false;
@@ -1365,7 +1395,7 @@
                 if (!isCurrent()) return false;
                 const meta = await GalleryMeta.get(galleryId, { priority: 'interactive' });
                 if (!isCurrent()) return false;
-                if (this.hasBlockingModalAboveReader(sourceDialog)) return false;
+                if (autoEnter ? !this.canAutoEnter() : this.hasBlockingModalAboveReader(sourceDialog)) return false;
                 if (!meta?.pages?.length) {
                     showToast(getUIText('reading_mode_open_failed'), { type: 'error' });
                     return false;
@@ -1481,7 +1511,11 @@
                 void this.exitFullscreenOnClose(!fromNavigation);
             }
             this.overlay?.remove();
-            if (!fromNavigation && this.returnFocus?.isConnected) this.returnFocus.focus?.({ preventScroll: true });
+            if (!fromNavigation) {
+                const target = this.returnFocus?.isConnected ? this.returnFocus
+                    : !this.isExternalEntry() && document.getElementById('nh-reading-mode-btn');
+                target?.focus?.({ preventScroll: true });
+            }
             this.returnFocus = null;
             if (this.isExternalEntry() && !failed && this.progressChanged) {
                 applyReadingProgressBadges(getGalleryNodes(document), this.currentGalleryId);
@@ -1510,10 +1544,15 @@
         },
 
         refresh() {
-            if (this.isOpen() && (this.route !== location.href || !this.isEnabled())) {
-                this.close({ fromNavigation: this.route !== location.href });
-            }
+            this.syncDetailVisit();
             this.ensureEntryButton();
+            if (this.detailVisit?.autoEnter) {
+                // 在异步请求前用掉机会。关闭、失败和同页 DOM 重建均不重试。
+                this.detailVisit.autoEnter = false;
+                if (!this.overlay && !this.pendingOpen && this.canAutoEnter()) {
+                    void this.openGallery({ galleryId: this.detailVisit.galleryId, autoEnter: true });
+                }
+            }
             if (this.isOpen()) {
                 this.applyOverlayPreferences();
                 this.images.updatePreload(this.currentPage - 1);

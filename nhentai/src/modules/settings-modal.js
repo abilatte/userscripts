@@ -809,6 +809,13 @@
                         </div>
                         <label class="nh-switch"><input type="checkbox" id="cfg-reading-mode" ${config.readingMode ? 'checked' : ''}><span class="nh-slider"></span></label>
                     </div>
+                    <div class="nh-setting-item">
+                        <div class="nh-setting-content">
+                            <label class="nh-setting-label" for="cfg-reading-mode-auto-enter">${t('reading_mode_auto_enter')}</label>
+                            <div class="nh-info-text">${t('reading_mode_auto_enter_desc')}</div>
+                        </div>
+                        <label class="nh-switch"><input type="checkbox" id="cfg-reading-mode-auto-enter" ${pick('readingModeAutoEnter') ? 'checked' : ''}><span class="nh-slider"></span></label>
+                    </div>
                     ${readingSelect('background', 'readingModeBackground', Object.keys(ReaderSettings.backgrounds))}
                     ${readingRow('corner', `<label class="nh-switch"><input type="checkbox" id="cfg-reading-mode-corner" ${pick('readingModeShowCornerPage') ? 'checked' : ''}><span class="nh-slider"></span></label>`)}
                     ${readingNumber('preload', 'readingModePreloadAhead', t('reading_mode_pages'))}
@@ -1296,6 +1303,7 @@
                 popupHoverPreviewImageScalePercent: Math.max(60, Math.min(160, Number(document.getElementById('cfg-hover-popup-scale').value) || 100)),
                 popupHoverPreviewPosition: document.getElementById('cfg-hover-popup-position').value,
                 enableReadingMode: document.getElementById('cfg-reading-mode').checked,
+                readingModeAutoEnter: document.getElementById('cfg-reading-mode-auto-enter').checked,
                 ...ReaderSettings.normalize({
                     readingModeBackground: document.getElementById('cfg-reading-mode-background').value,
                     readingModeShowCornerPage: document.getElementById('cfg-reading-mode-corner').checked,

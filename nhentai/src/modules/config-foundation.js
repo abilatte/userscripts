@@ -112,6 +112,7 @@
         popupHoverPreviewImageScalePercent: 100,
         popupHoverPreviewPosition: 'auto',
         enableReadingMode: true,
+        readingModeAutoEnter: false,
         readingModeImageScalePercent: ReaderSettings.scale.initial,
         readingModeImageGap: ReaderSettings.gap.initial,
         readingModeFitMode: 'width',
@@ -388,6 +389,7 @@
                 settingsLanguage: parsed.settingsLanguage === 'en' ? 'en' : 'zh',
                 githubSync: normalizeGitHubSync(parsed.githubSync),
                 blocklistBlurCovers: parsed.blocklistBlurCovers === true,
+                readingModeAutoEnter: parsed.readingModeAutoEnter === true,
                 previewMode,
                 enableHoverPreview: ['inline', 'hover'].includes(previewMode),
                 enablePopupHoverPreview: previewMode === 'hover'

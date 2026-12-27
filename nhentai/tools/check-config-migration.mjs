@@ -38,6 +38,13 @@ for (const name of ['gm-compat', 'reader-policy', 'config-foundation', 'tag-alia
 const { Config, filter, translate, scroll } = vm.runInContext(`({
     Config, filter: UserSettingsBlacklistFilter, translate: runContentTranslation, scroll: InfiniteScroll
 })`, context);
+assert.equal(vm.runInContext('DEFAULT_CONFIG.readingModeAutoEnter', context), false);
+for (const value of [undefined, true, false, 'false', 'true', 1, null, {}]) {
+    storage.set('user_settings', JSON.stringify({ enableReadingMode: true, readingModeAutoEnter: value }));
+    Config.load();
+    assert.equal(Config.get('readingModeAutoEnter'), value === true);
+}
+console.log('[PASS] 自动进入卷轴阅读默认关闭，旧配置和非布尔值均不启用');
 for (const [raw, mode] of [
     [{}, 'click'],
     [{ enableHoverPreview: false, enablePopupHoverPreview: true }, 'off'],
@@ -72,12 +79,12 @@ for (const [input, expected] of [[undefined,null],[null,null],['',null],[' ',nul
 }
 const originalSettings = Config.settings;
 for (const [i,background] of ['dark','black','warm','gray'].entries()) {
-    const patch = {readingModeBackground:background,readingModePreloadAhead:[null,0,1,15][i],
+    const patch = {readingModeAutoEnter:i%2===1,readingModeBackground:background,readingModePreloadAhead:[null,0,1,15][i],
         blocklistBlurCovers:i%2===1,readingModeImageConcurrency:[0,1,4,6][i],readingModeShowCornerPage:i%2===1,readingModeScrollStepPercent:40+i*20};
     Config.setMany({...patch,apiKey:'test-only'});
     const backup=JSON.parse(JSON.stringify(exportableSettings()));
     assert.ok(!('apiKey' in backup));
-    Config.setMany({readingModePreloadAhead:7,readingModeBackground:'dark',readingModeImageConcurrency:2,
+    Config.setMany({readingModeAutoEnter:i%2===0,readingModePreloadAhead:7,readingModeBackground:'dark',readingModeImageConcurrency:2,
         blocklistBlurCovers:i%2===0,readingModeShowCornerPage:false,readingModeScrollStepPercent:90});
     Config.setMany(pickImportedSettings(backup));
     Config.load();
@@ -111,6 +118,10 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
     vm.runInContext(fs.readFileSync('src/modules/settings-navbar.js', 'utf8'), context);
     const {zh, en} = vm.runInContext('SettingsUIDict', context);
     assert.deepEqual(Object.keys(zh).sort(),Object.keys(en).sort());
+    assert.equal(zh.reading_mode_auto_enter, '进入本子页面自动开启卷轴阅读');
+    assert.equal(en.reading_mode_auto_enter, 'Auto-open scroll reader on gallery pages');
+    assert.equal(zh.reading_mode_auto_enter_desc, '打开作品详情页时自动进入卷轴阅读；关闭后留在详情页查看标签与评论');
+    assert.equal(en.reading_mode_auto_enter_desc, 'Automatically launch scroll reader on gallery detail pages; closing it returns you to the detail page');
     for (const key of Object.keys(zh)) {
         assert.ok(zh[key].trim() && en[key].trim(), key);
         assert.deepEqual(zh[key].match(/{\w+}/g)?.sort(), en[key].match(/{\w+}/g)?.sort(), key);
@@ -121,7 +132,8 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
     assert.match(html, /设置/);
     assert.match(html, /id="cfg-page-btn" checked disabled/);
     assert.ok(html.includes(zh.desc_btn_forced_no_menu));
-    assert.ok(html.indexOf('id="cfg-reading-mode"') < html.indexOf('id="cfg-reading-mode-background"'));
+    const autoEnter = html.indexOf('id="cfg-reading-mode-auto-enter"');
+    assert.ok(html.indexOf('id="cfg-reading-mode"') < autoEnter && autoEnter < html.indexOf('id="cfg-reading-mode-background"'));
     assert.match(html, /id="cfg-auto-db-update" (?!checked)/);
     const credentials = storage.get('nh_api_credentials_v1');
     const input = node('cfg-api-key');

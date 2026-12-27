@@ -525,6 +525,8 @@
     }
 
     function scheduleRouteRefresh({ source = 'fallback' } = {}) {
+        // 延迟刷新会合并快速往返，还会关闭灯箱。先记录本次导航和遮罩状态。
+        ReadingMode.syncDetailVisit();
         routeRefreshGeneration += 1;
         const generation = routeRefreshGeneration;
         clearScheduledRouteRefresh();

@@ -11,10 +11,12 @@ import { fixture, exposePagination } from './check-browser-fixture.mjs';
 const require = createRequire(import.meta.url);
 const { Window } = await import(pathToFileURL(require.resolve(process.argv[2] ? path.resolve(process.argv[2]) : 'happy-dom')));
 const mobile=process.argv.includes('--mobile');
-const win = new Window({url:'https://offline.invalid/',width:mobile?390:1440,height:mobile?844:900,settings:{
+const makeWindow = path => new Window({url:'https://offline.invalid'+path,width:mobile?390:1440,height:mobile?844:900,settings:{
     disableJavaScriptFileLoading:true,enableImageFileLoading:false,
     navigation:{disableMainFrameNavigation:true,disableChildFrameNavigation:true,disableChildPageNavigation:true}
 }});
+const win = makeWindow('/');
+const bundle = fs.readFileSync(new URL('../nhentai-pro.user.js',import.meta.url),'utf8');
 const doc = win.document;
 const $ = selector => doc.querySelector(selector);
 const count = selector => doc.querySelectorAll(selector).length;
@@ -38,8 +40,8 @@ const mode = async value => {
     await saveSettings();
     assert.equal(JSON.parse(win.lab.gm.user_settings).previewMode,value);
 };
-try {
-    // Layout, drawing and network are deliberately unavailable. Simulate only bitmap load completion.
+function installFixture(win) {
+    const doc = win.document;
     const html=fixture();
     doc.write(html.split('<script>')[0]+'</body></html>');
     let index=0;
@@ -47,6 +49,185 @@ try {
         get:(_,k)=>k==='createLinearGradient'?()=>({addColorStop(){}}):()=>{}
     });
     win.HTMLCanvasElement.prototype.toDataURL=()=> 'data:image/png;base64,'+Buffer.from(String(++index)).toString('base64');
+    win.Response=Response;
+    const src=Object.getOwnPropertyDescriptor(win.HTMLImageElement.prototype,'src');
+    Object.defineProperty(win.HTMLImageElement.prototype,'src',{...src,set(value){
+        if (this.isConnected) src.set.call(this,value);
+        queueMicrotask(()=>this.dispatchEvent(new win.Event(value.endsWith('AA==')?'error':'load')));
+    }});
+    win.eval(html.split('<script>')[1].split('</script>')[0]);
+}
+
+async function checkAutoEnter() {
+    const page = makeWindow('/g/111/');
+    try {
+        installFixture(page);
+        const doc = page.document;
+        const $ = selector => doc.querySelector(selector);
+        const { lab } = page;
+        const related = $('.gallery');
+        const detail = '<div id="bigcontainer"><div id="info"><div class="buttons '
+            + (mobile ? 'svelte-abc' : 'btn-group') + '"></div></div></div>';
+        $('#content').innerHTML = detail;
+        $('#content').append(related);
+        lab.gm.user_settings = JSON.stringify({ readingModeAutoEnter:true, enableMetaPersistentCache:false });
+        lab.gm.nh_reading_mode_progress_v1 = JSON.stringify({111:{page:7,total:500,updatedAt:1}});
+        const wait = async predicate => {
+            const end = performance.now()+4000;
+            while (!predicate() && performance.now()<end) await pause(20);
+            assert.ok(predicate(), String(predicate)+' at '+page.location.pathname);
+        };
+        const navigate = pathname => page.history.pushState({},'',pathname);
+        const overlay = () => $('#nh-reading-overlay');
+        const mounted = [];
+        new page.MutationObserver(records => {
+            for (const record of records) for (const node of record.addedNodes) {
+                if (node.id==='nh-reading-overlay') mounted.push(page.location.pathname);
+            }
+        }).observe(doc.body,{childList:true,subtree:true});
+        page.nhentai_data_v1 = {page:'galleryDetail'};
+        page.eval(bundle.replace('const Bootstrap = {',
+            'Object.assign(window.lab,{ReadingMode,GalleryMeta,OverlayScrollLock}); const Bootstrap = {'));
+        const reader = lab.ReadingMode;
+        await wait(overlay);
+        assert.equal($('.nh-reading-tool-page-input').value,'7');
+        overlay().dispatchEvent(new page.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+        assert.ok(!overlay() && doc.activeElement===$('#nh-reading-mode-btn'));
+        $('#bigcontainer').outerHTML = detail;
+        for (let i=0;i<5;i++) reader.refresh();
+        await pause(350);
+        assert.ok(!overlay() && $('#nh-reading-mode-btn'));
+        assert.deepEqual(mounted,['/g/111/']);
+        console.log('PASS direct gallery auto-enter once, saved page, Esc focus, DOM rebuild and refresh');
+
+        const updatePage = name => {
+            page.nhentai_data_v1 = {page:name};
+            page.dispatchEvent(new page.Event('nhentai:update'));
+        };
+        updatePage('gallery');
+        assert.ok(!$('#nh-reading-mode-btn'), 'bridge unmounted detail controls');
+        updatePage('galleryDetail');
+        assert.ok($('#nh-reading-mode-btn'), 'bridge remounted detail controls');
+        await pause(150);
+        assert.equal(page.location.pathname,'/g/111/');
+        assert.ok(!overlay() && !reader.pendingOpen);
+        assert.deepEqual(mounted,['/g/111/']);
+        console.log('PASS same-URL galleryDetail → gallery → galleryDetail does not re-enter after Esc');
+
+        navigate('/g/222/');
+        await wait(()=>overlay() && reader.currentGalleryId==='222');
+        const active = overlay();
+        updatePage('gallery');
+        assert.ok(overlay()===active && !$('#nh-reading-mode-btn'));
+        updatePage('galleryDetail');
+        assert.ok(overlay()===active && $('#nh-reading-mode-btn') && lab.OverlayScrollLock.isLocked());
+        $('.nh-reading-close').click();
+        reader.refresh();
+        assert.ok(!overlay() && doc.activeElement===$('#nh-reading-mode-btn'));
+        console.log('PASS active reader survives same-URL bridge remount and returns focus to the new button');
+        navigate('/g/111/');
+        await wait(overlay);
+        navigate('/');
+        navigate('/g/111/');
+        await wait(()=>overlay() && mounted.length===4);
+        assert.deepEqual(mounted,['/g/111/','/g/222/','/g/111/','/g/111/']);
+        for (const path of ['/g/111/1/','/search/?q=test','/user/favorites','/user/settings','/']) {
+            navigate(path);
+            await pause(60);
+            assert.ok(!overlay() && !reader.pendingOpen, path);
+        }
+        console.log('PASS related galleries, immediate leave and re-entry, single page and non-detail exclusions');
+
+        const blocked = async (path,selector,close) => {
+            await wait(()=>$(selector));
+            navigate(path);
+            await pause(80);
+            if ($(selector)) close();
+            reader.refresh();
+            await pause(60);
+            assert.ok(!overlay() && !reader.pendingOpen && !$(selector),path);
+        };
+        $('#nh-web-settings-btn a').click();
+        await blocked('/g/301/','#nh-settings-overlay',()=>$('#nh-settings-cancel').click());
+        $('#nh-library-nav-btn').click();
+        await blocked('/g/302/','#nh-library-overlay',()=>doc.activeElement.dispatchEvent(
+            new page.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true})));
+        const modal = doc.createElement('div');
+        modal.setAttribute('aria-modal','true');
+        doc.body.append(modal);
+        await blocked('/g/303/','div[aria-modal="true"]',()=>modal.remove());
+        $('.nh-preview-launch-btn').click();
+        await blocked('/g/304/','#nh-preview-modal',()=>$('.nh-light-close').click());
+        const dialog = doc.createElement('dialog');
+        doc.body.append(dialog);
+        dialog.show();
+        await blocked('/g/305/','dialog[open]',()=>dialog.close());
+        dialog.setAttribute('aria-hidden','true');
+        dialog.show();
+        await blocked('/g/306/','dialog[open]',()=>dialog.close());
+        assert.equal(mounted.length,4);
+        console.log('PASS settings, library, visible ARIA modal, lightbox and non-modal dialog block the entire visit');
+
+        const get = lab.GalleryMeta.get.bind(lab.GalleryMeta);
+        const requests = [];
+        let release, rejectRequest;
+        lab.GalleryMeta.get = (id,options) => {
+            if (options?.priority!=='interactive') return get(id,options);
+            requests.push(id);
+            return new Promise((resolve,reject)=>{ release=resolve; rejectRequest=reject; });
+        };
+        navigate('/g/333/');
+        await wait(()=>requests.length===1);
+        navigate('/');
+        release({pages:[{w:100,h:200,t:'p'}]});
+        await pause(80);
+        assert.ok(!overlay() && !reader.pendingOpen);
+        navigate('/g/404/');
+        await wait(()=>requests.length===2);
+        release(null);
+        await wait(()=>!reader.pendingOpen);
+        reader.refresh();
+        $('#bigcontainer').outerHTML = detail;
+        await pause(400);
+        assert.deepEqual(requests,['333','404']);
+        assert.ok(!overlay() && !reader.pendingOpen && mounted.length===4);
+        assert.equal(lab.errors.length,0);
+        console.log('PASS stale metadata ignored on leave, failed metadata never retried');
+
+        navigate('/g/503/');
+        await wait(()=>requests.length===3);
+        const error = new Error('fixture metadata failure');
+        const logError = page.console.error;
+        const errors = [];
+        page.console.error = (...args)=>errors.push(args);
+        try {
+            rejectRequest(error);
+            await wait(()=>!reader.pendingOpen);
+        } finally {
+            page.console.error = logError;
+        }
+        assert.equal(errors.length,1);
+        assert.equal(errors[0].at(-1),error);
+        reader.refresh();
+        updatePage('gallery');
+        updatePage('galleryDetail');
+        await pause(400);
+        assert.deepEqual(requests,['333','404','503']);
+        assert.ok(!overlay() && !reader.pendingOpen && !reader.sessionId && mounted.length===4);
+        assert.ok(!$('#nh-reading-mode-btn').classList.contains('is-loading'));
+        assert.ok(!lab.OverlayScrollLock.isLocked() && !doc.documentElement.classList.contains('nh-scroll-locked'));
+        assert.equal(lab.errors.length,0);
+        console.log('PASS rejected metadata clears pending state and scroll lock without retry on refresh or remount');
+    } finally {
+        await page.happyDOM.close();
+    }
+}
+
+try {
+    // Layout, drawing and network are deliberately unavailable. Simulate only bitmap load completion.
+    await checkAutoEnter();
+    installFixture(win);
+    let index=0;
     const media=new Map();
     win.matchMedia=query=>{
         if(!media.has(query)) {
@@ -77,7 +258,6 @@ try {
     win.Option ??= function Option(text, value) {
         return Object.assign(doc.createElement('option'), { textContent: text, value });
     };
-    win.Response=Response;
     // Run the actual search Worker source asynchronously in a separate VM context.
     const blobs = new Map();
     win.URL.createObjectURL=blob=>{const id='blob:'+index++;blobs.set(id,blob);return id;};
@@ -93,12 +273,6 @@ try {
         postMessage(data){ this.ready.then(self=>self.onmessage({data})); }
         terminate(){ this.onmessage=null; }
     };
-    const src=Object.getOwnPropertyDescriptor(win.HTMLImageElement.prototype,'src');
-    Object.defineProperty(win.HTMLImageElement.prototype,'src',{...src,set(value){
-        if (this.isConnected) src.set.call(this,value);
-        queueMicrotask(()=>this.dispatchEvent(new win.Event(value.endsWith('AA==')?'error':'load')));
-    }});
-    win.eval(html.split('<script>')[1].split('</script>')[0]);
     // happy-dom 不排版，只给原站菜单提供方向和可见性，新增按钮仍使用产物中的 CSS。
     const menuLeft = $('.menu.left'), hamburger = $('.hamburger');
     const nativeLinks = [...menuLeft.children];
@@ -110,7 +284,7 @@ try {
     hamburger.getBoundingClientRect = () => mobile ? nativeRect(0) : {};
     menuLeft.getBoundingClientRect = () => openMenu() ? nativeRect(0) : {};
     nativeLinks.forEach((item,i) => { item.getBoundingClientRect = () => openMenu() ? nativeRect(i) : {}; });
-    win.eval(exposePagination(fs.readFileSync(new URL('../nhentai-pro.user.js',import.meta.url),'utf8')));
+    win.eval(exposePagination(bundle));
     await pause(450);
     const settings=$('#nh-web-settings-btn a');
     const navLibrary = $('#nh-library-nav-btn');
@@ -139,6 +313,17 @@ try {
     assert.equal($('#cfg-reading-mode-step').step,'5');
     assert.equal($('#cfg-reading-mode-preload').value,'');
     assert.equal($('#cfg-reading-mode-corner').checked,false);
+    const autoEnter = () => $('#cfg-reading-mode-auto-enter');
+    const master = $('#cfg-reading-mode');
+    const dependent = [...doc.querySelectorAll('#tab-reading [id^="cfg-reading-mode-"]')];
+    assert.equal(dependent.length,10);
+    assert.ok(dependent[0]===autoEnter() && master.closest('.nh-setting-item').nextElementSibling.contains(autoEnter()));
+    assert.equal(autoEnter().checked,false);
+    autoEnter().click();
+    master.click();
+    assert.ok(dependent.every(el=>el.disabled) && fitButton().disabled && autoEnter().checked);
+    master.click();
+    assert.ok(dependent.every(el=>!el.disabled) && !fitButton().disabled && autoEnter().checked);
     for (const native of doc.querySelectorAll('.nh-setting-control-select select')) {
         const trigger = native.nextElementSibling;
         assert.ok(native.hidden && native.tabIndex===-1);
@@ -169,10 +354,15 @@ try {
     assert.equal(fit().value,'height');
     $('#nh-lang-switch').click();
     assert.equal(fitButton().textContent,'Fit height');
+    assert.ok(autoEnter().checked);
+    assert.match(autoEnter().closest('.nh-setting-item').textContent,/Auto-open scroll reader on gallery pages/);
     $('#nh-lang-switch').click();
+    assert.ok(autoEnter().checked);
     $('#nh-settings-cancel').click();
     settings.click();
     assert.equal(fit().value,'width');
+    assert.equal(autoEnter().checked,false);
+    autoEnter().click();
     fitButton().click();
     doc.querySelectorAll('.nh-select-option')[1].click();
     $('#cfg-reading-mode-background').value='warm';
@@ -182,7 +372,10 @@ try {
     $('#cfg-reading-mode-corner').checked=true;
     await saveSettings();
     assert.equal(JSON.parse(win.lab.gm.user_settings).readingModeFitMode,'height');
+    assert.equal(JSON.parse(win.lab.gm.user_settings).readingModeAutoEnter,true);
     settings.click();
+    assert.ok(autoEnter().checked);
+    autoEnter().click();
     assert.equal(fit().value,'height');
     assert.equal($('#cfg-reading-mode-background').value,'warm');
     assert.equal($('#cfg-reading-mode-concurrency').value,'6');
@@ -199,6 +392,8 @@ try {
     key(doc.activeElement,' ');
     await saveSettings();
     assert.equal(JSON.parse(win.lab.gm.user_settings).readingModeFitMode,'width');
+    assert.equal(JSON.parse(win.lab.gm.user_settings).readingModeAutoEnter,false);
+    console.log('PASS auto-enter switch order, dependency, draft language rebuild, cancel and save');
     assert.equal(JSON.parse(win.lab.gm.user_settings).readingModePreloadAhead,null);
     settings.click();
     console.log('PASS custom selects, native sync, keyboard, language rebuild, save and cancel');
@@ -560,6 +755,10 @@ try {
     assert.ok(!doc.documentElement.classList.contains('nh-scroll-locked') && $('.nh-filter-reveal').hidden);
     $('.nh-filter-toggle').click();
     console.log('PASS library → reader at page 7, favorite cleanup, preview → read later, block → Settings → restore → Esc and unlock');
+    // 等前序操作的限时提示自行消失，避免在十轮节点计数中途改变基线。
+    const toastDeadline = performance.now()+5000;
+    while ($('#nh-toast-root .nh-toast') && performance.now()<toastDeadline) await pause(50);
+    assert.equal(count('#nh-toast-root .nh-toast'),0);
     const cycles=[];
     const snapshot = () => ({
         elements:count('*'),badge:count('.nh-read-progress'),heapKiB:Math.round(process.memoryUsage().heapUsed/1024)
@@ -696,6 +895,14 @@ try {
         assert.equal(changes,0);
     }
     console.log('PASS both detail variants, 150 translations stable');
+    settings.click();
+    $('#nh-tab-reading').click();
+    autoEnter().click();
+    await saveSettings();
+    assert.equal(JSON.parse(win.lab.gm.user_settings).readingModeAutoEnter,true);
+    await pause(200);
+    assert.ok(!$('#nh-reading-overlay') && !$('#nh-reading-mode-btn').classList.contains('is-loading'));
+    console.log('PASS enabling auto-enter on a visited gallery leaves the detail page open');
     // 与 fixture() 的 /api/v2/user 响应保持一致，切页前同时替换访客导航。
     win.nhentai_data_v1={user:{id:42}};
     $('nav .menu.right').innerHTML='<li><a href="/users/42/user/">User</a></li><li><a href="/logout/">Log out</a></li>';

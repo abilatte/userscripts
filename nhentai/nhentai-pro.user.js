@@ -1316,6 +1316,7 @@
         popupHoverPreviewImageScalePercent: 100,
         popupHoverPreviewPosition: 'auto',
         enableReadingMode: true,
+        readingModeAutoEnter: false,
         readingModeImageScalePercent: ReaderSettings.scale.initial,
         readingModeImageGap: ReaderSettings.gap.initial,
         readingModeFitMode: 'width',
@@ -1592,6 +1593,7 @@
                 settingsLanguage: parsed.settingsLanguage === 'en' ? 'en' : 'zh',
                 githubSync: normalizeGitHubSync(parsed.githubSync),
                 blocklistBlurCovers: parsed.blocklistBlurCovers === true,
+                readingModeAutoEnter: parsed.readingModeAutoEnter === true,
                 previewMode,
                 enableHoverPreview: ['inline', 'hover'].includes(previewMode),
                 enablePopupHoverPreview: previewMode === 'hover'
@@ -2149,6 +2151,19 @@
             && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
     }
 
+    function isDialogVisible(node) {
+        // aria-hidden 只影响无障碍树，不能据此判断 dialog 是否仍显示在屏幕上。
+        if (node.hidden || node.closest?.('[hidden]')) return false;
+        if (node.checkVisibility) return node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+        for (let el = node; el; el = el.parentElement) {
+            if (el.hidden) return false;
+            const style = window.getComputedStyle?.(el);
+            if (style?.display === 'none' || style?.visibility === 'hidden'
+                || style?.visibility === 'collapse' || style?.opacity === '0') return false;
+        }
+        return true;
+    }
+
     // 普通 dialog[open] 不独占键盘。兼容不支持 :modal 的浏览器、脚本弹窗及站点自定义遮罩。
     function hasVisibleModal(ignore = () => false) {
         let native = [];
@@ -2160,15 +2175,7 @@
         if (native.some(node => !ignore(node))) return true;
         return queryAll(document, '[aria-modal="true"], #nh-settings-modal[open], #nh-preview-modal[open], '
             + '#nh-reading-library[open], #nh-library-overlay[open], #nh-shortcuts-modal[open]')
-            .some(node => {
-                if (ignore(node) || node.hidden || node.closest?.('[hidden], [aria-hidden="true"]')) return false;
-                if (node.checkVisibility) return node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
-                for (let el = node; el; el = el.parentElement) {
-                    const style = window.getComputedStyle?.(el);
-                    if (style?.display === 'none' || style?.visibility === 'hidden' || style?.opacity === '0') return false;
-                }
-                return true;
-            });
+            .some(node => !ignore(node) && !node.closest?.('[aria-hidden="true"]') && isDialogVisible(node));
     }
 
     // 页面内轻提示：替代 alert()，不阻塞操作，到时自动消失；duration 为 0 时常驻，由调用方移除。
@@ -7046,6 +7053,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             "opt_hover_popup_right": "封面右侧",
             "opt_hover_popup_left": "封面左侧",
             "lbl_reading_mode": "启用卷轴阅读模式",
+            "reading_mode_auto_enter": "进入本子页面自动开启卷轴阅读",
+            "reading_mode_auto_enter_desc": "打开作品详情页时自动进入卷轴阅读；关闭后留在详情页查看标签与评论",
             "desc_reading_mode": "在详情页显示阅读入口，以覆盖层方式连续阅读整本漫画",
             "lbl_reading_mode_width": "图片缩放",
             "lbl_reading_mode_gap": "页间距",
@@ -7533,6 +7542,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             "opt_hover_popup_right": "Right Side",
             "opt_hover_popup_left": "Left Side",
             "lbl_reading_mode": "Enable Scroll Reader",
+            "reading_mode_auto_enter": "Auto-open scroll reader on gallery pages",
+            "reading_mode_auto_enter_desc": "Automatically launch scroll reader on gallery detail pages; closing it returns you to the detail page",
             "desc_reading_mode": "Show a reading entry on gallery detail pages and open a continuous scroll reader overlay",
             "lbl_reading_mode_width": "Image scale",
             "lbl_reading_mode_gap": "Page gap",
@@ -9085,6 +9096,13 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                         </div>
                         <label class="nh-switch"><input type="checkbox" id="cfg-reading-mode" ${config.readingMode ? 'checked' : ''}><span class="nh-slider"></span></label>
                     </div>
+                    <div class="nh-setting-item">
+                        <div class="nh-setting-content">
+                            <label class="nh-setting-label" for="cfg-reading-mode-auto-enter">${t('reading_mode_auto_enter')}</label>
+                            <div class="nh-info-text">${t('reading_mode_auto_enter_desc')}</div>
+                        </div>
+                        <label class="nh-switch"><input type="checkbox" id="cfg-reading-mode-auto-enter" ${pick('readingModeAutoEnter') ? 'checked' : ''}><span class="nh-slider"></span></label>
+                    </div>
                     ${readingSelect('background', 'readingModeBackground', Object.keys(ReaderSettings.backgrounds))}
                     ${readingRow('corner', `<label class="nh-switch"><input type="checkbox" id="cfg-reading-mode-corner" ${pick('readingModeShowCornerPage') ? 'checked' : ''}><span class="nh-slider"></span></label>`)}
                     ${readingNumber('preload', 'readingModePreloadAhead', t('reading_mode_pages'))}
@@ -9572,6 +9590,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 popupHoverPreviewImageScalePercent: Math.max(60, Math.min(160, Number(document.getElementById('cfg-hover-popup-scale').value) || 100)),
                 popupHoverPreviewPosition: document.getElementById('cfg-hover-popup-position').value,
                 enableReadingMode: document.getElementById('cfg-reading-mode').checked,
+                readingModeAutoEnter: document.getElementById('cfg-reading-mode-auto-enter').checked,
                 ...ReaderSettings.normalize({
                     readingModeBackground: document.getElementById('cfg-reading-mode-background').value,
                     readingModeShowCornerPage: document.getElementById('cfg-reading-mode-corner').checked,
@@ -13340,6 +13359,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
     }
 
     function scheduleRouteRefresh({ source = 'fallback' } = {}) {
+        // 延迟刷新会合并快速往返，还会关闭灯箱。先记录本次导航和遮罩状态。
+        ReadingMode.syncDetailVisit();
         routeRefreshGeneration += 1;
         const generation = routeRefreshGeneration;
         clearScheduledRouteRefresh();
@@ -21137,6 +21158,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         currentPage: 1,
         totalPages: 0,
         pendingOpen: null,
+        detailVisit: null,
         saveTimer: null,
         scrollbarRaf: 0,
         dragPrimeTimer: null,
@@ -21659,11 +21681,11 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             this.popstateHandler = () => {
                 if (location.href !== this.route) this.close({ fromNavigation: true });
             };
-            window.addEventListener('popstate', this.popstateHandler, true);
+            window.addEventListener('popstate', this.popstateHandler, { capture: true });
         },
 
         unbindCloseHandlers() {
-            if (this.popstateHandler) window.removeEventListener('popstate', this.popstateHandler, true);
+            if (this.popstateHandler) window.removeEventListener('popstate', this.popstateHandler, { capture: true });
             this.popstateHandler = null;
             const watcher = this.closeWatcher;
             this.closeWatcher = null;
@@ -21845,13 +21867,42 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             button.classList.toggle('is-loading', !!this.pendingOpen);
         },
 
+        canAutoEnter() {
+            return Config.get('enableReadingMode') && Config.get('readingModeAutoEnter')
+                && !OverlayScrollLock.isLocked() && !this.hasBlockingModalAboveReader()
+                && !queryAll(document, 'dialog[open]').some(isDialogVisible);
+        },
+
+        syncDetailVisit() {
+            if (this.isOpen() && this.route !== location.href) this.close({ fromNavigation: true });
+            if (this.pendingOpen && this.pendingOpen.route !== location.href) this.cancelOpen();
+            if (!isGalleryDetailRoute()) {
+                this.detailVisit = null;
+                return;
+            }
+            const galleryId = getCurrentGalleryIdFromLocation();
+            if (galleryId && this.detailVisit?.galleryId !== galleryId) {
+                // 即使开关关闭或有弹窗也记下本次访问，避免保存设置或关闭弹窗后突然打开。
+                this.detailVisit = {
+                    galleryId,
+                    autoEnter: !this.overlay && !this.pendingOpen && this.canAutoEnter()
+                };
+            }
+        },
+
         mountGalleryDetail() {
-            this.ensureEntryButton();
+            this.refresh();
         },
 
         unmountGalleryDetail() {
             document.getElementById('nh-reading-mode-btn')?.remove();
-            if (!this.isExternalEntry(this.pendingOpen?.source || this.source)) this.close();
+            // 桥接层可能在原页短暂卸载详情控件。访问记录和阅读会话各自按作品 ID 判断是否离开。
+            const galleryId = isGalleryDetailRoute() ? getCurrentGalleryIdFromLocation() : '';
+            if (this.detailVisit?.galleryId !== galleryId) this.detailVisit = null;
+            if (!this.pendingOpen && !this.view) return;
+            if (this.isExternalEntry(this.pendingOpen?.source || this.source)) return;
+            const readerId = this.pendingOpen?.galleryId || this.currentGalleryId;
+            if (!galleryId || galleryId !== readerId) this.close({ fromNavigation: true });
         },
 
         scrollbarGeometry() {
@@ -22211,12 +22262,12 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 
         bindKeydown() {
             this.keydownHandler = this.handleKeydown.bind(this);
-            document.addEventListener('keydown', this.keydownHandler, true);
+            document.addEventListener('keydown', this.keydownHandler, { capture: true });
         },
 
         unbindKeydown() {
             if (!this.keydownHandler) return;
-            document.removeEventListener('keydown', this.keydownHandler, true);
+            document.removeEventListener('keydown', this.keydownHandler, { capture: true });
             this.keydownHandler = null;
         },
 
@@ -22438,7 +22489,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             return this.openGallery({ galleryId: getCurrentGalleryIdFromLocation(), source: 'detail' });
         },
 
-        async openGallery({ galleryId, startPage, source = 'detail', returnFocus, previewSessionId }) {
+        async openGallery({ galleryId, startPage, source = 'detail', returnFocus, previewSessionId, autoEnter = false }) {
             galleryId = String(galleryId || '');
             if (!/^\d+$/.test(galleryId) || this.isOpen() || !this.isEnabled()) return false;
             if (!this.isExternalEntry(source) && galleryId !== getCurrentGalleryIdFromLocation()) return false;
@@ -22464,7 +22515,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 if (!isCurrent()) return false;
                 const meta = await GalleryMeta.get(galleryId, { priority: 'interactive' });
                 if (!isCurrent()) return false;
-                if (this.hasBlockingModalAboveReader(sourceDialog)) return false;
+                if (autoEnter ? !this.canAutoEnter() : this.hasBlockingModalAboveReader(sourceDialog)) return false;
                 if (!meta?.pages?.length) {
                     showToast(getUIText('reading_mode_open_failed'), { type: 'error' });
                     return false;
@@ -22580,7 +22631,11 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 void this.exitFullscreenOnClose(!fromNavigation);
             }
             this.overlay?.remove();
-            if (!fromNavigation && this.returnFocus?.isConnected) this.returnFocus.focus?.({ preventScroll: true });
+            if (!fromNavigation) {
+                const target = this.returnFocus?.isConnected ? this.returnFocus
+                    : !this.isExternalEntry() && document.getElementById('nh-reading-mode-btn');
+                target?.focus?.({ preventScroll: true });
+            }
             this.returnFocus = null;
             if (this.isExternalEntry() && !failed && this.progressChanged) {
                 applyReadingProgressBadges(getGalleryNodes(document), this.currentGalleryId);
@@ -22609,10 +22664,15 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
         },
 
         refresh() {
-            if (this.isOpen() && (this.route !== location.href || !this.isEnabled())) {
-                this.close({ fromNavigation: this.route !== location.href });
-            }
+            this.syncDetailVisit();
             this.ensureEntryButton();
+            if (this.detailVisit?.autoEnter) {
+                // 在异步请求前用掉机会。关闭、失败和同页 DOM 重建均不重试。
+                this.detailVisit.autoEnter = false;
+                if (!this.overlay && !this.pendingOpen && this.canAutoEnter()) {
+                    void this.openGallery({ galleryId: this.detailVisit.galleryId, autoEnter: true });
+                }
+            }
             if (this.isOpen()) {
                 this.applyOverlayPreferences();
                 this.images.updatePreload(this.currentPage - 1);
