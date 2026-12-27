@@ -15,6 +15,7 @@ const hideKey = 'nh_library_hide_covers_v1';
 function sandbox(asyncGM, store = new Map()) {
     const requests = [];
     const warnings = [];
+    const errors = [];
     let rejectKey;
     const get = (key, fallback) => store.get(key) ?? fallback;
     const set = (key, value) => {
@@ -84,7 +85,8 @@ function sandbox(asyncGM, store = new Map()) {
     const window = Object.assign(new EventTarget(), { scrollTo() {}, scrollX: 0, scrollY: 0, location });
     const context = vm.createContext({
         document, window, location, URL, libraryCss: css, AbortController, requestAnimationFrame: fn => fn(),
-        console: { ...console, warn: (...args) => warnings.push(args) },
+        console: { ...console, warn: (...args) => warnings.push(args), error: (...args) => errors.push(args) },
+        Styles: { ensureFeatureStyles() {} }, CDN: { ensure() {} }, GalleryMeta: {}, crypto,
         setTimeout(fn, delay, ...args) {
             const timer = setTimeout(fn, delay, ...args);
             return delay ? timer.unref() : timer;
@@ -96,7 +98,7 @@ function sandbox(asyncGM, store = new Map()) {
     });
     const api = vm.runInContext(source + '\n({ReadingLibraryUI, ReadingLibrary, ReadingModeStorage, ' +
         'ReadingMode, PageBookmarks, OverlayScrollLock, GMCompat, Config, SettingsUIDict})', context);
-    return { ...api, document, window, location, store, requests, warnings, reject: key => { rejectKey = key; } };
+    return { ...api, context, document, window, location, store, requests, warnings, errors, reject: key => { rejectKey = key; } };
 }
 
 for (const asyncGM of [false, true]) {
@@ -168,6 +170,42 @@ for (const asyncGM of [false, true]) {
     await ui.open(undefined, trigger);
     assert.equal($('bookmarks').textContent, '★ 1');
     console.log('[PASS] 阅读中心书签数量、隐藏卡片更新、焦点保留、关闭后退订和重开 / ' + (asyncGM ? 'GM4' : '同步 GM'));
+
+    // 走真实 openGallery，而非只模拟一个 false。详情页 open 也要透传相同结果。
+    const buildOverlay = mode.buildOverlay;
+    mode.buildOverlay = () => { throw Error('fixture overlay failure'); };
+    const failures = [
+        ['continue', '101', dict.library_action_continue, async () => ({ pages: [] })],
+        ['later', '104', dict.library_action_start, async () => null],
+        ['finished', '102', dict.library_action_reopen, async () => { throw Error('fixture metadata failure'); }],
+        ['finished', '102', dict.library_action_reopen, async () => ({ pages: [{}] })]
+    ];
+    for (const [tab, galleryId, label, get] of failures) {
+        env.context.GalleryMeta.get = get;
+        await ui.open(tab, trigger);
+        search('#' + galleryId);
+        const read = $('read');
+        assert.equal(read.textContent, label);
+        const opening = read.click();
+        assert.equal(read.textContent, dict.preview_loading);
+        await opening;
+        assert.ok(ui.isOpen() && lock.isLocked() && read.isConnected);
+        assert.equal(location.assigned, undefined);
+        assert.equal(read.textContent, label);
+        assert.ok(!mode.pendingOpen && !mode.isOpen() && !mode.sessionId);
+        assert.equal(document.querySelectorAll('.nh-toast-error').at(-1).textContent, dict.reading_mode_open_failed);
+        search('');
+        ui.close();
+        checkClosed();
+        env.context.getCurrentGalleryIdFromLocation = () => galleryId;
+        assert.equal(await mode.open(), false);
+        assert.ok(!mode.pendingOpen && !mode.isOpen() && !mode.sessionId && !lock.isLocked());
+        env.context.getCurrentGalleryIdFromLocation = () => '';
+    }
+    assert.deepEqual(env.errors.map(args => args[1].message), ['fixture metadata failure', 'fixture metadata failure',
+        'fixture overlay failure', 'fixture overlay failure']);
+    mode.buildOverlay = buildOverlay;
+    console.log('[PASS] 空页、元数据缺失或异常、挂载失败返回 false，保持阅读中心与三种原按钮文案 / ' + (asyncGM ? 'GM4' : '同步 GM'));
     for (const tab of ['later', 'readLater']) {
         await ui.open(tab);
         assert.deepEqual(ids().sort(), ['102', '104']);

@@ -4,6 +4,10 @@ import vm from 'node:vm';
 
 const location = new URL('https://local.invalid/user/settings#profile,blacklist');
 const storage = new Map();
+for (const name of ['config-foundation', 'dom-utils', 'settings-navbar', 'cdn-utils']) {
+    assert.doesNotMatch(fs.readFileSync('src/modules/' + name + '.js', 'utf8'), /\r|[ \t]+$/m, name);
+}
+console.log('[PASS] 配置、DOM、设置文案与 CDN 模块统一 LF，无行尾空白');
 assert.match(fs.readFileSync('nhentai Pro.md','utf8'), /快捷屏蔽.*收藏页.*取消收藏.*主动点击.*修改账号数据/);
 const requests = [];
 const context = vm.createContext({
@@ -48,6 +52,9 @@ for (const [raw, mode] of [
     assert.equal(Config.get('enableHoverPreview'), ['hover', 'inline'].includes(mode));
     assert.equal(Config.get('enablePopupHoverPreview'), mode === 'hover');
 }
+for (const value of [undefined, false, 'true', 1, null, true]) {
+    assert.equal(Config.normalize({ blocklistBlurCovers: value }).blocklistBlurCovers, value === true);
+}
 assert.equal(Config.normalize({ popupHoverPreviewWidth: 51 }).popupHoverPreviewImageScalePercent, 150);
 assert.equal(Config.normalize({ popupHoverPreviewWidth: 510 }).popupHoverPreviewImageScalePercent, 125);
 assert.equal(Config.normalize({ popupHoverPreviewWidth: 510, popupHoverPreviewImageScalePercent: 88 }).popupHoverPreviewImageScalePercent, 88);
@@ -66,12 +73,12 @@ for (const [input, expected] of [[undefined,null],[null,null],['',null],[' ',nul
 const originalSettings = Config.settings;
 for (const [i,background] of ['dark','black','warm','gray'].entries()) {
     const patch = {readingModeBackground:background,readingModePreloadAhead:[null,0,1,15][i],
-        readingModeImageConcurrency:[0,1,4,6][i],readingModeShowCornerPage:i%2===1,readingModeScrollStepPercent:40+i*20};
+        blocklistBlurCovers:i%2===1,readingModeImageConcurrency:[0,1,4,6][i],readingModeShowCornerPage:i%2===1,readingModeScrollStepPercent:40+i*20};
     Config.setMany({...patch,apiKey:'test-only'});
     const backup=JSON.parse(JSON.stringify(exportableSettings()));
     assert.ok(!('apiKey' in backup));
     Config.setMany({readingModePreloadAhead:7,readingModeBackground:'dark',readingModeImageConcurrency:2,
-        readingModeShowCornerPage:false,readingModeScrollStepPercent:90});
+        blocklistBlurCovers:i%2===0,readingModeShowCornerPage:false,readingModeScrollStepPercent:90});
     Config.setMany(pickImportedSettings(backup));
     Config.load();
     for (const [key,value] of Object.entries(patch)) assert.equal(Config.get(key),value);
@@ -292,6 +299,9 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         config.load();
         openSettings(scope);
         const cancel = node('nh-settings-cancel'), lang = node('nh-lang-switch'), overlay = node('div');
+        const editor = node('nh-tag-aliases-input'), aliasSave = node('nh-tag-alias-save');
+        const discard = node('nh-tag-alias-discard');
+        const controls = [save, cancel, lang, editor, aliasSave, discard];
         const count = closed;
         node('cfg-meta-cache').checked = false;
         const saving = save.onclick();
@@ -301,7 +311,7 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
             overlay.onclick({target:overlay});
             lang.onclick();
             assert.equal(closed,count);
-            assert.ok([save,cancel,lang].every(button => button.disabled));
+            assert.ok(controls.every(control => control.disabled));
             assert.equal(config.get('enableMetaPersistentCache'),false);
         };
         await writing.promise;
@@ -312,15 +322,63 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         finish.resolve(true);
         await saving;
         assert.equal(closed,count+1);
-        assert.ok([save,cancel,lang].every(button => !button.disabled));
+        assert.ok(controls.every(control => !control.disabled));
         assert.equal(JSON.parse(disk.get('user_settings')).enableMetaPersistentCache,false);
         assert.equal(config.baseline.enableMetaPersistentCache,false);
         assert.equal(config.get('enableMetaPersistentCache'),false);
         console.log('[PASS] GM 写入与缓存清理期间锁定关闭和语言切换，完成后三处状态一致');
+
+        const aliases = Promise.withResolvers(), delayed = Promise.withResolvers();
+        const started = Promise.withResolvers();
+        const originalWrite = scope.GM.setValue;
+        scope.GM.getValue = async key => {
+            if (key === 'nh_tag_aliases_v1') await aliases.promise;
+            return disk.get(key);
+        };
+        scope.GM.setValue = async (key, value) => {
+            if (key !== 'user_settings') return originalWrite(key, value);
+            started.resolve();
+            await delayed.promise;
+            throw Error('quota');
+        };
+        const failures = [];
+        scope.showToast = msg => failures.push(msg);
+        openSettings(scope);
+        node('cfg-trans').checked = !config.get('enableTranslation');
+        const pending = save.onclick();
+        await started.promise;
+        assert.ok(controls.every(control => control.disabled));
+        aliases.resolve();
+        await new Promise(setImmediate);
+        assert.ok(controls.every(control => control.disabled), '别名首读完成不能提前解除保存锁');
+        delayed.resolve();
+        await pending;
+        assert.equal(failures.length, 1);
+        assert.ok(controls.every(control => !control.disabled));
+        assert.equal(closed, count + 1);
+        console.log('[PASS] GM4 拒写前别名输入、保存和放弃均锁定，首读不提前解锁，失败后恢复编辑');
+
+        scope.GM.setValue = originalWrite;
+        const beforeReload = reloads;
+        const retry = save.onclick();
+        assert.ok(controls.every(control => control.disabled));
+        // 模拟已经排队的最后一次输入，不依赖 input 事件更新 session.aliasDraft。
+        editor.value = 'late = 迟到的编辑';
+        await retry;
+        assert.equal(closed, count + 1);
+        assert.equal(reloads, beforeReload);
+        assert.equal(editor.value, 'late = 迟到的编辑');
+        assert.ok(!discard.hidden && !aliasSave.disabled && !editor.disabled);
+        assert.equal(node('nh-tag-alias-message').dataset.state, 'pending');
+        discard.onclick();
+        await save.onclick();
+        assert.equal(closed, count + 2);
+        assert.equal(reloads, beforeReload + 1, '解决别名草稿后保留原本需要的刷新');
+        console.log('[PASS] 关闭和刷新前再次检查当前别名文本，迟到输入不丢失，处理草稿后再刷新');
     }
     {
         const lock = vm.runInContext('OverlayScrollLock', context);
-        const pending = new Set(['preview', 'library', 'blocklist']);
+        const pending = new Set(['preview', 'library']);
         const close = owner => () => {
             assert.ok(pending.delete(owner));
             lock.release(owner);
@@ -335,7 +393,7 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         for (const owner of pending) lock.acquire(owner);
         Object.assign(context, {
             PreviewModal: { close: close('preview') }, ReadingLibraryUI: { close: close('library') },
-            GalleryBlocklist: { closeManager: close('blocklist') }, trapModalTab() {}
+            trapModalTab() {}
         });
         context.document.fullscreenElement = reader;
         context.document.addEventListener = (type, fn) => { if (type === 'keydown') keydown = fn; };
@@ -354,8 +412,8 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         lock.release('reader');
         assert.equal(lock.isLocked(), false);
         delete context.document.fullscreenElement;
-        for (const key of ['PreviewModal','ReadingLibraryUI','GalleryBlocklist','trapModalTab']) delete context[key];
-        console.log('[PASS] 设置先收起灯箱、阅读中心和黑名单管理窗口，全屏阅读器保留，Esc 只释放设置锁');
+        for (const key of ['PreviewModal','ReadingLibraryUI','trapModalTab']) delete context[key];
+        console.log('[PASS] 设置先收起灯箱和阅读中心，全屏阅读器保留，Esc 只释放设置锁');
     }
     {
         // 不让阅读器或另一个窗口的锁掩盖旧窗口释放与设置接管之间的间隙。
@@ -373,7 +431,7 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         };
         for (const [owner, module, method] of [
             ['preview','PreviewModal','close'], ['library','ReadingLibraryUI','close'],
-            ['blocklist','GalleryBlocklist','closeManager'], ['shortcuts','ShortcutsHelp','close']
+            ['shortcuts','ShortcutsHelp','close']
         ]) {
             transitions.length = 0;
             lock.acquire(owner);
@@ -395,7 +453,7 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         assert.throws(() => openSettings(), /close failed/);
         assert.ok(!lock.isLocked() && !classes.has('nh-scroll-locked'));
         delete context.PreviewModal;
-        console.log('[PASS] 从灯箱、阅读中心、快捷键总览或黑名单接管时滚动锁连续，关闭异常不泄漏设置锁');
+        console.log('[PASS] 从灯箱、阅读中心或快捷键总览接管时滚动锁连续，关闭异常不泄漏设置锁');
 
         transitions.length = 0;
         openSettings();
@@ -444,7 +502,11 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         for (const name of ['gm-compat','reader-policy','config-foundation','dom-utils','settings-navbar','tag-aliases','settings-modal']) {
             vm.runInContext(fs.readFileSync('src/modules/' + name + '.js','utf8'), page);
         }
-        const editor = node('nh-tag-aliases'), submit = node('nh-tag-alias-save');
+        const editor = node('nh-tag-aliases-input'), submit = node('nh-tag-alias-save');
+        const discard = node('nh-tag-alias-discard');
+        const focused = [];
+        for (const control of [submit, discard]) control.focus = () => focused.push(control);
+        const settings = vm.runInContext('SettingsModal', page);
         const edit = text => { editor.value = text; editor.oninput(); };
         await vm.runInContext('GMCompat.init()', page);
         vm.runInContext('Config.load()', page);
@@ -453,6 +515,10 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         assert.equal(editor.value, '');
         assert.ok(submit.disabled);
         edit('new = 草稿');
+        await node('nh-settings-save').onclick();
+        assert.ok(settings.isOpen() && !discard.hidden && focused.at(-1) === discard);
+        assert.equal(node('nh-tag-alias-message').dataset.state, 'pending');
+        assert.equal(disk.get(key), '{"first":"已存在"}');
         initialRead.resolve();
         await loading;
         await new Promise(setImmediate);
@@ -467,9 +533,21 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         node('nh-lang-switch').onclick();
         await new Promise(setImmediate);
         assert.equal(editor.value, 'new = 已修改');
+        await node('nh-settings-save').onclick();
+        assert.ok(settings.isOpen() && focused.at(-1) === submit && !discard.hidden);
+        assert.equal(editor.value, 'new = 已修改');
+        assert.equal(JSON.parse(disk.get(key)).new, '草稿');
         await submit.onclick();
         assert.deepEqual(JSON.parse(disk.get(key)), { new: '已修改', remote: '另一页' });
         assert.equal(editor.value, 'new = 已修改\nremote = 另一页');
+        edit('');
+        await node('nh-settings-save').onclick();
+        assert.ok(settings.isOpen() && !discard.hidden);
+        discard.onclick();
+        assert.ok(discard.hidden);
+        assert.equal(editor.value, 'new = 已修改\nremote = 另一页');
+        assert.equal(JSON.parse(disk.get(key)).new, '已修改');
+        console.log('[PASS] 别名首读、语言切换和清空草稿均拦截整体保存，单独保存或放弃后解除');
         node('nh-settings-cancel').onclick();
         disk.set(key, '{"another":"重新打开"}');
         openSettings(page);
@@ -496,7 +574,10 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
             [library, JSON.stringify({paused:true, entries:{
                 1:{galleryId:'1', title:'old', lastOpenedAt:5, readLater:true, readLaterAt:12, apiKey:secret}
             }})],
-            [blocks, JSON.stringify({1:{id:'1', title:'old', blockedAt:3}, 2:{id:'2', blockedAt:2}})],
+            [blocks, JSON.stringify({
+                1:{id:'1', title:'old', blockedAt:3, cover:'https://t2.nhentai.net/galleries/1/cover.jpg?sig=' + secret + '#x'},
+                2:{id:'2', blockedAt:2, cover:'https://example.invalid/not-trusted.jpg'}
+            })],
             [tags, JSON.stringify(['Blue', 'night'])],
             [searches, JSON.stringify([{...entry('a'),apiKey:secret}, entry('b'), entry('c')])]
         ]);
@@ -505,14 +586,17 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         const getValue = k => { if (k === unavailable) throw Error('read'); return disk.get(k); };
         const setValue = (k,v) => { if (k === denied) throw Error('quota'); disk.set(k,v); };
         const page = vm.createContext({
-            window: context.window, location: {href:location.href, reload() { reloadCount++; }},
+            window: context.window, location: {href:location.href, origin:location.origin, reload() { reloadCount++; }},
             document: {...context.document, querySelectorAll:()=>[]}, getCurrentGalleryIdFromLocation:()=>null,
             setTimeout, clearTimeout, AbortController, requestAnimationFrame:queueMicrotask, Blob,
-            URL:{createObjectURL(blob) { exported = blob; return 'blob:backup'; }, revokeObjectURL() {}},
+            URL:class extends URL {
+                static createObjectURL(blob) { exported = blob; return 'blob:backup'; }
+                static revokeObjectURL() {}
+            },
             ...(sync ? {GM_getValue:getValue, GM_setValue:setValue}
                 : {GM:{getValue:async k=>getValue(k), setValue:async (k,v)=>setValue(k,v)}})
         });
-        for (const name of ['gm-compat','reader-policy','config-foundation','dom-utils','settings-navbar',
+        for (const name of ['gm-compat','reader-policy','config-foundation','dom-utils','cdn-utils','settings-navbar',
             'tag-aliases','settings-modal','search-ui','gallery-runtime-bridge','reader-progress','page-bookmarks','gallery-blocklist']) {
             vm.runInContext(fs.readFileSync('src/modules/' + name + '.js','utf8'), page);
         }
@@ -537,7 +621,7 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         remote.load();
         node('cfg-reading-mode-background').value = 'warm';
         const localSettings = config.snapshot(), baseline = config.baseline;
-        assert.ok(await remote.setMany({previewMode:'hover', readingModeBackground:'gray'}));
+        assert.ok(await remote.setMany({previewMode:'hover', readingModeBackground:'gray', blocklistBlurCovers:true}));
         assert.equal(config.get('previewMode'), 'click');
         await download.onclick();
         const text = await exported.text();
@@ -546,12 +630,17 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         assert.equal(backup.settings.previewMode, 'hover');
         assert.equal(backup.settings.readingModeBackground, 'gray');
         assert.equal(node('cfg-reading-mode-background').value, 'warm');
-        assert.deepEqual(config.snapshot(), localSettings);
+        assert.equal(config.get('blocklistBlurCovers'), true, '独立开关同步最新值');
+        assert.deepEqual({ ...config.snapshot() }, { ...localSettings, blocklistBlurCovers: true });
         assert.equal(config.baseline, baseline);
+        assert.equal(config.baseline.blocklistBlurCovers, true);
         console.log('[PASS] 窗口 B 保存后窗口 A 直接导出最新 user_settings，保留本地草稿和基线 / ' + (sync ? '同步 GM' : 'GM4'));
         assert.equal(backup.readingLibrary.paused, true);
         assert.equal(backup.readingLibrary.entries[0].title, 'old');
         assert.equal(backup.blockedGalleries['2'].blockedAt, 2);
+        assert.equal(backup.settings.blocklistBlurCovers, true);
+        assert.equal(backup.blockedGalleries[1].cover, 'https://t2.nhentai.net/galleries/1/cover.jpg');
+        assert.ok(!Object.hasOwn(backup.blockedGalleries[2], 'cover'));
         assert.deepEqual(backup.preferredTags,['blue','night']);
         assert.deepEqual(backup.savedSearches,['a','b','c'].map(entry));
         assert.deepEqual(backup.pageBookmarks, {1:{pages:[3,5], updatedAt:9}, 3:{pages:[7], updatedAt:4}});
@@ -572,6 +661,9 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         disk.set(searches, JSON.stringify(local));
         disk.set(covers,false);
         backup.settings.apiKey = 'ignored';
+        backup.blockedGalleries[2].cover = 'javascript:alert(1)';
+        backup.blockedGalleries[3] = { id:'3', blockedAt:3, cover:'/assets/3.jpg?signature=x#hash' };
+        assert.ok(await remote.setMany({blocklistBlurCovers:false}));
         await upload(backup);
         assert.equal(reloadCount,1);
         assert.equal(read(progress)[1].page,8);
@@ -582,6 +674,11 @@ assert.equal(Config.normalize({ settingsLanguage: 'constructor' }).settingsLangu
         assert.ok(read(library).entries[1].readLater && read(library).paused);
         assert.equal(read(blocks)[1].title,'new');
         assert.equal(read(blocks)[2].id,'2');
+        assert.equal(read('user_settings').blocklistBlurCovers, true);
+        assert.equal(read(blocks)[1].cover, backup.blockedGalleries[1].cover, '旧记录只能补封面');
+        assert.ok(!Object.hasOwn(read(blocks)[2], 'cover'));
+        assert.equal(read(blocks)[3].cover, location.origin + '/assets/3.jpg');
+        console.log('[PASS] 模糊开关与封面备份往返，移除签名、片段和不可信 URL / ' + (sync ? '同步 GM' : 'GM4'));
         assert.deepEqual(read(tags),['local','blue','night']);
         assert.deepEqual(read(searches),[...local,entry('b')]);
         assert.equal(disk.get(covers),true);
@@ -868,7 +965,7 @@ console.log('[PASS] 首屏自动补载上限、哨兵点击、触摸和五页熔
 
 const scrollLock = vm.runInContext('OverlayScrollLock', context);
 context.document.documentElement = { clientWidth: context.window.innerWidth, classList: { add() {}, remove() {} } };
-for (const mode of ['preview', 'reader', 'settings', 'library', 'blocklist', 'route']) {
+for (const mode of ['preview', 'reader', 'settings', 'library', 'route']) {
     const list = Object.create(scroll);
     let resolvePage;
     let appended = false;
@@ -884,7 +981,7 @@ for (const mode of ['preview', 'reader', 'settings', 'library', 'blocklist', 'ro
     });
     const loading = list.loadNextPage();
     open = true;
-    if (mode === 'library' || mode === 'blocklist') scrollLock.acquire(mode);
+    if (mode === 'library') scrollLock.acquire(mode);
     if (mode === 'route') location.hash = 'changed';
     const before = location.href;
     const state = context.history.state;
@@ -901,14 +998,14 @@ for (const mode of ['preview', 'reader', 'settings', 'library', 'blocklist', 'ro
         await list.loadNextPage();
         assert.equal(list.lastAttemptAt, 0);
     }
-    if (mode === 'library' || mode === 'blocklist') {
+    if (mode === 'library') {
         scrollLock.release(mode, { restore: false });
         assert.equal(list.hasReadingOverlay(), false);
     }
     location.href = initial;
 }
 context.ReadingMode.isOpen = () => false;
-console.log('[PASS] 灯箱、阅读器、设置、阅读中心和单本黑名单阻止在途分页改写路由，真实导航不记录延迟同步');
+console.log('[PASS] 灯箱、阅读器、设置（含黑名单）和阅读中心阻止在途分页改写路由，真实导航不记录延迟同步');
 {
     // 执行真实 init/resetForList/cleanup，模拟站点替换列表和延迟挂载分页控件。
     const route = n => '/search/?q=sky' + (n === 1 ? '' : '&page=' + n);

@@ -88,8 +88,9 @@ const readerSource = ['reader-policy', 'reader-view', 'reader-images', 'reading-
 function queryDialogs(dialogs, selector, supportsModal = true) {
     if (selector === 'dialog:modal' && !supportsModal) throw new SyntaxError('unsupported :modal');
     const selectors = selector.split(/,\s*/);
-    return dialogs.filter(dialog => dialog.open && (selectors.includes('dialog[open]')
-        || (dialog.modal && selectors.includes('dialog:modal')) || selectors.includes('#' + dialog.id + '[open]')));
+    return dialogs.filter(dialog => (dialog.ariaModal && selectors.includes('[aria-modal="true"]'))
+        || (dialog.open && (selectors.includes('dialog[open]') || (dialog.modal && selectors.includes('dialog:modal'))
+            || selectors.includes('#' + dialog.id + '[open]'))));
 }
 
 // 通过真实打开、翻页、定时保存和退出路径提交给 ReadingModeStorage，仅替换视图和时钟。
@@ -207,7 +208,7 @@ function queryDialogs(dialogs, selector, supportsModal = true) {
     for (const [source, id] of [['library', 'nh-library-overlay'], ['preview', 'nh-preview-modal']]) {
         const launch = { id, open: true, modal: true };
         const options = { ...entry, source };
-        for (const blockers of [[launch, host], [launch, { id: 'nh-block-manager', open: true }], [{ ...launch }]]) {
+        for (const blockers of [[launch, host], [launch, { id: 'nh-settings-modal', ariaModal: true }], [{ ...launch }]]) {
             dialogs = [launch];
             const opening = mode.openGallery(options);
             dialogs = blockers;
@@ -521,7 +522,7 @@ assert.equal(reader.hasBlockingModalAboveReader(), false, '仅放行阅读器自
 {
     let dialog;
     readerContext.queryAll = (_, selector) => queryDialogs([dialog], selector, false);
-    for (const id of ['nh-settings-modal', 'nh-preview-modal', 'nh-reading-library', 'nh-library-overlay', 'nh-block-manager', 'nh-shortcuts-modal']) {
+    for (const id of ['nh-settings-modal', 'nh-preview-modal', 'nh-reading-library', 'nh-library-overlay', 'nh-shortcuts-modal']) {
         dialog = { id, open: true };
         press('Escape', {}, false);
         press('ArrowRight', {}, false);
@@ -530,6 +531,10 @@ assert.equal(reader.hasBlockingModalAboveReader(), false, '仅放行阅读器自
         dialog.open = false;
         assert.equal(reader.hasBlockingModalAboveReader(), false);
     }
+    dialog = { id: 'nh-settings-modal', ariaModal: true };
+    for (const key of ['Escape', 'ArrowRight', 'Tab']) press(key, {}, false);
+    assert.ok(reader.hasBlockingModalAboveReader(), '设置中的黑名单页签由同一个 ARIA 模态框拦截按键');
+    dialog.hidden = true;
     const settings = { getClientRects: () => [1] };
     readerContext.document.getElementById = id => id === 'nh-settings-modal' ? settings : null;
     press('Escape', {}, false);

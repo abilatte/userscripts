@@ -100,10 +100,10 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 }
 #nh-library-overlay a.nh-library-title:hover { color: #ff91aa; }
 .nh-library-meta {
-    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; margin: 8px 0 6px;
+    display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; margin: 8px 0 6px;
     font-size: 13px; font-variant-numeric: tabular-nums; color: var(--nh-color-text-soft); overflow-wrap: anywhere;
 }
-.nh-library-time { color: var(--nh-color-text-muted); margin-left: auto; }
+.nh-library-time { order: 1; margin-left: auto; color: var(--nh-color-text-muted); }
 .nh-library-bookmarks {
     align-self: center; padding: 1px 7px; border-radius: 999px;
     color: #f2cd78; background: #f2cd781a; font-size: 12px; line-height: 1.4; white-space: nowrap;
@@ -117,10 +117,10 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 }
 #nh-library-overlay .nh-library-read:hover:enabled { background: var(--nh-color-accent-hover); color: white; }
 #nh-library-overlay :is(.nh-library-close, .nh-library-mark, .nh-library-remove) { width: 36px; padding: 0; }
-#nh-library-overlay .nh-library-mark[aria-pressed="true"],
+#nh-library-overlay .nh-library-mark[aria-pressed="true"] { color: #ffcf80; background: #ffc0611f; }
 #nh-library-overlay .nh-library-remove:hover:enabled, #nh-library-overlay .nh-library-clear:hover:enabled { color: #ff91aa; }
 .nh-library-mark[aria-pressed="true"] svg { fill: currentColor; }
-dialog[open] .nh-library-toast {
+#nh-library-overlay[open] > .nh-library-toast {
     position: fixed; bottom: max(24px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%);
     width: max-content; max-width: calc(100vw - 32px); z-index: 1; pointer-events: none;
 }
@@ -133,7 +133,8 @@ dialog[open] .nh-library-toast {
     }
     .nh-library-header { padding-block: 6px; }
     .nh-library-tools { flex-wrap: wrap; justify-content: space-between; gap: 2px; }
-    #nh-library-overlay .nh-library-search { flex: 1 0 100%; margin: 0 0 3px; font-size: 16px; }
+    #nh-library-overlay :is(.nh-library-search, .nh-library-scope) { height: 42px; font-size: 16px; }
+    #nh-library-overlay .nh-library-search { flex: 1 0 100%; margin: 0 0 3px; }
     #nh-library-overlay button { min-height: 42px; padding-inline: 6px; }
     #nh-library-overlay :is(.nh-library-close, .nh-library-mark, .nh-library-remove) { width: 42px; }
     .nh-library-confirm { margin-top: 0; justify-content: end; }

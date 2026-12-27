@@ -1563,13 +1563,22 @@ for (const desktop of [true, false]) {
     const actions = [];
     if (!desktop) {
         env.ReadingLibraryUI = { async toggleReadLater(id, summary) { actions.push([id, summary.title]); return true; } };
-        env.GalleryBlocklist = { async block(id, title) { actions.push([id, title]); return true; } };
+        env.GalleryBlocklist = { async block(id, title, context) {
+            assert.equal(context.gallery, card);
+            assert.equal(context.image, undefined);
+            assert.equal(env.blockCoverFromImage(context.gallery.querySelector('img')), cover);
+            assert.equal(env.blockCoverFromImage($('.nh-light-stage').querySelector('img')), '');
+            actions.push([id, title]);
+            return true;
+        } };
     } else {
         storage.set('nh_reading_library_v1', JSON.stringify({ entries: {
             55: { galleryId: '55', readLater: true, readLaterAt: 1 }
         } }));
     }
     const card = gallery('55'), controller = new AbortController();
+    const cover = 'https://t2.nhentai.net/galleries/55/thumb.jpg';
+    card.querySelector('img').setAttribute('src', cover + '?token=fixture');
     body.append(card);
     modal.mount(card, card.querySelector('a.cover'), '55', controller.signal);
     assert.equal(calls.length, 0);
@@ -1593,6 +1602,7 @@ for (const desktop of [true, false]) {
         modal.close();
     } else {
         const block = bar.querySelector('.nh-light-block');
+        $('.nh-light-stage').querySelector('img').setAttribute('src', 'https://i1.nhentai.net/galleries/55/7.jpg');
         const save = env.GalleryBlocklist.block;
         env.GalleryBlocklist.block = async () => false;
         await block.onclick();
@@ -1604,7 +1614,7 @@ for (const desktop of [true, false]) {
     assert.equal($('#nh-preview-modal'), null);
     assert.equal(window.observer, null);
     assert.deepEqual(calls.map(c => c.method), ['GET', 'GET', 'DELETE']);
-    console.log('[PASS] ' + (desktop ? '桌面顶栏与独立阅读库' : '手机底栏与屏蔽操作') + '，灯箱内提示和关闭退订');
+    console.log('[PASS] ' + (desktop ? '桌面顶栏与独立阅读库' : '手机底栏拉黑传入原封面卡片并排除灯箱内页') + '，灯箱内提示和关闭退订');
 }
 
 function chip(path, name, modern = true) {
@@ -1665,7 +1675,14 @@ function chip(path, name, modern = true) {
     assert.equal(doc.querySelectorAll('.nh-explore-bar').length, 1);
     assert.equal(doc.querySelectorAll('.nh-related-actions').length, 1);
     assert.ok(!name.click().prevented);
+    const quickBlock = new Element('button', 'nh-tag-blacklist-btn');
+    tags.append(quickBlock);
+    assert.match($('#nh-explore-style').textContent,
+        /#tags\.nh-exploring \.nh-tag-blacklist-btn\s*,[^{}]*\{\s*display:\s*none !important/);
+    assert.ok(!tags.classList.contains('nh-exploring'));
     $('.nh-explore-start').click();
+    assert.ok(tags.classList.contains('nh-exploring') && tags.contains(quickBlock));
+    assert.equal($('.nh-explore-search').textContent, '搜索');
     assert.ok($('.nh-explore-search').disabled);
     assert.ok(!pages.click().prevented);
     for (const state of ['include', 'exclude', undefined]) {
@@ -1688,10 +1705,11 @@ function chip(path, name, modern = true) {
     assert.ok($('.nh-explore-search').disabled);
     name.click();
     $('.nh-explore-exit').click();
+    assert.ok(!tags.classList.contains('nh-exploring') && tags.contains(quickBlock));
     assert.ok(!name.click().prevented && !tag.click(true).prevented);
     assert.equal(author.href, '/artists/foo-bar/');
     assert.equal(author.dataset.nhPick, undefined);
-    console.log('[PASS] 新旧标签、三态、Shift 排除、原文与引号/反斜线、清空及退出后原生跳转');
+    console.log('[PASS] 新旧标签、组合期间隐藏快捷屏蔽、三态、Shift 排除、原文与引号/反斜线、清空及退出后原生跳转');
 
     $('.nh-related-read').click();
     $('.nh-related-artist').click();

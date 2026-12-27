@@ -57,8 +57,8 @@ if (!failures.length) {
 }
 
 const publicModule = read('src/modules/gallery-meta.js');
-for (const method of ['get', 'refresh', 'snapshot', 'getRateLimitBackoffMs', 'getRateLimitRemainingMs', 'noteRateLimit', 'pruneDetached']) {
-    if (new RegExp(`\\n\\s{8}${method}\\(`).test(publicModule)) {
+for (const method of ['get', 'refresh', 'snapshot', 'readCachedCover', 'getRateLimitBackoffMs', 'getRateLimitRemainingMs', 'noteRateLimit', 'pruneDetached']) {
+    if (new RegExp(`\\n\\s{8}(?:async )?${method}\\(`).test(publicModule)) {
         pass(`GalleryMeta.${method} interface 存在`);
     } else {
         fail(`缺少 GalleryMeta.${method} interface`);
@@ -132,7 +132,7 @@ function createRuntime(overrides = {}) {
         ...overrides
     });
     scope.window.location = scope.location;
-    for (const name of ['core-cache.js', 'dom-utils.js', 'nhentai-bridge.js', 'gallery-normalize.js',
+    for (const name of ['core-cache.js', 'dom-utils.js', 'nhentai-bridge.js', 'cdn-utils.js', 'gallery-normalize.js',
         'detail-blacklist.js', 'gallery-runtime-bridge.js', 'infinite-scroll.js', ...expectedOrder]) {
         const filename = 'src/modules/' + name;
         vm.runInContext(read(filename), scope, { filename });
@@ -150,6 +150,108 @@ function createRuntime(overrides = {}) {
     api.prefetch.isVisibleGallery = () => true;
     api.queue.minInterval = 0;
     return { ...api, requests, location: scope.location, scope };
+}
+
+{
+    const { scope, location, requests } = createRuntime();
+    const { CDN, normalizeBlockCover: cover, normalizeBlockThumbnail: thumbnail } =
+        vm.runInContext('({ CDN, normalizeBlockCover, normalizeBlockThumbnail })', scope);
+    CDN.thumbServers.push('https://covers.nhentai.net');
+    const hosts = ['', origin, 'https://t2.nhentai.net', 'https://i.nhentai.net', 'https://covers.nhentai.net'];
+    for (const host of hosts) {
+        for (const path of ['/api/v2/galleries/123', '/api/gallery/123', '/api/gallery/123.jpg',
+            '/%61pi/123.gif', '/g/22/1.png', '/user/favorites.jpg', '/users/1/avatar.webp',
+            '/login', '/logout.jpg', '/logout/avatar.jpeg', '/API%2fgallery/1.avif', '/covers/../api/1.jpg',
+            '/covers/123', '/covers/thumb.svg', '/other?file=cover.png', '/bad%xx.jpg']) {
+            assert.equal(cover(host + path), '', host + path);
+        }
+        for (const ext of ['jpg', 'JPEG', 'png', 'WEBP', 'gif', 'avif']) {
+            const path = '/galleries/123/thumb.' + ext;
+            assert.equal(cover(host + path + '?sig=private#top'), (host || origin) + path);
+        }
+    }
+    assert.equal(thumbnail('galleries/123/thumb.png'), 'https://t1.nhentai.net/galleries/123/thumb.png');
+    assert.equal(thumbnail('api/gallery/123.jpg'), '');
+    assert.equal(thumbnail('\ngalleries/123/thumb.jpg'), '');
+    location.pathname = '/';
+    assert.equal(cover('covers/33.jpg'), origin + '/covers/33.jpg');
+    assert.equal(cover('api/v2/galleries/33.png'), '');
+    assert.deepEqual(requests, []);
+    pass('同源、相对和受信 CDN 封面均只接受图片路径，排除接口、账户、详情及编码路由');
+}
+
+{
+    let enabled = true;
+    const { meta, remember, normalize, store, scope, location, requests } = createRuntime({
+        Config: { get: key => key === 'enableMetaPersistentCache' ? enabled : undefined }
+    });
+    const cover = 'https://t2.nhentai.net/galleries/88/thumb.jpg';
+    const record = { savedAt: Date.now(), meta: normalize({ ...detail(77), thumbnail: cover + '?signature=x#part' }) };
+    const memory = vm.runInContext('cache', scope);
+    memory.set('77', normalize({ ...detail(77), english_title: 'Sky' }));
+    memory.set('78', normalize(detail(78)));
+    remember([{ id:77, thumbnail:cover + '?token=test' }]);
+    const before = meta.snapshot();
+    const snap = meta.snapshot(77);
+    assert.deepEqual({ ...snap }, { id:'77', title:'Sky', cover });
+    snap.title = 'changed';
+    assert.equal(meta.snapshot('77').title, 'Sky');
+    assert.deepEqual([...memory.cache.keys()], ['77', '78']);
+    assert.equal(meta.snapshot(79), null);
+    assert.ok(Object.isFrozen(before) && Object.isFrozen(before.queue) && Object.isFrozen(before.prefetch));
+    const reads = [];
+    // 保留真实的只读事务、作品 ID、完整性和过期判断，仅替代 IndexedDB 驱动。
+    store.open = async () => ({
+        transaction(name, mode) {
+            reads.push([name, mode]);
+            return { objectStore: () => ({ get(id) {
+                const request = { result: id === '77' ? record : null };
+                queueMicrotask(() => request.onsuccess());
+                return request;
+            } }) };
+        }
+    });
+    for (const id of [undefined, null, 0, '077', [77], '9007199254740992']) {
+        assert.equal(meta.snapshot(id), null);
+        assert.equal(await meta.readCachedCover(id), '');
+    }
+    enabled = false;
+    assert.equal(await meta.readCachedCover(77), '');
+    assert.equal(reads.length, 0);
+    enabled = true;
+    assert.equal(await meta.readCachedCover('77'), cover);
+    assert.deepEqual(reads, [[store.storeName, 'readonly']]);
+    assert.equal(await meta.readCachedCover(78), '');
+    record.savedAt -= store.ttlMs;
+    assert.equal(await meta.readCachedCover(77), '');
+    record.savedAt = Date.now();
+    record.meta.galleryId = 78;
+    assert.equal(await meta.readCachedCover(77), '');
+    record.meta.galleryId = 77;
+    record.meta.thumbnail = 'https://untrusted.invalid/cover.png';
+    assert.equal(await meta.readCachedCover(77), '');
+    record.meta.thumbnail = '/api/gallery/77.jpg';
+    assert.equal(await meta.readCachedCover(77), '');
+    record.meta.thumbnail = '/covers/updated.webp';
+    assert.equal(await meta.readCachedCover(77), origin + '/covers/updated.webp');
+    enabled = false;
+    assert.equal(await meta.readCachedCover(77), '', '成功命中过也不能绕过缓存开关');
+    enabled = true;
+    record.savedAt -= store.ttlMs;
+    assert.equal(await meta.readCachedCover(77), '', '已命中的记录过期后不可复用');
+    assert.deepEqual(meta.snapshot(), before);
+    for (const invalidate of [() => { store.generation++; }, () => { enabled = false; },
+        () => { location.pathname = '/user/favorites'; }]) {
+        enabled = true;
+        const pending = Promise.withResolvers();
+        store.get = () => pending.promise;
+        const result = meta.readCachedCover(77);
+        invalidate();
+        pending.resolve({ thumbnail:cover });
+        assert.equal(await result, '');
+    }
+    assert.deepEqual(requests, []);
+    pass('单本快照合并标题与封面且不改变 LRU，封面只读遵守开关、有效期、ID、清库及路由切换，零 API 请求');
 }
 
 {
@@ -270,7 +372,7 @@ for (const failure of ['conflict', 'accountMismatch', 'privateFavoritesBlocked']
 
 for (const failure of ['conflict', '503', 'offline']) {
     const { scope, location, requests, prefetch, loadPageCount, list, meta, resolver, store, queue, normalize } =
-        createRuntime({ Config: viewportConfig });
+        createRuntime({ Config: { ...viewportConfig, get: key => key === 'enableMetaPersistentCache' || viewportConfig.get(key) } });
     location.pathname = '/user/favorites';
     scope.document.cookie = 'access_token=fixture-7';
     scope.window.nhentai_data_v1 = { user: { id: 7 } };
@@ -292,6 +394,12 @@ for (const failure of ['conflict', '503', 'offline']) {
     await Promise.all([prefetch.dispatchPrefetch(), loadPageCount(pageCard('79'))]);
     await tick();
     assert.ok(scope.currentPageSession().privateFavoritesBlocked);
+    assert.ok(store.isEnabled(), '启用持久缓存，确保由私人收藏守卫阻止读取');
+    assert.equal(list.size, 0);
+    list.set('77', normalize({ ...detail(77), thumbnail:'https://t1.nhentai.net/77.jpg' }));
+    assert.equal(meta.snapshot(77), null);
+    assert.equal(await meta.readCachedCover(77), '');
+    list.cache.delete('77');
     meta.refresh(scope.document, { page: 'favorites', galleries: [detail(77)], gallery: detail(78) });
     assert.deepEqual(requests, failure === 'conflict' ? [] : [origin + '/api/v2/user']);
     assert.deepEqual([enqueued, reads, writes], [[], [], []]);
@@ -299,7 +407,7 @@ for (const failure of ['conflict', '503', 'offline']) {
     assert.equal(meta.snapshot().prefetch.prefetchScheduled, 0);
     assert.equal(resolver.activeEntry, null);
     assert.ok(cards.every(card => !card.badges.length && !card.querySelector().dataset.pageProcessed));
-    pass('私人收藏 ' + failure + ' 期间角标和预热均零详情入队、零 IDB 读写、零缓存');
+    pass('私人收藏 ' + failure + ' 期间封面、角标和预热均零详情入队、零 IDB 读写、零缓存');
 }
 
 {

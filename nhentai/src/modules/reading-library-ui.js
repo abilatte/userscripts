@@ -11,8 +11,20 @@
         const hideKey = 'nh_library_hide_covers_v1';
         const tabs = ['continue', 'later', 'finished'];
         const t = key => getUIText('library_' + key);
+        const readActions = {
+            unread: ['library_action_start', '开始阅读', 'Start reading'],
+            reading: ['library_action_continue', '继续阅读', 'Continue'],
+            finished: ['library_action_reopen', '打开阅读器', 'Open reader'],
+            detail: ['library_action_detail', '作品详情', 'View details']
+        };
         const detailUrl = id => new URL('/g/' + id + '/', window.location.origin).href;
         let active = null;
+
+        function readLabel(state) {
+            const [key, zh, en] = readActions[ReadingMode.isEnabled() ? state : 'detail'];
+            const text = getUIText(key);
+            return text && text !== key ? text : getSettingsLanguage() === 'en' ? en : zh;
+        }
 
         function element(tag, name, text) {
             const node = document.createElement(tag);
@@ -43,8 +55,7 @@
             // 原生 dialog 在顶层，body 中的提示会被遮住。
             const dialog = document.querySelector('dialog[open]#nh-library-overlay, dialog[open]#nh-preview-modal');
             if (dialog && toast) {
-                ensureReadingLibraryStyles();
-                toast.classList.add('nh-library-toast');
+                if (dialog.id === 'nh-library-overlay') toast.classList.add('nh-library-toast');
                 toast.setAttribute('role', 'status');
                 dialog.appendChild(toast);
             }
@@ -138,9 +149,9 @@
             const groups = { continue: [], later: [], finished: [] };
             for (const row of rows.values()) {
                 row.time = Math.max(row.updatedAt || 0, row.lastOpenedAt || 0);
-                const state = ReadingModeStorage.getReadingState(row);
-                if (state === 'finished') groups.finished.push(row);
-                if (state === 'reading') groups.continue.push(row);
+                row.state = ReadingModeStorage.getReadingState(row);
+                if (row.state === 'finished') groups.finished.push(row);
+                if (row.state === 'reading') groups.continue.push(row);
                 if (row.readLater === true) groups.later.push({ ...row, time: row.readLaterAt || row.time });
             }
             for (const group of Object.values(groups)) group.sort((a, b) => b.time - a.time);
@@ -196,7 +207,7 @@
         }
 
         function card(s, row, covers) {
-            const { galleryId, page, total } = row;
+            const { galleryId, page, total, state } = row;
             const item = element('article', 'card');
             item.dataset.galleryId = galleryId;
             if (covers) item.append(coverLink(row, covers));
@@ -205,9 +216,10 @@
             title.href = detailUrl(galleryId);
             title.title = title.textContent;
             const meta = element('div', 'meta');
-            const percent = total ? Math.min(100, Math.round(page / total * 100)) : 0;
-            const progress = total ? page + ' / ' + total + ' · ' + percent + '%'
-                : page ? getUIText('reading_mode_page_number').replace('{page}', page) : t('not_started');
+            const percent = total && state !== 'unread' ? Math.min(100, Math.round(page / total * 100)) : 0;
+            const progress = state === 'unread' ? t('not_started')
+                : total ? page + ' / ' + total + ' · ' + percent + '%'
+                : getUIText('reading_mode_page_number').replace('{page}', page);
             const time = element('time', 'time', relativeTime(row.time, s.formatter));
             if (row.time) {
                 time.dateTime = new Date(row.time).toISOString();
@@ -222,7 +234,7 @@
             bar.append(fill);
             info.append(title, meta, bar);
             const actions = element('div', 'actions');
-            const read = button('read', getUIText('reading_mode_continue'), () => launch(s, galleryId, read));
+            const read = button('read', readLabel(state), () => launch(s, galleryId, read));
             const mark = iconButton('mark', t(row.readLater ? 'unmark' : 'later'), 'M6 3h12v18l-6-4-6 4Z',
                 () => change(s, () => toggleReadLater(galleryId, row), false));
             mark.setAttribute('aria-pressed', String(!!row.readLater));
@@ -338,6 +350,7 @@
             }
             s.busy = true;
             s.launching = true;
+            const originalLabel = control.textContent;
             control.textContent = getUIText('preview_loading');
             const route = location.href;
             try {
@@ -345,20 +358,24 @@
                 const opened = await ReadingMode.openGallery({ galleryId, source: 'library', returnFocus: s.anchor });
                 if (active !== s) return;
                 s.launching = false;
-                close();
                 if (opened) {
+                    close();
                     ReadingMode.overlay?.focus({ preventScroll: true });
                     OverlayScrollLock.ensurePosition();
                 } else if (opened === undefined && location.href === route
                     && typeof getCurrentGalleryIdFromLocation === 'function' && getCurrentGalleryIdFromLocation() !== galleryId) {
                     // 兼容尚未放行 library 来源的阅读器。
+                    close();
                     location.assign(detail);
-                }
+                } else if (location.href !== route) close();
             } catch {
                 if (active !== s) return;
-                s.busy = s.launching = false;
-                control.textContent = getUIText('reading_mode_continue');
                 notify(getUIText('reading_mode_open_failed'), true);
+            } finally {
+                if (active === s) {
+                    s.busy = s.launching = false;
+                    control.textContent = originalLabel;
+                }
             }
         }
 

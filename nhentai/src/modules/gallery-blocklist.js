@@ -3,11 +3,28 @@
         const key = 'nh_blocked_galleries_v1';
         const t = galleryUIText;
         const store = createGalleryStore(key, normalize, changed);
+        const subscribers = new Set();
         let revealBlocked = false;
         let route = location.pathname + location.search;
-        let manager, undoToast;
+        let undoToast;
+        let invalidSnapshot = false;
         const has = id => validReadingId(id) && Object.hasOwn(store.get(), id);
         const titleOf = text => typeof text === 'string' ? text.trim().slice(0, 512) : '';
+        const getReadError = () => invalidSnapshot || GMCompat.hasReadError(key);
+
+        // 导入数组内去重、跨标签页合并共用同一规则。旧备份可以补缺图，不能替换较新的标题和时间。
+        function mergeRecord(records, item) {
+            const current = records[item.id];
+            if (!current || item.blockedAt > current.blockedAt) {
+                records[item.id] = current?.cover && !item.cover ? { ...item, cover: current.cover } : item;
+                return true;
+            }
+            if (!current.cover && item.cover) {
+                current.cover = item.cover;
+                return true;
+            }
+            return false;
+        }
 
         function normalize(raw) {
             const records = {};
@@ -20,14 +37,31 @@
                 if (!Array.isArray(raw) && id !== index) continue;
                 const blockedAt = item.blockedAt;
                 if (!Number.isSafeInteger(blockedAt) || blockedAt < 0 || blockedAt > latest) continue;
-                if (!records[id] || blockedAt > records[id].blockedAt) {
-                    records[id] = { id, title: titleOf(item.title), blockedAt };
-                }
+                const record = { id, title: titleOf(item.title), blockedAt };
+                const cover = item.cover && normalizeBlockCover(item.cover);
+                if (cover) record.cover = cover;
+                mergeRecord(records, record);
             }
             return records;
         }
 
+        function list() {
+            return Object.values(store.get()).map(item => ({ ...item, cover: item.cover || '' }));
+        }
+
+        function subscribe(listener) {
+            subscribers.add(listener);
+            return () => subscribers.delete(listener);
+        }
+
+        function notify() {
+            for (const listener of [...subscribers]) {
+                try { listener(); } catch (error) { console.warn('[nHentai Pro] Blocklist listener failed', error); }
+            }
+        }
+
         function changed(previous) {
+            invalidSnapshot = false;
             if (undoToast && !has(undoToast.dataset.id)) undoToast.remove();
             // 同一本可能在热门、最新和追加页重复出现。只重算拉黑状态变化的卡片。
             const affected = getGalleryNodes().filter(gallery => {
@@ -36,26 +70,68 @@
             });
             mountDetail();
             if (affected.length) applyGalleryVisibility(affected);
-            manager?.render();
+            notify();
+        }
+
+        async function restoreTargets(targets, matchTime) {
+            if (!targets.length) return { ok: true, restoredCount: 0 };
+            let restoredCount = 0;
+            const ok = await store.update(records => {
+                // 预演和写前重读可能看到不同版本。每次重放都按当时的记录重新比对、计数。
+                restoredCount = 0;
+                for (const { id, blockedAt } of targets) {
+                    if (!records[id] || (matchTime && records[id].blockedAt !== blockedAt)) continue;
+                    delete records[id];
+                    restoredCount++;
+                }
+                return restoredCount ? records : undefined;
+            });
+            return { ok, restoredCount: ok ? restoredCount : 0 };
         }
 
         function restore(ids) {
-            const targets = (Array.isArray(ids) ? ids : [ids]).filter(validReadingId);
-            if (!targets.length) return Promise.resolve(false);
-            return store.update(records => {
-                for (const id of targets) delete records[id];
-                return records;
-            });
+            const targets = (Array.isArray(ids) ? ids : [ids]).filter(validReadingId).map(id => ({ id }));
+            return restoreTargets(targets, false);
         }
 
-        function block(id, title = '') {
+        function restoreMatching(snapshot) {
+            const targets = (Array.isArray(snapshot) ? snapshot : [])
+                .filter(item => validReadingId(item?.id) && Number.isSafeInteger(item.blockedAt))
+                .map(({ id, blockedAt }) => ({ id, blockedAt }));
+            return restoreTargets(targets, true);
+        }
+
+        function captureCover(id, { gallery, image, thumbnail }) {
+            gallery ??= image?.closest?.('.gallery');
+            const cardId = gallery && getGalleryNodeId(gallery);
+            if (!cardId || cardId === id) {
+                // 存在预览快照时，空字符串也有意义：原图不可用，不能再从已被替换的 img 取图。
+                let cover = gallery && typeof getOriginalCoverUrl === 'function'
+                    ? getOriginalCoverUrl(gallery, id) : undefined;
+                if (cover == null) {
+                    const img = gallery?.querySelector(GALLERY_SELECTORS.coverImage) || image;
+                    if (img) cover = blockCoverFromImage(img);
+                }
+                if (cover) return cover;
+            }
+            if (getCurrentGalleryIdFromLocation() === id) {
+                const img = document.querySelector('#cover img');
+                const cover = img && blockCoverFromImage(img);
+                if (cover) return cover;
+            }
+            const thumb = thumbnail && normalizeBlockThumbnail(thumbnail);
+            if (thumb) return thumb;
+            const cached = typeof GalleryMeta !== 'undefined' && GalleryMeta.snapshot?.(id)?.cover;
+            return cached ? normalizeBlockCover(cached) : '';
+        }
+
+        function block(id, title = '', context = {}) {
             if (!validReadingId(id) || has(id)) return Promise.resolve(false);
             id = String(id);
             const item = { id, title: titleOf(title), blockedAt: Date.now() };
-            const save = store.update(records => {
-                records[id] = item;
-                return records;
-            });
+            const cover = captureCover(id, context);
+            if (cover) item.cover = cover;
+            const save = store.update(records => mergeRecord(records, item) ? records : undefined);
             undoToast?.remove();
             const toast = showToast(t('gallery_block_added', '已拉黑 #{id}', 'Blocked #{id}').replace('{id}', id),
                 { duration: 6000 });
@@ -64,7 +140,7 @@
                 toast.dataset.id = id;
                 toast.appendChild(galleryButton('nh-blacklist-undo', getUIText('quick_blacklist_undo'), () => {
                     toast.remove();
-                    void restore(id);
+                    void restoreMatching([item]);
                 }));
                 save.then(ok => { if (!ok) toast.remove(); });
             }
@@ -72,19 +148,47 @@
         }
 
         async function exportData() {
-            return store.snapshot();
+            try {
+                const records = await store.snapshot();
+                invalidSnapshot = false;
+                return records;
+            } catch (error) {
+                invalidSnapshot = !GMCompat.hasReadError(key);
+                throw error;
+            }
+        }
+
+        async function refresh() {
+            const failed = getReadError();
+            try {
+                await exportData();
+                return true;
+            } catch {
+                return false;
+            } finally {
+                if (failed !== getReadError()) notify();
+            }
+        }
+
+        function parseImport(input) {
+            const data = typeof input === 'string' ? JSON.parse(input) : input;
+            const records = data && Object.hasOwn(data, 'blockedGalleries') ? data.blockedGalleries
+                : data && Object.hasOwn(data, 'items') ? data.items : data;
+            if (!records || typeof records !== 'object') throw new Error('Invalid blocklist');
+            const incoming = normalize(records);
+            // 空备份和全部重复都可以合并 0 条，非空文件至少应有一条有效记录。
+            if (Object.keys(records).length && !Object.keys(incoming).length) throw new Error('Invalid blocklist');
+            return incoming;
         }
 
         async function merge(input) {
-            const incoming = normalize(typeof input === 'string' ? JSON.parse(input) : input);
+            const incoming = parseImport(input);
             if (!Object.keys(incoming).length) return 0;
             let count;
             const ok = await store.update(records => {
                 count = 0;
                 for (const item of Object.values(incoming)) {
-                    if (records[item.id]?.blockedAt >= item.blockedAt) continue;
-                    records[item.id] = item;
-                    count++;
+                    if (mergeRecord(records, item)) count++;
                 }
                 return count ? records : undefined;
             });
@@ -113,7 +217,7 @@
                     const currentId = getGalleryNodeId(gallery);
                     if (!currentId || currentId !== button.dataset.id) return;
                     if (has(currentId)) void restore(currentId);
-                    else void block(currentId, gallery.querySelector('.caption')?.textContent || button.dataset.title);
+                    else void block(currentId, gallery.querySelector('.caption')?.textContent || button.dataset.title, { gallery });
                 });
                 gallery.appendChild(button);
             }
@@ -141,6 +245,7 @@
             const revealed = document.querySelectorAll('.gallery.nh-block-revealed');
             if (revealed.length) applyGalleryVisibility(revealed);
             if (typeof GalleryFilters !== 'undefined') GalleryFilters.syncBar?.();
+            notify();
         }
 
         window.addEventListener('popstate', syncRoute);
@@ -176,168 +281,34 @@
             }
         }
 
+        function isRevealed() {
+            if (revealBlocked) syncRoute();
+            return revealBlocked;
+        }
+
         function setReveal(enabled) {
             syncRoute();
             if (revealBlocked === Boolean(enabled)) return;
             revealBlocked = Boolean(enabled);
             runLanguageFilter();
+            notify();
         }
 
         function openManager() {
-            if (manager) return;
-            store.init();
-            const dialog = document.createElement('dialog');
-            dialog.id = 'nh-block-manager';
-            dialog.setAttribute('aria-labelledby', 'nh-block-heading');
-            const selected = new Set();
-            const pageSize = 100;
-            let limit = pageSize;
+            return SettingsModal.open({ tab: 'blocklist', openedByBlocklistManager: true });
+        }
 
-            const header = document.createElement('header');
-            const heading = document.createElement('strong');
-            heading.id = 'nh-block-heading';
-            const close = galleryButton('nh-block-close', '×', () => dialog.close());
-            close.setAttribute('aria-label', getUIText('reading_mode_dismiss'));
-            header.append(heading, close);
-
-            const tools = document.createElement('div');
-            tools.className = 'nh-block-tools';
-            const search = document.createElement('input');
-            search.type = 'search';
-            search.placeholder = t('gallery_block_search', '搜索标题或 ID', 'Search by title or ID');
-            search.setAttribute('aria-label', search.placeholder);
-            const sort = document.createElement('select');
-            sort.setAttribute('aria-label', t('gallery_block_sort', '排序', 'Sort by'));
-            sort.add(new Option(t('gallery_block_time', '最近拉黑', 'Recently blocked'), 'time'));
-            sort.add(new Option(t('gallery_block_title', '按标题', 'Title'), 'title'));
-            tools.append(search, sort);
-            const list = document.createElement('div');
-            list.className = 'nh-block-list';
-            const footer = document.createElement('footer');
-            const status = document.createElement('div');
-            status.setAttribute('role', 'status');
-            const bulk = galleryButton('nh-block-bulk', '', () => void restore([...selected]));
-            const clear = galleryButton('nh-block-clear', t('gallery_block_clear', '清空', 'Clear all'), () => {
-                if (window.confirm(t('gallery_block_confirm', '确定清空单本黑名单？', 'Clear all blocked galleries?'))) {
-                    void restore(Object.keys(store.get()));
-                }
-            });
-            const download = galleryButton('nh-block-export', t('gallery_block_export', '导出', 'Export'), async () => {
-                let snapshot;
-                try {
-                    snapshot = await exportData();
-                } catch {
-                    status.textContent = getUIText('library_read_failed');
-                    return;
-                }
-                const file = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
-                const link = document.createElement('a');
-                link.download = 'nh-blocked-galleries.json';
-                link.href = URL.createObjectURL(file);
-                link.click();
-                setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-            });
-            const file = document.createElement('input');
-            file.type = 'file';
-            file.accept = '.json,application/json';
-            file.hidden = true;
-            const upload = galleryButton('nh-block-import', t('gallery_block_import', '合并导入', 'Merge import'), () => file.click());
-            file.onchange = async () => {
-                if (!file.files[0]) return;
-                try {
-                    const data = JSON.parse(await file.files[0].text());
-                    if (!Object.keys(normalize(data)).length) throw new Error('No records');
-                    const count = await merge(data);
-                    status.textContent = t('gallery_block_merged', '已合并 {n} 本', 'Merged {n} galleries').replace('{n}', count);
-                } catch {
-                    status.textContent = t('gallery_block_import_error', '导入失败，请检查文件和存储。', 'Import failed. Check the file and storage.');
-                } finally {
-                    file.value = '';
-                }
-            };
-            footer.append(download, upload, file, clear, bulk);
-            dialog.append(header, tools, list, status, footer);
-
-            function updateSelection() {
-                bulk.disabled = !selected.size;
-                bulk.textContent = t('gallery_block_bulk', '恢复所选 ({n})', 'Restore selected ({n})').replace('{n}', selected.size);
+        function closeManager() {
+            // 只关闭由管理按钮新开的会话，保留已有设置中的草稿。
+            if (SettingsModal.openedByBlocklistManager && SettingsModal.getActiveTab() === 'blocklist') {
+                SettingsModal.close();
             }
-
-            function render() {
-                for (const id of selected) if (!has(id)) selected.delete(id);
-                const entries = Object.values(store.get());
-                heading.textContent = t('gallery_block_list', '单本黑名单', 'Blocked galleries') + ' · ' + entries.length;
-                clear.disabled = download.disabled = !entries.length;
-                const query = search.value.trim().toLowerCase().replace(/^#/, '');
-                const matched = entries.filter(item => item.id.includes(query) || item.title.toLowerCase().includes(query));
-                matched.sort(sort.value === 'title'
-                    ? (a, b) => a.title.localeCompare(b.title)
-                    : (a, b) => b.blockedAt - a.blockedAt);
-                const rows = document.createDocumentFragment();
-                for (const item of matched.slice(0, limit)) {
-                    const row = document.createElement('div');
-                    row.className = 'nh-block-item';
-                    const label = document.createElement('label');
-                    const checkbox = document.createElement('input');
-                    checkbox.type = 'checkbox';
-                    checkbox.checked = selected.has(item.id);
-                    checkbox.onchange = () => {
-                        if (checkbox.checked) selected.add(item.id);
-                        else selected.delete(item.id);
-                        updateSelection();
-                    };
-                    const text = document.createElement('span');
-                    text.textContent = '#' + item.id + '  ' + item.title;
-                    text.title = text.textContent;
-                    label.append(checkbox, text);
-                    row.append(label, galleryButton('nh-block-single', t('gallery_restore', '恢复', 'Restore'), () => void restore(item.id)));
-                    rows.appendChild(row);
-                }
-                if (matched.length > limit) {
-                    rows.appendChild(galleryButton('nh-block-more', t('gallery_block_more', '显示更多', 'Show more'), () => {
-                        limit += pageSize;
-                        render();
-                    }));
-                }
-                if (!matched.length) rows.append(t('gallery_block_empty', '没有符合条件的作品', 'No matching galleries'));
-                list.replaceChildren(rows);
-                updateSelection();
-            }
-
-            search.oninput = sort.onchange = () => {
-                limit = pageSize;
-                selected.clear();
-                list.scrollTop = 0;
-                render();
-            };
-            dialog.addEventListener('close', () => {
-                manager = null;
-                dialog.remove();
-                OverlayScrollLock.release('blocklist');
-            }, { once: true });
-            dialog.onclick = event => {
-                if (event.target !== dialog) return;
-                const r = dialog.getBoundingClientRect();
-                if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) dialog.close();
-            };
-            render();
-            document.body.appendChild(dialog);
-            OverlayScrollLock.acquire('blocklist');
-            try {
-                dialog.showModal();
-            } catch (error) {
-                dialog.remove();
-                OverlayScrollLock.release('blocklist');
-                throw error;
-            }
-            manager = { render, close: () => dialog.close() };
-            search.focus({ preventScroll: true });
         }
 
         return {
-            init: store.init, has, block, restore, exportData, merge, apply, syncRoute, mountDetail, openManager,
-            closeManager: () => manager?.close(),
-            get revealBlocked() { return revealBlocked; },
-            setReveal
+            init: store.init, list, count: () => Object.keys(store.get()).length, has, getReadError, refresh, subscribe,
+            block, restore, restoreMatching, exportData, merge, apply, syncRoute, mountDetail, openManager, closeManager,
+            get revealBlocked() { return isRevealed(); },
+            isRevealed, setReveal
         };
     })();

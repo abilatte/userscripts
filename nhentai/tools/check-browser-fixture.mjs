@@ -224,11 +224,32 @@ function install(gm4) {
         }
         return canvas;
     }
-    document.querySelectorAll('.cover img').forEach((img,i) => { img.src=draw(i,500,700,true).toDataURL(); });
+    // 页面保留真实格式的懒加载地址。所有受信任的封面候选只解码本地生成的位图。
+    const covers = new Map();
+    stats.coverLoads = [];
+    document.querySelectorAll('.cover img').forEach((img,i) => {
+        const id = entries[i].id;
+        const url = 'https://t1.nhentai.net/galleries/' + id + '/thumb.png';
+        const bitmap = draw(i,500,700,true).toDataURL();
+        covers.set(url, bitmap);
+        img.dataset.src = url;
+        img.src = bitmap;
+    });
+    if (location.search === '?blocklist') {
+        const records = entries.slice(0,3).map(({id, english_title}, i) => ({
+            id:String(id), title:english_title, blockedAt:10-i, cover:[...covers.keys()][i]
+        }));
+        records.push({ id:'999', title:'Missing cover', blockedAt:1 });
+        gm.nh_blocked_galleries_v1 = JSON.stringify(Object.fromEntries(records.map(item => [item.id, item])));
+    }
     const bitmaps = new Map();
     const src = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,'src');
     // Record every original candidate before redirecting it to a local PNG (including retry attempts).
     Object.defineProperty(HTMLImageElement.prototype,'src',{ ...src, set(value) {
+        if (covers.has(value)) {
+            stats.coverLoads.push(value);
+            return src.set.call(this, covers.get(value));
+        }
         const match = String(value).match(/galleries\/(\d+)\/(\d+)\.png/);
         if (!match) return src.set.call(this,value);
         const page = Number(match[2]);
@@ -359,6 +380,8 @@ export async function exercise() {
     const bounds=$('#nh-settings-modal').getBoundingClientRect();
     check(bounds.width<=(mobile?390:761) && bounds.bottom<=innerHeight+1 && bounds.top>=0,'settings bounds');
     check($('#nh-settings-modal .version').textContent==='v3.1.0','version');
+    const settingsTabs = ['browse','reading','blocklist','translate','search','data'];
+    check(all('.nh-tab-btn').map(tab=>tab.dataset.tab).join()===settingsTabs.join(),'six settings tabs in order');
     const originalLanguage=JSON.parse(lab.gm.user_settings).settingsLanguage;
     for(const cancel of ['button','escape']){
         click('#nh-lang-switch');
@@ -477,6 +500,14 @@ export async function exercise() {
     check($(fit).value==='width','restore fit after save');
     key('ArrowRight');
     check($('.nh-tab-btn.active').dataset.tab==='reading','settings arrow');
+    for (const tab of settingsTabs.slice(2)) {
+        key('ArrowRight');
+        check($('.nh-tab-btn.active').dataset.tab===tab && document.activeElement.id==='nh-tab-'+tab,
+            'settings keyboard order '+tab);
+    }
+    key('Home');
+    check($('.nh-tab-btn.active').dataset.tab==='browse','settings Home');
+    key('ArrowRight');
     click('#nh-lang-switch');
     check($('#nh-settings-title').textContent.endsWith('Settings'),'English');
     click('#nh-tab-search');

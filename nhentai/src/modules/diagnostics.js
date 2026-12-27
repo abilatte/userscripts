@@ -63,24 +63,60 @@
             ];
         },
 
-        renderGroupSections(sections = []) {
-            return sections.map(section => `
-                <div class="gsh">${section.title}</div>
-                <div class="gsb">
-                    ${section.rows.map(([k, v]) => `<div class="k">${k}</div><div class="v">${v}</div>`).join('')}
-                </div>
-            `).join('');
+        buildGroups(groups) {
+            const add = (parent, className, text = '') => {
+                const node = document.createElement('div');
+                node.className = className;
+                node.textContent = text;
+                parent.appendChild(node);
+                return node;
+            };
+            this.values = [];
+            for (const group of groups) {
+                const block = add(this.body, 'group');
+                add(block, 'gh', group.title);
+                for (const section of group.sections) {
+                    add(block, 'gsh', section.title);
+                    const grid = add(block, 'gsb');
+                    for (const [key] of section.rows) {
+                        add(grid, 'k', key);
+                        this.values.push(add(grid, 'v'));
+                    }
+                }
+            }
         },
 
         ensurePanel() {
             if (this.panel && this.panel.isConnected) return;
             this.panel = document.createElement('div');
             this.panel.id = 'nh-dev-panel';
+            const toggle = document.createElement('button');
+            toggle.type = 'button';
+            toggle.className = 'hd';
+            toggle.textContent = 'nH Pro Dev';
+            toggle.title = getUIText('lbl_dev_panel');
+            const body = this.body = document.createElement('div');
+            body.id = 'nh-dev-metrics';
+            body.className = 'groups';
+            body.tabIndex = 0;
+            body.hidden = true;
+            body.setAttribute('role', 'region');
+            body.setAttribute('aria-label', toggle.title);
+            this.values = null;
+            toggle.setAttribute('aria-controls', body.id);
+            toggle.setAttribute('aria-expanded', 'false');
+            toggle.onclick = () => {
+                body.hidden = !body.hidden;
+                toggle.setAttribute('aria-expanded', String(!body.hidden));
+                if (!body.hidden) this.render();
+            };
+            this.panel.append(toggle, body);
             document.body.appendChild(this.panel);
         },
 
         render() {
             this.ensurePanel();
+            if (this.body.hidden) return;
             const metaSnapshot = GalleryMeta.snapshot();
             const queueStats = metaSnapshot.queue;
             const prefetchStats = metaSnapshot.prefetch;
@@ -173,17 +209,18 @@
                 }
             ];
 
-            this.panel.innerHTML = `
-                <div class="hd">nH Pro Dev</div>
-                <div class="groups">
-                    ${groups.map(group => `
-                        <div class="group">
-                            <div class="gh">${group.title}</div>
-                            ${this.renderGroupSections(group.sections)}
-                        </div>
-                    `).join('')}
-                </div>
-            `;
+            // 指标的顺序固定。保留滚动容器和焦点，只写入实际变化的值。
+            if (!this.values) this.buildGroups(groups);
+            let index = 0;
+            for (const { sections } of groups) {
+                for (const { rows } of sections) {
+                    for (const [, value] of rows) {
+                        const cell = this.values[index++];
+                        const text = this.formatValue(value);
+                        if (cell.textContent !== text) cell.textContent = text;
+                    }
+                }
+            }
         },
 
         start() {
@@ -202,6 +239,7 @@
                 this.panel.remove();
             }
             this.panel = null;
+            this.body = this.values = null;
         },
 
         sync() {

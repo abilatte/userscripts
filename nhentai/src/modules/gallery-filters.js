@@ -193,7 +193,7 @@
                 const removed = new Set();
                 for (const mutation of mutations) {
                     const target = mutation.target;
-                    if (target.closest?.('#nh-block-manager, #nh-gallery-filters, #nh-toast-root, #nh-reading-overlay')) continue;
+                    if (target.closest?.('#nh-settings-overlay, #nh-gallery-filters, #nh-toast-root, #nh-reading-overlay')) continue;
                     if (mutation.type === 'attributes') {
                         if (target.getAttribute(mutation.attributeName) === mutation.oldValue) continue;
                     } else {
@@ -235,6 +235,7 @@
         let total = 0, shown = 0, blocked = 0;
         function updateCounts(galleries) {
             if (!bar?.root.isConnected) return;
+            const hadBlocked = blocked > 0;
             const hideSite = Config.get('enableFullBlacklistHide');
             for (const gallery of galleries) {
                 const previous = counted.get(gallery);
@@ -266,10 +267,10 @@
                 if (isBlocked) blocked++;
                 if (visible) shown++;
             }
-            const label = t('gallery_filter_count', '已加载 {total} 本 · 显示 {shown} 本（已拉黑 {blocked} 本）',
-                '{total} loaded · {shown} shown ({blocked} blocked)')
-                .replace('{total}', total).replace('{shown}', shown).replace('{blocked}', blocked);
-            if (bar.count.textContent !== label) bar.count.textContent = label;
+            // 最后一本恢复后，临时显示入口随之消失。下次拉黑应当立即隐藏。
+            if (blocked === 0 && GalleryBlocklist.revealBlocked) GalleryBlocklist.setReveal(false);
+            else bar.syncCounts();
+            if (hadBlocked !== (blocked > 0) && typeof BlocklistPanel !== 'undefined') BlocklistPanel.syncReveal();
         }
 
         function field(parent, name, control) {
@@ -309,15 +310,16 @@
             const toggle = galleryButton('nh-filter-toggle', t('gallery_filter', '筛选', 'Filters'), () => {
                 suppressAutoRefill();
                 panel.hidden = !panel.hidden;
-                toggle.setAttribute('aria-expanded', String(!panel.hidden));
+                syncVisibility();
             });
             toggle.setAttribute('aria-controls', panel.id);
-            toggle.setAttribute('aria-expanded', 'false');
             const reveal = galleryButton('nh-filter-reveal', '', () => GalleryBlocklist.setReveal(!GalleryBlocklist.revealBlocked));
-            const manage = galleryButton('nh-filter-manage', t('gallery_block_manage', '管理拉黑', 'Manage blocks'), GalleryBlocklist.openManager);
-            const clear = galleryButton('nh-filter-clear', t('gallery_filter_clear', '清除', 'Clear'), () => {
+            const manage = galleryButton('nh-filter-manage', t('gallery_manage_blocklist', '管理黑名单', 'Manage blocks'),
+                () => GalleryBlocklist.openManager());
+            const clear = galleryButton('nh-filter-clear', t('gallery_clear_filters', '清除筛选', 'Clear filters'), () => {
                 custom.hidden = true;
                 change(defaults);
+                toggle.focus({ preventScroll: true });
             });
             row.append(toggle, chips, count, reveal, manage, clear);
             root.append(row, panel);
@@ -369,15 +371,33 @@
                 'Uses loaded data only. Unknown page counts or tags stay visible.');
             panel.appendChild(note);
 
+            function syncVisibility() {
+                toggle.setAttribute('aria-expanded', String(!panel.hidden));
+                clear.disabled = !chips.childElementCount;
+                clear.hidden = clear.disabled;
+                count.hidden = manage.hidden = panel.hidden && clear.disabled;
+            }
+
+            // 追加、移除和跨标签拉黑只更新计数，不重建用户正在操作的筛选条件。
+            function syncCounts() {
+                const summary = t('gallery_filter_summary', '已加载 {total} 本 · 显示 {shown} 本', '{total} loaded · {shown} shown')
+                    .replace('{total}', total).replace('{shown}', shown);
+                if (count.textContent !== summary) count.textContent = summary;
+                const active = GalleryBlocklist.revealBlocked;
+                const label = active ? t('gallery_hide_again', '恢复隐藏', 'Hide again')
+                    : t('gallery_reveal_count', '临时显示已拉黑 ({count})', 'Reveal blocked ({count})').replace('{count}', blocked);
+                if (reveal.textContent !== label) reveal.textContent = label;
+                const hideReveal = blocked === 0;
+                if (reveal.hidden !== hideReveal) reveal.hidden = hideReveal;
+                if (reveal.getAttribute('aria-pressed') !== String(active)) reveal.setAttribute('aria-pressed', String(active));
+            }
+
             let fingerprint;
             function sync() {
-                const active = GalleryBlocklist.revealBlocked;
-                const next = JSON.stringify([state, preferred.get(), active, quickBlock]);
+                syncCounts();
+                const next = JSON.stringify([state, preferred.get(), quickBlock]);
                 if (next === fingerprint) return;
                 fingerprint = next;
-                reveal.textContent = active ? t('gallery_hide_again', '恢复隐藏', 'Hide again')
-                    : t('gallery_reveal', '临时显示', 'Reveal blocked');
-                reveal.setAttribute('aria-pressed', String(active));
                 quick.checked = quickBlock;
                 reading.value = state.reading;
                 if (![0, 20, 40, 100].includes(state.minPages)) custom.hidden = false;
@@ -398,11 +418,12 @@
                 if (state.minPages) chip('minPages', state.minPages + 'P+');
                 if (state.later) chip('later', laterText);
                 if (state.onlyPreferred) chip('onlyPreferred', onlyText);
-                clear.disabled = !chips.childElementCount;
+                syncVisibility();
             }
-            return { root, count, sync };
+            return { root, sync, syncCounts };
         }
 
+        const detailGroups = new WeakMap();
         function mount() {
             const detail = /^\/g\/\d+/.test(location.pathname);
             const first = !detail && document.querySelector(GALLERY_SELECTORS.listContainer);
@@ -410,7 +431,12 @@
                 cleanup();
                 bar?.root.remove();
                 cardsById.clear();
-                GalleryBlocklist.closeManager();
+                // 只在按钮挂载或换组时读取原站主题。拉黑键只使用尺寸和圆角。
+                const button = detail && document.getElementById('nh-block-detail');
+                if (button && typeof ReadingMode !== 'undefined' && detailGroups.get(button) !== button.parentElement) {
+                    ReadingMode.syncEntryButtonTheme?.(button, button.parentElement);
+                    detailGroups.set(button, button.parentElement);
+                }
                 return;
             }
             preferred.init();

@@ -50,11 +50,11 @@
             let active = false;
             const bar = document.createElement('div');
             bar.className = 'nh-explore-bar';
-            const searchLabel = label('explore_search', '组合搜索', 'Multi-Tag Search');
-            const start = action('nh-explore-start', searchLabel, () => setMode(true));
+            const start = action('nh-explore-start', label('explore_search', '组合搜索', 'Multi-Tag Search'), () => setMode(true));
             const count = document.createElement('span');
+            count.className = 'nh-explore-count';
             count.setAttribute('aria-live', 'polite');
-            const search = action('nh-explore-search', searchLabel, () => {
+            const search = action('nh-explore-search', label('explore_submit', '搜索', 'Search'), () => {
                 if (active && chosen.size && galleryId === getCurrentGalleryIdFromLocation()) {
                     location.assign('/search/?q=' + encodeURIComponent(buildQuery(chosen.values())));
                 }
@@ -63,11 +63,15 @@
                 chosen.clear();
                 render();
             });
-            const exit = action('nh-explore-exit', label('explore_exit', '退出', 'Exit'), () => setMode(false));
+            const exit = action('nh-explore-exit', label('explore_exit', '退出', 'Exit'), () => {
+                setMode(false);
+                start.focus({ preventScroll: true });
+            });
             bar.append(start, count, search, clear, exit);
             tags.prepend(bar);
 
             function render() {
+                tags.classList.toggle('nh-exploring', active);
                 start.hidden = active;
                 for (const node of [count, search, clear, exit]) node.hidden = !active;
                 if (active) {
@@ -152,6 +156,8 @@
             let hide = false, highlight = false;
             const bar = document.createElement('div');
             bar.className = 'nh-related-actions';
+            bar.setAttribute('role', 'group');
+            bar.setAttribute('aria-label', heading.textContent);
             const read = action('nh-related-read', label('explore_hide_read', '隐藏已读', 'Hide finished'), () => {
                 hide = !hide;
                 render();

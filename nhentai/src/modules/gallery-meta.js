@@ -2,6 +2,33 @@
     // Resolver、RequestQueue、PrefetchManager 与缓存均属于内部 implementation。
     let fallbackRateLimitedUntil = 0;
 
+    function gallerySnapshotId(id) {
+        if (typeof id !== 'string' && typeof id !== 'number') return '';
+        return /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)) ? String(id) : '';
+    }
+
+    function privateGallerySession() {
+        return PageMetaResolver.isPrivateFavorites() ? currentPageSession() : null;
+    }
+
+    function snapshotGallery(id) {
+        if (!id) return null;
+        const session = privateGallerySession();
+        if (session && PageMetaResolver.isPrivateAccessBlocked(session)) return null;
+        // 只读底层 Map，避免批量查看黑名单时改变 LRU 淘汰顺序。详情和列表的字段可以互补。
+        const peek = store => (store?.cache ?? store)?.get(id);
+        let result = null;
+        for (const meta of [peek(cache), peek(partialCache), peek(galleryListMetaCache),
+            peek(PageMetaResolver.getActiveEntry()?.byId)?.meta]) {
+            if (!meta || String(meta.galleryId) !== id) continue;
+            result ??= { id, title: '', cover: '' };
+            if (!result.title && typeof meta.title === 'string') result.title = meta.title;
+            result.cover ||= normalizeBlockThumbnail(meta.thumbnail);
+            if (result.title && result.cover) break;
+        }
+        return result;
+    }
+
     const GalleryMeta = {
         get(id, { priority = 'normal' } = {}) {
             const targetId = String(id || '').trim();
@@ -52,7 +79,21 @@
             return GalleryMetaQueuePolicy.getRateLimitBackoffMs(headers, now, maxDelayMs);
         },
 
-        snapshot() {
+        async readCachedCover(id) {
+            const targetId = gallerySnapshotId(id);
+            if (!targetId || !GalleryMetaStore.isEnabled()) return '';
+            const session = privateGallerySession();
+            if (session && PageMetaResolver.isPrivateAccessBlocked(session)) return '';
+            const generation = GalleryMetaStore.generation;
+            // get 使用只读事务并校验有效期、完整性和作品 ID。等待期间可能清库、切号或离开私人收藏。
+            const meta = await GalleryMetaStore.get(targetId).catch(() => null);
+            if (!meta || generation !== GalleryMetaStore.generation || !GalleryMetaStore.isEnabled()) return '';
+            if (session !== privateGallerySession() || (session && PageMetaResolver.isPrivateAccessBlocked(session))) return '';
+            return normalizeBlockThumbnail(meta.thumbnail);
+        },
+
+        snapshot(id) {
+            if (arguments.length) return snapshotGallery(gallerySnapshotId(id));
             return Object.freeze({
                 queue: Object.freeze({ ...RequestQueue.getStats() }),
                 prefetch: Object.freeze({ ...PrefetchManager.getStats() })

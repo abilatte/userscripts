@@ -169,6 +169,10 @@ async function checkLateNavbarBlacklist(page) {
     assert.ok(await card.isHidden());
     await page.evaluate(() => document.body.prepend(lab.nav));
     await action.waitFor();
+    await page.locator('.nh-explore-start').tap();
+    assert.equal(await action.evaluate(node => getComputedStyle(node).display), 'none');
+    await page.locator('.nh-explore-exit').tap();
+    await action.waitFor();
     await page.evaluate(() => {
         window._n_app.options.blacklisted_tags.push(19);
         document.querySelector('#content').insertAdjacentHTML('beforeend',
@@ -240,6 +244,71 @@ async function checkUserscripts(page, report, prefix) {
     return { navbar, translated:true, settingsSaved:true, page:state.progress[101].page, errors:state.errors };
 }
 
+async function checkBlocklist(page, report, width) {
+    const mobile = width < 768;
+    await page.setViewportSize({ width, height: mobile ? 844 : 900 });
+    await page.goto('https://offline.invalid/?blocklist');
+    const key = 'nh_blocked_galleries_v1';
+    const first = page.locator('.gallery:has(a.cover[href="/g/101/"])');
+    await first.locator('.nh-block-gallery-btn').waitFor({state:'attached'});
+    assert.ok(await first.isHidden());
+    await page.locator('.nh-filter-toggle').click();
+    await page.locator('.nh-filter-manage').click();
+    const tabs = page.locator('.nh-tab-btn');
+    assert.deepEqual(await tabs.evaluateAll(nodes => nodes.map(node => node.dataset.tab)),
+        ['browse','reading','blocklist','translate','search','data']);
+    await page.locator('#nh-tab-blocklist[aria-selected="true"]').waitFor();
+    const cards = page.locator('#tab-blocklist .nh-block-card');
+    await cards.first().waitFor();
+    assert.equal(await cards.count(), 4);
+    for (const id of [101,102,103]) {
+        const frame = page.locator('.nh-block-card[data-id="' + id + '"] .nh-block-cover');
+        await frame.scrollIntoViewIfNeeded();
+        await frame.locator('img').waitFor();
+        assert.ok(await frame.evaluate(el => {
+            const img = el.querySelector('img');
+            return img.complete && img.naturalWidth > 0 && img.naturalHeight > 0 && !el.textContent;
+        }));
+    }
+    const missing = page.locator('.nh-block-card[data-id="999"] .nh-block-cover');
+    assert.equal(await missing.locator('strong').textContent(), '#999');
+    assert.equal(await missing.locator('span').textContent(), '暂无封面');
+    assert.equal(await missing.locator('img').count(), 0);
+    assert.deepEqual(await page.evaluate(() => [...new Set(lab.coverLoads)].sort()),
+        [101,102,103].map(id => 'https://t1.nhentai.net/galleries/' + id + '/thumb.png'));
+    const layout = await page.evaluate(() => {
+        const grid = document.querySelector('.nh-block-grid');
+        const rects = [...grid.children].map(card => card.getBoundingClientRect());
+        const columns = rects.filter(rect => rect.top === rects[0].top).length;
+        const boxes = [document.documentElement, ...document.querySelectorAll(
+            '#nh-settings-overlay, #nh-settings-modal, .nh-modal-body, #tab-blocklist, .nh-block-toolbar, .nh-block-grid, .nh-block-card')];
+        const overflow = boxes.filter(node => node.scrollWidth > node.clientWidth).map(node => node.id || node.className || node.tagName);
+        return { width:innerWidth, columns, overflow, inside:rects.every(r => r.width > 0 && r.left >= 0 && r.right <= innerWidth) };
+    });
+    assert.deepEqual(layout, { width, columns:mobile ? 2 : 3, overflow:[], inside:true });
+    const image = cards.first().locator('.nh-block-cover img');
+    const filter = () => image.evaluate(img => getComputedStyle(img).filter);
+    assert.equal(await filter(), 'none');
+    const blur = page.locator('.nh-block-blur .nh-slider');
+    await blur.click();
+    await page.waitForFunction(() => JSON.parse(lab.gm.user_settings).blocklistBlurCovers === true);
+    assert.match(await filter(), /^blur\([1-9][\d.]*px\)$/);
+    await blur.click();
+    await page.waitForFunction(() => JSON.parse(lab.gm.user_settings).blocklistBlurCovers === false);
+    assert.equal(await filter(), 'none');
+    await page.locator('.nh-modal-body').evaluate(body => { body.scrollTop = 0; });
+    await takeShot(page, report, (mobile ? 'mobile-' : 'desktop-') + width + '-blocklist.png');
+    await cards.first().locator('.nh-block-restore').click();
+    await page.waitForFunction(key => !JSON.parse(lab.gm[key])[101] && document.querySelectorAll('.nh-block-card').length === 3, key);
+    await page.keyboard.press('Escape');
+    await page.locator('#nh-settings-overlay').waitFor({state:'detached'});
+    assert.ok(await first.isVisible());
+    assert.equal(await page.locator('html.nh-scroll-locked').count(), 0);
+    assert.deepEqual(await page.evaluate(() => lab.errors), []);
+    console.log('PASS blocklist grid, covers, placeholder, blur, restore and unlock', JSON.stringify(layout));
+    return layout;
+}
+
 async function regression() {
     assert(pw, 'Set PLAYWRIGHT_CORE to a local playwright-core installation');
     fs.mkdirSync(output, {recursive:true});
@@ -269,6 +338,10 @@ async function regression() {
                 await page.close();
                 continue;
             }
+            for (const width of mobile ? [390,320] : [1440,1024]) {
+                report['blocklist-' + width] = await checkBlocklist(page, report, width);
+            }
+            await page.setViewportSize(viewport);
             if (!mobile) {
                 for (const width of [900, 1100, 1200]) {
                     await page.setViewportSize({...viewport, width});
@@ -365,7 +438,11 @@ async function regression() {
             await page.close();
         }
         assert.deepEqual(report.pageerror,[]);
-        assert.equal(report.shots.length, 16);
+        assert.equal(report.shots.filter(name => !name.endsWith('-blocklist.png')).length, 16);
+        assert.equal(report.shots.length, 20);
+        for (const prefix of ['desktop-1440','desktop-1024','mobile-390','mobile-320']) {
+            assert.ok(report.shots.includes(prefix + '-blocklist.png'));
+        }
         assert.ok(report.shots.includes('mobile-390-nav-drawer.png'));
         assert.ok(report.shots.includes('desktop-1440-nav.png'));
         for (const file of ['desktop-1440-reader.png','mobile-390-reader-adjust.png','desktop-1440-reader-behavior.png',

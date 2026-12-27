@@ -1328,6 +1328,7 @@
         enableFullBlacklistHide: true,
         enableDetailQuickBlacklist: true,
         enableUserSettingsBlacklistFilter: true,
+        blocklistBlurCovers: false,
         showDevPanel: false,
         enableMetaPersistentCache: true,
         disableAutoDbUpdate: true,
@@ -1462,6 +1463,19 @@
             // 事件只表示凭据已变化，绝不向页面传递 Key。
             if (typeof Event === 'function') window.dispatchEvent?.(new Event('nhentai:credentials-change'));
         },
+        syncBlocklistBlur() {
+            // 只同步独立保存的开关，不能用 load() 覆盖其他表单草稿或重置基线。
+            if (this.blurWrite || this.dirty.has('blocklistBlurCovers')) return;
+            let blur = this.baseline.blocklistBlurCovers;
+            try {
+                const raw = GMCompat.getValue('user_settings', '{}');
+                if (!GMCompat.hasReadError('user_settings')) blur = parseSettingsRecord(raw).blocklistBlurCovers === true;
+            } catch { /* 回读失败时保留最后一次成功提交的值 */ }
+            this.baseline.blocklistBlurCovers = blur;
+            if (this.settings.blocklistBlurCovers === blur) return;
+            this.settings.blocklistBlurCovers = blur;
+            this.onBlocklistBlurChange?.();
+        },
         snapshot() {
             const values = { ...this.settings };
             CREDENTIAL_FIELDS.forEach(key => delete values[key]);
@@ -1523,6 +1537,7 @@
                 ...DEFAULT_CONFIG,
                 ...parsed,
                 settingsLanguage: parsed.settingsLanguage === 'en' ? 'en' : 'zh',
+                blocklistBlurCovers: parsed.blocklistBlurCovers === true,
                 previewMode,
                 enableHoverPreview: ['inline', 'hover'].includes(previewMode),
                 enablePopupHoverPreview: previewMode === 'hover'
@@ -1580,7 +1595,7 @@
             return settings;
         },
         saveTimer: null,
-        async save(cleanLegacy = false, keys = null) {
+        async save(cleanLegacy = false, keys = null, includeCredentials = false) {
             if (!keys && this.saveTimer) {
                 clearTimeout(this.saveTimer);
                 this.saveTimer = null;
@@ -1595,7 +1610,7 @@
             // 单次操作只落盘自己的字段，避免顺带提交另一次失败的导入或设置草稿。
             const patch = Object.fromEntries([...(keys ?? this.dirty)].map(key => [key, values[key]]));
             if (!cleanLegacy && !Object.keys(patch).length) return GMCompat.flush();
-            GMCompat.updateValue('user_settings', raw => {
+            const write = GMCompat.updateValue('user_settings', raw => {
                 const latest = parseSettingsRecord(raw ?? '{}');
                 if (CREDENTIAL_FIELDS.some(key => key in latest)) {
                     // 队列里凭据写入成功后才会更新缓存。失败时保留唯一的旧副本。
@@ -1607,7 +1622,9 @@
                 }
                 return JSON.stringify({ ...latest, ...patch });
             });
-            if (!await GMCompat.flush()) return false;
+            // 独立设置只按本键的写入结果提交。其他功能此前的拒写也会计入 flush，不能误回滚已保存的偏好。
+            const [saved, batchSaved] = await Promise.all([write, GMCompat.flush()]);
+            if (!saved || ((!keys || cleanLegacy || includeCredentials) && !batchSaved)) return false;
             if (baseline === this.baseline) {
                 for (const [key, value] of Object.entries(patch)) {
                     baseline[key] = value;
@@ -1636,6 +1653,7 @@
         },
         get(key) {
             if (CREDENTIAL_FIELDS.includes(key) && GMCompat.capabilities.storage === 'sync') this.syncCredentials();
+            if (key === 'blocklistBlurCovers' && GMCompat.capabilities.storage === 'sync') this.syncBlocklistBlur();
             return this.settings[key];
         },
         set(key, val) {
@@ -1648,6 +1666,7 @@
                 if (!this.dirty.has(key) || JSON.stringify(this.settings[key]) !== value) continue;
                 this.settings[key] = committed[key];
                 this.dirty.delete(key);
+                if (key === 'blocklistBlurCovers') this.onBlocklistBlurChange?.();
             }
             draft.clear();
         },
@@ -1667,8 +1686,21 @@
                 this.dirty.add(key);
                 draft?.set(key, JSON.stringify(this.settings[key]));
             });
-            if (CREDENTIAL_FIELDS.some(key => key in patch)) this.saveCredentials(patch, previous);
-            return this.save(false, keys);
+            const includeCredentials = CREDENTIAL_FIELDS.some(key => key in patch);
+            if (includeCredentials) this.saveCredentials(patch, previous);
+            const write = this.save(false, keys, includeCredentials);
+            if (keys.has('blocklistBlurCovers')) {
+                // 迟到的拒写可跨越设置会话，只有最后一次操作能撤销当前开关。
+                this.blurWrite = write;
+                this.onBlocklistBlurChange?.();
+                write.then(saved => {
+                    if (this.blurWrite !== write) return;
+                    this.blurWrite = null;
+                    if (!saved) this.dirty.delete('blocklistBlurCovers');
+                    this.syncBlocklistBlur();
+                });
+            }
+            return write;
         },
         saveCredentials(patch, previous) {
             const replacing = 'apiKey' in patch;
@@ -1724,6 +1756,7 @@
     };
     Config.settings = Config.normalize({});
     Config.committedSettings = Config.snapshot();
+    GMCompat.watchValues(['user_settings'], () => Config.syncBlocklistBlur());
     GMCompat.watchValues(CREDENTIAL_KEYS, () => {
         const previousKey = Config.settings.apiKey;
         Config.syncCredentials();
@@ -2072,7 +2105,7 @@
         }
         if (native.some(node => !ignore(node))) return true;
         return queryAll(document, '[aria-modal="true"], #nh-settings-modal[open], #nh-preview-modal[open], '
-            + '#nh-reading-library[open], #nh-library-overlay[open], #nh-block-manager[open], #nh-shortcuts-modal[open]')
+            + '#nh-reading-library[open], #nh-library-overlay[open], #nh-shortcuts-modal[open]')
             .some(node => {
                 if (ignore(node) || node.hidden || node.closest?.('[hidden], [aria-hidden="true"]')) return false;
                 if (node.checkVisibility) return node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
@@ -2494,7 +2527,7 @@
 
     // 元数据、页面 CDN 接口和封面属性都可能给出完整 URL。用当前页解析，绝不依赖 <base>。
     function trustedImageUrl(candidate) {
-        if (typeof candidate !== 'string' || /[\\\x00-\x1f]/.test(candidate)) return '';
+        if (typeof candidate !== 'string' || /[\\\x00-\x1f\x7f-\x9f]/.test(candidate)) return '';
         const value = candidate.trim();
         if (!value || value.startsWith('//')) return '';
         if (/^[a-z][a-z\d+.-]*:/i.test(value)) {
@@ -2514,6 +2547,54 @@
         } catch {
             return '';
         }
+    }
+
+    // 备份只保存图片地址本身。页面加载用的签名参数不应进入本地记录。
+    function normalizeBlockCover(raw) {
+        if (typeof raw !== 'string' || raw.length > 2048 || /^[?#]/.test(raw.trim())) return '';
+        const trusted = trustedImageUrl(raw);
+        if (!trusted) return '';
+        const url = new URL(trusted);
+        if (url.port || !/\.(?:jpe?g|png|webp|gif|avif)$/i.test(url.pathname)) return '';
+        // 同源和 CDN 都只允许图片路径。检查解码后的路由，拒绝编码分隔符和二次编码。
+        if (/%(?:2f|5c|25)/i.test(url.pathname)) return '';
+        let path;
+        try { path = decodeURIComponent(url.pathname); } catch { return ''; }
+        if (/[\x00-\x1f\x7f-\x9f]/.test(path)
+            || /^\/+(?:api|g|users?|login|logout|register|account|settings|favorites|search)(?:[/.;?#]|$)/i.test(path)) return '';
+        url.search = '';
+        url.hash = '';
+        return url.href.length <= 2048 ? url.href : '';
+    }
+
+    // 列表和详情的 thumbnail 可能是相对于缩略图 CDN 的路径。仅生成候选，不加载 CDN 配置或图片。
+    function normalizeBlockThumbnail(raw) {
+        if (typeof raw !== 'string' || raw.length > 2048) return '';
+        if (/^(?:[a-z][a-z\d+.-]*:|[/?#])/i.test(raw.trim())) return normalizeBlockCover(raw);
+        // CDN 相对路径从站根解析，不能让详情页的 /g/<id>/ 前缀影响图片校验。
+        if (!trustedImageUrl(raw)) return '';
+        const direct = normalizeBlockCover('/' + raw.trim());
+        if (!direct) return '';
+        const path = raw.trim().split(/[?#]/, 1)[0];
+        let candidates;
+        try {
+            candidates = buildThumbCandidateUrls(path);
+        } catch {
+            // 页面提供的 CDN 方法抛错时仍可使用已校验的同源路径。
+            return direct;
+        }
+        for (const candidate of candidates) {
+            const cover = normalizeBlockCover(candidate);
+            if (cover) return cover;
+        }
+        return direct;
+    }
+
+    function blockCoverFromImage(image) {
+        if (!image || image.closest?.('.nh-light-stage')) return '';
+        return normalizeBlockCover(image.getAttribute?.('data-src') ?? image.dataset?.src)
+            || normalizeBlockCover(image.currentSrc)
+            || normalizeBlockCover(image.getAttribute?.('src') ?? image.src);
     }
 
     const PREFERRED_IMAGE_SERVERS = [
@@ -2782,6 +2863,14 @@
     --nh-color-text-muted: #aaa;
     --nh-color-text-subtle: #888;
     --nh-color-accent: #ed2553;
+    --nh-color-accent-ink: #ff91aa;
+    --nh-color-bookmark: #f5b942;
+    --nh-color-success: #8bdc9b;
+    --nh-color-error-text: #ff9a9a;
+    --nh-focus-color: #ff91aa;
+    --nh-surface-modal: #141417;
+    --nh-radius-modal: 16px;
+    --nh-shadow-modal: 0 18px 70px #0007;
     --nh-range-shadow: 0 1px 6px rgba(0,0,0,.55), 0 0 0 2px rgba(237,37,83,.22);
     --nh-color-accent-hover: #c01c42;
     --nh-color-accent-soft: rgba(237, 37, 83, 0.1);
@@ -2811,16 +2900,20 @@ form[action="/search/"].nh-quick-open > :is([role="listbox"], nh-saved-searches,
 form[action="/search/"]:is(.nh-saved-open, .nh-helper-cn-suggestion-active, :has(.nh-helper-suggestion-box))
     > :is([role="listbox"], nh-saved-searches, nh-recent-searches, .nh-saved-searches, .nh-recent-searches, #nh-saved-searches, #nh-recent-searches):not(.nh-helper-suggestion-box) { display: none !important; }
 .nh-quick-open .nh-helper-suggestion-box { top: calc(100% + var(--nh-quick-height)); overscroll-behavior: contain; }
-.nh-exclude-next .nh-helper-suggestion-item .type-badge::before { content: "− "; color: #ff91aa; }
+.nh-exclude-next .nh-helper-suggestion-item .type-badge::before { content: "− "; color: var(--nh-color-accent-ink); }
 .nh-helper-suggestion-item { min-height: 42px; box-sizing: border-box; padding: 6px 12px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--nh-color-bg-elevated); display: flex; align-items: center; transition: background-color 0.1s; }
-.nh-helper-suggestion-item:hover, .nh-helper-suggestion-item.active { background-color: var(--nh-color-accent); color: #fff; }
-body.nh-shift-pressed .nh-helper-suggestion-item:hover, body.nh-shift-pressed .nh-helper-suggestion-item.active { background-color: var(--nh-color-danger); }
-body.nh-shift-pressed .nh-helper-suggestion-item:hover::after { content: attr(data-exclude-hint); font-size: 10px; margin-left: auto; opacity: 0.8; }
+.nh-helper-suggestion-item:hover, .nh-helper-suggestion-item.active { background-color: var(--nh-color-bg-elevated); color: #fff; }
+.nh-helper-suggestion-item.active { box-shadow: inset 3px 0 var(--nh-color-accent); }
+body.nh-shift-pressed .nh-helper-suggestion-item:is(:hover, .active) { background-color: var(--nh-color-danger); box-shadow: none; }
+body.nh-shift-pressed .nh-helper-suggestion-item:is(:hover, .active)::after {
+    content: attr(data-exclude-hint); flex: none; margin-left: 8px; font-size: var(--nh-font-size-sm); font-weight: 600;
+}
+body.nh-shift-pressed .nh-exclude-next .nh-helper-suggestion-item:is(:hover, .active) .type-badge::before { content: none; }
 .nh-helper-loading { padding: 10px; text-align: center; color: var(--nh-color-text-subtle); font-style: italic; }
 .nh-helper-suggestion-item .type-badge { display: inline-block; font-size: 10px; font-weight: bold; padding: 2px 6px; border-radius: var(--nh-radius-sm); background: var(--nh-color-border); color: var(--nh-color-text-muted); margin-right: 10px; width: 70px; text-align: center; text-transform: uppercase; flex-shrink: 0; }
-.nh-helper-suggestion-item .nh-alias-badge { background: var(--nh-color-accent-soft); color: #ff91aa; text-transform: none; }
+.nh-helper-suggestion-item .nh-alias-badge { background: var(--nh-color-accent-soft); color: var(--nh-color-accent-ink); text-transform: none; }
 .nh-helper-suggestion-item:hover .type-badge, .nh-helper-suggestion-item.active .type-badge { background: rgba(0,0,0,0.2); color: #fff; }
-.nh-helper-suggestion-item .content-wrapper { flex-grow: 1; overflow: hidden; text-overflow: ellipsis; }
+.nh-helper-suggestion-item .content-wrapper { flex-grow: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .nh-helper-suggestion-item .meta { font-size: var(--nh-font-size-sm); opacity: 0.82; margin-left: 8px; }
 .nh-helper-suggestion-item:hover .meta { opacity: 0.9; color: #eee; }
 
@@ -2834,7 +2927,7 @@ body.nh-shift-pressed .nh-helper-suggestion-item:hover::after { content: attr(da
 .nh-quick-scroll { display: flex; gap: 6px; min-width: 0; overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin; }
 #nh-helper-quick-tags button { flex: none; white-space: nowrap; font-family: var(--nh-font-family); }
 #nh-helper-quick-tags button[aria-pressed=true] { background: var(--nh-color-danger); border-color: transparent; color: white; }
-#nh-helper-quick-tags button[aria-expanded=true] { color: #ff91aa; border-color: currentColor; }
+#nh-helper-quick-tags button[aria-expanded=true] { color: var(--nh-color-accent-ink); border-color: currentColor; }
 #nh-helper-quick-tags .nh-saved-panel {
     position: absolute; top: 100%; inset-inline: -1px; overflow-y: auto; overscroll-behavior: contain;
     box-sizing: border-box; padding: 8px; color: var(--nh-color-text); background: var(--nh-color-bg);
@@ -2860,8 +2953,8 @@ body.nh-shift-pressed .nh-helper-suggestion-item:hover::after { content: attr(da
 .nh-saved-row small { display: block; overflow: hidden; text-overflow: ellipsis; color: var(--nh-color-text-muted); }
 #nh-helper-quick-tags .nh-saved-row button:last-child { font-size: 20px; }
 #nh-helper-quick-tags .nh-saved-row button:hover { background: var(--nh-color-bg-muted); }
-#nh-helper-quick-tags :is(input, button):focus-visible { outline: 2px solid #ff91aa; outline-offset: -2px; }
-@keyframes nh-fade-in { from { opacity: 0; transform: translateY(-5px); } to { opacity: 1; transform: translateY(0); } }
+#nh-helper-quick-tags :is(input, button):focus-visible { outline: 2px solid var(--nh-focus-color); outline-offset: -2px; }
+@keyframes nh-fade-in { from { opacity: 0; } to { opacity: 1; } }
 /* 仅重置脚本控件，避免覆盖宿主表单。 */
 #nh-settings-overlay button,
 #nh-settings-modal .nh-mode-options input[type="radio"],
@@ -2883,7 +2976,7 @@ body.nh-shift-pressed #nh-helper-quick-tags .nh-helper-tag-btn:not([data-no-excl
 .nh-toast { padding: 9px 16px; border-radius: var(--nh-radius-md); background: rgba(20,20,20,0.94); color: var(--nh-color-text); border: 1px solid var(--nh-color-border-strong); box-shadow: var(--nh-shadow-md); font-family: var(--nh-font-family); font-size: var(--nh-font-size-md); line-height: 1.4; animation: nh-fade-in 0.2s ease-out; }
 .nh-toast-error { color: #ffd3dd; border-color: rgba(255, 99, 132, 0.55); }
 #nh-db-status button, .nh-toast .nh-blacklist-undo { pointer-events: auto; margin-left: 8px; padding: 4px 8px; background: transparent; color: inherit; border: 1px solid currentColor; border-radius: var(--nh-radius-sm); cursor: pointer; }
-.nh-toast .nh-blacklist-undo { min-height: 36px; color: #ff91aa; }
+.nh-toast .nh-blacklist-undo { min-height: 36px; color: var(--nh-color-accent-ink); }
 
 /* ===== Settings modal (preference sheet) ===== */
 /* 原站 html/body 为 height:100%；仅锁 html，避免锁 body 导致视口 scrollHeight 塌缩、scrollY 归零。 */
@@ -2899,7 +2992,7 @@ html.nh-scroll-locked { overflow: hidden !important; overscroll-behavior: none; 
     display: grid; grid-template-columns: 180px minmax(0,1fr); grid-template-rows: auto minmax(0,1fr) auto;
     width: min(92vw,760px); height: min(88dvh,720px); overflow: hidden;
     color: #fafafa; font: 14px/1.45 var(--nh-font-family); text-align: left;
-    background: #141417; border: var(--nh-line); border-radius: 16px; box-shadow: 0 18px 70px #0007;
+    background: var(--nh-surface-modal); border: var(--nh-line); border-radius: var(--nh-radius-modal); box-shadow: var(--nh-shadow-modal);
 }
 .nh-modal-header, .nh-settings-actions { grid-column: 1 / -1; }
 .nh-modal-header { display: flex; align-items: center; justify-content: space-between; border-bottom: var(--nh-line); padding: 16px var(--nh-settings-pad-x); }
@@ -2915,7 +3008,7 @@ html.nh-scroll-locked { overflow: hidden !important; overscroll-behavior: none; 
 .nh-tab-btn:hover { background: #ffffff0a; color: white; }
 .nh-tab-btn.active { background: #29292f; color: white; box-shadow: inset 3px 0 var(--nh-color-accent); }
 #nh-settings-modal:focus, .nh-tab-btn:focus:not(:focus-visible) { outline: none; }
-.nh-tab-btn:focus-visible { outline: 2px solid #ff88a3; outline-offset: 2px; }
+.nh-tab-btn:focus-visible { outline: 2px solid var(--nh-focus-color); outline-offset: 2px; }
 .nh-modal-body { min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; padding: 20px var(--nh-settings-pad-x) 24px; }
 
 /* 快捷键总览与设置共用标题栏和滚动区域，键帽样式仅在此弹窗内生效。 */
@@ -2932,7 +3025,7 @@ html.nh-scroll-locked { overflow: hidden !important; overscroll-behavior: none; 
     --nh-line: 1px solid rgba(255,255,255,.08);
     display: grid; grid-template: auto minmax(0,1fr) / minmax(0,1fr);
     width: min(92vw,560px); max-height: 92dvh; overflow: hidden;
-    background: #141417; border: var(--nh-line); border-radius: 16px; box-shadow: 0 18px 70px #0007;
+    background: var(--nh-surface-modal); border: var(--nh-line); border-radius: var(--nh-radius-modal); box-shadow: var(--nh-shadow-modal);
 }
 #nh-shortcuts-title { margin: 0; color: #fff; font: 700 18px/1.4 var(--nh-font-family); }
 #nh-shortcuts-modal .nh-modal-header { padding-block: 10px; }
@@ -2942,14 +3035,14 @@ html.nh-scroll-locked { overflow: hidden !important; overscroll-behavior: none; 
     font: 400 24px/1 var(--nh-font-family); color: var(--nh-color-text-soft); box-shadow: none;
 }
 #nh-shortcuts-modal .nh-shortcuts-close:hover { background: var(--nh-color-bg-elevated); color: white; }
-#nh-shortcuts-modal :is(button, .nh-modal-body):focus-visible { outline: 2px solid #ff91aa; outline-offset: -2px; }
+#nh-shortcuts-modal :is(button, .nh-modal-body):focus-visible { outline: 2px solid var(--nh-focus-color); outline-offset: -2px; }
 #nh-shortcuts-modal section { margin: 0; padding: 0; background: transparent; }
 #nh-shortcuts-modal section + section { margin-top: 20px; }
 #nh-shortcuts-modal h3 {
     margin: 0 0 10px; padding-inline-start: 10px; border-inline-start: 3px solid var(--nh-color-accent);
     color: #fff; font: 700 15px/1.3 var(--nh-font-family);
 }
-#nh-shortcuts-modal dl { margin: 0; padding: 0 14px; background: var(--nh-color-bg); border-radius: 10px; }
+#nh-shortcuts-modal dl { margin: 0; padding: 0; border-top: var(--nh-line); }
 .nh-shortcuts-row {
     display: flex; align-items: center; justify-content: space-between; gap: 8px 14px;
     padding: 7px 0; color: var(--nh-color-text);
@@ -2960,6 +3053,7 @@ html.nh-scroll-locked { overflow: hidden !important; overscroll-behavior: none; 
     display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end;
     gap: 4px; color: var(--nh-color-text-subtle); font-size: var(--nh-font-size-sm);
 }
+.nh-shortcuts-alternative { display: inline-flex; align-items: center; gap: inherit; white-space: nowrap; }
 #nh-shortcuts-modal kbd {
     display: inline-block; min-width: 26px; padding: 2px 7px; text-align: center;
     color: #fafafa; background: #2b2b32; border: 1px solid #474750; border-bottom-width: 2px;
@@ -2968,17 +3062,16 @@ html.nh-scroll-locked { overflow: hidden !important; overscroll-behavior: none; 
 .nh-shortcuts-click { color: var(--nh-color-text-soft); text-align: right; }
 @media (max-width: 520px) {
     .nh-shortcuts-panel { --nh-settings-pad-x: 14px; width: 96vw; max-height: 96dvh; font-size: var(--nh-font-size-md); }
-    #nh-shortcuts-modal dl { padding: 0 10px; }
     #nh-shortcuts-modal .nh-shortcuts-close { width: 44px; height: 44px; }
     .nh-shortcuts-row { flex-wrap: wrap; }
     #nh-shortcuts-modal dd { margin-left: auto; gap: 3px; }
     #nh-shortcuts-modal kbd { min-width: 22px; padding-inline: 5px; }
 }
 
-.nh-tab-content { display: none; background: #1c1c21; border-radius: 10px; }
+.nh-tab-content { display: none; background: var(--nh-color-bg); border-radius: 10px; }
 .nh-tab-content.active { display: flow-root; }
 .nh-setting-group-title { padding: 14px 16px; font-weight: 700; font-size: 16px; color: #fff; }
-.nh-tab-content > .nh-setting-group-title:first-child { background: #141417; padding: 0 0 12px; }
+.nh-tab-content > .nh-setting-group-title:first-child { background: var(--nh-surface-modal); padding: 0 0 12px; }
 .nh-tab-content > :is(.nh-info-text,.nh-force-update-wrap,.nh-setting-sub-group) { margin: 10px 16px; }
 .nh-setting-item, .nh-mode-group { padding: 13px 16px; border-bottom: var(--nh-line); }
 .nh-setting-item { display: flex; gap: 16px; align-items: center; justify-content: space-between; }
@@ -2988,7 +3081,7 @@ html.nh-scroll-locked { overflow: hidden !important; overscroll-behavior: none; 
 .nh-mode-options input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; margin: 0; }
 .nh-mode-options span { display: grid; place-items: center; min-height: 38px; font-size: 13px; border-radius: 6px; color: #c1c1ca; }
 .nh-mode-options input:checked + span { background: var(--nh-color-accent); color: white; font-weight: bold; }
-.nh-mode-options input:focus-visible + span, .nh-switch input:focus-visible + .nh-slider { outline: 2px solid white; }
+.nh-mode-options input:focus-visible + span { outline: 2px solid white; }
 .nh-setting-content {
     text-align: left;
     display: flex;
@@ -3013,16 +3106,11 @@ html.nh-scroll-locked { overflow: hidden !important; overscroll-behavior: none; 
 }
 
 .nh-setting-sub-group {
-    margin: 0 0 8px;
-    padding: 10px;
-    background: rgba(0, 0, 0, 0.18);
-    border: 1px solid rgba(255, 255, 255, 0.06);
-    border-radius: 12px;
     display: flex;
     flex-wrap: wrap;
     gap: 8px;
 }
-.nh-setting-sub-group-3 { display: flex; flex-wrap: wrap; }
+.nh-setting-sub-group + .nh-setting-group-title { border-top: var(--nh-line); }
 .nh-setting-sub-item {
     display: inline-flex;
     align-items: center;
@@ -3127,14 +3215,13 @@ input:checked + .nh-slider:before { transform: translateX(18px); }
     content: ""; flex: none; width: 10px; height: 5px; margin: 0 2px 3px;
     border: solid transparent; border-width: 0 0 2px 2px; transform: rotate(-45deg);
 }
-.nh-select-option[aria-selected=true], .nh-lang-item[aria-checked=true] { color: #ff91aa; }
+.nh-select-option[aria-selected=true], .nh-lang-item[aria-checked=true] { color: var(--nh-color-accent-ink); }
 .nh-select-option[aria-selected=true]::after, .nh-lang-item[aria-checked=true]::after { border-color: #ff557c; }
 .nh-select-option:disabled { opacity: .45; cursor: default; }
 .nh-select-option.is-active, .nh-select-option:enabled:hover, .nh-lang-menu button:is(:hover, :focus-visible) {
     background: rgba(255,255,255,.07);
 }
-.nh-lang-menu button:focus-visible { outline: 1px solid #ff88a3; outline-offset: -1px; }
-.nh-lang-all { justify-content: center; margin-top: 4px; min-height: 40px; color: #ff91aa; background: #ffffff08; }
+.nh-lang-all { justify-content: center; margin-top: 4px; min-height: 40px; color: var(--nh-color-accent-ink); background: #ffffff08; }
 
 .nh-settings-actions {
     display: flex;
@@ -3181,17 +3268,18 @@ input:checked + .nh-slider:before { transform: translateX(18px); }
     border-radius: 12px;
 }
 .nh-api-key-card {
-    margin: 0 0 8px;
-    padding: 14px;
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    border-radius: 14px;
-    background: #1c1c21;
+    margin: 0 16px;
+    padding: 12px 0 16px;
+    border-top: var(--nh-line);
 }
 .nh-api-key-content { max-width: none; margin-bottom: 10px; }
-#nh-tag-aliases { display: block; margin-top: 10px; resize: vertical; min-height: 72px; line-height: 1.5; }
+#nh-tag-aliases-input { display: block; margin-top: 10px; resize: vertical; min-height: 72px; line-height: 1.5; }
 #nh-tag-alias-save:disabled { cursor: default; opacity: .55; }
-#nh-tag-alias-message { flex: 1 1 140px; align-self: center; margin: 0; overflow-wrap: anywhere; }
-#nh-settings-modal #nh-tag-aliases,
+#nh-tag-alias-discard { padding-inline: 10px; font-size: var(--nh-font-size-sm); }
+#nh-tag-alias-message { overflow-wrap: anywhere; }
+#nh-tag-alias-message:empty { display: none; }
+#nh-tag-alias-message[data-state="pending"] { color: var(--nh-color-accent-ink); }
+#nh-settings-modal #nh-tag-aliases-input,
 #nh-settings-modal input.nh-password-input,
 #nh-settings-modal input.nh-password-input:where(:hover,:focus) {
     appearance: none;
@@ -3205,7 +3293,7 @@ input:checked + .nh-slider:before { transform: translateX(18px); }
     font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
     font-size: 13px;
 }
-#nh-settings-modal #nh-tag-aliases:focus,
+#nh-settings-modal #nh-tag-aliases-input:focus,
 #nh-settings-modal input.nh-password-input:focus {
     outline: none;
     border-color: rgba(237, 37, 83, 0.55);
@@ -3227,16 +3315,12 @@ input:checked + .nh-slider:before { transform: translateX(18px); }
     color: #8f8f98;
     font-size: 12px;
 }
-.nh-api-key-message[data-state="success"] { color: #8bdc9b; }
-.nh-api-key-message[data-state="failure"] { color: #ff9a9a; }
+.nh-api-key-message[data-state="success"] { color: var(--nh-color-success); }
+.nh-api-key-message[data-state="failure"] { color: var(--nh-color-error-text); }
 
 .nh-quicktags-list {
-    margin: 0 0 10px;
-    padding: 12px;
-    border: 1px solid rgba(255, 255, 255, 0.06);
-    border-left: 3px solid rgba(237, 37, 83, 0.55);
-    border-radius: 12px;
-    background: rgba(0, 0, 0, 0.16);
+    padding: 12px 16px 16px;
+    border-bottom: var(--nh-line);
 }
 .nh-quicktags-list.is-hidden { display: none; }
 .nh-quicktags-label {
@@ -3355,19 +3439,23 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 .gallery.nh-site-blacklisted {
     display: none !important;
 }
-.nh-page-number { position: absolute; top: 5px; right: 5px; background-color: rgba(0,0,0,0.6); color: #fff; padding: 2px 6px; border-radius: 3px; font-size: 11px; font-weight: bold; z-index: 10; pointer-events: none; }
-.nh-read-progress { position: absolute; top: 28px; right: 5px; background-color: rgba(237, 37, 83, 0.88); color: #fff; padding: 2px 6px; border-radius: 3px; font-size: 11px; font-weight: bold; z-index: 10; pointer-events: none; }
-.nh-read-progress.is-finished { background-color: rgba(70, 70, 70, 0.88); }
+.nh-page-number, .nh-read-progress {
+    position: absolute; right: 5px; z-index: 10; pointer-events: none;
+    padding: 2px 6px; border-radius: 4px; font: 600 11px/16px var(--nh-font-family);
+    font-variant-numeric: tabular-nums; background: rgba(14,14,16,.92); color: #fff;
+}
+.nh-page-number { top: 5px; }
+.nh-read-progress { top: 28px; padding-left: 8px; color: var(--nh-color-accent-ink); box-shadow: inset 3px 0 var(--nh-color-accent); }
+.nh-read-progress.is-finished { background: rgba(48,48,54,.94); color: var(--nh-color-text-soft); box-shadow: none; }
 .nh-scroll-page-marker {
     width: fit-content;
     min-width: 96px;
     margin: 12px auto 14px;
     padding: 4px 14px;
     border-radius: 999px;
-    background: linear-gradient(180deg, rgba(35,35,35,0.95), rgba(22,22,22,0.95));
-    color: #fff;
+    background: var(--nh-color-bg);
+    color: var(--nh-color-text-soft);
     border: 1px solid rgba(255,255,255,0.08);
-    box-shadow: 0 6px 14px rgba(0,0,0,0.35);
     font-size: 12px;
     font-weight: bold;
     text-align: center;
@@ -3387,10 +3475,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     text-align: center;
     color: var(--nh-color-text-soft);
     font-size: var(--nh-font-size-md);
-    background: linear-gradient(180deg, #24272e, #191b21);
+    background: var(--nh-color-bg);
     border: 1px solid var(--nh-color-border);
     border-radius: var(--nh-radius-md);
-    box-shadow: var(--nh-shadow-sm);
+    box-shadow: none;
 }
 #nh-infinite-sentinel.is-loading {
     color: #fff;
@@ -3522,39 +3610,51 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     color: var(--nh-color-text-subtle);
     font-size: 12px;
 }
+#nh-web-settings-btn > a:focus-visible,
+.nh-library-nav #nh-library-nav-btn:focus-visible,
+#nh-lang-filter button:focus-visible {
+    outline: 2px solid var(--nh-focus-color);
+    outline-offset: -2px;
+}
 .nh-btn:focus-visible,
-.nh-lang-btn:focus-visible,
 .nh-helper-tag-btn:focus-visible,
 .nh-preview-hotzone:focus-visible,
-#nh-web-settings-btn a:focus-visible,
-:where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .tag-trigger:focus-visible {
-    outline: 2px solid var(--nh-color-accent);
-    outline-offset: 2px;
-    box-shadow: 0 0 0 3px var(--nh-focus-ring);
-}
-.nh-setting-sub-item input:focus-visible,
+:where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .tag-trigger:focus-visible,
+.nh-setting-sub-item:has(input:focus-visible),
 .nh-switch input:focus-visible + .nh-slider {
-    outline: 2px solid var(--nh-color-accent);
+    outline: 2px solid var(--nh-focus-color);
     outline-offset: 2px;
     box-shadow: 0 0 0 3px var(--nh-focus-ring);
 }
 
+@media (pointer: coarse) {
+    .nh-switch { height: 44px; }
+    .nh-switch .nh-slider { inset: 9px 0; }
+    .nh-setting-sub-item, .nh-settings-actions .nh-btn, .nh-api-key-actions .nh-btn { min-height: 42px; }
+}
 @media (max-width: 900px) {
     .nh-preview-popup { display: none !important; }
 }
 @media (max-width: 768px) {
     #nh-settings-overlay { align-items: end; }
     #nh-settings-modal {
-        width: 100vw; height: 96dvh; border-radius: 16px 16px 0 0;
+        width: 100vw; height: 96dvh; border-radius: var(--nh-radius-modal) var(--nh-radius-modal) 0 0;
         grid-template-columns: minmax(0,1fr); grid-template-rows: auto auto minmax(0,1fr) auto;
         --nh-settings-pad-x: 14px;
     }
-    .nh-tabs { flex-direction: row; overflow-x: auto; overscroll-behavior-x: contain; scroll-padding-inline: 10px; border-bottom: var(--nh-line); padding: 4px 10px; scrollbar-width: none; }
-    .nh-tab-btn { padding-inline: 10px; font-size: 13px; }
+    .nh-tabs {
+        flex-direction: row; flex-wrap: nowrap; overflow-x: auto; overscroll-behavior-x: contain;
+        scroll-padding-inline: 10px; border-right: none; border-bottom: var(--nh-line); padding: 4px 10px; scrollbar-width: none;
+    }
+    .nh-tab-btn { padding-inline: 8px; flex: none; min-height: 44px; font-size: 13px; }
     .nh-tab-btn.active { box-shadow: inset 0 -2px var(--nh-color-accent); }
     .nh-setting-item, .nh-mode-group { padding: 12px; gap: 10px; }
     .nh-mode-options span { font-size: 12px; min-height: 42px; }
-    .nh-helper-suggestion-item .content-wrapper { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; }
+    .nh-helper-suggestion-item .content-wrapper { display: flex; flex-direction: column; line-height: 1.4; }
+    .nh-helper-suggestion-item .content-wrapper > :is(.nh-suggestion-name, .meta) {
+        margin-left: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    body.nh-shift-pressed .nh-helper-suggestion-item:is(:hover, .active)::after { content: "−"; font-size: 18px; }
     .nh-helper-tag-btn { min-height: 40px; }
     .nh-helper-suggestion-item .type-badge { width: auto; min-width: 36px; }
     .nh-setting-control-select { min-width: 128px; max-width: 160px; }
@@ -3563,7 +3663,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     .nh-api-key-status { grid-template-columns: 1fr; }
     .nh-settings-actions { gap: 8px; }
     .nh-settings-actions .nh-btn { flex: 1 1 auto; text-align: center; }
-    #nh-settings-modal #nh-tag-aliases { font-size: 16px; }
+    #nh-settings-modal #nh-tag-aliases-input { font-size: 16px; }
     .inline-preview-ui[data-nh-owned="1"] .hotzone { width: 34%; }
     .inline-preview-ui[data-nh-owned="1"] .tag-popup {
         box-sizing: border-box; width: min(220px, 100% - 10px, 100vw - 20px);
@@ -3582,7 +3682,13 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .seek-bg { height: 2px; }
     :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .seek-container:hover .seek-bg { height: 10px; }
 }
+@media (max-width: 320px) {
+    .nh-modal-tools .version { display: none; }
+}
 @media (prefers-reduced-motion: reduce) {
+    .nh-btn:active { transform: none; }
+    .nh-btn,
+    #nh-infinite-sentinel.is-loading::after,
     .nh-helper-suggestion-item,
     .nh-helper-tag-btn,
     .nh-slider,
@@ -3708,6 +3814,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 /* 工具栏叠放，不占用漫画的排版高度。 */
 .nh-reading-topbar,
 .nh-reading-dock {
+    background: var(--nh-cinema-bar, #18181cf0);
     opacity: 0;
     visibility: hidden;
     transition: opacity .18s ease, visibility .18s;
@@ -3728,11 +3835,9 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     align-items: center;
     gap: 6px;
     padding: 2px;
-    background: var(--nh-cinema-bar);
     border: 1px solid #ffffff24;
     border-radius: 14px;
     box-shadow: 0 4px 18px #0003;
-    backdrop-filter: blur(16px);
 }
 .nh-reading-title {
     display: flex;
@@ -3818,9 +3923,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     width: min(820px, calc(100% - 2 * var(--nh-reading-edge) - env(safe-area-inset-left) - env(safe-area-inset-right) - 24px));
     border-radius: 18px;
     border: 1px solid rgba(255,255,255,.16);
-    background: var(--nh-cinema-bar);
     box-shadow: 0 5px 24px #0004;
-    backdrop-filter: blur(18px);
 }
 .nh-reading-navigation,
 .nh-reading-counter,
@@ -3931,7 +4034,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     padding: 10px 14px;
     border: 1px solid #ffffff24;
     border-radius: 16px;
-    background: #1c1d21f7;
+    background: var(--nh-color-bg, #1c1c21);
     box-shadow: 0 8px 26px #0005;
     max-height: calc(100vh - 150px);
     max-height: calc(100dvh - 128px - var(--nh-reading-top) - var(--nh-reading-bottom) - var(--nh-reading-kb-offset, 0px));
@@ -3951,8 +4054,8 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     bottom: var(--nh-reading-bottom);
     padding: 4px 10px;
     border-radius: 999px;
-    color: #ffffffcf;
-    background: #08080a80;
+    color: var(--nh-color-text-soft, #ccc);
+    background: var(--nh-cinema-bar, #18181cf0);
     font-size: 12px;
     user-select: none;
     pointer-events: none;
@@ -4002,6 +4105,16 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     .nh-reading-adjustments {
         max-height: calc(100dvh - 70px - var(--nh-reading-top) - var(--nh-reading-bottom) - var(--nh-reading-kb-offset, 0px));
     }
+    .nh-reading-tool-field:has([data-choice="concurrency"]) {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        gap: 5px;
+    }
+    .nh-reading-tool-field:has([data-choice="concurrency"]) .nh-reading-group {
+        display: grid;
+        grid-template-columns: repeat(7, minmax(40px, 1fr));
+        gap: 2px;
+    }
     .nh-reading-adjustments .nh-reading-title { margin: 0 2px 8px; }
     .nh-reading-adjustments .nh-reading-title-text {
         display: -webkit-box;
@@ -4018,6 +4131,12 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     .nh-reading-navigation { gap: 0; padding: 5px; }
     .nh-reading-counter { padding: 0 9px 0 3px; gap: 4px; }
     #nh-reading-overlay input[type="range"].nh-reading-range { margin: 0 6px; }
+}
+@media (width < 360px) {
+    .nh-reading-tool-field:has([data-choice="concurrency"]) .nh-reading-group {
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+    .nh-reading-choice[data-choice="concurrency"][data-value="0"] { grid-column: 1 / -1; }
 }
 @media (max-width: 720px) and (height > 460px) {
     .nh-reading-dock { display: block; padding: 4px; }
@@ -4054,7 +4173,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     transform: translate(-50%, -50%);
     padding: 13px 18px;
     border-radius: var(--nh-radius-md);
-    background: var(--nh-cinema-bar);
+    background: var(--nh-cinema-bar, #18181cf0);
     border: 1px solid rgba(255, 99, 132, 0.45);
     color: #ffd3dd;
     max-width: 95%;
@@ -4073,11 +4192,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     right: max(30px, calc(26px + env(safe-area-inset-right)));
     top: calc(var(--nh-reading-top) + 4px);
     z-index: 6;
-    background: var(--nh-cinema-bar);
+    background: var(--nh-cinema-bar, #18181cf0);
     border: 1px solid #ffffff24;
     border-radius: 12px;
     box-shadow: 0 4px 18px #0003;
-    backdrop-filter: blur(16px);
 }
 #nh-reading-overlay:not(.is-tools-visible) :is(.nh-reading-failure-count, .nh-reading-failures) {
     visibility: hidden;
@@ -4096,7 +4214,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     width: min(320px, calc(100% - 52px - env(safe-area-inset-left) - env(safe-area-inset-right)));
     max-height: min(460px, calc(100dvh - var(--nh-reading-top) - var(--nh-reading-bottom) - 188px));
     padding: 6px;
-    background: #1c1d21f7;
+    background: var(--nh-color-bg, #1c1c21);
 }
 @media (max-height: 460px) {
     .nh-reading-failures { max-height: calc(100dvh - var(--nh-reading-top) - var(--nh-reading-bottom) - 120px); }
@@ -4269,9 +4387,8 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     border: 1px solid #ffffff30;
     border-radius: 999px;
     overflow: hidden;
-    background: #16171cca;
+    background: var(--nh-cinema-bar, #18181cf0);
     box-shadow: 0 3px 16px #0004;
-    backdrop-filter: blur(12px);
     opacity: 0;
     visibility: hidden;
     transition: opacity .2s, visibility .2s, bottom .18s;
@@ -4314,7 +4431,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     padding: 0 10px 4px;
     border: 1px solid #ffffff24;
     border-radius: 18px;
-    background: #1c1d21;
+    background: var(--nh-color-bg, #1c1c21);
     box-shadow: 0 12px 38px #0006;
 }
 .nh-reading-thumb-header {
@@ -4328,35 +4445,42 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 .nh-reading-thumb-filters {
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 3px;
+    padding: 3px;
+    background: var(--nh-cinema, #101114);
+    border-radius: 9px;
 }
 #nh-reading-overlay .nh-reading-thumb-filter {
     appearance: none;
     margin: 0;
     padding: 0 11px;
     min-height: 34px;
-    border: 1px solid #ffffff18;
-    border-radius: 999px;
-    background: #101114;
-    color: #ceced5;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--nh-color-text-soft, #ccc);
     font: 500 13px/1.2 var(--nh-font-family);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
     cursor: pointer;
     touch-action: manipulation;
 }
-#nh-reading-overlay .nh-reading-thumb-filter[aria-pressed="true"] { background: #40424a; color: #fff; }
+#nh-reading-overlay .nh-reading-thumb-filter[aria-pressed="true"] { background: var(--nh-color-bg-elevated, #303036); color: #fff; }
 #nh-reading-overlay .nh-reading-thumb-filter[data-filter="bookmarked"][aria-pressed="true"] {
     color: var(--nh-reading-gold);
     border-color: #f5b94255;
     background: #f5b9421c;
 }
 #nh-reading-overlay .nh-reading-thumb-filter[data-filter="failed"][aria-pressed="true"] {
-    color: #ffb1bf;
-    border-color: #ff779755;
-    background: #46232e;
+    color: #ef4444;
+    border-color: #ef444455;
+    background: #ef444412;
 }
-#nh-reading-overlay .nh-reading-thumb-filter:focus-visible { outline: 2px solid #ff7797; outline-offset: 1px; }
+#nh-reading-overlay .nh-reading-thumb-filter:focus-visible { outline: 2px solid var(--nh-color-accent-ink, #ff91aa); outline-offset: 1px; }
+@media (pointer: coarse) {
+    #nh-reading-overlay button.nh-reading-choice,
+    #nh-reading-overlay .nh-reading-thumb-filter { min-height: 40px; }
+}
 @media (hover: hover) {
     #nh-reading-overlay .nh-reading-thumb-filter:hover { border-color: #ffffff66; }
 }
@@ -4382,6 +4506,10 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     scrollbar-width: thin;
     scrollbar-color: #ffffff40 transparent;
     outline: none;
+}
+.nh-reading-thumb-scroll:focus-visible {
+    outline: 2px solid var(--nh-color-accent-ink, #ff91aa);
+    outline-offset: -2px;
 }
 .nh-reading-thumb-grid { display: grid; align-content: start; gap: 10px; }
 #nh-reading-overlay .nh-reading-thumb-card {
@@ -4463,7 +4591,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     .nh-reading-jump-back .nh-reading-action { min-width: 44px; height: 44px; }
 }
 @media (max-width: 720px) and (min-width: 500px), (max-height: 460px) {
-    .nh-reading-thumb-scroll { max-height: min(62dvh, 284px, calc(100dvh - 106px - var(--nh-reading-bottom))); }
+    .nh-reading-thumb-scroll { max-height: min(62dvh, 284px, calc(100dvh - 110px - var(--nh-reading-bottom))); }
 }
 @keyframes nh-reading-sheet-in { from { transform: translateY(12%); opacity: .6; } }
 @media (prefers-reduced-motion: reduce) {
@@ -4493,10 +4621,13 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .tag-trigger { position: absolute; top: 5px; left: 5px; background: rgba(0,0,0,0.6); color: #fff; font-size: 10px; padding: 2px 6px; border-radius: .3em; cursor: help; z-index: 50; font-family: var(--nh-font-family); opacity: 0.7; border: 1px solid rgba(255,255,255,0.2); transition: all 0.2s; }
 :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .tag-trigger:hover { opacity: 1; background: var(--nh-color-accent); border-color: var(--nh-color-accent); }
 :where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .tag-popup { display: none; position: absolute; top: 25px; left: 5px; width: 215px; max-height: 250px; overflow-y: auto; background: rgba(15,15,15,0.95); color: #ddd; border: 1px solid var(--nh-color-border); border-radius: .3em; padding: 8px; font-size: 11px; z-index: 60; box-shadow: var(--nh-shadow-sm); text-align: left; line-height: 1.4; }
-.nh-preview-popup .tag-trigger:hover + .tag-popup, .nh-preview-popup .tag-popup:hover { display: block; }
-.inline-preview-ui[data-nh-owned="1"] .tag-trigger {
+.nh-preview-popup.is-tags-open .tag-popup { display: block; }
+.nh-preview-popup .tag-trigger, .inline-preview-ui[data-nh-owned="1"] .tag-trigger {
     appearance: none; box-sizing: border-box; height: 24px; min-width: 32px; margin: 0;
     line-height: 1; cursor: pointer; pointer-events: auto;
+}
+:where(.inline-preview-ui[data-nh-owned="1"], .nh-preview-popup) .tag-trigger:focus-visible {
+    opacity: 1; outline: 2px solid #fff; outline-offset: 1px;
 }
 @media (hover: hover) and (pointer: fine) {
     .gallery:not(:hover, :focus-within, .is-previewing) .inline-preview-ui[data-nh-owned="1"] .tag-trigger {
@@ -4597,7 +4728,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
     z-index: 4;
 }
 .nh-preview-popup .tag-popup {
-    top: 34px;
+    top: 32px;
     left: 8px;
     width: min(320px, calc(100vw - 48px));
     max-height: 240px;
@@ -4632,18 +4763,21 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 .nh-preview-launch-btn {
     position: absolute; bottom: 8px; right: 8px; z-index: 12;
     display: grid; place-items: center; width: 40px; height: 40px; padding: 0;
-    background: #101014de; border: 1px solid #ffffff55; color: white;
-    border-radius: 9px; cursor: pointer; transition: opacity .16s, background .16s;
+    background: #18181ce6; border: 1px solid #ffffff38; color: white;
+    border-radius: 8px; cursor: pointer; transition: opacity .16s, background .16s;
     opacity: 0; pointer-events: none;
 }
 .gallery:hover .nh-preview-launch-btn, .gallery:focus-within .nh-preview-launch-btn {
     opacity: 1; pointer-events: auto;
 }
-.nh-preview-launch-btn:is(:hover,:focus-visible) { background: var(--nh-color-accent); }
+.nh-preview-launch-btn:is(:hover,:focus-visible) { background: #303036; border-color: #ffffff66; }
 @media (hover: none), (pointer: coarse), (max-width: 900px) {
     .nh-preview-launch-btn { opacity: .88; pointer-events: auto; }
 }
-@media (prefers-reduced-motion: reduce) { .nh-preview-launch-btn { transition: none; } }
+@media (prefers-reduced-motion: reduce) {
+    .nh-preview-launch-btn, .nh-preview-popup, .nh-preview-hotzone::before { transition: none; }
+    .nh-preview-popup, .nh-preview-popup.is-visible { transform: none; }
+}
 #nh-preview-modal {
     position: fixed; inset: 0; margin: 0; padding: 0; border: 0;
     max-width: none; max-height: none; width: 100%; height: 100dvh;
@@ -4682,11 +4816,12 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 #nh-preview-modal .nh-light-later[aria-pressed=true] svg { fill: currentColor; }
 #nh-preview-modal .nh-light-block:hover { color: #ff98ab; }
 #nh-preview-modal > .nh-toast {
-    position: absolute; z-index: 2; top: 50%; left: 50%; transform: translate(-50%,-50%);
+    position: absolute; z-index: 2; grid-area: 2 / 1 / 3 / 2; inset: auto 0 12px;
+    margin-inline: auto; height: max-content; transform: none;
     box-sizing: border-box; width: max-content; max-width: calc(100% - 32px); pointer-events: none;
 }
 #nh-preview-title { flex: 1; margin: 0 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 15px; }
-#nh-preview-modal .nh-light-close { font-size: 25px; padding: 0; font-weight: 400; }
+#nh-preview-modal .nh-light-close { width: 44px; height: 44px; font-size: 25px; padding: 0; font-weight: 400; }
 .nh-light-stage { display: grid; place-items: center; min-height: 0; grid-template: 100% / 100%; touch-action: pan-y pinch-zoom; }
 .nh-light-stage > * { grid-area: 1 / 1; }
 .nh-light-stage img { width: auto; height: auto; max-height: 100%; max-width: 100%; object-fit: contain; }
@@ -4709,7 +4844,7 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 #nh-preview-modal .nh-light-slider input[type="range"],
 #nh-preview-modal .nh-light-slider input[type="range"]:hover,
 #nh-preview-modal .nh-light-slider input[type="range"]:focus {
-    display: block; width: 100%; height: 34px; margin: 0;
+    display: block; width: 100%; height: 44px; margin: 0;
     padding: 0;
     border: 0;
     background: transparent;
@@ -4789,19 +4924,78 @@ html.nh-full-blacklist-hide .gallery.blacklisted:not([data-nh-unblacklisted="1"]
 }
 `;
     const diagnosticsCss = `
-#nh-dev-panel { position: fixed; right: 12px; bottom: 12px; width: min(300px, calc(100vw - 24px)); background: rgba(20,20,20,0.92); border: 1px solid var(--nh-color-border); border-radius: var(--nh-radius-md); z-index: 10050; color: #ddd; font-size: 11px; line-height: 1.35; font-family: Consolas, monospace; box-shadow: 0 8px 20px rgba(0,0,0,0.45); pointer-events: none; }
-#nh-dev-panel .hd { padding: 6px 8px; border-bottom: 1px solid var(--nh-color-border); color: var(--nh-color-accent); font-weight: bold; }
-#nh-dev-panel .groups { padding: 6px; display: flex; flex-direction: column; gap: 6px; }
-#nh-dev-panel .group { border: 1px solid var(--nh-color-border); border-radius: var(--nh-radius-sm); background: rgba(255,255,255,0.02); overflow: hidden; }
-#nh-dev-panel .gh { padding: 4px 6px; border-bottom: 1px solid var(--nh-color-border); color: var(--nh-color-accent); font-weight: bold; background: rgba(255,255,255,0.03); }
-#nh-dev-panel .gsh { padding: 4px 6px; color: var(--nh-color-text-subtle); font-size: 10px; text-transform: uppercase; letter-spacing: 0.3px; border-top: 1px solid rgba(255,255,255,0.04); background: rgba(255,255,255,0.015); }
-#nh-dev-panel .gsh:first-of-type { border-top: none; }
-#nh-dev-panel .gsb { padding: 4px 6px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 6px; }
-#nh-dev-panel .gb { padding: 5px 6px; display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 6px; }
-#nh-dev-panel .gsb .k { color: var(--nh-color-text-muted); }
-#nh-dev-panel .gsb .v { color: var(--nh-color-text); text-align: right; max-width: 132px; word-break: break-all; }
-#nh-dev-panel .gb .k { color: var(--nh-color-text-muted); }
-#nh-dev-panel .gb .v { color: var(--nh-color-text); text-align: right; max-width: 132px; word-break: break-all; }
+#nh-dev-panel {
+    position: fixed;
+    right: 12px;
+    bottom: 12px;
+    z-index: 10050;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+    max-width: calc(100vw - 24px);
+    max-height: calc(100vh - 24px);
+    max-height: calc(100dvh - 24px);
+    border: 1px solid var(--nh-color-border-strong, #3e3e3e);
+    border-radius: var(--nh-radius-lg, 8px);
+    background: var(--nh-cinema-bar, #18181cf0);
+    box-shadow: var(--nh-shadow-sm, 0 4px 12px #0005);
+    color: var(--nh-color-text, #f1f1f1);
+    font: 12px/1.45 Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+    text-align: left;
+    pointer-events: none;
+}
+#nh-dev-panel .hd {
+    appearance: none;
+    display: flex;
+    flex: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 0;
+    padding: 6px 12px;
+    min-height: 32px;
+    border: 0;
+    border-radius: inherit;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+    pointer-events: auto;
+}
+#nh-dev-panel .hd:hover { background: #ffffff0d; }
+#nh-dev-panel .hd::after {
+    content: "";
+    width: 6px;
+    height: 6px;
+    border: solid currentColor;
+    border-width: 0 1.5px 1.5px 0;
+    transform: translateY(2px) rotate(225deg);
+}
+#nh-dev-panel .hd[aria-expanded=true]::after { transform: translateY(-2px) rotate(45deg); }
+#nh-dev-panel .groups {
+    box-sizing: border-box;
+    width: min(300px, calc(100vw - 26px));
+    min-height: 0;
+    padding: 0 12px 12px;
+    overflow: auto;
+    overflow-anchor: none;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    pointer-events: auto;
+}
+#nh-dev-panel .groups[hidden] { display: none; }
+#nh-dev-panel :focus-visible { outline: 2px solid var(--nh-color-accent-ink, #ff91aa); outline-offset: -2px; }
+#nh-dev-panel .group + .group { margin-top: 14px; }
+#nh-dev-panel .gh { color: var(--nh-color-accent-ink, #ff91aa); font-weight: 600; }
+#nh-dev-panel .gsh { margin: 8px 0 3px; color: var(--nh-color-text-soft, #ccc); font-weight: 600; }
+#nh-dev-panel .gsb { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; overflow-wrap: anywhere; }
+#nh-dev-panel .k { color: var(--nh-color-text-muted, #aaa); }
+#nh-dev-panel .v { text-align: right; max-width: 132px; }
+@media (pointer: coarse) {
+    #nh-dev-panel .hd { min-height: 40px; }
+}
 `;
     const libraryCss = `
 /* 只控制注入的菜单项，折叠、滚动和抽屉开关由站点管理。 */
@@ -4906,10 +5100,10 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 }
 #nh-library-overlay a.nh-library-title:hover { color: #ff91aa; }
 .nh-library-meta {
-    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; margin: 8px 0 6px;
+    display: flex; align-items: center; flex-wrap: wrap; gap: 2px 8px; margin: 8px 0 6px;
     font-size: 13px; font-variant-numeric: tabular-nums; color: var(--nh-color-text-soft); overflow-wrap: anywhere;
 }
-.nh-library-time { color: var(--nh-color-text-muted); margin-left: auto; }
+.nh-library-time { order: 1; margin-left: auto; color: var(--nh-color-text-muted); }
 .nh-library-bookmarks {
     align-self: center; padding: 1px 7px; border-radius: 999px;
     color: #f2cd78; background: #f2cd781a; font-size: 12px; line-height: 1.4; white-space: nowrap;
@@ -4923,10 +5117,10 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 }
 #nh-library-overlay .nh-library-read:hover:enabled { background: var(--nh-color-accent-hover); color: white; }
 #nh-library-overlay :is(.nh-library-close, .nh-library-mark, .nh-library-remove) { width: 36px; padding: 0; }
-#nh-library-overlay .nh-library-mark[aria-pressed="true"],
+#nh-library-overlay .nh-library-mark[aria-pressed="true"] { color: #ffcf80; background: #ffc0611f; }
 #nh-library-overlay .nh-library-remove:hover:enabled, #nh-library-overlay .nh-library-clear:hover:enabled { color: #ff91aa; }
 .nh-library-mark[aria-pressed="true"] svg { fill: currentColor; }
-dialog[open] .nh-library-toast {
+#nh-library-overlay[open] > .nh-library-toast {
     position: fixed; bottom: max(24px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%);
     width: max-content; max-width: calc(100vw - 32px); z-index: 1; pointer-events: none;
 }
@@ -4939,7 +5133,8 @@ dialog[open] .nh-library-toast {
     }
     .nh-library-header { padding-block: 6px; }
     .nh-library-tools { flex-wrap: wrap; justify-content: space-between; gap: 2px; }
-    #nh-library-overlay .nh-library-search { flex: 1 0 100%; margin: 0 0 3px; font-size: 16px; }
+    #nh-library-overlay :is(.nh-library-search, .nh-library-scope) { height: 42px; font-size: 16px; }
+    #nh-library-overlay .nh-library-search { flex: 1 0 100%; margin: 0 0 3px; }
     #nh-library-overlay button { min-height: 42px; padding-inline: 6px; }
     #nh-library-overlay :is(.nh-library-close, .nh-library-mark, .nh-library-remove) { width: 42px; }
     .nh-library-confirm { margin-top: 0; justify-content: end; }
@@ -4967,37 +5162,31 @@ dialog[open] .nh-library-toast {
 `;
     const filtersCss = `
 /* 列表工具条保持在网格外，隐藏卡片交给 base.css 的 .nh-helper-hidden。 */
-#nh-gallery-filters, #nh-block-manager {
+#nh-gallery-filters {
     box-sizing: border-box;
     color-scheme: dark;
-    background: var(--nh-color-bg, #1c1c21);
     color: var(--nh-color-text-soft, #ccc);
-    border: 1px solid var(--nh-color-border, #333);
-    border-radius: 6px;
     font: 13px/1.45 var(--nh-font-family, sans-serif);
     text-align: left;
-}
-#nh-gallery-filters {
-    margin: 10px auto 14px;
+    margin: 6px auto 10px;
     width: min(100%, 1180px);
-    padding: 5px 8px;
 }
-.nh-filters-row, .nh-filter-chips, #nh-filter-panel, #nh-block-manager :is(header, footer, .nh-block-tools, .nh-block-item) {
+.nh-filters-row, .nh-filter-chips, #nh-filter-panel {
     display: flex;
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
 }
-:is(#nh-gallery-filters, #nh-block-manager) [hidden], .nh-filter-chips:empty { display: none; }
-:is(#nh-gallery-filters, #nh-block-manager) button, #nh-block-detail, .gallery > .nh-block-gallery-btn {
+#nh-gallery-filters [hidden], .nh-filter-chips:empty { display: none; }
+#nh-gallery-filters button, #nh-block-detail, .gallery > .nh-block-gallery-btn {
     appearance: none;
 }
-:is(#nh-gallery-filters, #nh-block-manager) :is(button, input, select), #nh-block-detail {
+#nh-gallery-filters :is(button, input, select), #nh-block-detail {
     box-sizing: border-box;
     color: inherit;
     font: inherit;
     border: 1px solid transparent;
-    border-radius: 4px;
+    border-radius: var(--nh-radius-md, 6px);
     background: transparent;
     padding: 5px 9px;
     min-height: 31px;
@@ -5005,63 +5194,68 @@ dialog[open] .nh-library-toast {
     margin: 0;
     cursor: pointer;
 }
-:is(#nh-gallery-filters, #nh-block-manager) :is(input:not([type=checkbox]), select) {
+#nh-gallery-filters :is(input:not([type=checkbox]), select) {
     background: #121215;
     color: #eee;
     border-color: var(--nh-color-border-strong, #3e3e3e);
     min-width: 0;
 }
-:is(#nh-gallery-filters, #nh-block-manager) input:not([type=checkbox]) { cursor: text; }
-:is(#nh-gallery-filters, #nh-block-manager) input[type=checkbox] {
+#nh-gallery-filters input:not([type=checkbox]) { cursor: text; }
+#nh-gallery-filters input[type=checkbox] {
     width: 16px;
     height: 16px;
     min-height: 0;
     padding: 0;
     accent-color: var(--nh-color-accent, #ed2553);
 }
-:is(#nh-gallery-filters, #nh-block-manager) button:disabled { opacity: .48; cursor: default; }
-:is(#nh-gallery-filters, #nh-block-manager) button:enabled:hover, #nh-block-detail:hover {
+#nh-gallery-filters button:disabled { opacity: .48; cursor: default; }
+#nh-gallery-filters button:enabled:hover, #nh-block-detail:hover {
     color: white;
     background: var(--nh-color-bg-elevated, #303036);
 }
-:is(#nh-gallery-filters, #nh-block-manager) :focus-visible, #nh-block-detail:focus-visible,
-.gallery > .nh-block-gallery-btn:focus-visible { outline: 2px solid #ff7291; outline-offset: 1px; }
+#nh-gallery-filters :focus-visible, #nh-block-detail:focus-visible,
+.gallery > .nh-block-gallery-btn:focus-visible { outline: 2px solid var(--nh-color-accent-ink, #ff91aa); outline-offset: 1px; }
 #nh-gallery-filters .nh-filter-toggle {
     font-weight: 600;
-    background: var(--nh-color-bg-elevated, #303036);
-    color: #fff;
+    color: var(--nh-color-text, #f1f1f1);
 }
 .nh-filter-toggle::after {
     content: "";
     display: inline-block;
     width: 6px;
     height: 6px;
-    border: solid #ff7795;
+    border: solid currentColor;
     border-width: 0 1.5px 1.5px 0;
     transform: translateY(-2px) rotate(45deg);
     margin-left: 10px;
 }
 .nh-filter-toggle[aria-expanded=true]::after { transform: translateY(1px) rotate(225deg); }
-#nh-gallery-filters :is(.nh-filter-chip, [aria-pressed=true]), #nh-block-detail[aria-pressed=true] {
-    background: var(--nh-color-accent-soft, #411e2b);
-    color: #ff92ab;
-    border-color: #783047;
+#nh-gallery-filters :is(.nh-filter-toggle[aria-expanded=true], .nh-filter-reveal[aria-pressed=true]) {
+    background: var(--nh-color-bg, #1c1c21);
+    color: var(--nh-color-accent-ink, #ff91aa);
 }
-#nh-gallery-filters .nh-filter-chip { border-radius: 20px; padding: 2px 10px; min-height: 26px; }
+#nh-gallery-filters .nh-filter-chip {
+    border-radius: 6px;
+    padding: 3px 10px;
+    background: #ffffff0f;
+    border-color: #ffffff18;
+    color: var(--nh-color-text, #f1f1f1);
+}
+.nh-filter-reveal { font-variant-numeric: tabular-nums; }
 .nh-filter-count {
-    flex: 1 1 auto;
-    color: #bbb;
-    text-align: center;
+    margin-right: auto;
+    color: var(--nh-color-text-muted, #aaa);
     font-size: 12px;
     font-variant-numeric: tabular-nums;
 }
 #nh-filter-panel {
-    padding: 12px 4px 6px;
+    padding: 12px;
     margin-top: 5px;
-    border-top: 1px solid var(--nh-color-border, #333);
+    background: var(--nh-color-bg, #1c1c21);
+    border-radius: var(--nh-radius-lg, 8px);
     gap: 12px 20px;
 }
-#nh-filter-panel label, .nh-block-item label {
+#nh-filter-panel label {
     display: flex;
     align-items: center;
     gap: 7px;
@@ -5073,7 +5267,12 @@ dialog[open] .nh-library-toast {
 #nh-filter-panel input[type=number] { width: 76px; }
 #nh-filter-panel .nh-preference-field { flex: 1 1 292px; }
 #nh-filter-panel input[type=text] { flex: 1; width: 100px; }
-#nh-filter-panel small { color: #aaa; font-size: 12px; }
+#nh-filter-panel small { color: var(--nh-color-text-muted, #aaa); font-size: 12px; }
+.nh-scroll-page-marker {
+    background: var(--nh-cinema-bar, #18181cf0);
+    box-shadow: none;
+    font-variant-numeric: tabular-nums;
+}
 
 /* 按钮是封面链接的兄弟节点。页数/进度在右上，预览与移除键分占下方两角。 */
 .gallery:has(> .nh-block-gallery-btn) { position: relative; }
@@ -5089,10 +5288,10 @@ dialog[open] .nh-library-toast {
     margin: 0;
     padding: 0;
     cursor: pointer;
-    background: #111116dc;
+    background: var(--nh-cinema-bar, #18181cf0);
     color: #f5f5f5;
-    border: 1px solid #ffffff42;
-    border-radius: 5px;
+    border: 1px solid #ffffff30;
+    border-radius: 8px;
     opacity: 0;
     pointer-events: none;
 }
@@ -5138,8 +5337,8 @@ dialog[open] .nh-library-toast {
     top: 10px;
     left: 42px;
     z-index: 9;
-    background: var(--nh-color-accent, #ed2553);
-    color: #fff;
+    background: var(--nh-cinema-bar, #18181cf0);
+    color: var(--nh-color-accent-ink, #ff91aa);
     width: 22px;
     border-radius: 4px;
     text-align: center;
@@ -5148,79 +5347,329 @@ dialog[open] .nh-library-toast {
 }
 .buttons:has(> #nh-block-detail) { flex-wrap: wrap; }
 #nh-block-detail {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     font-size: 14px;
-    line-height: 20px;
-    min-height: 38px;
-    padding: 8px 12px;
-    background: #28282e;
-    color: #ddd;
-    border-color: #444;
+    line-height: 1;
+    min-height: 0;
+    height: var(--nh-entry-btn-height, 40px);
+    border-radius: var(--nh-entry-btn-radius, 3px);
+    padding: 0 14px;
+    background: var(--nh-color-bg, #1c1c21);
+    color: var(--nh-color-text-soft, #ccc);
+    border-color: var(--nh-color-border-strong, #3e3e3e);
     vertical-align: middle;
     white-space: nowrap;
 }
 
-#nh-block-manager {
-    width: min(580px, calc(100vw - 24px));
-    max-height: 84vh;
-    max-height: 84dvh;
-    margin: auto;
-    padding: 16px;
-    box-shadow: 0 20px 72px #0009;
+#nh-block-detail:is(.is-blocked, [aria-pressed=true]) {
+    color: var(--nh-color-danger-ink, #ff9898);
+    background: #ef444418;
+    border-color: #ef444458;
 }
-#nh-block-manager[open] { display: flex; flex-direction: column; gap: 12px; }
-#nh-block-manager::backdrop { background: #000b; }
-#nh-block-manager header { justify-content: space-between; color: white; font-size: 16px; }
-#nh-block-manager .nh-block-close { font-size: 22px; line-height: 1; }
-#nh-block-manager .nh-block-tools { flex-wrap: nowrap; }
-#nh-block-manager input[type=search] { flex: 1; width: 90px; }
-.nh-block-list { min-height: 44px; overflow: auto; overscroll-behavior: contain; }
-.nh-block-item { padding: 5px 0; border-top: 1px solid #343439; }
-.nh-block-item label { flex: 1; min-width: 0; }
-.nh-block-item input { flex: none; }
-.nh-block-item span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-#nh-block-manager [role=status]:empty { display: none; }
-#nh-block-manager .nh-block-single, #nh-block-manager .nh-block-clear { color: #ff94ab; }
-#nh-block-manager .nh-block-bulk { background: #bd2046; color: #fff; margin-left: auto; }
+@media (max-width: 720px) {
+    .nh-filters-row { gap: 4px; }
+    .nh-filter-count, .nh-filter-chips { order: 1; flex-basis: 100%; padding: 3px 6px; }
+    #nh-gallery-filters button { padding: 6px; min-height: 36px; }
+    #nh-filter-panel { padding: 10px; gap: 10px 14px; }
+    #nh-filter-panel label { min-height: 34px; }
+    #nh-gallery-filters :is(input:not([type=checkbox]), select) { font-size: 16px; }
+}
 @media (pointer: coarse) {
+    #nh-gallery-filters button, #nh-gallery-filters .nh-filter-chip { min-height: 40px; }
     .nh-quick-block .gallery:not(.nh-block-revealed) > .nh-block-gallery-btn { width: 36px; height: 36px; }
     .nh-quick-block .gallery:has(> .nh-block-gallery-btn) .inline-preview-ui[data-nh-owned="1"] .tag-trigger { top: 45px; }
     .nh-quick-block .gallery > .nh-preferred-badge { left: 48px; top: 13px; }
 }
-@media (max-width: 720px) {
-    #nh-gallery-filters { padding: 4px; }
-    .nh-filters-row { gap: 2px; justify-content: space-between; }
-    .nh-filter-count, .nh-filter-chips { order: 1; flex-basis: 100%; justify-content: center; padding: 3px; }
-    :is(#nh-gallery-filters, #nh-block-manager) button { padding: 6px; min-height: 36px; }
-    #nh-filter-panel { gap: 10px 14px; }
-    #nh-filter-panel label { min-height: 34px; }
-    #nh-block-manager { padding: 12px; }
-    :is(#nh-gallery-filters, #nh-block-manager) :is(input:not([type=checkbox]), select) { font-size: 16px; }
+`;
+    const blocklistCss = `
+/* 与设置共用滚动区、配色和开关。网格直接占满内容列，不再嵌套滚动容器。 */
+.nh-block-panel {
+    --block-control: 36px;
+    --block-gap: 12px;
+    --block-muted: #aaaab5;
+    --block-rose: #ffacc0;
+    background: #141417;
+    color: var(--nh-color-text);
+    font: 14px/1.45 var(--nh-font-family);
+    text-align: left;
+    font-variant-numeric: tabular-nums;
+    overflow-anchor: none;
+}
+.nh-block-panel [hidden] { display: none !important; }
+.nh-block-panel :is(button, a, input, select):focus-visible {
+    outline: 2px solid #ff91aa;
+    outline-offset: 2px;
+}
+.nh-block-panel button, .nh-block-panel .nh-block-detail {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: var(--block-control);
+    min-width: 0;
+    margin: 0;
+    padding: 5px 11px;
+    border: 1px solid #ffffff18;
+    border-radius: var(--nh-radius-md);
+    background: #29292f;
+    color: #e5e5eb;
+    box-shadow: none;
+    font: 600 13px/1.3 var(--nh-font-family);
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+    text-decoration: none;
+    cursor: pointer;
+}
+.nh-block-panel button:disabled { opacity: .48; cursor: default; }
+.nh-block-panel button:is([aria-pressed="true"],[aria-expanded="true"]) {
+    color: var(--block-rose);
+    border-color: #ee658688;
+    background: #3b202c;
+}
+.nh-block-head, .nh-block-info, .nh-block-meta, .nh-block-batch, .nh-block-actions,
+.nh-block-row, .nh-block-pager, .nh-block-switch {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.nh-block-head, .nh-block-info, .nh-block-meta { justify-content: space-between; }
+.nh-block-head { margin-bottom: 10px; }
+.nh-block-panel .nh-block-heading {
+    margin: 0;
+    color: #fff;
+    font: 700 16px/1.35 var(--nh-font-family);
+    font-variant-numeric: tabular-nums;
+    text-wrap: balance;
+}
+.nh-block-panel .nh-block-switch {
+    margin: 0;
+    min-height: var(--block-control);
+    font: 500 13px/1.35 var(--nh-font-family);
+    color: #d9d9e1;
+    cursor: pointer;
+}
+.nh-block-blur { flex: none; }
+.nh-block-panel .nh-block-switch:has(input:disabled) { opacity: .48; cursor: not-allowed; }
+.nh-block-panel .nh-block-switch input:focus-visible { outline: none; }
+.nh-block-toolbar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto auto;
+    gap: 8px;
+}
+.nh-block-panel .nh-block-toolbar input.nh-block-search,
+.nh-block-panel .nh-block-toolbar select.nh-block-sort,
+.nh-block-panel .nh-block-pager input.nh-block-jump {
+    min-width: 0;
+    width: 100%;
+    height: var(--block-control);
+    margin: 0;
+    padding: 0 10px;
+    background: #1e1e24;
+    border: 1px solid #42424c;
+    border-radius: var(--nh-radius-md);
+    box-shadow: none;
+    color: #fafafa;
+    font: 14px/1.4 var(--nh-font-family);
+}
+.nh-block-panel .nh-block-toolbar select.nh-block-sort { appearance: auto; cursor: pointer; font-size: 13px; padding-inline: 7px 4px; }
+.nh-block-panel input::placeholder { color: var(--block-muted); opacity: 1; }
+.nh-block-more::after {
+    content: "";
+    width: 6px;
+    height: 6px;
+    margin: 0 1px 3px 9px;
+    border: solid currentColor;
+    border-width: 0 1.5px 1.5px 0;
+    transform: rotate(45deg);
+}
+.nh-block-more[aria-expanded="true"]::after { transform: rotate(225deg); margin-block: 3px 0; }
+.nh-block-batch, .nh-block-actions {
+    flex-wrap: wrap;
+    margin-top: 10px;
+    padding-top: 10px;
+    border-top: var(--nh-line);
+}
+.nh-block-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; }
+.nh-block-batch .nh-block-bulk { margin-inline-start: auto; }
+.nh-block-panel .nh-block-clear { background: transparent; color: #ff9b9b; border-color: #fa848455; }
+.nh-block-confirm {
+    display: grid;
+    grid-template-columns: 1fr auto auto;
+    gap: 4px 8px;
+    margin-top: 12px;
+    padding: 12px;
+    background: #2e1d22;
+    border-left: 3px solid #ff8585;
+    border-radius: var(--nh-radius-md);
+}
+.nh-block-confirm strong, .nh-block-confirm div { grid-column: 1 / -1; }
+.nh-block-confirm div { color: #dbbdc1; font-size: 13px; margin-bottom: 6px; }
+.nh-block-confirm .nh-block-cancel { grid-column: 2; }
+.nh-block-confirm .nh-block-accept { background: #b72f40; color: white; }
+.nh-block-info, .nh-block-meta { color: var(--block-muted); font-size: 12px; }
+.nh-block-info { flex-wrap: wrap; gap: 3px 8px; margin: 10px 0 14px; }
+.nh-block-summary { white-space: nowrap; margin-left: auto; }
+
+.nh-block-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--block-gap); }
+.nh-block-card {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    padding: 0;
+    margin: 0;
+    background: transparent;
+    border: 0;
+    overflow-wrap: anywhere;
+}
+.nh-block-art { position: relative; }
+.nh-block-cover {
+    display: flex;
+    position: relative;
+    align-items: center;
+    justify-content: center;
+    flex-direction: column;
+    gap: 3px;
+    width: 100%;
+    aspect-ratio: 5 / 7;
+    overflow: hidden;
+    background: #212126;
+    border: 1px solid #34343c;
+    border-radius: 6px;
+    color: var(--block-muted);
+    font-size: 12px;
+    text-decoration: none;
+}
+.nh-block-cover strong { color: #d5d5dc; font-size: 15px; font-weight: 600; }
+.nh-block-cover img {
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+}
+.nh-block-panel.is-cover-blurred .nh-block-cover img { filter: blur(16px); transform: scale(1.18); }
+.nh-block-panel .nh-block-pick {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 44px;
+    height: 44px;
+    margin: 0;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+}
+.nh-block-pick input[type="checkbox"] {
+    width: 20px;
+    height: 20px;
+    margin: 0;
+    accent-color: var(--nh-color-accent);
+    box-shadow: 0 0 0 2px #14141799;
+    border-radius: 3px;
+    cursor: pointer;
+}
+.nh-block-card.is-selected .nh-block-cover { border-color: #ff91aa; box-shadow: 0 0 0 1px #ff91aa; }
+.nh-block-panel .nh-block-title {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
+    overflow-wrap: anywhere;
+    height: 2.8em;
+    margin: 8px 0 4px;
+    font: 600 14px/1.4 var(--nh-font-family);
+    color: #f7f7f8;
+    text-decoration: none;
+}
+.nh-block-meta { flex-wrap: wrap; gap: 0 4px; margin-bottom: 8px; }
+.nh-block-row { gap: 4px; margin-top: auto; }
+.nh-block-panel :is(.nh-block-restore, .nh-block-bulk) {
+    background: #40212c;
+    border-color: #eb62833d;
+    color: var(--block-rose);
+}
+.nh-block-panel .nh-block-restore { flex: 1; padding-inline: 4px; }
+.nh-block-panel .nh-block-detail { padding-inline: 6px; background: transparent; border-color: transparent; color: #c5c5cf; }
+.nh-block-detail::after { content: "↗"; margin-left: 4px; }
+.nh-block-pager {
+    justify-content: center;
+    flex-wrap: wrap;
+    margin-top: 20px;
+    padding-top: 14px;
+    border-top: var(--nh-line);
+}
+.nh-block-prev::before { content: "‹"; margin-right: 6px; }
+.nh-block-next::after { content: "›"; margin-left: 6px; }
+.nh-block-page-status { padding-inline: 4px; white-space: nowrap; font-size: 13px; }
+.nh-block-panel .nh-block-pager input.nh-block-jump { width: 60px; text-align: center; appearance: textfield; padding-inline: 2px; }
+.nh-block-jump::-webkit-inner-spin-button, .nh-block-jump::-webkit-outer-spin-button { appearance: none; margin: 0; }
+.nh-block-empty { display: grid; justify-items: center; gap: 14px; padding: 58px 8px; color: #c5c5cf; }
+
+@media (hover: hover) and (pointer: fine) {
+    .nh-block-panel button:enabled:hover, .nh-block-panel .nh-block-detail:hover { background: #393940; color: #fff; }
+    .nh-block-panel :is(.nh-block-restore, .nh-block-bulk):enabled:hover { background: #64283c; color: #fff; }
+    .nh-block-panel :is(.nh-block-clear, .nh-block-accept):enabled:hover { background: #c42f42; color: #fff; }
+    .nh-block-panel .nh-block-title:hover { color: var(--block-rose); }
+}
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
+    .nh-block-panel:not(.is-cover-blurred) .nh-block-cover img { transition: transform 150ms ease; }
+    .nh-block-panel:not(.is-cover-blurred) .nh-block-cover:hover img { transform: scale(1.03); }
+}
+@media (max-width: 768px), (pointer: coarse) {
+    .nh-block-panel { --block-control: 44px; }
+    .nh-block-panel button, .nh-block-panel .nh-block-detail { min-width: 44px; }
+    .nh-block-panel .nh-block-toolbar input.nh-block-search, .nh-block-panel .nh-block-pager input.nh-block-jump { font-size: 16px; }
+}
+@media (max-width: 768px) {
+    .nh-block-panel { --block-gap: 10px; }
+    .nh-block-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .nh-block-toolbar { grid-template-columns: minmax(0, 1fr) auto auto; }
+    .nh-block-search { grid-column: 1 / -1; }
+    .nh-block-batch, .nh-block-actions, .nh-block-toolbar, .nh-block-pager { gap: 6px; }
+    .nh-block-actions { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .nh-block-actions .nh-block-reveal { grid-column: 1 / -1; justify-content: space-between; }
+    .nh-block-panel button { padding-inline: 9px; }
+    .nh-block-batch button { flex: 1 1 auto; }
+}
+@media (max-width: 360px) {
+    .nh-block-panel button { padding-inline: 6px; }
+    .nh-block-panel .nh-block-switch { gap: 6px; }
+    .nh-block-panel .nh-block-detail { padding-inline: 2px; }
+    .nh-block-page-status { padding: 0; }
+}
+@media (max-width: 320px) {
+    .nh-block-panel { --block-gap: 8px; }
+    .nh-block-panel .nh-block-detail { display: none; }
+    .nh-block-panel .nh-block-restore { width: 100%; }
 }
 `;
     const exploreCss = `
 /* 详情页组合搜索及本页推荐开关 */
 .nh-explore-bar, .nh-related-actions {
     display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
-    font: 13px/1.4 var(--nh-font-family); color: #dddde4; font-variant-numeric: tabular-nums;
+    font: 13px/1.4 var(--nh-font-family, sans-serif); color: var(--nh-color-text-soft, #ccc); font-variant-numeric: tabular-nums;
 }
 .nh-explore-bar { margin: 4px 0 10px; }
-.nh-explore-bar:has(.nh-explore-start[hidden]) {
-    position: sticky; top: 6px; z-index: 15; padding: 6px 8px; border-radius: 9px;
-    background: #202025f5; box-shadow: 0 2px 9px #0003;
+#tags.nh-exploring .nh-explore-bar {
+    position: sticky; top: 6px; z-index: 15; padding: 6px 8px; border-radius: var(--nh-radius-lg, 8px);
+    background: var(--nh-color-bg, #1c1c21); box-shadow: 0 2px 9px #0003;
 }
+/* 异步追加的标签按钮也随选择模式一起隐藏和恢复。 */
+#tags.nh-exploring .nh-tag-blacklist-btn,
 .nh-explore-bar [hidden] { display: none !important; }
-.nh-explore-bar span { margin-right: 4px; }
+.nh-explore-count { margin-right: 4px; }
 #tags .nh-explore-bar button, #related-container .nh-related-actions button {
-    appearance: none; min-height: 32px; padding: 4px 10px; border-radius: 7px;
+    appearance: none; min-height: 32px; margin: 0; padding: 4px 10px; border-radius: var(--nh-radius-md, 6px);
     background: #ffffff0d; border: 1px solid #ffffff24; color: #e6e6eb;
     cursor: pointer; font: inherit; font-weight: 600;
 }
-#tags .nh-explore-bar .nh-explore-start, #related-container .nh-related-actions [aria-pressed=true] {
-    background: #ed25531c; border-color: #ed255375; color: #ff91ab;
+#tags .nh-explore-bar .nh-explore-start {
+    background: var(--nh-color-accent-soft, #ed25531c); border-color: #ed255375; color: var(--nh-color-accent-ink, #ff91aa);
 }
-#tags .nh-explore-bar .nh-explore-search:enabled { background: var(--nh-color-accent); color: white; }
+#tags .nh-explore-bar .nh-explore-search:enabled { background: var(--nh-color-accent, #ed2553); color: white; }
 #tags .nh-explore-bar button:disabled { opacity: .5; cursor: default; }
-#tags .nh-explore-bar button:enabled:hover, #related-container .nh-related-actions button:hover { border-color: #ff91ab; }
+#tags .nh-explore-bar button:enabled:hover { border-color: var(--nh-color-accent-ink, #ff91aa); }
 :is(.nh-explore-bar, .nh-related-actions) button:focus-visible { outline: 2px solid white; outline-offset: 1px; }
 #tags a[data-nh-pick] { background: var(--nh-color-accent); color: white; }
 #tags a[data-nh-pick]::before { content: '✓'; font-weight: bold; margin-right: .3em; }
@@ -5229,7 +5678,16 @@ dialog[open] .nh-library-toast {
 #tags a[data-nh-pick=exclude] .name, #tags a[data-nh-pick=exclude]:not(:has(.name)) { text-decoration: line-through; }
 #tags a[data-nh-pick] .name { color: inherit; background: transparent; }
 #related-container :is(h2,h3):has(+ .nh-related-actions) { display: inline-block; vertical-align: middle; }
-.nh-related-actions { display: inline-flex; vertical-align: middle; margin: 6px 10px; }
+.nh-related-actions {
+    display: inline-flex; vertical-align: middle; flex-wrap: nowrap; gap: 3px;
+    box-sizing: border-box; max-width: calc(100% - 20px); margin: 6px 10px; padding: 3px;
+    border-radius: var(--nh-radius-lg, 8px); background: var(--nh-color-bg, #1c1c21);
+}
+#related-container .nh-related-actions button { background: transparent; border-color: transparent; color: inherit; }
+#related-container .nh-related-actions button:hover { background: #ffffff0d; color: white; }
+#related-container .nh-related-actions button[aria-pressed=true] {
+    background: var(--nh-color-bg-elevated, #303036); color: var(--nh-color-accent-ink, #ff91aa);
+}
 #related-container .gallery.nh-explore-read { display: none !important; }
 #related-container .gallery:has(> .nh-related-badge) { position: relative; }
 .nh-related-badge {
@@ -5240,6 +5698,10 @@ dialog[open] .nh-library-toast {
 }
 @media (pointer: coarse) {
     #tags .nh-explore-bar button, #related-container .nh-related-actions button { min-height: 40px; }
+}
+@media (max-width: 480px) {
+    #tags.nh-exploring .nh-explore-bar { display: grid; grid-template-columns: 1fr auto auto; }
+    .nh-explore-count { grid-column: 1 / -1; margin: 0; text-align: left; }
 }
 `;
     // ===== 3.6 标签命名空间辅助与样式注入 =====
@@ -6349,7 +6811,7 @@ dialog[open] .nh-library-toast {
             "preview_inline": "封面内联",
             "preview_hover": "悬停弹窗",
             "preview_click": "点击大图",
-            "hint_click": "点击封面右下角放大预览，点封面仍打开详情。预览不记录阅读进度。",
+            "hint_click": "点放大按钮预览，点封面打开详情。预览不记进度。",
             "hint_hover": "鼠标悬停时弹出大图。窄屏或触屏设备改用封面内联。",
             "hint_inline": "直接在封面上翻页，拖动底部进度条跳页。",
             "hint_off": "封面只保留原有链接。",
@@ -6361,11 +6823,11 @@ dialog[open] .nh-library-toast {
             "title": "nHentai Pro 设置",
             "tab_browse": "浏览",
             "tab_reading": "阅读",
-            "grp_reading": "卷轴阅读器",
+            "tab_blocklist": "黑名单",
             "tab_translate": "翻译",
             "tab_search": "搜索与筛选",
-            "tab_blacklist": "黑名单",
             "tab_data": "数据与调试",
+            "grp_reading": "卷轴阅读器",
             "grp_browse": "浏览体验",
             "lbl_btn": "在网页显示设置按钮",
             "desc_btn": "在左侧导航栏添加齿轮图标",
@@ -6383,10 +6845,8 @@ dialog[open] .nh-library-toast {
             "opt_hover_popup_left": "封面左侧",
             "lbl_reading_mode": "启用卷轴阅读模式",
             "desc_reading_mode": "在详情页显示阅读入口，以覆盖层方式连续阅读整本漫画",
-            "lbl_reading_mode_width": "阅读模式图片缩放",
-            "desc_reading_mode_width": "设置卷轴阅读模式下图片显示缩放比例（%）",
-            "lbl_reading_mode_gap": "阅读模式图片间距",
-            "desc_reading_mode_gap": "设置卷轴阅读模式下相邻图片之间的垂直间距（像素）",
+            "lbl_reading_mode_width": "图片缩放",
+            "lbl_reading_mode_gap": "页间距",
             "lbl_reading_mode_fit": "阅读模式适应方式",
             "desc_reading_mode_fit": "适应宽度：按缩放比例铺满宽度；适应高度：每页完整显示在一屏内",
             "opt_reading_fit_width": "适应宽度",
@@ -6428,6 +6888,8 @@ dialog[open] .nh-library-toast {
             "tag_alias_title": "个人标签别名",
             "tag_alias_hint": "每行填写「标签 = 别名」，最多 500 条，每个别名最多 64 个字符。别名单独保存，留空保存可清空。",
             "tag_alias_save": "保存别名",
+            "tag_alias_unsaved": "别名尚未保存，点击下方保存或放弃草稿",
+            "tag_alias_discard": "放弃草稿",
             "tag_alias_invalid": "第 {lines} 行格式有误，未保存。",
             "tag_alias_limit": "最多保存 500 条别名，请删减后再保存。",
             "tag_alias_saved": "已保存 {count} 条别名",
@@ -6471,7 +6933,41 @@ dialog[open] .nh-library-toast {
             "opt_sugg_auto": "自动兼容",
             "opt_sugg_helper": "强制助手联想",
             "opt_sugg_off": "关闭助手联想",
-            "grp_blacklist": "黑名单工具",
+            "search_site_blacklist_section": "站点标签屏蔽",
+            "blocklist_tab_title": "单本黑名单",
+            "blocklist_blur_covers": "模糊封面",
+            "blocklist_search_placeholder": "搜索标题或 ID",
+            "blocklist_sort_recent": "最近拉黑",
+            "blocklist_sort_title": "按标题",
+            "blocklist_multiselect": "多选",
+            "blocklist_select_page": "全选本页",
+            "blocklist_clear_selection": "取消选择",
+            "blocklist_restore_selected": "恢复所选 ({count})",
+            "blocklist_more_actions": "更多操作",
+            "blocklist_reveal_toggle": "临时显示已拉黑",
+            "blocklist_export": "导出 JSON",
+            "blocklist_import": "合并导入",
+            "blocklist_clear_all": "清空全部",
+            "blocklist_immediate_hint": "恢复和导入会立即生效",
+            "blocklist_restore": "恢复",
+            "blocklist_detail": "详情 ↗",
+            "blocklist_no_cover": "暂无封面",
+            "blocklist_empty": "还没有拉黑任何作品",
+            "blocklist_empty_search": "没有匹配的作品",
+            "blocklist_read_error": "读取失败，请重试",
+            "blocklist_retry": "重试",
+            "blocklist_clear_confirm_title": "确定恢复全部 {count} 本作品？",
+            "blocklist_clear_confirm_desc": "包括当前搜索结果之外的作品，此操作无法撤销。",
+            "blocklist_clear_confirm_btn": "确认清空 {count} 本",
+            "blocklist_prev_page": "上一页",
+            "blocklist_next_page": "下一页",
+            "blocklist_page_status": "{page} / {total}",
+            "blocklist_restored_toast": "已恢复 {count} 本作品",
+            "blocklist_cleared_toast": "已从黑名单恢复 {count} 本作品",
+            "blocklist_import_success": "已合并导入 {count} 条黑名单记录",
+            "blocklist_import_failed": "黑名单导入失败，请检查 JSON 格式",
+            "blocklist_write_failed": "黑名单保存失败，请稍后重试",
+            "blocklist_export_failed": "读取失败，无法导出黑名单",
             "lbl_dev_panel": "开发者诊断面板",
             "desc_dev_panel": "显示请求、预取与无限滚动实时指标",
             "lbl_meta_cache": "本地缓存画廊信息",
@@ -6562,6 +7058,10 @@ dialog[open] .nh-library-toast {
             "btn_settings": "设置",
             "library_nav": "阅读记录",
             "library_title": "阅读中心",
+            "library_action_start": "开始阅读",
+            "library_action_continue": "继续阅读",
+            "library_action_reopen": "打开阅读器",
+            "library_action_detail": "作品详情",
             "library_bookmarks": "页书签 · {count}",
             "library_continue": "继续阅读",
             "library_later": "稍后阅读",
@@ -6610,9 +7110,13 @@ dialog[open] .nh-library-toast {
             "gallery_preferred": "偏好标签",
             "gallery_later_error": "无法读取稍后阅读列表",
             "gallery_filter_count": "已加载 {total} 本 · 显示 {shown} 本（已拉黑 {blocked} 本）",
+            "gallery_filter_summary": "已加载 {total} 本 · 显示 {shown} 本",
             "gallery_filter": "筛选",
             "gallery_block_manage": "管理拉黑",
             "gallery_filter_clear": "清除",
+            "gallery_reveal_count": "临时显示已拉黑 ({count})",
+            "gallery_manage_blocklist": "管理黑名单",
+            "gallery_clear_filters": "清除筛选",
             "gallery_unread": "未读",
             "gallery_reading": "阅读中",
             "gallery_status": "阅读状态",
@@ -6650,6 +7154,7 @@ dialog[open] .nh-library-toast {
             "favorite_pending": "正在更新收藏状态",
             "favorite_unknown": "收藏状态未知，点击查询",
             "explore_search": "组合搜索",
+            "explore_submit": "搜索",
             "explore_clear": "清空",
             "explore_exit": "退出",
             "explore_count": "已选 {include} 项 · 排除 {exclude} 项",
@@ -6739,7 +7244,7 @@ dialog[open] .nh-library-toast {
             "preview_inline": "Inline",
             "preview_hover": "Hover",
             "preview_click": "Lightbox",
-            "hint_click": "Use the lower-right button to preview without saving progress. The cover opens details.",
+            "hint_click": "Click the zoom button to preview; click the cover for details. Preview does not save progress.",
             "hint_hover": "Hover to enlarge. Narrow screens and touch devices use inline previews.",
             "hint_inline": "Page through the cover or drag its seek bar.",
             "hint_off": "Keep the original cover link only.",
@@ -6751,11 +7256,11 @@ dialog[open] .nh-library-toast {
             "title": "nHentai Pro Settings",
             "tab_browse": "Browse",
             "tab_reading": "Reading",
-            "grp_reading": "Scroll reader",
+            "tab_blocklist": "Blocklist",
             "tab_translate": "Translate",
             "tab_search": "Search",
-            "tab_blacklist": "Blacklist",
             "tab_data": "Data",
+            "grp_reading": "Scroll reader",
             "grp_browse": "Browsing",
             "lbl_btn": "Show Settings Button",
             "desc_btn": "Show a gear icon in the left navigation menu",
@@ -6773,10 +7278,8 @@ dialog[open] .nh-library-toast {
             "opt_hover_popup_left": "Left Side",
             "lbl_reading_mode": "Enable Scroll Reader",
             "desc_reading_mode": "Show a reading entry on gallery detail pages and open a continuous scroll reader overlay",
-            "lbl_reading_mode_width": "Reader Image Scale",
-            "desc_reading_mode_width": "Set the image display scale in scroll reader mode (%)",
-            "lbl_reading_mode_gap": "Reader Image Gap",
-            "desc_reading_mode_gap": "Set the vertical gap between images in scroll reader mode (px)",
+            "lbl_reading_mode_width": "Image scale",
+            "lbl_reading_mode_gap": "Page gap",
             "lbl_reading_mode_fit": "Reader fit mode",
             "desc_reading_mode_fit": "Fit width: fill the width at the chosen scale. Fit height: show each page fully within one screen",
             "opt_reading_fit_width": "Fit width",
@@ -6818,6 +7321,8 @@ dialog[open] .nh-library-toast {
             "tag_alias_title": "Custom Tag Aliases",
             "tag_alias_hint": "Enter one tag = alias per line, up to 500 entries and 64 characters per alias. Save aliases separately. Save an empty list to clear them.",
             "tag_alias_save": "Save aliases",
+            "tag_alias_unsaved": "Unsaved alias edits — save below or discard draft",
+            "tag_alias_discard": "Discard draft",
             "tag_alias_invalid": "Invalid lines ({lines}). No changes saved.",
             "tag_alias_limit": "Limit of 500 aliases. Remove some entries and try again.",
             "tag_alias_saved": "Aliases saved ({count})",
@@ -6861,7 +7366,41 @@ dialog[open] .nh-library-toast {
             "opt_sugg_auto": "Automatic",
             "opt_sugg_helper": "Use nHentai Pro suggestions only",
             "opt_sugg_off": "Disable Helper Suggestions",
-            "grp_blacklist": "Blacklist Tools",
+            "search_site_blacklist_section": "Site tag blacklist",
+            "blocklist_tab_title": "Blocked galleries",
+            "blocklist_blur_covers": "Blur covers",
+            "blocklist_search_placeholder": "Search title or ID",
+            "blocklist_sort_recent": "Recently blocked",
+            "blocklist_sort_title": "By title",
+            "blocklist_multiselect": "Select",
+            "blocklist_select_page": "Select page",
+            "blocklist_clear_selection": "Clear selection",
+            "blocklist_restore_selected": "Restore selected ({count})",
+            "blocklist_more_actions": "More",
+            "blocklist_reveal_toggle": "Temporarily reveal blocked",
+            "blocklist_export": "Export JSON",
+            "blocklist_import": "Merge import",
+            "blocklist_clear_all": "Clear all",
+            "blocklist_immediate_hint": "Restores and imports take effect immediately",
+            "blocklist_restore": "Restore",
+            "blocklist_detail": "Details ↗",
+            "blocklist_no_cover": "No cover",
+            "blocklist_empty": "No blocked galleries yet",
+            "blocklist_empty_search": "No matching galleries",
+            "blocklist_read_error": "Failed to read blocklist, please retry",
+            "blocklist_retry": "Retry",
+            "blocklist_clear_confirm_title": "Restore all {count} blocked galleries?",
+            "blocklist_clear_confirm_desc": "Includes items outside the current search. This cannot be undone.",
+            "blocklist_clear_confirm_btn": "Confirm clear {count}",
+            "blocklist_prev_page": "Prev",
+            "blocklist_next_page": "Next",
+            "blocklist_page_status": "{page} / {total}",
+            "blocklist_restored_toast": "Restored {count} galleries",
+            "blocklist_cleared_toast": "Removed {count} from the blocklist",
+            "blocklist_import_success": "Merged {count} blocked entries",
+            "blocklist_import_failed": "Failed to import blocklist JSON",
+            "blocklist_write_failed": "Failed to save blocklist",
+            "blocklist_export_failed": "Read error, cannot export blocklist",
             "lbl_dev_panel": "Developer Diagnostics",
             "desc_dev_panel": "Show request, prefetch, and infinite scroll metrics",
             "lbl_meta_cache": "Cache gallery info locally",
@@ -6952,6 +7491,10 @@ dialog[open] .nh-library-toast {
             "btn_settings": "Settings",
             "library_nav": "Reading",
             "library_title": "Reading library",
+            "library_action_start": "Start reading",
+            "library_action_continue": "Continue",
+            "library_action_reopen": "Open reader",
+            "library_action_detail": "View details",
             "library_bookmarks": "Page bookmarks · {count}",
             "library_continue": "Continue",
             "library_later": "Read later",
@@ -7000,9 +7543,13 @@ dialog[open] .nh-library-toast {
             "gallery_preferred": "Preferred tags",
             "gallery_later_error": "Could not load Read later",
             "gallery_filter_count": "{total} loaded · {shown} shown ({blocked} blocked)",
+            "gallery_filter_summary": "{total} loaded · {shown} shown",
             "gallery_filter": "Filters",
             "gallery_block_manage": "Manage blocks",
             "gallery_filter_clear": "Clear",
+            "gallery_reveal_count": "Reveal blocked ({count})",
+            "gallery_manage_blocklist": "Manage blocks",
+            "gallery_clear_filters": "Clear filters",
             "gallery_unread": "Unread",
             "gallery_reading": "Reading",
             "gallery_status": "Reading status",
@@ -7040,6 +7587,7 @@ dialog[open] .nh-library-toast {
             "favorite_pending": "Updating favorite status",
             "favorite_unknown": "Favorite status unknown. Click to check.",
             "explore_search": "Multi-Tag Search",
+            "explore_submit": "Search",
             "explore_clear": "Clear",
             "explore_exit": "Exit",
             "explore_count": "{include} included · {exclude} excluded",
@@ -7749,15 +8297,43 @@ dialog[open] .nh-library-toast {
         // 原生模态框位于浏览器顶层。先走各模块的关闭流程，取消待打开的阅读请求并归还焦点。
         if (typeof PreviewModal !== 'undefined') PreviewModal.close?.();
         if (typeof ReadingLibraryUI !== 'undefined') ReadingLibraryUI.close?.();
-        if (typeof GalleryBlocklist !== 'undefined') GalleryBlocklist.closeManager?.();
         if (typeof ShortcutsHelp !== 'undefined') ShortcutsHelp.close();
         // 仅兜底关闭脚本自己的残留窗口，保留阅读器及站点对话框。
         for (const dialog of document.querySelectorAll?.(
-            'dialog[open]:is(#nh-preview-modal, #nh-library-overlay, #nh-block-manager, #nh-shortcuts-modal)'
+            'dialog[open]:is(#nh-preview-modal, #nh-library-overlay, #nh-shortcuts-modal)'
         ) || []) dialog.close?.();
     }
 
+    let settingsSession = null;
+    const SettingsModal = {
+        open(options = {}) {
+            if (settingsSession) {
+                if (typeof ShortcutsHelp !== 'undefined') ShortcutsHelp.close();
+                if (options.tab) return SettingsModal.switchTab(options.tab);
+                return true;
+            }
+            settingsSession = {
+                draftValues: new Map(), pendingCacheClear: false, pendingKeys: new Set(),
+                scrollPositions: new Map(), blocklistSession: {},
+                // 仅 openManager 新开的会话允许随管理入口关闭，已有设置的草稿始终归用户控制。
+                openedByBlocklistManager: options.tab === 'blocklist' && options.openedByBlocklistManager === true
+            };
+            renderSettingsModal(settingsSession, { tab: options.tab });
+            return true;
+        },
+        close() { settingsSession?.closeModal?.(); },
+        isOpen() { return settingsSession !== null; },
+        getActiveTab() { return settingsSession?.activeTab ?? null; },
+        switchTab(tab) { return settingsSession?.switchTab?.(tab) ?? false; },
+        get openedByBlocklistManager() { return settingsSession?.openedByBlocklistManager === true; }
+    };
+
+    function showSettingsModal(options) {
+        return SettingsModal.open(options);
+    }
+
     function endSettingsSession(session) {
+        settingsSession = null;
         try {
             document.documentElement.classList.remove('nh-settings-open');
             Config.rollbackDraft(session.draftValues);
@@ -7767,17 +8343,12 @@ dialog[open] .nh-library-toast {
         }
     }
 
-    function showSettingsModal({ session, ...options } = {}) {
-        if (!session && document.getElementById('nh-settings-overlay')) {
-            if (typeof ShortcutsHelp !== 'undefined') ShortcutsHelp.close();
-            return;
-        }
+    function renderSettingsModal(session, options) {
         try {
-            if (session) {
+            if (session.closeModal) {
                 session.closeModal({ rebuilding: true });
             } else {
                 // 滚动锁和返回焦点属于整个设置会话，切换语言只替换面板。
-                session = { draftValues: new Map(), pendingCacheClear: false, pendingKeys: new Set() };
                 OverlayScrollLock.acquire('settings');
                 closeTransientDialogs();
                 session.trigger = document.activeElement;
@@ -7792,8 +8363,8 @@ dialog[open] .nh-library-toast {
         }
     }
 
-    // draft：切换界面语言时带上尚未保存的表单值；activeTab：重建后停留的标签页。
-    function mountSettingsModal(session, { draft = null, activeTab = 'browse', apiKeyDraft = '' }) {
+    // 切换界面语言时带上尚未保存的表单值，重建后停留在原标签页。
+    function mountSettingsModal(session, { draft = null, tab = 'browse', apiKeyDraft = '' }) {
         const overlay = document.createElement('div');
         overlay.id = 'nh-settings-overlay';
         const pick = (key) => (draft && key in draft ? draft[key] : Config.get(key));
@@ -7831,7 +8402,10 @@ dialog[open] .nh-library-toast {
         };
 
         const lang = draft?.settingsLanguage ?? getSettingsLanguage();
-        const t = k => getUIText(k, lang);
+        const t = (key, vars) => {
+            const text = getUIText(key, lang);
+            return vars ? text.replace(/\{(\w+)\}/g, (token, name) => vars[name] ?? token) : text;
+        };
         const confirmPersistence = async (...saves) => {
             if ((await Promise.all(saves)).every(Boolean)) return true;
             showToast(t('storage_write_failed'), { type: 'error' });
@@ -7854,7 +8428,7 @@ dialog[open] .nh-library-toast {
             { k: 'artists', l: t('qt_artists') }, { k: 'groups', l: t('qt_groups') }, { k: 'languages', l: t('qt_languages') }, { k: 'pages', l: t('qt_pages') }
         ];
 
-        let qtHtml = '<div class="nh-setting-sub-group nh-setting-sub-group-3">';
+        let qtHtml = '<div class="nh-setting-sub-group">';
         qtKeys.forEach(item => {
             qtHtml += `<label class="nh-setting-sub-item"><input type="checkbox" data-qt-key="${item.k}" ${config.qt[item.k] !== false ? 'checked' : ''}> ${item.l}</label>`;
         });
@@ -7865,10 +8439,12 @@ dialog[open] .nh-library-toast {
             const count = name === 'preload' ? readingPreloadCount(ImageLoader.mobile(), null) : ImageLoader.snapshot().limit;
             return t('reading_auto_' + name).replace('{count}', count);
         };
-        const readingRow = (name, control) => `
+        const readingRow = (name, control, numeric = false) => `
             <div class="nh-setting-item">
                 <div class="nh-setting-content">
-                    <span class="nh-setting-label">${t('reading_mode_' + name)}</span>
+                    ${numeric
+                        ? `<label class="nh-setting-label" for="cfg-reading-mode-${name}">${t('reading_mode_' + name)}</label>`
+                        : `<span class="nh-setting-label">${t('reading_mode_' + name)}</span>`}
                     <div class="nh-info-text">${t('reading_mode_desc_' + name)}</div>
                 </div>
                 ${control}
@@ -7886,7 +8462,7 @@ dialog[open] .nh-library-toast {
                 <input type="number" id="cfg-reading-mode-${name}" class="nh-number-input" min="${min}" max="${max}" step="${step}"
                     value="${pick(key) ?? ''}" placeholder="${name === 'preload' ? autoLabel(name) : ''}">
                 <span class="nh-setting-unit">${unit}</span>
-            </div>`);
+            </div>`, true);
         };
 
         overlay.innerHTML = `
@@ -7904,9 +8480,9 @@ dialog[open] .nh-library-toast {
             <div class="nh-tabs" role="tablist">
                 <button type="button" class="nh-tab-btn active" data-tab="browse" role="tab" aria-selected="true">${t('tab_browse')}</button>
                 <button type="button" class="nh-tab-btn" data-tab="reading" role="tab" aria-selected="false">${t('tab_reading')}</button>
+                <button type="button" class="nh-tab-btn" data-tab="blocklist" role="tab" aria-selected="false">${t('tab_blocklist')}</button>
                 <button type="button" class="nh-tab-btn" data-tab="translate" role="tab" aria-selected="false">${t('tab_translate')}</button>
                 <button type="button" class="nh-tab-btn" data-tab="search" role="tab" aria-selected="false">${t('tab_search')}</button>
-                <button type="button" class="nh-tab-btn" data-tab="blacklist" role="tab" aria-selected="false">${t('tab_blacklist')}</button>
                 <button type="button" class="nh-tab-btn" data-tab="data" role="tab" aria-selected="false">${t('tab_data')}</button>
             </div>
 
@@ -7941,7 +8517,7 @@ dialog[open] .nh-library-toast {
                         <div class="nh-quicktags-label">${t('grp_hover_popup')}</div>
                         <div class="nh-setting-item nh-setting-item-compact">
                             <div class="nh-setting-content">
-                                <span class="nh-setting-label">${t('lbl_hover_popup_scale')}</span>
+                                <label class="nh-setting-label" for="cfg-hover-popup-scale">${t('lbl_hover_popup_scale')}</label>
                                 <div class="nh-info-text">${t('desc_hover_popup_scale')}</div>
                             </div>
                             <div class="nh-setting-control">
@@ -7990,8 +8566,7 @@ dialog[open] .nh-library-toast {
                     ${readingNumber('step', 'readingModeScrollStepPercent', '%')}
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
-                            <span class="nh-setting-label">${t('lbl_reading_mode_width')}</span>
-                            <div class="nh-info-text">${t('desc_reading_mode_width')}</div>
+                            <label class="nh-setting-label" for="cfg-reading-mode-width">${t('lbl_reading_mode_width')}</label>
                         </div>
                         <div class="nh-setting-control">
                             <input type="number" id="cfg-reading-mode-width" class="nh-number-input" min="${ReaderSettings.scale.min}" max="${ReaderSettings.scale.max}" step="1" value="${config.readingModeWidth}">
@@ -8000,8 +8575,7 @@ dialog[open] .nh-library-toast {
                     </div>
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
-                            <span class="nh-setting-label">${t('lbl_reading_mode_gap')}</span>
-                            <div class="nh-info-text">${t('desc_reading_mode_gap')}</div>
+                            <label class="nh-setting-label" for="cfg-reading-mode-gap">${t('lbl_reading_mode_gap')}</label>
                         </div>
                         <div class="nh-setting-control">
                             <input type="number" id="cfg-reading-mode-gap" class="nh-number-input" min="${ReaderSettings.gap.min}" max="${ReaderSettings.gap.max}" step="1" value="${config.readingModeGap}">
@@ -8022,7 +8596,7 @@ dialog[open] .nh-library-toast {
                     </div>
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
-                            <span class="nh-setting-label">${t('lbl_reading_mode_autoscroll_speed')}</span>
+                            <label class="nh-setting-label" for="cfg-reading-mode-autoscroll-speed">${t('lbl_reading_mode_autoscroll_speed')}</label>
                             <div class="nh-info-text">${t('desc_reading_mode_autoscroll_speed')}</div>
                         </div>
                         <div class="nh-setting-control">
@@ -8031,6 +8605,9 @@ dialog[open] .nh-library-toast {
                         </div>
                     </div>
                 </div>
+
+                <!-- Tab: Blocklist -->
+                <div id="tab-blocklist" class="nh-tab-content"></div>
 
                 <!-- Tab: Translate -->
                 <div id="tab-translate" class="nh-tab-content">
@@ -8064,15 +8641,16 @@ dialog[open] .nh-library-toast {
                             </select>
                         </div>
                     </div>
-                    <div class="nh-setting-group-title"><label for="nh-tag-aliases">${t('tag_alias_title')}</label></div>
+                    <div class="nh-setting-group-title"><label for="nh-tag-aliases-input">${t('tag_alias_title')}</label></div>
                     <div class="nh-api-key-card">
                         <div id="nh-tag-alias-hint" class="nh-info-text">${t('tag_alias_hint')}</div>
-                        <textarea id="nh-tag-aliases" rows="4" tabindex="0" spellcheck="false" autocomplete="off"
+                        <textarea id="nh-tag-aliases-input" rows="4" tabindex="0" spellcheck="false" autocomplete="off"
                             aria-describedby="nh-tag-alias-hint nh-tag-alias-message"
                             placeholder="artist:hanput = 汉普特&#10;sole female = 单女主"></textarea>
+                        <div id="nh-tag-alias-message" class="nh-api-key-message" role="status"></div>
                         <div class="nh-api-key-actions">
-                            <button type="button" class="nh-btn nh-btn-secondary" id="nh-tag-alias-save">${t('tag_alias_save')}</button>
-                            <span id="nh-tag-alias-message" class="nh-api-key-message" role="status"></span>
+                            <button type="button" class="nh-btn nh-btn-secondary" id="nh-tag-alias-save" aria-describedby="nh-tag-alias-message">${t('tag_alias_save')}</button>
+                            <button type="button" class="nh-btn nh-btn-secondary" id="nh-tag-alias-discard" hidden>${t('tag_alias_discard')}</button>
                         </div>
                     </div>
                 </div>
@@ -8123,11 +8701,8 @@ dialog[open] .nh-library-toast {
                         <label class="nh-setting-sub-item"><input type="checkbox" id="lf-en" ${config.langFilter.includes('12227') ? 'checked' : ''}> EN</label>
                         <label class="nh-setting-sub-item"><input type="checkbox" id="lf-jp" ${config.langFilter.includes('6346') ? 'checked' : ''}> JP</label>
                     </div>
-                </div>
 
-                <!-- Tab: Blacklist -->
-                <div id="tab-blacklist" class="nh-tab-content">
-                    <div class="nh-setting-group-title">${t('grp_blacklist')}</div>
+                    <div class="nh-setting-group-title">${t('search_site_blacklist_section')}</div>
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
                             <span class="nh-setting-label">${t('lbl_blacklist_hide')}</span>
@@ -8202,7 +8777,7 @@ dialog[open] .nh-library-toast {
                             <span>${t('btn_api_key_test')}: <strong id="cfg-api-key-test-state">${formatApiKeyTestStatus(config.apiKeyTestStatus)}</strong></span>
                         </div>
                         <div class="nh-api-key-actions">
-                            <button class="nh-btn nh-btn-primary" id="nh-api-key-save" type="button">${t('btn_api_key_save')}</button>
+                            <button class="nh-btn nh-btn-secondary" id="nh-api-key-save" type="button">${t('btn_api_key_save')}</button>
                             <button class="nh-btn nh-btn-secondary" id="nh-api-key-test" type="button">${t('btn_api_key_test')}</button>
                             <button class="nh-btn nh-btn-secondary" id="nh-api-key-clear" type="button">${t('btn_api_key_clear')}</button>
                         </div>
@@ -8226,7 +8801,7 @@ dialog[open] .nh-library-toast {
         const leaveFullscreen = () => {
             if (document.fullscreenElement !== host) document.body.appendChild(overlay);
         };
-        let selects, isSaving = false;
+        let selects, blocklistPanel, isSaving = false;
         session.closeModal = closeModal;
         host.appendChild(overlay);
         if (host !== document.body) document.addEventListener('fullscreenchange', leaveFullscreen, { once: true });
@@ -8269,25 +8844,26 @@ dialog[open] .nh-library-toast {
                 if (!isPlainEscape(event)) return;
                 event.preventDefault();
                 event.stopImmediatePropagation?.();
-                if (isSaving || event.repeat) return;
-                if (!selects.keydown(event)) closeModal();
+                if (isSaving || event.repeat || selects.keydown(event)) return;
+                if (session.activeTab === 'blocklist' && blocklistPanel?.cancelConfirm?.() === true) return;
+                closeModal();
                 return;
             }
             if (selects.keydown(event)) return;
             trapModalTab(event, overlay);
             const currentTab = event.target === modal ? modal.querySelector('.nh-tab-btn.active') : event.target;
-            if (currentTab.matches?.('.nh-tab-btn') && ['ArrowRight','ArrowLeft','ArrowUp','ArrowDown'].includes(event.key)) {
+            if (tabs.includes(currentTab) && ['ArrowRight','ArrowLeft','ArrowUp','ArrowDown','Home','End'].includes(event.key)) {
                 event.preventDefault();
                 const delta = ['ArrowRight','ArrowDown'].includes(event.key) ? 1 : -1;
-                const next = tabs[([...tabs].indexOf(currentTab) + delta + tabs.length) % tabs.length];
-                activateTab(next.dataset.tab);
-                next.focus();
-                return;
+                const index = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1
+                    : (tabs.indexOf(currentTab) + delta + tabs.length) % tabs.length;
+                session.switchTab(tabs[index].dataset.tab);
             }
         }
         function closeModal({ rebuilding = false } = {}) {
             if (isSaving || session.closeModal !== closeModal) return;
             session.closeModal = null;
+            session.switchTab = null;
             try {
                 if (typeof ShortcutsHelp !== 'undefined' && ShortcutsHelp.isOpen()) ShortcutsHelp.close();
                 selects?.destroy();
@@ -8295,28 +8871,36 @@ dialog[open] .nh-library-toast {
                 document.removeEventListener('fullscreenchange', leaveFullscreen);
                 document.removeEventListener('keydown', handleModalKeydown);
                 confirmTimers.forEach(clearTimeout);
-                overlay.remove();
+                if (blocklistPanel) Config.onBlocklistBlurChange = null;
+                blocklistPanel?.destroy?.();
             } finally {
+                overlay.remove();
                 if (!rebuilding) endSettingsSession(session);
             }
         }
         document.addEventListener('keydown', handleModalKeydown);
 
         // Tab Switching Logic
-        const tabs = overlay.querySelectorAll('.nh-tab-btn');
+        const tabs = Array.from(overlay.querySelectorAll('.nh-tab-btn'));
         const contents = overlay.querySelectorAll('.nh-tab-content');
         const body = overlay.querySelector('.nh-modal-body');
-        session.scrollPositions ??= new Map();
-        let currentTabName;
+        session.activeTab = null;
         const rememberScroll = () => {
-            if (currentTabName) session.scrollPositions.set(currentTabName, body.scrollTop);
+            if (session.activeTab) session.scrollPositions.set(session.activeTab, body.scrollTop);
         };
-        const activateTab = (name) => {
+        const activateTab = (name, focus = false) => {
+            const target = tabs.find(tab => tab.dataset.tab === name);
+            if (!target) return false;
             selects.close();
-            const target = Array.from(tabs).find(tab => tab.dataset.tab === name);
-            if (!target) return;
+            if (focus) target.focus({ preventScroll: true });
+            target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+            if (session.activeTab === name) return true;
             rememberScroll();
-            currentTabName = name;
+            if (session.activeTab === 'blocklist') {
+                blocklistPanel?.deactivate?.();
+                session.openedByBlocklistManager = false;
+            }
+            session.activeTab = name;
             tabs.forEach(btn => {
                 btn.tabIndex = -1;
                 btn.classList.remove('active');
@@ -8327,10 +8911,23 @@ dialog[open] .nh-library-toast {
             target.tabIndex = 0;
             target.classList.add('active');
             target.setAttribute('aria-selected', 'true');
-            document.getElementById(`tab-${name}`).classList.add('active');
+            const panel = document.getElementById(`tab-${name}`);
+            panel.classList.add('active');
+            if (name === 'blocklist' && typeof BlocklistPanel !== 'undefined') {
+                // 面板随语言重建，检索、排序和选择状态由整个设置会话持有。
+                blocklistPanel ??= BlocklistPanel.mount(panel, {
+                    session: session.blocklistSession, t,
+                    getBlur: () => Config.get('blocklistBlurCovers'),
+                    refreshBlur: () => GMCompat.refreshValues(['user_settings']),
+                    setBlur: enabled => confirmPersistence(Config.set('blocklistBlurCovers', enabled))
+                });
+                Config.onBlocklistBlurChange = blocklistPanel.syncBlur;
+                blocklistPanel.activate();
+            }
             body.scrollTop = session.scrollPositions.get(name) ?? 0;
-            target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+            return true;
         };
+        session.switchTab = name => activateTab(name, true);
 
         tabs.forEach(tab => {
             const panel = overlay.querySelector('#tab-' + tab.dataset.tab);
@@ -8340,7 +8937,7 @@ dialog[open] .nh-library-toast {
             panel.setAttribute('aria-labelledby', tab.id);
             tab.onclick = () => activateTab(tab.dataset.tab);
         });
-        activateTab(activeTab);
+        if (!activateTab(tab)) activateTab('browse');
         modal.focus({ preventScroll: true });
         OverlayScrollLock.ensurePosition();
 
@@ -8415,25 +9012,58 @@ dialog[open] .nh-library-toast {
         };
 
         // 别名单独提交。草稿只属于当前设置会话，不进入 Config 或备份。
-        const aliasInput = document.getElementById('nh-tag-aliases');
+        const aliasInput = document.getElementById('nh-tag-aliases-input');
         const aliasSave = document.getElementById('nh-tag-alias-save');
+        const aliasDiscard = document.getElementById('nh-tag-alias-discard');
         const aliasMessage = document.getElementById('nh-tag-alias-message');
+        let focusAliasAfterRead = false, aliasesReady = false;
+        function setSaving(saving) {
+            isSaving = saving;
+            aliasInput.disabled = aliasDiscard.disabled = saving;
+            aliasSave.disabled = saving || !aliasesReady;
+        }
         const aliasStatus = (message, state = 'failure') => {
             aliasMessage.textContent = message;
             aliasMessage.dataset.state = state;
         };
         function loadAliases() {
             session.aliasBase = TagAliases.getAll();
-            aliasInput.value = TagAliases.formatLines(session.aliasBase);
+            session.aliasOriginal = TagAliases.formatLines(session.aliasBase);
+            aliasInput.value = session.aliasOriginal;
+            delete session.aliasDraft;
+            aliasDiscard.hidden = true;
         }
-        if (session.aliasDraft == null) loadAliases();
-        else aliasInput.value = session.aliasDraft;
+        // 删除全部别名也是草稿。以回填时的文本为准，手动改回原值即可解除保存拦截。
+        function syncAliasDraft() {
+            const dirty = aliasInput.value !== session.aliasOriginal;
+            if (dirty) session.aliasDraft = aliasInput.value;
+            else delete session.aliasDraft;
+            aliasDiscard.hidden = !dirty;
+            if (aliasInput.readOnly) aliasStatus(t('tag_alias_read_failed'));
+            else aliasStatus(dirty ? t('tag_alias_unsaved') : '', dirty ? 'pending' : '');
+            return dirty;
+        }
+        function hasUnsavedAliasDraft() {
+            if (!syncAliasDraft()) return false;
+            activateTab('translate');
+            focusAliasAfterRead = aliasSave.disabled;
+            (aliasSave.disabled ? aliasDiscard : aliasSave).focus();
+            return true;
+        }
         aliasInput.readOnly = false;
-        aliasInput.oninput = () => {
-            session.aliasDraft = aliasInput.value;
-            aliasStatus('', '');
+        if (session.aliasDraft == null) loadAliases();
+        else {
+            aliasInput.value = session.aliasDraft;
+            syncAliasDraft();
+        }
+        aliasInput.oninput = syncAliasDraft;
+        aliasDiscard.onclick = () => {
+            if (isSaving || session.closeModal !== closeModal) return;
+            loadAliases();
+            if (!aliasInput.readOnly) aliasStatus('', '');
+            aliasInput.focus();
         };
-        aliasSave.disabled = true;
+        setSaving(false);
         // GM4 可能还在回读。只回填未编辑的表单，不覆盖输入或重建后的新面板。
         void TagAliases.refresh().catch(() => false).then(ok => {
             if (session.closeModal !== closeModal) return;
@@ -8441,24 +9071,29 @@ dialog[open] .nh-library-toast {
                 aliasInput.readOnly = true;
                 return aliasStatus(t('tag_alias_read_failed'));
             }
-            if (session.aliasDraft == null) loadAliases();
-            aliasSave.disabled = false;
+            if (session.aliasDraft == null && aliasInput.value === session.aliasOriginal) loadAliases();
+            aliasesReady = true;
+            aliasSave.disabled = isSaving;
+            if (focusAliasAfterRead && document.activeElement === aliasDiscard) aliasSave.focus();
         });
         aliasSave.onclick = async () => {
             if (isSaving || aliasSave.disabled || session.closeModal !== closeModal) return;
             const { entries, invalidLines, truncated } = TagAliases.parseLines(aliasInput.value);
-            if (invalidLines.length) return aliasStatus(t('tag_alias_invalid').replace('{lines}', invalidLines.join(', ')));
+            if (invalidLines.length) return aliasStatus(t('tag_alias_invalid', { lines: invalidLines.join(', ') }));
             if (truncated) return aliasStatus(t('tag_alias_limit'));
-            isSaving = aliasSave.disabled = aliasInput.readOnly = true;
+            setSaving(true);
             try {
                 const { ok, count, full } = await TagAliases.setAll(entries, session.aliasBase);
                 if (full) return aliasStatus(t('tag_alias_limit'));
-                if (!ok) return aliasStatus(t('storage_write_failed'));
-                delete session.aliasDraft;
+                if (!ok) {
+                    // 本次拒写已在别名区报告，结束失败批次，避免下次保存设置误报失败。
+                    await GMCompat.flush();
+                    return aliasStatus(t('storage_write_failed'));
+                }
                 loadAliases();
-                aliasStatus(t('tag_alias_saved').replace('{count}', count), 'success');
+                aliasStatus(t('tag_alias_saved', { count }), 'success');
             } finally {
-                isSaving = aliasSave.disabled = aliasInput.readOnly = false;
+                setSaving(false);
             }
         };
 
@@ -8521,8 +9156,8 @@ dialog[open] .nh-library-toast {
         importFileInput.onchange = async () => {
             const file = importFileInput.files?.[0];
             importFileInput.value = '';
-            if (!file || isSaving) return;
-            isSaving = true;
+            if (!file || isSaving || hasUnsavedAliasDraft()) return;
+            setSaving(true);
             setDataMessage('');
             try {
                 let payload;
@@ -8541,17 +9176,23 @@ dialog[open] .nh-library-toast {
                     return;
                 }
                 if (patch.enableMetaPersistentCache === false && !await clearGalleryCache()) return;
-                location.reload();
             } finally {
-                isSaving = false;
+                setSaving(false);
             }
+            if (!hasUnsavedAliasDraft()) location.reload();
         };
 
         armConfirm(document.getElementById('nh-settings-reset'), t('confirm_reset'), async () => {
-            const defaults = pickImportedSettings(DEFAULT_CONFIG);
-            delete defaults.settingsLanguage;
-            if (!await confirmPersistence(Config.setMany(defaults, session.draftValues))) return;
-            location.reload();
+            if (isSaving || hasUnsavedAliasDraft()) return;
+            setSaving(true);
+            try {
+                const defaults = pickImportedSettings(DEFAULT_CONFIG);
+                delete defaults.settingsLanguage;
+                if (!await confirmPersistence(Config.setMany(defaults, session.draftValues))) return;
+            } finally {
+                setSaving(false);
+            }
+            if (!hasUnsavedAliasDraft()) location.reload();
         });
 
         const apiKeyInput = document.getElementById('cfg-api-key');
@@ -8623,13 +9264,11 @@ dialog[open] .nh-library-toast {
         langSwitch.onclick = () => {
             if (isSaving || session.closeModal !== closeModal) return;
             rememberScroll();
-            const nextOptions = {
-                session,
+            renderSettingsModal(session, {
                 draft: { ...readSettingsForm(), settingsLanguage: lang === 'zh' ? 'en' : 'zh' },
-                activeTab: overlay.querySelector('.nh-tab-btn.active')?.dataset.tab || 'browse',
+                tab: session.activeTab,
                 apiKeyDraft: apiKeyInput.value
-            };
-            showSettingsModal(nextOptions);
+            });
         };
 
         const settingsCancel = document.getElementById('nh-settings-cancel');
@@ -8650,15 +9289,15 @@ dialog[open] .nh-library-toast {
         overlay.addEventListener('change', syncSaveLabel);
         syncSaveLabel();
         settingsSave.onclick = async () => {
-            if (isSaving) return;
+            if (isSaving || hasUnsavedAliasDraft()) return;
             const patch = readSettingsForm();
             // 没有改动时不刷新页面，保留无限滚动已加载的内容和滚动位置。
             const edits = Object.keys(patch).filter(key =>
                 (session.draftValues.has(key) && Config.dirty.has(key)) || !isSettingValueEqual(Config.get(key), patch[key]));
-            if (!edits.length && !session.pendingCacheClear) return closeModal();
+            if (!edits.length && !session.pendingCacheClear && !session.pendingKeys.size) return closeModal();
             const shouldClear = !patch.enableMetaPersistentCache
                 && (session.pendingCacheClear || Config.committedSettings.enableMetaPersistentCache !== false);
-            isSaving = true;
+            setSaving(true);
             settingsSave.disabled = settingsCancel.disabled = langSwitch.disabled = true;
             try {
                 if (edits.length) {
@@ -8668,9 +9307,11 @@ dialog[open] .nh-library-toast {
                 }
                 if (shouldClear && !await clearGalleryCache()) return;
             } finally {
-                isSaving = false;
+                setSaving(false);
                 settingsSave.disabled = settingsCancel.disabled = langSwitch.disabled = false;
             }
+            // 保存期间即使有迟到的输入事件，也要保留草稿和已提交设置的刷新任务。
+            if (hasUnsavedAliasDraft()) return;
             const changedKeys = [...session.pendingKeys];
             closeModal();
             if (requiresReload(patch)) {
@@ -10300,7 +10941,7 @@ dialog[open] .nh-library-toast {
             suggestionSnapshot = snapshot;
             if (suppressOfficial) form.classList.add('nh-helper-cn-suggestion-active');
             const box = snapshot.box ??= document.createElement('div');
-            const excludeHint = getSettingsLanguage() === 'en' ? ' (Exclude)' : ' (排除)';
+            const excludeHint = getSettingsLanguage() === 'en' ? '− Exclude' : '− 排除';
             // 默认不预选：Enter 直接搜索，方向键选中后 Enter 才填入。
             items.forEach((item, index) => {
                 const div = document.createElement('div');
@@ -10310,6 +10951,14 @@ dialog[open] .nh-library-toast {
                 div.setAttribute('aria-selected', 'false');
                 if (item.isAlias) renderAliasSuggestion(div, item);
                 else div.innerHTML = item.display;
+                // Worker 和自定义别名均以文本节点开头，单独包裹以便窄屏逐行截断。
+                const name = div.querySelector?.('.content-wrapper')?.firstChild;
+                if (name?.nodeType === 3) {
+                    const label = document.createElement('span');
+                    label.className = 'nh-suggestion-name';
+                    name.replaceWith(label);
+                    label.appendChild(name);
+                }
                 div.dataset.excludeHint = excludeHint;
                 div.addEventListener('pointerdown', e => e.preventDefault());
                 div.onclick = (e) => {
@@ -14993,6 +15642,33 @@ dialog[open] .nh-library-toast {
     // Resolver、RequestQueue、PrefetchManager 与缓存均属于内部 implementation。
     let fallbackRateLimitedUntil = 0;
 
+    function gallerySnapshotId(id) {
+        if (typeof id !== 'string' && typeof id !== 'number') return '';
+        return /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)) ? String(id) : '';
+    }
+
+    function privateGallerySession() {
+        return PageMetaResolver.isPrivateFavorites() ? currentPageSession() : null;
+    }
+
+    function snapshotGallery(id) {
+        if (!id) return null;
+        const session = privateGallerySession();
+        if (session && PageMetaResolver.isPrivateAccessBlocked(session)) return null;
+        // 只读底层 Map，避免批量查看黑名单时改变 LRU 淘汰顺序。详情和列表的字段可以互补。
+        const peek = store => (store?.cache ?? store)?.get(id);
+        let result = null;
+        for (const meta of [peek(cache), peek(partialCache), peek(galleryListMetaCache),
+            peek(PageMetaResolver.getActiveEntry()?.byId)?.meta]) {
+            if (!meta || String(meta.galleryId) !== id) continue;
+            result ??= { id, title: '', cover: '' };
+            if (!result.title && typeof meta.title === 'string') result.title = meta.title;
+            result.cover ||= normalizeBlockThumbnail(meta.thumbnail);
+            if (result.title && result.cover) break;
+        }
+        return result;
+    }
+
     const GalleryMeta = {
         get(id, { priority = 'normal' } = {}) {
             const targetId = String(id || '').trim();
@@ -15043,7 +15719,21 @@ dialog[open] .nh-library-toast {
             return GalleryMetaQueuePolicy.getRateLimitBackoffMs(headers, now, maxDelayMs);
         },
 
-        snapshot() {
+        async readCachedCover(id) {
+            const targetId = gallerySnapshotId(id);
+            if (!targetId || !GalleryMetaStore.isEnabled()) return '';
+            const session = privateGallerySession();
+            if (session && PageMetaResolver.isPrivateAccessBlocked(session)) return '';
+            const generation = GalleryMetaStore.generation;
+            // get 使用只读事务并校验有效期、完整性和作品 ID。等待期间可能清库、切号或离开私人收藏。
+            const meta = await GalleryMetaStore.get(targetId).catch(() => null);
+            if (!meta || generation !== GalleryMetaStore.generation || !GalleryMetaStore.isEnabled()) return '';
+            if (session !== privateGallerySession() || (session && PageMetaResolver.isPrivateAccessBlocked(session))) return '';
+            return normalizeBlockThumbnail(meta.thumbnail);
+        },
+
+        snapshot(id) {
+            if (arguments.length) return snapshotGallery(gallerySnapshotId(id));
             return Object.freeze({
                 queue: Object.freeze({ ...RequestQueue.getStats() }),
                 prefetch: Object.freeze({ ...PrefetchManager.getStats() })
@@ -15851,11 +16541,28 @@ dialog[open] .nh-library-toast {
         const key = 'nh_blocked_galleries_v1';
         const t = galleryUIText;
         const store = createGalleryStore(key, normalize, changed);
+        const subscribers = new Set();
         let revealBlocked = false;
         let route = location.pathname + location.search;
-        let manager, undoToast;
+        let undoToast;
+        let invalidSnapshot = false;
         const has = id => validReadingId(id) && Object.hasOwn(store.get(), id);
         const titleOf = text => typeof text === 'string' ? text.trim().slice(0, 512) : '';
+        const getReadError = () => invalidSnapshot || GMCompat.hasReadError(key);
+
+        // 导入数组内去重、跨标签页合并共用同一规则。旧备份可以补缺图，不能替换较新的标题和时间。
+        function mergeRecord(records, item) {
+            const current = records[item.id];
+            if (!current || item.blockedAt > current.blockedAt) {
+                records[item.id] = current?.cover && !item.cover ? { ...item, cover: current.cover } : item;
+                return true;
+            }
+            if (!current.cover && item.cover) {
+                current.cover = item.cover;
+                return true;
+            }
+            return false;
+        }
 
         function normalize(raw) {
             const records = {};
@@ -15868,14 +16575,31 @@ dialog[open] .nh-library-toast {
                 if (!Array.isArray(raw) && id !== index) continue;
                 const blockedAt = item.blockedAt;
                 if (!Number.isSafeInteger(blockedAt) || blockedAt < 0 || blockedAt > latest) continue;
-                if (!records[id] || blockedAt > records[id].blockedAt) {
-                    records[id] = { id, title: titleOf(item.title), blockedAt };
-                }
+                const record = { id, title: titleOf(item.title), blockedAt };
+                const cover = item.cover && normalizeBlockCover(item.cover);
+                if (cover) record.cover = cover;
+                mergeRecord(records, record);
             }
             return records;
         }
 
+        function list() {
+            return Object.values(store.get()).map(item => ({ ...item, cover: item.cover || '' }));
+        }
+
+        function subscribe(listener) {
+            subscribers.add(listener);
+            return () => subscribers.delete(listener);
+        }
+
+        function notify() {
+            for (const listener of [...subscribers]) {
+                try { listener(); } catch (error) { console.warn('[nHentai Pro] Blocklist listener failed', error); }
+            }
+        }
+
         function changed(previous) {
+            invalidSnapshot = false;
             if (undoToast && !has(undoToast.dataset.id)) undoToast.remove();
             // 同一本可能在热门、最新和追加页重复出现。只重算拉黑状态变化的卡片。
             const affected = getGalleryNodes().filter(gallery => {
@@ -15884,26 +16608,68 @@ dialog[open] .nh-library-toast {
             });
             mountDetail();
             if (affected.length) applyGalleryVisibility(affected);
-            manager?.render();
+            notify();
+        }
+
+        async function restoreTargets(targets, matchTime) {
+            if (!targets.length) return { ok: true, restoredCount: 0 };
+            let restoredCount = 0;
+            const ok = await store.update(records => {
+                // 预演和写前重读可能看到不同版本。每次重放都按当时的记录重新比对、计数。
+                restoredCount = 0;
+                for (const { id, blockedAt } of targets) {
+                    if (!records[id] || (matchTime && records[id].blockedAt !== blockedAt)) continue;
+                    delete records[id];
+                    restoredCount++;
+                }
+                return restoredCount ? records : undefined;
+            });
+            return { ok, restoredCount: ok ? restoredCount : 0 };
         }
 
         function restore(ids) {
-            const targets = (Array.isArray(ids) ? ids : [ids]).filter(validReadingId);
-            if (!targets.length) return Promise.resolve(false);
-            return store.update(records => {
-                for (const id of targets) delete records[id];
-                return records;
-            });
+            const targets = (Array.isArray(ids) ? ids : [ids]).filter(validReadingId).map(id => ({ id }));
+            return restoreTargets(targets, false);
         }
 
-        function block(id, title = '') {
+        function restoreMatching(snapshot) {
+            const targets = (Array.isArray(snapshot) ? snapshot : [])
+                .filter(item => validReadingId(item?.id) && Number.isSafeInteger(item.blockedAt))
+                .map(({ id, blockedAt }) => ({ id, blockedAt }));
+            return restoreTargets(targets, true);
+        }
+
+        function captureCover(id, { gallery, image, thumbnail }) {
+            gallery ??= image?.closest?.('.gallery');
+            const cardId = gallery && getGalleryNodeId(gallery);
+            if (!cardId || cardId === id) {
+                // 存在预览快照时，空字符串也有意义：原图不可用，不能再从已被替换的 img 取图。
+                let cover = gallery && typeof getOriginalCoverUrl === 'function'
+                    ? getOriginalCoverUrl(gallery, id) : undefined;
+                if (cover == null) {
+                    const img = gallery?.querySelector(GALLERY_SELECTORS.coverImage) || image;
+                    if (img) cover = blockCoverFromImage(img);
+                }
+                if (cover) return cover;
+            }
+            if (getCurrentGalleryIdFromLocation() === id) {
+                const img = document.querySelector('#cover img');
+                const cover = img && blockCoverFromImage(img);
+                if (cover) return cover;
+            }
+            const thumb = thumbnail && normalizeBlockThumbnail(thumbnail);
+            if (thumb) return thumb;
+            const cached = typeof GalleryMeta !== 'undefined' && GalleryMeta.snapshot?.(id)?.cover;
+            return cached ? normalizeBlockCover(cached) : '';
+        }
+
+        function block(id, title = '', context = {}) {
             if (!validReadingId(id) || has(id)) return Promise.resolve(false);
             id = String(id);
             const item = { id, title: titleOf(title), blockedAt: Date.now() };
-            const save = store.update(records => {
-                records[id] = item;
-                return records;
-            });
+            const cover = captureCover(id, context);
+            if (cover) item.cover = cover;
+            const save = store.update(records => mergeRecord(records, item) ? records : undefined);
             undoToast?.remove();
             const toast = showToast(t('gallery_block_added', '已拉黑 #{id}', 'Blocked #{id}').replace('{id}', id),
                 { duration: 6000 });
@@ -15912,7 +16678,7 @@ dialog[open] .nh-library-toast {
                 toast.dataset.id = id;
                 toast.appendChild(galleryButton('nh-blacklist-undo', getUIText('quick_blacklist_undo'), () => {
                     toast.remove();
-                    void restore(id);
+                    void restoreMatching([item]);
                 }));
                 save.then(ok => { if (!ok) toast.remove(); });
             }
@@ -15920,19 +16686,47 @@ dialog[open] .nh-library-toast {
         }
 
         async function exportData() {
-            return store.snapshot();
+            try {
+                const records = await store.snapshot();
+                invalidSnapshot = false;
+                return records;
+            } catch (error) {
+                invalidSnapshot = !GMCompat.hasReadError(key);
+                throw error;
+            }
+        }
+
+        async function refresh() {
+            const failed = getReadError();
+            try {
+                await exportData();
+                return true;
+            } catch {
+                return false;
+            } finally {
+                if (failed !== getReadError()) notify();
+            }
+        }
+
+        function parseImport(input) {
+            const data = typeof input === 'string' ? JSON.parse(input) : input;
+            const records = data && Object.hasOwn(data, 'blockedGalleries') ? data.blockedGalleries
+                : data && Object.hasOwn(data, 'items') ? data.items : data;
+            if (!records || typeof records !== 'object') throw new Error('Invalid blocklist');
+            const incoming = normalize(records);
+            // 空备份和全部重复都可以合并 0 条，非空文件至少应有一条有效记录。
+            if (Object.keys(records).length && !Object.keys(incoming).length) throw new Error('Invalid blocklist');
+            return incoming;
         }
 
         async function merge(input) {
-            const incoming = normalize(typeof input === 'string' ? JSON.parse(input) : input);
+            const incoming = parseImport(input);
             if (!Object.keys(incoming).length) return 0;
             let count;
             const ok = await store.update(records => {
                 count = 0;
                 for (const item of Object.values(incoming)) {
-                    if (records[item.id]?.blockedAt >= item.blockedAt) continue;
-                    records[item.id] = item;
-                    count++;
+                    if (mergeRecord(records, item)) count++;
                 }
                 return count ? records : undefined;
             });
@@ -15961,7 +16755,7 @@ dialog[open] .nh-library-toast {
                     const currentId = getGalleryNodeId(gallery);
                     if (!currentId || currentId !== button.dataset.id) return;
                     if (has(currentId)) void restore(currentId);
-                    else void block(currentId, gallery.querySelector('.caption')?.textContent || button.dataset.title);
+                    else void block(currentId, gallery.querySelector('.caption')?.textContent || button.dataset.title, { gallery });
                 });
                 gallery.appendChild(button);
             }
@@ -15989,6 +16783,7 @@ dialog[open] .nh-library-toast {
             const revealed = document.querySelectorAll('.gallery.nh-block-revealed');
             if (revealed.length) applyGalleryVisibility(revealed);
             if (typeof GalleryFilters !== 'undefined') GalleryFilters.syncBar?.();
+            notify();
         }
 
         window.addEventListener('popstate', syncRoute);
@@ -16024,169 +16819,35 @@ dialog[open] .nh-library-toast {
             }
         }
 
+        function isRevealed() {
+            if (revealBlocked) syncRoute();
+            return revealBlocked;
+        }
+
         function setReveal(enabled) {
             syncRoute();
             if (revealBlocked === Boolean(enabled)) return;
             revealBlocked = Boolean(enabled);
             runLanguageFilter();
+            notify();
         }
 
         function openManager() {
-            if (manager) return;
-            store.init();
-            const dialog = document.createElement('dialog');
-            dialog.id = 'nh-block-manager';
-            dialog.setAttribute('aria-labelledby', 'nh-block-heading');
-            const selected = new Set();
-            const pageSize = 100;
-            let limit = pageSize;
+            return SettingsModal.open({ tab: 'blocklist', openedByBlocklistManager: true });
+        }
 
-            const header = document.createElement('header');
-            const heading = document.createElement('strong');
-            heading.id = 'nh-block-heading';
-            const close = galleryButton('nh-block-close', '×', () => dialog.close());
-            close.setAttribute('aria-label', getUIText('reading_mode_dismiss'));
-            header.append(heading, close);
-
-            const tools = document.createElement('div');
-            tools.className = 'nh-block-tools';
-            const search = document.createElement('input');
-            search.type = 'search';
-            search.placeholder = t('gallery_block_search', '搜索标题或 ID', 'Search by title or ID');
-            search.setAttribute('aria-label', search.placeholder);
-            const sort = document.createElement('select');
-            sort.setAttribute('aria-label', t('gallery_block_sort', '排序', 'Sort by'));
-            sort.add(new Option(t('gallery_block_time', '最近拉黑', 'Recently blocked'), 'time'));
-            sort.add(new Option(t('gallery_block_title', '按标题', 'Title'), 'title'));
-            tools.append(search, sort);
-            const list = document.createElement('div');
-            list.className = 'nh-block-list';
-            const footer = document.createElement('footer');
-            const status = document.createElement('div');
-            status.setAttribute('role', 'status');
-            const bulk = galleryButton('nh-block-bulk', '', () => void restore([...selected]));
-            const clear = galleryButton('nh-block-clear', t('gallery_block_clear', '清空', 'Clear all'), () => {
-                if (window.confirm(t('gallery_block_confirm', '确定清空单本黑名单？', 'Clear all blocked galleries?'))) {
-                    void restore(Object.keys(store.get()));
-                }
-            });
-            const download = galleryButton('nh-block-export', t('gallery_block_export', '导出', 'Export'), async () => {
-                let snapshot;
-                try {
-                    snapshot = await exportData();
-                } catch {
-                    status.textContent = getUIText('library_read_failed');
-                    return;
-                }
-                const file = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
-                const link = document.createElement('a');
-                link.download = 'nh-blocked-galleries.json';
-                link.href = URL.createObjectURL(file);
-                link.click();
-                setTimeout(() => URL.revokeObjectURL(link.href), 1000);
-            });
-            const file = document.createElement('input');
-            file.type = 'file';
-            file.accept = '.json,application/json';
-            file.hidden = true;
-            const upload = galleryButton('nh-block-import', t('gallery_block_import', '合并导入', 'Merge import'), () => file.click());
-            file.onchange = async () => {
-                if (!file.files[0]) return;
-                try {
-                    const data = JSON.parse(await file.files[0].text());
-                    if (!Object.keys(normalize(data)).length) throw new Error('No records');
-                    const count = await merge(data);
-                    status.textContent = t('gallery_block_merged', '已合并 {n} 本', 'Merged {n} galleries').replace('{n}', count);
-                } catch {
-                    status.textContent = t('gallery_block_import_error', '导入失败，请检查文件和存储。', 'Import failed. Check the file and storage.');
-                } finally {
-                    file.value = '';
-                }
-            };
-            footer.append(download, upload, file, clear, bulk);
-            dialog.append(header, tools, list, status, footer);
-
-            function updateSelection() {
-                bulk.disabled = !selected.size;
-                bulk.textContent = t('gallery_block_bulk', '恢复所选 ({n})', 'Restore selected ({n})').replace('{n}', selected.size);
+        function closeManager() {
+            // 只关闭由管理按钮新开的会话，保留已有设置中的草稿。
+            if (SettingsModal.openedByBlocklistManager && SettingsModal.getActiveTab() === 'blocklist') {
+                SettingsModal.close();
             }
-
-            function render() {
-                for (const id of selected) if (!has(id)) selected.delete(id);
-                const entries = Object.values(store.get());
-                heading.textContent = t('gallery_block_list', '单本黑名单', 'Blocked galleries') + ' · ' + entries.length;
-                clear.disabled = download.disabled = !entries.length;
-                const query = search.value.trim().toLowerCase().replace(/^#/, '');
-                const matched = entries.filter(item => item.id.includes(query) || item.title.toLowerCase().includes(query));
-                matched.sort(sort.value === 'title'
-                    ? (a, b) => a.title.localeCompare(b.title)
-                    : (a, b) => b.blockedAt - a.blockedAt);
-                const rows = document.createDocumentFragment();
-                for (const item of matched.slice(0, limit)) {
-                    const row = document.createElement('div');
-                    row.className = 'nh-block-item';
-                    const label = document.createElement('label');
-                    const checkbox = document.createElement('input');
-                    checkbox.type = 'checkbox';
-                    checkbox.checked = selected.has(item.id);
-                    checkbox.onchange = () => {
-                        if (checkbox.checked) selected.add(item.id);
-                        else selected.delete(item.id);
-                        updateSelection();
-                    };
-                    const text = document.createElement('span');
-                    text.textContent = '#' + item.id + '  ' + item.title;
-                    text.title = text.textContent;
-                    label.append(checkbox, text);
-                    row.append(label, galleryButton('nh-block-single', t('gallery_restore', '恢复', 'Restore'), () => void restore(item.id)));
-                    rows.appendChild(row);
-                }
-                if (matched.length > limit) {
-                    rows.appendChild(galleryButton('nh-block-more', t('gallery_block_more', '显示更多', 'Show more'), () => {
-                        limit += pageSize;
-                        render();
-                    }));
-                }
-                if (!matched.length) rows.append(t('gallery_block_empty', '没有符合条件的作品', 'No matching galleries'));
-                list.replaceChildren(rows);
-                updateSelection();
-            }
-
-            search.oninput = sort.onchange = () => {
-                limit = pageSize;
-                selected.clear();
-                list.scrollTop = 0;
-                render();
-            };
-            dialog.addEventListener('close', () => {
-                manager = null;
-                dialog.remove();
-                OverlayScrollLock.release('blocklist');
-            }, { once: true });
-            dialog.onclick = event => {
-                if (event.target !== dialog) return;
-                const r = dialog.getBoundingClientRect();
-                if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) dialog.close();
-            };
-            render();
-            document.body.appendChild(dialog);
-            OverlayScrollLock.acquire('blocklist');
-            try {
-                dialog.showModal();
-            } catch (error) {
-                dialog.remove();
-                OverlayScrollLock.release('blocklist');
-                throw error;
-            }
-            manager = { render, close: () => dialog.close() };
-            search.focus({ preventScroll: true });
         }
 
         return {
-            init: store.init, has, block, restore, exportData, merge, apply, syncRoute, mountDetail, openManager,
-            closeManager: () => manager?.close(),
-            get revealBlocked() { return revealBlocked; },
-            setReveal
+            init: store.init, list, count: () => Object.keys(store.get()).length, has, getReadError, refresh, subscribe,
+            block, restore, restoreMatching, exportData, merge, apply, syncRoute, mountDetail, openManager, closeManager,
+            get revealBlocked() { return isRevealed(); },
+            isRevealed, setReveal
         };
     })();
 
@@ -16385,7 +17046,7 @@ dialog[open] .nh-library-toast {
                 const removed = new Set();
                 for (const mutation of mutations) {
                     const target = mutation.target;
-                    if (target.closest?.('#nh-block-manager, #nh-gallery-filters, #nh-toast-root, #nh-reading-overlay')) continue;
+                    if (target.closest?.('#nh-settings-overlay, #nh-gallery-filters, #nh-toast-root, #nh-reading-overlay')) continue;
                     if (mutation.type === 'attributes') {
                         if (target.getAttribute(mutation.attributeName) === mutation.oldValue) continue;
                     } else {
@@ -16427,6 +17088,7 @@ dialog[open] .nh-library-toast {
         let total = 0, shown = 0, blocked = 0;
         function updateCounts(galleries) {
             if (!bar?.root.isConnected) return;
+            const hadBlocked = blocked > 0;
             const hideSite = Config.get('enableFullBlacklistHide');
             for (const gallery of galleries) {
                 const previous = counted.get(gallery);
@@ -16458,10 +17120,10 @@ dialog[open] .nh-library-toast {
                 if (isBlocked) blocked++;
                 if (visible) shown++;
             }
-            const label = t('gallery_filter_count', '已加载 {total} 本 · 显示 {shown} 本（已拉黑 {blocked} 本）',
-                '{total} loaded · {shown} shown ({blocked} blocked)')
-                .replace('{total}', total).replace('{shown}', shown).replace('{blocked}', blocked);
-            if (bar.count.textContent !== label) bar.count.textContent = label;
+            // 最后一本恢复后，临时显示入口随之消失。下次拉黑应当立即隐藏。
+            if (blocked === 0 && GalleryBlocklist.revealBlocked) GalleryBlocklist.setReveal(false);
+            else bar.syncCounts();
+            if (hadBlocked !== (blocked > 0) && typeof BlocklistPanel !== 'undefined') BlocklistPanel.syncReveal();
         }
 
         function field(parent, name, control) {
@@ -16501,15 +17163,16 @@ dialog[open] .nh-library-toast {
             const toggle = galleryButton('nh-filter-toggle', t('gallery_filter', '筛选', 'Filters'), () => {
                 suppressAutoRefill();
                 panel.hidden = !panel.hidden;
-                toggle.setAttribute('aria-expanded', String(!panel.hidden));
+                syncVisibility();
             });
             toggle.setAttribute('aria-controls', panel.id);
-            toggle.setAttribute('aria-expanded', 'false');
             const reveal = galleryButton('nh-filter-reveal', '', () => GalleryBlocklist.setReveal(!GalleryBlocklist.revealBlocked));
-            const manage = galleryButton('nh-filter-manage', t('gallery_block_manage', '管理拉黑', 'Manage blocks'), GalleryBlocklist.openManager);
-            const clear = galleryButton('nh-filter-clear', t('gallery_filter_clear', '清除', 'Clear'), () => {
+            const manage = galleryButton('nh-filter-manage', t('gallery_manage_blocklist', '管理黑名单', 'Manage blocks'),
+                () => GalleryBlocklist.openManager());
+            const clear = galleryButton('nh-filter-clear', t('gallery_clear_filters', '清除筛选', 'Clear filters'), () => {
                 custom.hidden = true;
                 change(defaults);
+                toggle.focus({ preventScroll: true });
             });
             row.append(toggle, chips, count, reveal, manage, clear);
             root.append(row, panel);
@@ -16561,15 +17224,33 @@ dialog[open] .nh-library-toast {
                 'Uses loaded data only. Unknown page counts or tags stay visible.');
             panel.appendChild(note);
 
+            function syncVisibility() {
+                toggle.setAttribute('aria-expanded', String(!panel.hidden));
+                clear.disabled = !chips.childElementCount;
+                clear.hidden = clear.disabled;
+                count.hidden = manage.hidden = panel.hidden && clear.disabled;
+            }
+
+            // 追加、移除和跨标签拉黑只更新计数，不重建用户正在操作的筛选条件。
+            function syncCounts() {
+                const summary = t('gallery_filter_summary', '已加载 {total} 本 · 显示 {shown} 本', '{total} loaded · {shown} shown')
+                    .replace('{total}', total).replace('{shown}', shown);
+                if (count.textContent !== summary) count.textContent = summary;
+                const active = GalleryBlocklist.revealBlocked;
+                const label = active ? t('gallery_hide_again', '恢复隐藏', 'Hide again')
+                    : t('gallery_reveal_count', '临时显示已拉黑 ({count})', 'Reveal blocked ({count})').replace('{count}', blocked);
+                if (reveal.textContent !== label) reveal.textContent = label;
+                const hideReveal = blocked === 0;
+                if (reveal.hidden !== hideReveal) reveal.hidden = hideReveal;
+                if (reveal.getAttribute('aria-pressed') !== String(active)) reveal.setAttribute('aria-pressed', String(active));
+            }
+
             let fingerprint;
             function sync() {
-                const active = GalleryBlocklist.revealBlocked;
-                const next = JSON.stringify([state, preferred.get(), active, quickBlock]);
+                syncCounts();
+                const next = JSON.stringify([state, preferred.get(), quickBlock]);
                 if (next === fingerprint) return;
                 fingerprint = next;
-                reveal.textContent = active ? t('gallery_hide_again', '恢复隐藏', 'Hide again')
-                    : t('gallery_reveal', '临时显示', 'Reveal blocked');
-                reveal.setAttribute('aria-pressed', String(active));
                 quick.checked = quickBlock;
                 reading.value = state.reading;
                 if (![0, 20, 40, 100].includes(state.minPages)) custom.hidden = false;
@@ -16590,11 +17271,12 @@ dialog[open] .nh-library-toast {
                 if (state.minPages) chip('minPages', state.minPages + 'P+');
                 if (state.later) chip('later', laterText);
                 if (state.onlyPreferred) chip('onlyPreferred', onlyText);
-                clear.disabled = !chips.childElementCount;
+                syncVisibility();
             }
-            return { root, count, sync };
+            return { root, sync, syncCounts };
         }
 
+        const detailGroups = new WeakMap();
         function mount() {
             const detail = /^\/g\/\d+/.test(location.pathname);
             const first = !detail && document.querySelector(GALLERY_SELECTORS.listContainer);
@@ -16602,7 +17284,12 @@ dialog[open] .nh-library-toast {
                 cleanup();
                 bar?.root.remove();
                 cardsById.clear();
-                GalleryBlocklist.closeManager();
+                // 只在按钮挂载或换组时读取原站主题。拉黑键只使用尺寸和圆角。
+                const button = detail && document.getElementById('nh-block-detail');
+                if (button && typeof ReadingMode !== 'undefined' && detailGroups.get(button) !== button.parentElement) {
+                    ReadingMode.syncEntryButtonTheme?.(button, button.parentElement);
+                    detailGroups.set(button, button.parentElement);
+                }
                 return;
             }
             preferred.init();
@@ -16621,6 +17308,662 @@ dialog[open] .nh-library-toast {
             syncBar: () => bar?.sync(),
             suppressAutoRefill, isSuppressingAutoRefill, isPassiveNetworkPaused: isSuppressingAutoRefill,
             getState: () => ({ ...state }) };
+    })();
+
+    // 设置只持有面板会话和模糊开关。恢复、导入由单本黑名单独立提交。
+    const BlocklistPanel = (() => {
+        const PAGE_SIZE = 24;
+        let mounted;
+
+        const fallback = {
+            blocklist_tab_title: ['单本黑名单', 'Blocked galleries'],
+            blocklist_blur_covers: ['模糊封面', 'Blur covers'],
+            blocklist_search_placeholder: ['搜索标题或 ID', 'Search title or ID'],
+            blocklist_sort_recent: ['最近拉黑', 'Recently blocked'],
+            blocklist_sort_title: ['按标题', 'Title'],
+            blocklist_multiselect: ['多选', 'Select'],
+            blocklist_select_page: ['全选本页', 'Select page'],
+            blocklist_clear_selection: ['取消选择', 'Deselect all'],
+            blocklist_restore_selected: ['恢复所选 ({count})', 'Restore selected ({count})'],
+            blocklist_more_actions: ['更多操作', 'More actions'],
+            blocklist_reveal_toggle: ['临时显示已拉黑', 'Temporarily show blocked galleries'],
+            blocklist_export: ['导出 JSON', 'Export JSON'],
+            blocklist_import: ['合并导入', 'Merge import'],
+            blocklist_clear_all: ['清空全部', 'Clear all'],
+            blocklist_immediate_hint: ['恢复和导入会立即生效', 'Restores and imports take effect immediately'],
+            blocklist_restore: ['恢复', 'Restore'],
+            blocklist_detail: ['详情', 'Details'],
+            blocklist_no_cover: ['暂无封面', 'No cover'],
+            blocklist_empty: ['还没有拉黑任何作品', 'No galleries blocked yet'],
+            blocklist_empty_search: ['没有匹配的作品', 'No matching galleries'],
+            blocklist_read_error: ['读取失败，请重试', 'Could not read the blocklist. Try again.'],
+            blocklist_retry: ['重试', 'Retry'],
+            blocklist_clear_confirm_title: ['确定恢复全部 {count} 本作品？', 'Restore all {count} galleries?'],
+            blocklist_clear_confirm_desc: ['包括当前搜索结果之外的作品，此操作无法撤销。', 'This includes galleries outside your search. This cannot be undone.'],
+            blocklist_clear_confirm_btn: ['确认清空 {count} 本', 'Clear {count} galleries'],
+            blocklist_prev_page: ['上一页', 'Previous'],
+            blocklist_next_page: ['下一页', 'Next'],
+            blocklist_page_status: ['{page} / {total}', '{page} / {total}'],
+            blocklist_restored_toast: ['已恢复 {count} 本作品', 'Restored {count}'],
+            blocklist_cleared_toast: ['已从黑名单恢复 {count} 本作品', 'Removed {count} from the blocklist'],
+            blocklist_import_success: ['已合并 {count} 本作品', 'Merged {count}'],
+            blocklist_import_failed: ['导入失败，请检查文件和存储。', 'Import failed. Check the file and storage.'],
+            blocklist_write_failed: ['保存失败，请重试', 'Could not save. Try again.'],
+            blocklist_export_failed: ['导出失败，请重试', 'Export failed. Try again.']
+        };
+
+        function element(tag, className, text) {
+            const node = document.createElement(tag);
+            if (className) node.className = className;
+            if (text != null) node.textContent = text;
+            return node;
+        }
+
+        function scrollParent(root) {
+            const body = root.closest('.nh-modal-body');
+            if (body) return body;
+            for (let el = root; el; el = el.parentElement) {
+                if (/^(auto|scroll)$/.test(getComputedStyle(el).overflowY)) return el;
+            }
+            return document.scrollingElement;
+        }
+
+        // 只读宿主页已经加载好的封面，不复制原节点的 srcset、事件或预览状态。
+        function documentCover(id) {
+            for (const img of document.querySelectorAll('a[href*="/g/' + id + '"] img, #cover img')) {
+                if (!img.complete || !img.naturalWidth || img.closest('.nh-block-panel, .is-previewing')) continue;
+                const href = img.closest('#cover') ? location.href : img.closest('a').getAttribute('href');
+                let url;
+                try { url = new URL(href, location.origin); } catch { continue; }
+                if (url.origin !== location.origin || url.pathname.replace(/\/$/, '') !== '/g/' + id) continue;
+                // 第一张内页也可能已替换封面，但尚未带上 is-previewing。
+                const gallery = img.closest('.gallery');
+                const original = gallery && typeof getOriginalCoverUrl === 'function'
+                    ? getOriginalCoverUrl(gallery, id) : undefined;
+                const src = normalizeBlockCover(original ?? (img.currentSrc || img.src));
+                if (src) return src;
+            }
+            return '';
+        }
+
+        function coverQueue(session, scroller) {
+            // 只记本次设置会话里加载失败的具体地址。缓存命中不能绕过下次的有效期和隐私检查。
+            const failedCovers = session.failedCovers ??= new Set();
+            const pending = new Set();
+            const loading = new Set();
+            let generation = 0, observer, wake;
+
+            function stop() {
+                generation++;
+                observer?.disconnect();
+                clearTimeout(wake);
+                pending.clear();
+                for (const image of loading) {
+                    image.onload = image.onerror = null;
+                    image.removeAttribute('src');
+                }
+                loading.clear();
+            }
+
+            function watch(cards) {
+                if (!cards.size) return;
+                const version = generation;
+                let running = 0;
+
+                function pump() {
+                    if (version !== generation) return;
+                    clearTimeout(wake);
+                    const limit = innerWidth <= 768 || matchMedia('(pointer: coarse)').matches ? 1 : 2;
+                    while (pending.size && running < limit) {
+                        const wait = GalleryMeta.getRateLimitRemainingMs();
+                        if (wait > 0) {
+                            wake = setTimeout(pump, wait + 20);
+                            return;
+                        }
+                        const job = pending.values().next().value;
+                        pending.delete(job);
+                        observer?.unobserve(job.card);
+                        running++;
+                        void load(job);
+                    }
+                }
+
+                async function load(job) {
+                    const { id, cover } = job.item;
+                    let src;
+                    const finish = () => {
+                        running--;
+                        pump();
+                    };
+                    try {
+                        src = normalizeBlockCover(cover) || documentCover(id)
+                            || normalizeBlockCover(GalleryMeta.snapshot(id)?.cover)
+                            || normalizeBlockCover(await GalleryMeta.readCachedCover(id));
+                    } catch {
+                        // 本地缓存不可用时保留占位，不转向详情接口。
+                        src = '';
+                    }
+                    if (version !== generation) return;
+                    const key = id + '\0' + src;
+                    if (!src || failedCovers.has(key)) return finish();
+                    // 异步查缓存期间，宿主页可能刚进入限流。
+                    if (GalleryMeta.getRateLimitRemainingMs() > 0) {
+                        pending.add(job);
+                        return finish();
+                    }
+                    const image = element('img');
+                    image.alt = '';
+                    image.decoding = 'async';
+                    image.fetchPriority = 'low';
+                    loading.add(image);
+                    const settle = ok => {
+                        if (version !== generation || !loading.delete(image)) return;
+                        image.onload = image.onerror = null;
+                        if (ok) job.frame.replaceChildren(image);
+                        else failedCovers.add(key);
+                        finish();
+                    };
+                    image.onload = () => settle(true);
+                    image.onerror = () => settle(false);
+                    image.src = src;
+                    if (image.complete && image.naturalWidth) settle(true);
+                }
+
+                if (typeof IntersectionObserver !== 'undefined') {
+                    observer = new IntersectionObserver(entries => {
+                        if (version !== generation) return;
+                        for (const { target, isIntersecting } of entries) {
+                            const job = cards.get(target);
+                            if (isIntersecting) pending.add(job);
+                            else pending.delete(job);
+                        }
+                        pump();
+                    }, { root: scroller });
+                }
+                for (const job of cards.values()) {
+                    if (job.frame.querySelector('img')) continue;
+                    if (observer) observer.observe(job.card);
+                    else pending.add(job);
+                }
+                pump();
+            }
+            return { watch, stop };
+        }
+
+        function mount(root, { session = {}, t, getBlur, refreshBlur, setBlur }) {
+            mounted?.destroy();
+            Styles.appendStyleText('feature-blocklist', blocklistCss);
+            session.query ??= '';
+            session.sort ??= 'recent';
+            session.page ??= 1;
+            session.scrollTop ??= 0;
+            session.moreOpen ??= false;
+            session.multiSelect ??= false;
+            const selected = session.selectedIds ??= new Set();
+            const sample = t('blocklist_restore', {});
+            const en = sample && sample !== 'blocklist_restore' ? !/[\u3400-\u9fff]/.test(sample)
+                : typeof getSettingsLanguage === 'function' && getSettingsLanguage() === 'en';
+            const locale = en ? 'en-US' : 'zh-CN';
+            const dates = new Intl.DateTimeFormat(locale, { dateStyle: 'short' });
+            // 切换设置语言不应改变当前页的排序和勾选位置。
+            const titles = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+            function tr(key, vars = {}) {
+                const value = t(key, vars);
+                const text = value && value !== key ? value : fallback[key][en ? 1 : 0];
+                return text.replace(/\{(\w+)\}/g, (token, name) => vars[name] ?? token);
+            }
+
+            const scroller = scrollParent(root);
+            const covers = coverQueue(session, scroller);
+            const events = new AbortController();
+            const on = (node, type, callback) => node.addEventListener(type, callback, { signal: events.signal });
+            let active = false, reading = false, readFailed = false, busy = false;
+            let composing = false, searchTimer, snapshot;
+            let cards = new Map();
+
+            function button(name, label, action) {
+                const node = element('button', 'nh-block-' + name, label);
+                node.type = 'button';
+                if (action) on(node, 'click', action);
+                return node;
+            }
+
+            function toggle(name, title, checked, change) {
+                const label = element('label', 'nh-block-switch nh-block-' + name, title);
+                const track = element('span', 'nh-switch');
+                const input = element('input');
+                input.type = 'checkbox';
+                input.setAttribute('role', 'switch');
+                input.checked = checked;
+                on(input, 'change', () => change(input.checked));
+                track.append(input, element('span', 'nh-slider'));
+                label.append(track);
+                return { label, input };
+            }
+
+            root.classList.add('nh-block-panel');
+            const head = element('div', 'nh-block-head');
+            const heading = element('h4', 'nh-block-heading');
+            const blur = toggle('blur', tr('blocklist_blur_covers'), getBlur(), async enabled => {
+                try {
+                    await setBlur(enabled);
+                } finally {
+                    syncBlur();
+                }
+            });
+            function syncBlur() {
+                if (events.signal.aborted) return;
+                blur.input.checked = getBlur();
+                root.classList.toggle('is-cover-blurred', blur.input.checked);
+            }
+            function syncVisibleBlur() {
+                if (!document.hidden) syncBlur();
+            }
+            head.append(heading, blur.label);
+
+            const tools = element('div', 'nh-block-toolbar');
+            const search = element('input', 'nh-block-search');
+            search.type = 'search';
+            search.placeholder = tr('blocklist_search_placeholder');
+            search.setAttribute('aria-label', search.placeholder);
+            search.value = session.query;
+            const sort = element('select', 'nh-block-sort');
+            sort.setAttribute('aria-label', en ? 'Sort by' : '排序');
+            sort.add(new Option(tr('blocklist_sort_recent'), 'recent'));
+            sort.add(new Option(tr('blocklist_sort_title'), 'title'));
+            sort.value = session.sort;
+            const multi = button('multi', tr('blocklist_multiselect'), () => {
+                session.multiSelect = !session.multiSelect;
+                if (!session.multiSelect) selected.clear();
+                syncSelection();
+            });
+            const more = button('more', tr('blocklist_more_actions').replace(/\s*[⌄▾]$/, ''), () => {
+                session.moreOpen = !session.moreOpen;
+                cancelConfirm();
+                syncMore();
+            });
+            tools.append(search, sort, multi, more);
+
+            const batch = element('div', 'nh-block-batch');
+            const selectPage = button('select-page', tr('blocklist_select_page'), () => {
+                for (const { item } of cards.values()) selected.add(item.id);
+                syncSelection();
+            });
+            const deselect = button('deselect', tr('blocklist_clear_selection'), () => {
+                selected.clear();
+                syncSelection();
+            });
+            const bulk = button('bulk', '', () => restore([...selected]));
+            batch.append(selectPage, deselect, bulk);
+
+            const actions = element('div', 'nh-block-actions');
+            actions.id = 'nh-block-actions';
+            more.setAttribute('aria-controls', actions.id);
+            const reveal = toggle('reveal', tr('blocklist_reveal_toggle'), GalleryBlocklist.isRevealed(),
+                enabled => GalleryBlocklist.setReveal(enabled));
+            function syncReveal() {
+                reveal.input.disabled = !document.querySelector('.gallery.nh-gallery-blocked');
+                reveal.input.checked = GalleryBlocklist.isRevealed();
+            }
+            const file = element('input');
+            file.type = 'file';
+            file.accept = '.json,application/json';
+            file.hidden = true;
+            const download = button('export', tr('blocklist_export'), exportJson);
+            const upload = button('import', tr('blocklist_import'), () => file.click());
+            const clear = button('clear', tr('blocklist_clear_all'), askClear);
+            actions.append(reveal.label, download, upload, file, clear);
+            function syncMore() {
+                actions.hidden = !session.moreOpen;
+                more.setAttribute('aria-expanded', String(session.moreOpen));
+                if (session.moreOpen) syncReveal();
+            }
+
+            const confirm = element('div', 'nh-block-confirm');
+            confirm.hidden = true;
+            const question = element('strong');
+            const description = element('div', '', tr('blocklist_clear_confirm_desc'));
+            question.id = 'nh-block-clear-question';
+            description.id = 'nh-block-clear-desc';
+            confirm.setAttribute('role', 'group');
+            confirm.setAttribute('aria-labelledby', question.id);
+            const cancel = button('cancel', en ? 'Cancel' : '取消', cancelConfirm);
+            cancel.setAttribute('aria-describedby', description.id);
+            const accept = button('accept', '', () => {
+                if (!snapshot) return;
+                const targets = snapshot;
+                cancelConfirm();
+                void commit(() => GalleryBlocklist.restoreMatching(targets), 'blocklist_cleared_toast');
+            });
+            confirm.append(question, description, cancel, accept);
+
+            function askClear() {
+                if (!active || snapshot || busy || reading || readFailed) return;
+                snapshot = GalleryBlocklist.list().map(({ id, blockedAt }) => ({ id, blockedAt }));
+                const vars = { count: snapshot.length };
+                question.textContent = tr('blocklist_clear_confirm_title', vars);
+                accept.textContent = tr('blocklist_clear_confirm_btn', vars);
+                confirm.hidden = false;
+                cancel.focus();
+            }
+
+            function cancelConfirm() {
+                if (!snapshot) return false;
+                snapshot = null;
+                if (active && confirm.contains(document.activeElement)) clear.focus({ preventScroll: true });
+                confirm.hidden = true;
+                return true;
+            }
+
+            const info = element('div', 'nh-block-info');
+            const summary = element('span', 'nh-block-summary');
+            summary.setAttribute('role', 'status');
+            info.append(element('span', '', tr('blocklist_immediate_hint')), summary);
+            const grid = element('div', 'nh-block-grid');
+            const empty = element('div', 'nh-block-empty');
+            const message = element('span');
+            message.setAttribute('role', 'status');
+            const retry = button('retry', tr('blocklist_retry'), refresh);
+            empty.append(message, retry);
+            const pager = element('div', 'nh-block-pager');
+            const prev = button('prev', tr('blocklist_prev_page').replace(/^‹\s*/, ''), () => go(session.page - 1));
+            const next = button('next', tr('blocklist_next_page').replace(/\s*›$/, ''), () => go(session.page + 1));
+            const status = element('span', 'nh-block-page-status');
+            const jump = element('input', 'nh-block-jump');
+            jump.type = 'number';
+            jump.inputMode = 'numeric';
+            jump.min = '1';
+            jump.placeholder = en ? 'Page' : '页码';
+            jump.setAttribute('aria-label', en ? 'Go to page' : '跳转到页码');
+            pager.append(prev, status, next, jump);
+            syncMore();
+            empty.hidden = pager.hidden = batch.hidden = true;
+            root.replaceChildren(head, tools, batch, actions, confirm, info, grid, empty, pager);
+
+            function makeCard(item, previous) {
+                const { id, title, blockedAt } = item;
+                const name = title || '#' + id;
+                const card = element('article', 'nh-block-card');
+                card.dataset.id = id;
+                const href = new URL('/g/' + id + '/', location.origin).href;
+                function link(cls, label) {
+                    const a = element('a', 'nh-block-' + cls, label);
+                    a.href = href;
+                    a.target = '_blank';
+                    a.rel = 'noopener noreferrer';
+                    a.setAttribute('data-sveltekit-preload-data', 'off');
+                    return a;
+                }
+                const art = element('div', 'nh-block-art');
+                const frame = link('cover');
+                frame.setAttribute('aria-label', name);
+                // 仅复用记录自带的封面。来自宿主页、快照或 IndexedDB 的图片需要重新校验。
+                const image = item.cover && previous?.item.cover === item.cover && previous.frame.querySelector('img');
+                if (image) frame.append(image);
+                else frame.append(element('strong', '', '#' + id), element('span', '', tr('blocklist_no_cover')));
+                const pick = element('label', 'nh-block-pick');
+                const checkbox = element('input');
+                checkbox.type = 'checkbox';
+                checkbox.setAttribute('aria-label', name);
+                pick.append(checkbox);
+                art.append(frame, pick);
+                const caption = link('title', name);
+                caption.title = name;
+                const meta = element('div', 'nh-block-meta');
+                meta.append(element('span', '', '#' + id), element('span', '', dates.format(blockedAt)));
+                const row = element('div', 'nh-block-row');
+                const single = button('restore', tr('blocklist_restore'));
+                single.setAttribute('aria-label', tr('blocklist_restore') + ' ' + name);
+                row.append(single, link('detail', tr('blocklist_detail').replace(/\s*↗$/, '')));
+                card.append(art, caption, meta, row);
+                cards.set(card, { card, item, frame, pick, checkbox, single });
+                return card;
+            }
+
+            function syncSelection() {
+                multi.setAttribute('aria-pressed', String(session.multiSelect));
+                batch.hidden = !session.multiSelect;
+                selectPage.disabled = !cards.size;
+                deselect.disabled = !selected.size;
+                bulk.disabled = busy || readFailed || !selected.size;
+                bulk.textContent = tr('blocklist_restore_selected', { count: selected.size });
+                for (const { card, item, pick, checkbox, single } of cards.values()) {
+                    pick.hidden = !session.multiSelect;
+                    checkbox.checked = selected.has(item.id);
+                    card.classList.toggle('is-selected', session.multiSelect && checkbox.checked);
+                    single.disabled = busy;
+                }
+            }
+
+            function render() {
+                if (!active || reading) return;
+                syncBlur();
+                syncReveal();
+                covers.stop();
+                readFailed = !!GalleryBlocklist.getReadError() || readFailed;
+                if (readFailed) cancelConfirm();
+                const records = readFailed ? [] : GalleryBlocklist.list();
+                const total = records.length;
+                const label = tr('blocklist_tab_title', { count: total });
+                heading.textContent = readFailed || label.includes(String(total)) ? label : label + ' · ' + total;
+                clear.disabled = download.disabled = busy || !total;
+                upload.disabled = busy || readFailed;
+                if (!readFailed) {
+                    for (const id of selected) if (!GalleryBlocklist.has(id)) selected.delete(id);
+                }
+
+                const query = session.query.trim().toLowerCase();
+                const idQuery = query.replace(/^#(?=\d)/, '');
+                const matches = records.filter(item => !query || String(item.id).includes(idQuery)
+                    || item.title?.toLowerCase().includes(query));
+                matches.sort(session.sort === 'title'
+                    ? (a, b) => titles.compare(a.title || '', b.title || '')
+                    : (a, b) => b.blockedAt - a.blockedAt);
+                const count = matches.length;
+                const pages = Math.max(1, Math.ceil(count / PAGE_SIZE));
+                const page = session.page = Math.max(1, Math.min(session.page, pages));
+                const offset = (page - 1) * PAGE_SIZE;
+                const previous = new Map([...cards.values()].map(job => [job.item.id, job]));
+                cards = new Map();
+                grid.replaceChildren(...matches.slice(offset, offset + PAGE_SIZE).map(item => makeCard(item, previous.get(item.id))));
+                grid.hidden = false;
+                syncSelection();
+                empty.hidden = !!count;
+                retry.hidden = !readFailed;
+                message.textContent = count ? '' : tr(readFailed ? 'blocklist_read_error'
+                    : total ? 'blocklist_empty_search' : 'blocklist_empty');
+                summary.textContent = readFailed ? '' : en ? count + (count === 1 ? ' result' : ' results') : '共 ' + count + ' 本';
+                pager.hidden = !count;
+                prev.disabled = page === 1;
+                next.disabled = page === pages;
+                status.textContent = tr('blocklist_page_status', { page, total: pages });
+                jump.hidden = pages <= 2;
+                jump.max = String(pages);
+                jump.value = '';
+                scroller.scrollTop = session.scrollTop;
+                covers.watch(cards);
+            }
+
+            function go(page) {
+                if (!Number.isSafeInteger(page)) return;
+                session.page = page;
+                session.scrollTop = 0;
+                render();
+                grid.querySelector('.nh-block-cover')?.focus({ preventScroll: true });
+            }
+            on(jump, 'change', () => go(jump.valueAsNumber));
+            on(jump, 'keydown', event => {
+                if (event.key === 'Enter') {
+                    event.preventDefault();
+                    go(jump.valueAsNumber);
+                }
+            });
+            on(scroller, 'scroll', () => {
+                if (active && !reading) session.scrollTop = scroller.scrollTop;
+            });
+            function searchChanged(event) {
+                cancelConfirm();
+                clearTimeout(searchTimer);
+                if (composing || event.isComposing) return;
+                searchTimer = setTimeout(() => {
+                    session.query = search.value;
+                    session.page = 1;
+                    session.scrollTop = 0;
+                    render();
+                }, 120);
+            }
+            on(search, 'compositionstart', event => { composing = true; searchChanged(event); });
+            on(search, 'compositionend', event => { composing = false; searchChanged(event); });
+            on(search, 'input', searchChanged);
+            on(sort, 'change', () => {
+                session.sort = sort.value;
+                session.page = 1;
+                session.scrollTop = 0;
+                render();
+            });
+            on(grid, 'change', event => {
+                const job = cards.get(event.target.closest('.nh-block-card'));
+                if (!job || event.target !== job.checkbox) return;
+                if (job.checkbox.checked) selected.add(job.item.id);
+                else selected.delete(job.item.id);
+                syncSelection();
+            });
+            on(grid, 'click', event => {
+                const job = cards.get(event.target.closest('.nh-block-card'));
+                if (job && event.target === job.single) restore([job.item.id], [...cards.keys()].indexOf(job.card));
+            });
+
+            async function exportJson() {
+                try {
+                    const data = await GalleryBlocklist.exportData();
+                    if (events.signal.aborted) return;
+                    const link = element('a');
+                    link.download = 'nh-blocked-galleries.json';
+                    link.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+                    try { link.click(); } finally { setTimeout(() => URL.revokeObjectURL(link.href), 1000); }
+                } catch {
+                    if (active) showToast(tr('blocklist_export_failed'), { type: 'error' });
+                }
+            }
+
+            on(file, 'change', () => {
+                const input = file.files?.[0];
+                file.value = '';
+                if (!input) return;
+                void commit(async () => {
+                    const data = JSON.parse(await input.text());
+                    if (events.signal.aborted || !data || typeof data !== 'object' || !Object.keys(data).length) return false;
+                    return GalleryBlocklist.merge(data);
+                }, 'blocklist_import_success', 'blocklist_import_failed');
+            });
+
+            function restore(ids, index) {
+                void commit(() => GalleryBlocklist.restore(ids), 'blocklist_restored_toast', 'blocklist_write_failed', index);
+            }
+
+            async function commit(write, success, failure = 'blocklist_write_failed', index) {
+                if (!active || busy || reading || readFailed) return;
+                cancelConfirm();
+                const focused = document.activeElement;
+                busy = clear.disabled = download.disabled = upload.disabled = true;
+                syncSelection();
+                let result;
+                try {
+                    result = await write();
+                } catch {
+                    result = false;
+                }
+                busy = false;
+                if (!active) return;
+                // 合并返回写入条数，恢复返回实际匹配的数量（可能同时有其他标签页写入）。
+                const ok = typeof result === 'number' || result?.ok === true;
+                const count = typeof result === 'number' ? result : result?.restoredCount ?? 0;
+                session.scrollTop = scroller.scrollTop;
+                render();
+                if (index != null && (focused === document.activeElement || document.activeElement === document.body)) {
+                    const neighbor = grid.children[Math.min(index, cards.size - 1)];
+                    (cards.get(neighbor)?.single || search).focus({ preventScroll: true });
+                }
+                showToast(tr(ok ? success : failure, { count }), { type: ok ? 'info' : 'error' });
+            }
+
+            async function refresh() {
+                if (reading || !active) return;
+                reading = retry.disabled = true;
+                try {
+                    const [ok] = await Promise.all([GalleryBlocklist.refresh(), refreshBlur?.()]);
+                    readFailed = ok === false;
+                } catch {
+                    readFailed = true;
+                }
+                reading = retry.disabled = false;
+                render();
+            }
+
+            const unsubscribe = GalleryBlocklist.subscribe(() => {
+                if (!active || busy || reading) return;
+                readFailed = false;
+                session.scrollTop = scroller.scrollTop;
+                render();
+            });
+
+            function activate() {
+                if (events.signal.aborted) return;
+                syncBlur();
+                syncReveal();
+                if (active) return;
+                active = true;
+                // 同步 GM 可能没有变更通知，getBlur() 会单独回读模糊偏好。
+                window.addEventListener('focus', syncBlur);
+                document.addEventListener('visibilitychange', syncVisibleBlur);
+                return refresh();
+            }
+
+            function deactivate() {
+                if (!active) return;
+                active = false;
+                window.removeEventListener('focus', syncBlur);
+                document.removeEventListener('visibilitychange', syncVisibleBlur);
+                if (!reading && root.getClientRects().length) session.scrollTop = scroller.scrollTop;
+                clearTimeout(searchTimer);
+                composing = false;
+                if (session.query !== search.value) {
+                    session.query = search.value;
+                    session.page = 1;
+                    session.scrollTop = 0;
+                }
+                cancelConfirm();
+                covers.stop();
+                // 下次激活等模糊偏好回读后再显示网格，避免旧图在 GM4 回读期间短暂露出。
+                grid.hidden = true;
+                for (const { item, frame } of cards.values()) {
+                    if (!item.cover) frame.querySelector('img')?.remove();
+                }
+            }
+
+            function destroy() {
+                if (events.signal.aborted) return;
+                deactivate();
+                events.abort();
+                unsubscribe();
+                cards.clear();
+                root.replaceChildren();
+                root.classList.remove('nh-block-panel', 'is-cover-blurred');
+                mounted = null;
+            }
+
+            mounted = { activate, deactivate, destroy, cancelConfirm, syncBlur, syncReveal };
+            return mounted;
+        }
+
+        return {
+            mount,
+            activate: () => mounted?.activate(),
+            deactivate: () => mounted?.deactivate(),
+            syncReveal: () => mounted?.syncReveal(),
+            destroy: () => mounted?.destroy(),
+            cancelConfirm: () => mounted?.cancelConfirm() ?? false
+        };
     })();
 
     // 私人状态只存于当前账号的内存作用域，绝不合并到 GalleryMeta。
@@ -16977,11 +18320,11 @@ dialog[open] .nh-library-toast {
             let active = false;
             const bar = document.createElement('div');
             bar.className = 'nh-explore-bar';
-            const searchLabel = label('explore_search', '组合搜索', 'Multi-Tag Search');
-            const start = action('nh-explore-start', searchLabel, () => setMode(true));
+            const start = action('nh-explore-start', label('explore_search', '组合搜索', 'Multi-Tag Search'), () => setMode(true));
             const count = document.createElement('span');
+            count.className = 'nh-explore-count';
             count.setAttribute('aria-live', 'polite');
-            const search = action('nh-explore-search', searchLabel, () => {
+            const search = action('nh-explore-search', label('explore_submit', '搜索', 'Search'), () => {
                 if (active && chosen.size && galleryId === getCurrentGalleryIdFromLocation()) {
                     location.assign('/search/?q=' + encodeURIComponent(buildQuery(chosen.values())));
                 }
@@ -16990,11 +18333,15 @@ dialog[open] .nh-library-toast {
                 chosen.clear();
                 render();
             });
-            const exit = action('nh-explore-exit', label('explore_exit', '退出', 'Exit'), () => setMode(false));
+            const exit = action('nh-explore-exit', label('explore_exit', '退出', 'Exit'), () => {
+                setMode(false);
+                start.focus({ preventScroll: true });
+            });
             bar.append(start, count, search, clear, exit);
             tags.prepend(bar);
 
             function render() {
+                tags.classList.toggle('nh-exploring', active);
                 start.hidden = active;
                 for (const node of [count, search, clear, exit]) node.hidden = !active;
                 if (active) {
@@ -17079,6 +18426,8 @@ dialog[open] .nh-library-toast {
             let hide = false, highlight = false;
             const bar = document.createElement('div');
             bar.className = 'nh-related-actions';
+            bar.setAttribute('role', 'group');
+            bar.setAttribute('aria-label', heading.textContent);
             const read = action('nh-related-read', label('explore_hide_read', '隐藏已读', 'Hide finished'), () => {
                 hide = !hide;
                 render();
@@ -17160,8 +18509,20 @@ dialog[open] .nh-library-toast {
         const hideKey = 'nh_library_hide_covers_v1';
         const tabs = ['continue', 'later', 'finished'];
         const t = key => getUIText('library_' + key);
+        const readActions = {
+            unread: ['library_action_start', '开始阅读', 'Start reading'],
+            reading: ['library_action_continue', '继续阅读', 'Continue'],
+            finished: ['library_action_reopen', '打开阅读器', 'Open reader'],
+            detail: ['library_action_detail', '作品详情', 'View details']
+        };
         const detailUrl = id => new URL('/g/' + id + '/', window.location.origin).href;
         let active = null;
+
+        function readLabel(state) {
+            const [key, zh, en] = readActions[ReadingMode.isEnabled() ? state : 'detail'];
+            const text = getUIText(key);
+            return text && text !== key ? text : getSettingsLanguage() === 'en' ? en : zh;
+        }
 
         function element(tag, name, text) {
             const node = document.createElement(tag);
@@ -17192,8 +18553,7 @@ dialog[open] .nh-library-toast {
             // 原生 dialog 在顶层，body 中的提示会被遮住。
             const dialog = document.querySelector('dialog[open]#nh-library-overlay, dialog[open]#nh-preview-modal');
             if (dialog && toast) {
-                ensureReadingLibraryStyles();
-                toast.classList.add('nh-library-toast');
+                if (dialog.id === 'nh-library-overlay') toast.classList.add('nh-library-toast');
                 toast.setAttribute('role', 'status');
                 dialog.appendChild(toast);
             }
@@ -17287,9 +18647,9 @@ dialog[open] .nh-library-toast {
             const groups = { continue: [], later: [], finished: [] };
             for (const row of rows.values()) {
                 row.time = Math.max(row.updatedAt || 0, row.lastOpenedAt || 0);
-                const state = ReadingModeStorage.getReadingState(row);
-                if (state === 'finished') groups.finished.push(row);
-                if (state === 'reading') groups.continue.push(row);
+                row.state = ReadingModeStorage.getReadingState(row);
+                if (row.state === 'finished') groups.finished.push(row);
+                if (row.state === 'reading') groups.continue.push(row);
                 if (row.readLater === true) groups.later.push({ ...row, time: row.readLaterAt || row.time });
             }
             for (const group of Object.values(groups)) group.sort((a, b) => b.time - a.time);
@@ -17345,7 +18705,7 @@ dialog[open] .nh-library-toast {
         }
 
         function card(s, row, covers) {
-            const { galleryId, page, total } = row;
+            const { galleryId, page, total, state } = row;
             const item = element('article', 'card');
             item.dataset.galleryId = galleryId;
             if (covers) item.append(coverLink(row, covers));
@@ -17354,9 +18714,10 @@ dialog[open] .nh-library-toast {
             title.href = detailUrl(galleryId);
             title.title = title.textContent;
             const meta = element('div', 'meta');
-            const percent = total ? Math.min(100, Math.round(page / total * 100)) : 0;
-            const progress = total ? page + ' / ' + total + ' · ' + percent + '%'
-                : page ? getUIText('reading_mode_page_number').replace('{page}', page) : t('not_started');
+            const percent = total && state !== 'unread' ? Math.min(100, Math.round(page / total * 100)) : 0;
+            const progress = state === 'unread' ? t('not_started')
+                : total ? page + ' / ' + total + ' · ' + percent + '%'
+                : getUIText('reading_mode_page_number').replace('{page}', page);
             const time = element('time', 'time', relativeTime(row.time, s.formatter));
             if (row.time) {
                 time.dateTime = new Date(row.time).toISOString();
@@ -17371,7 +18732,7 @@ dialog[open] .nh-library-toast {
             bar.append(fill);
             info.append(title, meta, bar);
             const actions = element('div', 'actions');
-            const read = button('read', getUIText('reading_mode_continue'), () => launch(s, galleryId, read));
+            const read = button('read', readLabel(state), () => launch(s, galleryId, read));
             const mark = iconButton('mark', t(row.readLater ? 'unmark' : 'later'), 'M6 3h12v18l-6-4-6 4Z',
                 () => change(s, () => toggleReadLater(galleryId, row), false));
             mark.setAttribute('aria-pressed', String(!!row.readLater));
@@ -17487,6 +18848,7 @@ dialog[open] .nh-library-toast {
             }
             s.busy = true;
             s.launching = true;
+            const originalLabel = control.textContent;
             control.textContent = getUIText('preview_loading');
             const route = location.href;
             try {
@@ -17494,20 +18856,24 @@ dialog[open] .nh-library-toast {
                 const opened = await ReadingMode.openGallery({ galleryId, source: 'library', returnFocus: s.anchor });
                 if (active !== s) return;
                 s.launching = false;
-                close();
                 if (opened) {
+                    close();
                     ReadingMode.overlay?.focus({ preventScroll: true });
                     OverlayScrollLock.ensurePosition();
                 } else if (opened === undefined && location.href === route
                     && typeof getCurrentGalleryIdFromLocation === 'function' && getCurrentGalleryIdFromLocation() !== galleryId) {
                     // 兼容尚未放行 library 来源的阅读器。
+                    close();
                     location.assign(detail);
-                }
+                } else if (location.href !== route) close();
             } catch {
                 if (active !== s) return;
-                s.busy = s.launching = false;
-                control.textContent = getUIText('reading_mode_continue');
                 notify(getUIText('reading_mode_open_failed'), true);
+            } finally {
+                if (active === s) {
+                    s.busy = s.launching = false;
+                    control.textContent = originalLabel;
+                }
             }
         }
 
@@ -17754,8 +19120,8 @@ dialog[open] .nh-library-toast {
             const button = (group, value, content) => `<button type="button" class="nh-reading-choice"
                 data-choice="${group}" data-value="${value}" aria-pressed="false">${content}</button>`;
             const choices = (name, buttons) => `<div class="nh-reading-tool-field">
-                <span>${label(name)}</span>
-                <div class="nh-reading-group" role="group" aria-label="${label(name)}">${buttons}</div>
+                <span id="nh-reading-label-${name}">${label(name)}</span>
+                <div class="nh-reading-group" role="group" aria-labelledby="nh-reading-label-${name}">${buttons}</div>
             </div>`;
             overlay.tabIndex = -1;
             overlay.setAttribute('role', 'dialog');
@@ -17809,7 +19175,7 @@ dialog[open] .nh-library-toast {
                     </div>
                     <div class="nh-reading-dock">
                         <div class="nh-reading-adjustments" id="nh-reading-adjustments" hidden>
-                            <div class="nh-reading-group nh-reading-tabs">
+                            <div class="nh-reading-group nh-reading-tabs" role="group" aria-label="${label('adjust')}">
                                 ${button('panel', 'display', label('display'))}
                                 ${button('panel', 'behavior', label('behavior'))}
                             </div>
@@ -18462,7 +19828,7 @@ dialog[open] .nh-library-toast {
                         </div>
                         <button type="button" class="nh-reading-action nh-reading-thumb-close"></button>
                     </div>
-                    <div class="nh-reading-thumb-scroll" tabindex="-1">
+                    <div class="nh-reading-thumb-scroll" tabindex="-1" role="region" aria-labelledby="nh-reading-thumb-heading">
                         <div class="nh-reading-thumb-grid"></div>
                         <div class="nh-reading-thumb-empty" role="status" hidden></div>
                     </div>
@@ -20152,11 +21518,10 @@ dialog[open] .nh-library-toast {
 
         async openGallery({ galleryId, startPage, source = 'detail', returnFocus, previewSessionId }) {
             galleryId = String(galleryId || '');
-            if (!/^\d+$/.test(galleryId) || this.isOpen() || !this.isEnabled()) return;
-            if (!this.isExternalEntry(source) && galleryId !== getCurrentGalleryIdFromLocation()) return;
+            if (!/^\d+$/.test(galleryId) || this.isOpen() || !this.isEnabled()) return false;
+            if (!this.isExternalEntry(source) && galleryId !== getCurrentGalleryIdFromLocation()) return false;
             if (this.pendingOpen?.galleryId === galleryId && this.pendingOpen.source === source
-                && this.pendingOpen.route === location.href) return;
-            Styles.ensureFeatureStyles('readingMode');
+                && this.pendingOpen.route === location.href) return false;
 
             // 对象身份区分 A → B → A 的不同请求，旧请求也不能清掉新按钮的加载态。
             const request = { galleryId, source, route: location.href };
@@ -20172,14 +21537,15 @@ dialog[open] .nh-library-toast {
             entryButton?.classList.add('is-loading');
 
             try {
+                Styles.ensureFeatureStyles('readingMode');
                 await CDN.ensure();
-                if (!isCurrent()) return;
+                if (!isCurrent()) return false;
                 const meta = await GalleryMeta.get(galleryId, { priority: 'interactive' });
-                if (!isCurrent()) return;
+                if (!isCurrent()) return false;
                 if (this.hasBlockingModalAboveReader(sourceDialog)) return false;
                 if (!meta?.pages?.length) {
                     showToast(getUIText('reading_mode_open_failed'), { type: 'error' });
-                    return;
+                    return false;
                 }
 
                 this.source = source;
@@ -20242,7 +21608,7 @@ dialog[open] .nh-library-toast {
                 }).catch(error => console.warn('[nHentai Pro] Failed to record reader open', error));
                 return true;
             } catch (error) {
-                if (!isCurrent()) return;
+                if (!isCurrent()) return false;
                 if (this.view) this.close({ failed: true });
                 else if (this.sessionId) {
                     this.sessionId = null;
@@ -20250,6 +21616,7 @@ dialog[open] .nh-library-toast {
                 }
                 console.error('[nHentai Pro] Failed to open reading mode:', error);
                 showToast(getUIText('reading_mode_open_failed'), { type: 'error' });
+                return false;
             } finally {
                 if (this.pendingOpen === request) this.cancelOpen();
             }
@@ -20368,8 +21735,11 @@ dialog[open] .nh-library-toast {
                     const row = element('div', 'nh-shortcuts-row');
                     const combo = element('dd');
                     keys.forEach((key, index) => {
-                        if (index) combo.append(element('span', '', '/'));
-                        combo.append(element('kbd', '', key));
+                        const cap = element('kbd', '', key);
+                        if (!index) return combo.append(cap);
+                        const alternative = element('span', 'nh-shortcuts-alternative', '/');
+                        alternative.append(cap);
+                        combo.append(alternative);
                     });
                     if (click) combo.append(element('span', '', '+'), element('span', 'nh-shortcuts-click', click));
                     row.append(element('dt', '', description), combo);
@@ -20564,24 +21934,60 @@ dialog[open] .nh-library-toast {
             ];
         },
 
-        renderGroupSections(sections = []) {
-            return sections.map(section => `
-                <div class="gsh">${section.title}</div>
-                <div class="gsb">
-                    ${section.rows.map(([k, v]) => `<div class="k">${k}</div><div class="v">${v}</div>`).join('')}
-                </div>
-            `).join('');
+        buildGroups(groups) {
+            const add = (parent, className, text = '') => {
+                const node = document.createElement('div');
+                node.className = className;
+                node.textContent = text;
+                parent.appendChild(node);
+                return node;
+            };
+            this.values = [];
+            for (const group of groups) {
+                const block = add(this.body, 'group');
+                add(block, 'gh', group.title);
+                for (const section of group.sections) {
+                    add(block, 'gsh', section.title);
+                    const grid = add(block, 'gsb');
+                    for (const [key] of section.rows) {
+                        add(grid, 'k', key);
+                        this.values.push(add(grid, 'v'));
+                    }
+                }
+            }
         },
 
         ensurePanel() {
             if (this.panel && this.panel.isConnected) return;
             this.panel = document.createElement('div');
             this.panel.id = 'nh-dev-panel';
+            const toggle = document.createElement('button');
+            toggle.type = 'button';
+            toggle.className = 'hd';
+            toggle.textContent = 'nH Pro Dev';
+            toggle.title = getUIText('lbl_dev_panel');
+            const body = this.body = document.createElement('div');
+            body.id = 'nh-dev-metrics';
+            body.className = 'groups';
+            body.tabIndex = 0;
+            body.hidden = true;
+            body.setAttribute('role', 'region');
+            body.setAttribute('aria-label', toggle.title);
+            this.values = null;
+            toggle.setAttribute('aria-controls', body.id);
+            toggle.setAttribute('aria-expanded', 'false');
+            toggle.onclick = () => {
+                body.hidden = !body.hidden;
+                toggle.setAttribute('aria-expanded', String(!body.hidden));
+                if (!body.hidden) this.render();
+            };
+            this.panel.append(toggle, body);
             document.body.appendChild(this.panel);
         },
 
         render() {
             this.ensurePanel();
+            if (this.body.hidden) return;
             const metaSnapshot = GalleryMeta.snapshot();
             const queueStats = metaSnapshot.queue;
             const prefetchStats = metaSnapshot.prefetch;
@@ -20674,17 +22080,18 @@ dialog[open] .nh-library-toast {
                 }
             ];
 
-            this.panel.innerHTML = `
-                <div class="hd">nH Pro Dev</div>
-                <div class="groups">
-                    ${groups.map(group => `
-                        <div class="group">
-                            <div class="gh">${group.title}</div>
-                            ${this.renderGroupSections(group.sections)}
-                        </div>
-                    `).join('')}
-                </div>
-            `;
+            // 指标的顺序固定。保留滚动容器和焦点，只写入实际变化的值。
+            if (!this.values) this.buildGroups(groups);
+            let index = 0;
+            for (const { sections } of groups) {
+                for (const { rows } of sections) {
+                    for (const [, value] of rows) {
+                        const cell = this.values[index++];
+                        const text = this.formatValue(value);
+                        if (cell.textContent !== text) cell.textContent = text;
+                    }
+                }
+            }
         },
 
         start() {
@@ -20703,6 +22110,7 @@ dialog[open] .nh-library-toast {
                 this.panel.remove();
             }
             this.panel = null;
+            this.body = this.values = null;
         },
 
         sync() {
@@ -21229,7 +22637,8 @@ dialog[open] .nh-library-toast {
                     block.disabled = true;
                     try {
                         const title = s.meta?.title || root.querySelector('#nh-preview-title').textContent;
-                        const result = await GalleryBlocklist.block(id, title);
+                        const gallery = s.btn.closest('.gallery');
+                        const result = await GalleryBlocklist.block(id, title, { gallery, thumbnail: s.meta?.thumbnail });
                         if (active !== s) return;
                         if (result !== false || GalleryBlocklist.has?.(id)) close();
                         else failed();
@@ -21613,6 +23022,7 @@ dialog[open] .nh-library-toast {
     }
 
     function beginPopupPreviewSession(gallery) {
+        closePreviewTags(previewPopupState);
         previewPopupState.sessionSerial += 1;
         previewPopupState.activeGallery = gallery || null;
         return previewPopupState.sessionSerial;
@@ -21628,6 +23038,13 @@ dialog[open] .nh-library-toast {
 
     function getPreviewCoverImage(gallery) {
         return gallery?.querySelector?.(GALLERY_SELECTORS.coverImage + ':not(.inline-preview-ui *, .tag-popup *)');
+    }
+
+    // undefined 表示尚未替换封面。已经替换时即便原图无效，也不能让调用方回读内页。
+    function getOriginalCoverUrl(gallery, galleryId) {
+        const original = previewBindings.get(gallery)?.originalCover;
+        if (!original) return undefined;
+        return original.id === String(galleryId) ? original.url : '';
     }
 
     function getGalleryCoverPlaceholderSrc(gallery) {
@@ -21828,18 +23245,18 @@ dialog[open] .nh-library-toast {
             if (!currentSrc) return;
             if (state.req !== reqId || !isPreviewTargetCurrent(gallery, binding)) return;
             if (usePopupMode && !isPopupPreviewSessionCurrent(gallery, popupSessionSerial)) return;
-            if (!usePopupMode) {
+            if (!usePopupMode && !binding.restore) {
                 const original = img.getAttribute('src');
                 const ratio = img.style.aspectRatio;
-                if (!binding.restore) {
-                    binding.restore = () => {
-                        if (img.getAttribute('src') !== binding.lastSrc) return;
-                        if (original == null) img.removeAttribute('src');
-                        else img.setAttribute('src', original);
-                        img.style.aspectRatio = ratio;
-                    };
-                    binding.signal.addEventListener('abort', binding.restore, { once: true });
-                }
+                binding.originalCover = { id: gallery.dataset.gid, url: blockCoverFromImage(img) };
+                binding.restore = () => {
+                    delete binding.originalCover;
+                    if (img.getAttribute('src') !== binding.lastSrc) return;
+                    if (original == null) img.removeAttribute('src');
+                    else img.setAttribute('src', original);
+                    img.style.aspectRatio = ratio;
+                };
+                binding.signal.addEventListener('abort', binding.restore, { once: true });
             }
             if (!usePopupMode && pageData.width && pageData.height) {
                 img.style.aspectRatio = `${pageData.width}/${pageData.height}`;
@@ -21971,6 +23388,7 @@ dialog[open] .nh-library-toast {
         }
         previewPopupState.listeners?.abort();
         previewPopupState.listeners = null;
+        closePreviewTags(previewPopupState);
         popup.classList.remove('is-visible', 'is-dragging');
         stopPopupSeekDragging();
         stopPreviewPreload(gallery);
@@ -21989,7 +23407,7 @@ dialog[open] .nh-library-toast {
                 hidePreviewPopup(true);
                 return;
             }
-            if (popup.matches(':hover') || gallery.matches(':hover')) {
+            if (popup.matches(':hover') || gallery.matches(':hover') || popup.querySelector(':focus-visible')) {
                 return;
             }
             if (isPopupPreviewSessionLocked() && isPointInsidePopupSession(undefined, undefined, gallery)) {
@@ -22015,7 +23433,7 @@ dialog[open] .nh-library-toast {
                 <img class="nh-preview-image" alt="">
                 <button type="button" class="nh-preview-hotzone nh-preview-hotzone-left" aria-label="Previous preview page"></button>
                 <button type="button" class="nh-preview-hotzone nh-preview-hotzone-right" aria-label="Next preview page"></button>
-                <div class="tag-trigger">${getUIText('preview_tags', uiLang)}</div>
+                <button type="button" class="tag-trigger" aria-expanded="false">${getUIText('preview_tags', uiLang)}</button>
                 <div class="tag-popup"><div class="nh-tag-popup-state">${getUIText('preview_loading', uiLang)}</div></div>
             </div>
             <div class="seek-container">
@@ -22074,8 +23492,7 @@ dialog[open] .nh-library-toast {
             event.stopPropagation();
             if (previewPopupState.activeGallery) updatePreview(previewPopupState.activeGallery, 1);
         });
-        previewPopupState.tagTrigger.addEventListener('mouseenter', () => {
-            clearHoverTimeout();
+        bindPreviewTags(previewPopupState, () => {
             clearPreviewPopupHideTimer();
             if (!previewPopupState.activeGallery) return;
             const id = previewPopupState.activeGallery.dataset.gid;
@@ -22163,16 +23580,20 @@ dialog[open] .nh-library-toast {
         });
     }
 
-    function bindInlineTags(gallery, { root, tagPopup, tagTrigger: trigger }) {
-        let pinned = false;
-        const show = open => {
-            if (open === root.classList.contains('is-tags-open')) return;
-            root.classList.toggle('is-tags-open', open);
-            trigger.setAttribute('aria-expanded', String(open));
-            if (open) {
-                clearHoverTimeout();
-                updatePreview(gallery, 0);
-            }
+    function closePreviewTags(controls) {
+        controls.tagsPinned = false;
+        controls.root.classList.remove('is-tags-open');
+        controls.tagTrigger.setAttribute('aria-expanded', 'false');
+    }
+
+    function bindPreviewTags(controls, onOpen) {
+        const { root, tagPopup, tagTrigger: trigger } = controls;
+        const show = () => {
+            if (root.classList.contains('is-tags-open')) return;
+            root.classList.add('is-tags-open');
+            trigger.setAttribute('aria-expanded', 'true');
+            clearHoverTimeout();
+            onOpen();
         };
         const consume = event => {
             event.preventDefault();
@@ -22181,17 +23602,17 @@ dialog[open] .nh-library-toast {
         const toggle = event => {
             consume(event);
             if (event.repeat) return;
-            pinned = !pinned;
-            if (pinned) trigger.focus({ preventScroll: true });
-            show(pinned);
+            if (controls.tagsPinned) return closePreviewTags(controls);
+            controls.tagsPinned = true;
+            trigger.focus({ preventScroll: true });
+            show();
         };
         trigger.onclick = toggle;
         const dismiss = event => {
             if (event.key !== 'Escape' || !root.classList.contains('is-tags-open')) return;
             consume(event);
-            pinned = false;
             trigger.focus({ preventScroll: true });
-            show(false);
+            closePreviewTags(controls);
         };
         trigger.onkeydown = event => {
             if (event.key === 'Enter' || event.key === ' ') toggle(event);
@@ -22203,15 +23624,17 @@ dialog[open] .nh-library-toast {
         tagPopup.onclick = consume;
         root.onfocusout = event => {
             if (root.contains(event.relatedTarget)) return;
-            pinned = false;
-            show(false);
+            closePreviewTags(controls);
+            if (controls === previewPopupState) scheduleHidePreviewPopup();
         };
         // 鼠标可悬停预览，点击后固定。触屏不响应合成的鼠标悬停。
         trigger.onpointerenter = event => {
-            if (event.pointerType === 'mouse') show(true);
+            if (event.pointerType === 'mouse') show();
         };
         trigger.onpointerleave = tagPopup.onpointerleave = event => {
-            if (!pinned && event.relatedTarget !== trigger && !tagPopup.contains(event.relatedTarget)) show(false);
+            if (!controls.tagsPinned && event.relatedTarget !== trigger && !tagPopup.contains(event.relatedTarget)) {
+                closePreviewTags(controls);
+            }
         };
     }
 
@@ -22274,7 +23697,7 @@ dialog[open] .nh-library-toast {
                 root: ui, tagTrigger: ui.querySelector('.tag-trigger'), tagPopup: ui.querySelector('.tag-popup'),
                 barFill: ui.querySelector('.seek-fill'), tip: ui.querySelector('.seek-tooltip')
             };
-            bindInlineTags(gallery, binding.inline);
+            bindPreviewTags(binding.inline, () => updatePreview(gallery, 0));
             const inlineSeekController = createPreviewSeekController({
                 seek,
                 tip: binding.inline.tip,
@@ -22362,7 +23785,7 @@ dialog[open] .nh-library-toast {
     const managedObserverSelector = [
         '#nh-reading-overlay', '#nh-settings-overlay', '#nh-preview-modal', '.nh-preview-popup',
         '#nh-dev-panel', '#nh-toast-root', '.nh-tag-blacklist-btn', '#nh-infinite-sentinel', '.nh-scroll-page-marker',
-        '#nh-library-overlay', '#nh-block-manager', '#nh-shortcuts-modal', '#nh-gallery-filters', '#nh-block-detail',
+        '#nh-library-overlay', '#nh-shortcuts-modal', '#nh-gallery-filters', '#nh-block-detail',
         '.nh-explore-bar', '.nh-related-actions', '.nh-related-badge', '.inline-preview-ui[data-nh-owned="1"]'
     ].join(', ');
     const isManagedMutation = node => Boolean(node?.closest?.(managedObserverSelector));

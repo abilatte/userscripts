@@ -202,11 +202,22 @@ try {
     assert.equal(JSON.parse(win.lab.gm.user_settings).readingModePreloadAhead,null);
     settings.click();
     console.log('PASS custom selects, native sync, keyboard, language rebuild, save and cancel');
-    key(doc.activeElement,'ArrowRight');
-    assert.equal($('.nh-tab-btn.active').dataset.tab,'reading');
-    key(doc.activeElement,'ArrowRight');
-    assert.equal($('.nh-tab-btn.active').dataset.tab,'translate');
-    const aliases = () => $('#nh-tag-aliases');
+    const tabs = ['browse','reading','blocklist','translate','search','data'];
+    assert.deepEqual([...doc.querySelectorAll('.nh-tab-btn')].map(el => el.dataset.tab),tabs);
+    for (const tab of tabs.slice(1)) {
+        key(doc.activeElement,'ArrowRight');
+        assert.equal($('.nh-tab-btn.active').dataset.tab,tab);
+        assert.equal(doc.activeElement.id,'nh-tab-'+tab);
+        if (tab==='blocklist') assert.ok($('#tab-blocklist .nh-block-grid'));
+    }
+    key(doc.activeElement,'Home');
+    assert.equal($('.nh-tab-btn.active').dataset.tab,'browse');
+    key(doc.activeElement,'End');
+    for (const tab of ['search','translate']) {
+        key(doc.activeElement,'ArrowLeft');
+        assert.equal($('.nh-tab-btn.active').dataset.tab,tab);
+    }
+    const aliases = () => $('#nh-tag-aliases-input');
     const editAliases = text => {
         aliases().value = text;
         aliases().dispatchEvent(new win.Event('input',{bubbles:true}));
@@ -232,6 +243,12 @@ try {
     $('#nh-lang-switch').click();
     await pause(0);
     assert.equal(aliases().value,aliasText);
+    $('#nh-tab-blocklist').click();
+    $('#nh-settings-save').click();
+    assert.equal($('.nh-tab-btn.active').dataset.tab,'translate');
+    assert.equal(aliases().value,aliasText);
+    assert.equal(doc.activeElement.id,'nh-tag-alias-save');
+    assert.equal(win.lab.gm.nh_tag_aliases_v1,undefined);
     editAliases(aliasText+'\ninvalid');
     $('#nh-tag-alias-save').click();
     assert.match($('#nh-tag-alias-message').textContent,/第 3 行/);
@@ -289,6 +306,9 @@ try {
     const button='.nh-preview-launch-btn';
     const modal='#nh-preview-modal';
     assert.equal(count(button),10);
+    const favoritePreview = $('.remove-button').parentElement.querySelector(button);
+    assert.match(win.getComputedStyle(favoritePreview).color, /^(?:white|rgb\(255, 255, 255\))$/);
+    console.log('PASS favorite preview uses pure white in the built userscript');
     const first=$('.gallery');
     const before=win.lab.images.length;
     first.dispatchEvent(new win.MouseEvent('mouseenter'));
@@ -497,14 +517,37 @@ try {
     $('.nh-light-block').click();
     await pause(40);
     assert.ok(!$(modal) && first.classList.contains('nh-helper-hidden'));
-    assert.match(JSON.parse(win.lab.gm.nh_blocked_galleries_v1)[101].title,/星野列车/);
+    const blocked = () => JSON.parse(win.lab.gm.nh_blocked_galleries_v1);
+    assert.match(blocked()[101].title,/星野列车/);
+    assert.equal(blocked()[101].cover,'https://t1.nhentai.net/galleries/101/thumb.png');
+    assert.ok($('.nh-filter-manage').hidden && !$('.nh-filter-reveal').hidden);
+    $('.nh-filter-toggle').click();
+    assert.ok(!$('.nh-filter-manage').hidden);
     $('.nh-filter-manage').click();
-    assert.ok($('#nh-block-manager') && win.lab.infinite.hasReadingOverlay());
-    $('.nh-block-single').click();
-    $('.nh-block-close').click();
+    await pause(40);
+    assert.ok($('#nh-settings-modal') && win.lab.infinite.hasReadingOverlay());
+    assert.equal($('.nh-tab-btn.active').dataset.tab,'blocklist');
+    assert.equal($('#tab-blocklist .nh-block-card').dataset.id,'101');
+    assert.equal(count('style[data-nh-style-key="feature-blocklist"]'),1);
+    $('.nh-block-blur input').click();
+    await pause(0);
+    assert.ok($('#tab-blocklist').classList.contains('is-cover-blurred'));
+    assert.equal(JSON.parse(win.lab.gm.user_settings).blocklistBlurCovers,true);
+    $('.nh-block-more').click();
+    assert.equal($('.nh-block-reveal input').disabled, false);
+    $('.nh-block-clear').click();
+    assert.ok(!$('.nh-block-confirm').hidden);
+    key(doc.activeElement,'Escape');
+    assert.ok($('.nh-block-confirm').hidden && $('#nh-settings-overlay') && blocked()[101]);
+    $('.nh-block-restore').click();
     await pause(60);
-    assert.ok(!first.classList.contains('nh-helper-hidden') && !win.lab.infinite.hasReadingOverlay());
-    console.log('PASS library → reader at page 7, favorite cleanup, preview → read later, block, restore and unlock');
+    assert.ok(!blocked()[101] && !$('.nh-block-card') && !first.classList.contains('nh-helper-hidden'));
+    assert.equal($('.nh-block-reveal input').disabled, true);
+    key(doc.activeElement,'Escape');
+    assert.ok(!$('#nh-settings-overlay') && !win.lab.infinite.hasReadingOverlay());
+    assert.ok(!doc.documentElement.classList.contains('nh-scroll-locked') && $('.nh-filter-reveal').hidden);
+    $('.nh-filter-toggle').click();
+    console.log('PASS library → reader at page 7, favorite cleanup, preview → read later, block → Settings → restore → Esc and unlock');
     const cycles=[];
     const snapshot = () => ({
         elements:count('*'),badge:count('.nh-read-progress'),heapKiB:Math.round(process.memoryUsage().heapUsed/1024)

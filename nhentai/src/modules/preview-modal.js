@@ -260,7 +260,8 @@
                     block.disabled = true;
                     try {
                         const title = s.meta?.title || root.querySelector('#nh-preview-title').textContent;
-                        const result = await GalleryBlocklist.block(id, title);
+                        const gallery = s.btn.closest('.gallery');
+                        const result = await GalleryBlocklist.block(id, title, { gallery, thumbnail: s.meta?.thumbnail });
                         if (active !== s) return;
                         if (result !== false || GalleryBlocklist.has?.(id)) close();
                         else failed();

@@ -26,7 +26,7 @@
                         </div>
                         <button type="button" class="nh-reading-action nh-reading-thumb-close"></button>
                     </div>
-                    <div class="nh-reading-thumb-scroll" tabindex="-1">
+                    <div class="nh-reading-thumb-scroll" tabindex="-1" role="region" aria-labelledby="nh-reading-thumb-heading">
                         <div class="nh-reading-thumb-grid"></div>
                         <div class="nh-reading-thumb-empty" role="status" hidden></div>
                     </div>

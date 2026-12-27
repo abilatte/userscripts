@@ -1,26 +1,28 @@
 /* 详情页组合搜索及本页推荐开关 */
 .nh-explore-bar, .nh-related-actions {
     display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
-    font: 13px/1.4 var(--nh-font-family); color: #dddde4; font-variant-numeric: tabular-nums;
+    font: 13px/1.4 var(--nh-font-family, sans-serif); color: var(--nh-color-text-soft, #ccc); font-variant-numeric: tabular-nums;
 }
 .nh-explore-bar { margin: 4px 0 10px; }
-.nh-explore-bar:has(.nh-explore-start[hidden]) {
-    position: sticky; top: 6px; z-index: 15; padding: 6px 8px; border-radius: 9px;
-    background: #202025f5; box-shadow: 0 2px 9px #0003;
+#tags.nh-exploring .nh-explore-bar {
+    position: sticky; top: 6px; z-index: 15; padding: 6px 8px; border-radius: var(--nh-radius-lg, 8px);
+    background: var(--nh-color-bg, #1c1c21); box-shadow: 0 2px 9px #0003;
 }
+/* 异步追加的标签按钮也随选择模式一起隐藏和恢复。 */
+#tags.nh-exploring .nh-tag-blacklist-btn,
 .nh-explore-bar [hidden] { display: none !important; }
-.nh-explore-bar span { margin-right: 4px; }
+.nh-explore-count { margin-right: 4px; }
 #tags .nh-explore-bar button, #related-container .nh-related-actions button {
-    appearance: none; min-height: 32px; padding: 4px 10px; border-radius: 7px;
+    appearance: none; min-height: 32px; margin: 0; padding: 4px 10px; border-radius: var(--nh-radius-md, 6px);
     background: #ffffff0d; border: 1px solid #ffffff24; color: #e6e6eb;
     cursor: pointer; font: inherit; font-weight: 600;
 }
-#tags .nh-explore-bar .nh-explore-start, #related-container .nh-related-actions [aria-pressed=true] {
-    background: #ed25531c; border-color: #ed255375; color: #ff91ab;
+#tags .nh-explore-bar .nh-explore-start {
+    background: var(--nh-color-accent-soft, #ed25531c); border-color: #ed255375; color: var(--nh-color-accent-ink, #ff91aa);
 }
-#tags .nh-explore-bar .nh-explore-search:enabled { background: var(--nh-color-accent); color: white; }
+#tags .nh-explore-bar .nh-explore-search:enabled { background: var(--nh-color-accent, #ed2553); color: white; }
 #tags .nh-explore-bar button:disabled { opacity: .5; cursor: default; }
-#tags .nh-explore-bar button:enabled:hover, #related-container .nh-related-actions button:hover { border-color: #ff91ab; }
+#tags .nh-explore-bar button:enabled:hover { border-color: var(--nh-color-accent-ink, #ff91aa); }
 :is(.nh-explore-bar, .nh-related-actions) button:focus-visible { outline: 2px solid white; outline-offset: 1px; }
 #tags a[data-nh-pick] { background: var(--nh-color-accent); color: white; }
 #tags a[data-nh-pick]::before { content: '✓'; font-weight: bold; margin-right: .3em; }
@@ -29,7 +31,16 @@
 #tags a[data-nh-pick=exclude] .name, #tags a[data-nh-pick=exclude]:not(:has(.name)) { text-decoration: line-through; }
 #tags a[data-nh-pick] .name { color: inherit; background: transparent; }
 #related-container :is(h2,h3):has(+ .nh-related-actions) { display: inline-block; vertical-align: middle; }
-.nh-related-actions { display: inline-flex; vertical-align: middle; margin: 6px 10px; }
+.nh-related-actions {
+    display: inline-flex; vertical-align: middle; flex-wrap: nowrap; gap: 3px;
+    box-sizing: border-box; max-width: calc(100% - 20px); margin: 6px 10px; padding: 3px;
+    border-radius: var(--nh-radius-lg, 8px); background: var(--nh-color-bg, #1c1c21);
+}
+#related-container .nh-related-actions button { background: transparent; border-color: transparent; color: inherit; }
+#related-container .nh-related-actions button:hover { background: #ffffff0d; color: white; }
+#related-container .nh-related-actions button[aria-pressed=true] {
+    background: var(--nh-color-bg-elevated, #303036); color: var(--nh-color-accent-ink, #ff91aa);
+}
 #related-container .gallery.nh-explore-read { display: none !important; }
 #related-container .gallery:has(> .nh-related-badge) { position: relative; }
 .nh-related-badge {
@@ -40,4 +51,8 @@
 }
 @media (pointer: coarse) {
     #tags .nh-explore-bar button, #related-container .nh-related-actions button { min-height: 40px; }
+}
+@media (max-width: 480px) {
+    #tags.nh-exploring .nh-explore-bar { display: grid; grid-template-columns: 1fr auto auto; }
+    .nh-explore-count { grid-column: 1 / -1; margin: 0; text-align: left; }
 }

@@ -1,35 +1,29 @@
 /* 列表工具条保持在网格外，隐藏卡片交给 base.css 的 .nh-helper-hidden。 */
-#nh-gallery-filters, #nh-block-manager {
+#nh-gallery-filters {
     box-sizing: border-box;
     color-scheme: dark;
-    background: var(--nh-color-bg, #1c1c21);
     color: var(--nh-color-text-soft, #ccc);
-    border: 1px solid var(--nh-color-border, #333);
-    border-radius: 6px;
     font: 13px/1.45 var(--nh-font-family, sans-serif);
     text-align: left;
-}
-#nh-gallery-filters {
-    margin: 10px auto 14px;
+    margin: 6px auto 10px;
     width: min(100%, 1180px);
-    padding: 5px 8px;
 }
-.nh-filters-row, .nh-filter-chips, #nh-filter-panel, #nh-block-manager :is(header, footer, .nh-block-tools, .nh-block-item) {
+.nh-filters-row, .nh-filter-chips, #nh-filter-panel {
     display: flex;
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
 }
-:is(#nh-gallery-filters, #nh-block-manager) [hidden], .nh-filter-chips:empty { display: none; }
-:is(#nh-gallery-filters, #nh-block-manager) button, #nh-block-detail, .gallery > .nh-block-gallery-btn {
+#nh-gallery-filters [hidden], .nh-filter-chips:empty { display: none; }
+#nh-gallery-filters button, #nh-block-detail, .gallery > .nh-block-gallery-btn {
     appearance: none;
 }
-:is(#nh-gallery-filters, #nh-block-manager) :is(button, input, select), #nh-block-detail {
+#nh-gallery-filters :is(button, input, select), #nh-block-detail {
     box-sizing: border-box;
     color: inherit;
     font: inherit;
     border: 1px solid transparent;
-    border-radius: 4px;
+    border-radius: var(--nh-radius-md, 6px);
     background: transparent;
     padding: 5px 9px;
     min-height: 31px;
@@ -37,63 +31,68 @@
     margin: 0;
     cursor: pointer;
 }
-:is(#nh-gallery-filters, #nh-block-manager) :is(input:not([type=checkbox]), select) {
+#nh-gallery-filters :is(input:not([type=checkbox]), select) {
     background: #121215;
     color: #eee;
     border-color: var(--nh-color-border-strong, #3e3e3e);
     min-width: 0;
 }
-:is(#nh-gallery-filters, #nh-block-manager) input:not([type=checkbox]) { cursor: text; }
-:is(#nh-gallery-filters, #nh-block-manager) input[type=checkbox] {
+#nh-gallery-filters input:not([type=checkbox]) { cursor: text; }
+#nh-gallery-filters input[type=checkbox] {
     width: 16px;
     height: 16px;
     min-height: 0;
     padding: 0;
     accent-color: var(--nh-color-accent, #ed2553);
 }
-:is(#nh-gallery-filters, #nh-block-manager) button:disabled { opacity: .48; cursor: default; }
-:is(#nh-gallery-filters, #nh-block-manager) button:enabled:hover, #nh-block-detail:hover {
+#nh-gallery-filters button:disabled { opacity: .48; cursor: default; }
+#nh-gallery-filters button:enabled:hover, #nh-block-detail:hover {
     color: white;
     background: var(--nh-color-bg-elevated, #303036);
 }
-:is(#nh-gallery-filters, #nh-block-manager) :focus-visible, #nh-block-detail:focus-visible,
-.gallery > .nh-block-gallery-btn:focus-visible { outline: 2px solid #ff7291; outline-offset: 1px; }
+#nh-gallery-filters :focus-visible, #nh-block-detail:focus-visible,
+.gallery > .nh-block-gallery-btn:focus-visible { outline: 2px solid var(--nh-color-accent-ink, #ff91aa); outline-offset: 1px; }
 #nh-gallery-filters .nh-filter-toggle {
     font-weight: 600;
-    background: var(--nh-color-bg-elevated, #303036);
-    color: #fff;
+    color: var(--nh-color-text, #f1f1f1);
 }
 .nh-filter-toggle::after {
     content: "";
     display: inline-block;
     width: 6px;
     height: 6px;
-    border: solid #ff7795;
+    border: solid currentColor;
     border-width: 0 1.5px 1.5px 0;
     transform: translateY(-2px) rotate(45deg);
     margin-left: 10px;
 }
 .nh-filter-toggle[aria-expanded=true]::after { transform: translateY(1px) rotate(225deg); }
-#nh-gallery-filters :is(.nh-filter-chip, [aria-pressed=true]), #nh-block-detail[aria-pressed=true] {
-    background: var(--nh-color-accent-soft, #411e2b);
-    color: #ff92ab;
-    border-color: #783047;
+#nh-gallery-filters :is(.nh-filter-toggle[aria-expanded=true], .nh-filter-reveal[aria-pressed=true]) {
+    background: var(--nh-color-bg, #1c1c21);
+    color: var(--nh-color-accent-ink, #ff91aa);
 }
-#nh-gallery-filters .nh-filter-chip { border-radius: 20px; padding: 2px 10px; min-height: 26px; }
+#nh-gallery-filters .nh-filter-chip {
+    border-radius: 6px;
+    padding: 3px 10px;
+    background: #ffffff0f;
+    border-color: #ffffff18;
+    color: var(--nh-color-text, #f1f1f1);
+}
+.nh-filter-reveal { font-variant-numeric: tabular-nums; }
 .nh-filter-count {
-    flex: 1 1 auto;
-    color: #bbb;
-    text-align: center;
+    margin-right: auto;
+    color: var(--nh-color-text-muted, #aaa);
     font-size: 12px;
     font-variant-numeric: tabular-nums;
 }
 #nh-filter-panel {
-    padding: 12px 4px 6px;
+    padding: 12px;
     margin-top: 5px;
-    border-top: 1px solid var(--nh-color-border, #333);
+    background: var(--nh-color-bg, #1c1c21);
+    border-radius: var(--nh-radius-lg, 8px);
     gap: 12px 20px;
 }
-#nh-filter-panel label, .nh-block-item label {
+#nh-filter-panel label {
     display: flex;
     align-items: center;
     gap: 7px;
@@ -105,7 +104,12 @@
 #nh-filter-panel input[type=number] { width: 76px; }
 #nh-filter-panel .nh-preference-field { flex: 1 1 292px; }
 #nh-filter-panel input[type=text] { flex: 1; width: 100px; }
-#nh-filter-panel small { color: #aaa; font-size: 12px; }
+#nh-filter-panel small { color: var(--nh-color-text-muted, #aaa); font-size: 12px; }
+.nh-scroll-page-marker {
+    background: var(--nh-cinema-bar, #18181cf0);
+    box-shadow: none;
+    font-variant-numeric: tabular-nums;
+}
 
 /* 按钮是封面链接的兄弟节点。页数/进度在右上，预览与移除键分占下方两角。 */
 .gallery:has(> .nh-block-gallery-btn) { position: relative; }
@@ -121,10 +125,10 @@
     margin: 0;
     padding: 0;
     cursor: pointer;
-    background: #111116dc;
+    background: var(--nh-cinema-bar, #18181cf0);
     color: #f5f5f5;
-    border: 1px solid #ffffff42;
-    border-radius: 5px;
+    border: 1px solid #ffffff30;
+    border-radius: 8px;
     opacity: 0;
     pointer-events: none;
 }
@@ -170,8 +174,8 @@
     top: 10px;
     left: 42px;
     z-index: 9;
-    background: var(--nh-color-accent, #ed2553);
-    color: #fff;
+    background: var(--nh-cinema-bar, #18181cf0);
+    color: var(--nh-color-accent-ink, #ff91aa);
     width: 22px;
     border-radius: 4px;
     text-align: center;
@@ -180,51 +184,38 @@
 }
 .buttons:has(> #nh-block-detail) { flex-wrap: wrap; }
 #nh-block-detail {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     font-size: 14px;
-    line-height: 20px;
-    min-height: 38px;
-    padding: 8px 12px;
-    background: #28282e;
-    color: #ddd;
-    border-color: #444;
+    line-height: 1;
+    min-height: 0;
+    height: var(--nh-entry-btn-height, 40px);
+    border-radius: var(--nh-entry-btn-radius, 3px);
+    padding: 0 14px;
+    background: var(--nh-color-bg, #1c1c21);
+    color: var(--nh-color-text-soft, #ccc);
+    border-color: var(--nh-color-border-strong, #3e3e3e);
     vertical-align: middle;
     white-space: nowrap;
 }
 
-#nh-block-manager {
-    width: min(580px, calc(100vw - 24px));
-    max-height: 84vh;
-    max-height: 84dvh;
-    margin: auto;
-    padding: 16px;
-    box-shadow: 0 20px 72px #0009;
+#nh-block-detail:is(.is-blocked, [aria-pressed=true]) {
+    color: var(--nh-color-danger-ink, #ff9898);
+    background: #ef444418;
+    border-color: #ef444458;
 }
-#nh-block-manager[open] { display: flex; flex-direction: column; gap: 12px; }
-#nh-block-manager::backdrop { background: #000b; }
-#nh-block-manager header { justify-content: space-between; color: white; font-size: 16px; }
-#nh-block-manager .nh-block-close { font-size: 22px; line-height: 1; }
-#nh-block-manager .nh-block-tools { flex-wrap: nowrap; }
-#nh-block-manager input[type=search] { flex: 1; width: 90px; }
-.nh-block-list { min-height: 44px; overflow: auto; overscroll-behavior: contain; }
-.nh-block-item { padding: 5px 0; border-top: 1px solid #343439; }
-.nh-block-item label { flex: 1; min-width: 0; }
-.nh-block-item input { flex: none; }
-.nh-block-item span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-#nh-block-manager [role=status]:empty { display: none; }
-#nh-block-manager .nh-block-single, #nh-block-manager .nh-block-clear { color: #ff94ab; }
-#nh-block-manager .nh-block-bulk { background: #bd2046; color: #fff; margin-left: auto; }
+@media (max-width: 720px) {
+    .nh-filters-row { gap: 4px; }
+    .nh-filter-count, .nh-filter-chips { order: 1; flex-basis: 100%; padding: 3px 6px; }
+    #nh-gallery-filters button { padding: 6px; min-height: 36px; }
+    #nh-filter-panel { padding: 10px; gap: 10px 14px; }
+    #nh-filter-panel label { min-height: 34px; }
+    #nh-gallery-filters :is(input:not([type=checkbox]), select) { font-size: 16px; }
+}
 @media (pointer: coarse) {
+    #nh-gallery-filters button, #nh-gallery-filters .nh-filter-chip { min-height: 40px; }
     .nh-quick-block .gallery:not(.nh-block-revealed) > .nh-block-gallery-btn { width: 36px; height: 36px; }
     .nh-quick-block .gallery:has(> .nh-block-gallery-btn) .inline-preview-ui[data-nh-owned="1"] .tag-trigger { top: 45px; }
     .nh-quick-block .gallery > .nh-preferred-badge { left: 48px; top: 13px; }
-}
-@media (max-width: 720px) {
-    #nh-gallery-filters { padding: 4px; }
-    .nh-filters-row { gap: 2px; justify-content: space-between; }
-    .nh-filter-count, .nh-filter-chips { order: 1; flex-basis: 100%; justify-content: center; padding: 3px; }
-    :is(#nh-gallery-filters, #nh-block-manager) button { padding: 6px; min-height: 36px; }
-    #nh-filter-panel { gap: 10px 14px; }
-    #nh-filter-panel label { min-height: 34px; }
-    #nh-block-manager { padding: 12px; }
-    :is(#nh-gallery-filters, #nh-block-manager) :is(input:not([type=checkbox]), select) { font-size: 16px; }
 }

@@ -331,15 +331,43 @@
         // 原生模态框位于浏览器顶层。先走各模块的关闭流程，取消待打开的阅读请求并归还焦点。
         if (typeof PreviewModal !== 'undefined') PreviewModal.close?.();
         if (typeof ReadingLibraryUI !== 'undefined') ReadingLibraryUI.close?.();
-        if (typeof GalleryBlocklist !== 'undefined') GalleryBlocklist.closeManager?.();
         if (typeof ShortcutsHelp !== 'undefined') ShortcutsHelp.close();
         // 仅兜底关闭脚本自己的残留窗口，保留阅读器及站点对话框。
         for (const dialog of document.querySelectorAll?.(
-            'dialog[open]:is(#nh-preview-modal, #nh-library-overlay, #nh-block-manager, #nh-shortcuts-modal)'
+            'dialog[open]:is(#nh-preview-modal, #nh-library-overlay, #nh-shortcuts-modal)'
         ) || []) dialog.close?.();
     }
 
+    let settingsSession = null;
+    const SettingsModal = {
+        open(options = {}) {
+            if (settingsSession) {
+                if (typeof ShortcutsHelp !== 'undefined') ShortcutsHelp.close();
+                if (options.tab) return SettingsModal.switchTab(options.tab);
+                return true;
+            }
+            settingsSession = {
+                draftValues: new Map(), pendingCacheClear: false, pendingKeys: new Set(),
+                scrollPositions: new Map(), blocklistSession: {},
+                // 仅 openManager 新开的会话允许随管理入口关闭，已有设置的草稿始终归用户控制。
+                openedByBlocklistManager: options.tab === 'blocklist' && options.openedByBlocklistManager === true
+            };
+            renderSettingsModal(settingsSession, { tab: options.tab });
+            return true;
+        },
+        close() { settingsSession?.closeModal?.(); },
+        isOpen() { return settingsSession !== null; },
+        getActiveTab() { return settingsSession?.activeTab ?? null; },
+        switchTab(tab) { return settingsSession?.switchTab?.(tab) ?? false; },
+        get openedByBlocklistManager() { return settingsSession?.openedByBlocklistManager === true; }
+    };
+
+    function showSettingsModal(options) {
+        return SettingsModal.open(options);
+    }
+
     function endSettingsSession(session) {
+        settingsSession = null;
         try {
             document.documentElement.classList.remove('nh-settings-open');
             Config.rollbackDraft(session.draftValues);
@@ -349,17 +377,12 @@
         }
     }
 
-    function showSettingsModal({ session, ...options } = {}) {
-        if (!session && document.getElementById('nh-settings-overlay')) {
-            if (typeof ShortcutsHelp !== 'undefined') ShortcutsHelp.close();
-            return;
-        }
+    function renderSettingsModal(session, options) {
         try {
-            if (session) {
+            if (session.closeModal) {
                 session.closeModal({ rebuilding: true });
             } else {
                 // 滚动锁和返回焦点属于整个设置会话，切换语言只替换面板。
-                session = { draftValues: new Map(), pendingCacheClear: false, pendingKeys: new Set() };
                 OverlayScrollLock.acquire('settings');
                 closeTransientDialogs();
                 session.trigger = document.activeElement;
@@ -374,8 +397,8 @@
         }
     }
 
-    // draft：切换界面语言时带上尚未保存的表单值；activeTab：重建后停留的标签页。
-    function mountSettingsModal(session, { draft = null, activeTab = 'browse', apiKeyDraft = '' }) {
+    // 切换界面语言时带上尚未保存的表单值，重建后停留在原标签页。
+    function mountSettingsModal(session, { draft = null, tab = 'browse', apiKeyDraft = '' }) {
         const overlay = document.createElement('div');
         overlay.id = 'nh-settings-overlay';
         const pick = (key) => (draft && key in draft ? draft[key] : Config.get(key));
@@ -413,7 +436,10 @@
         };
 
         const lang = draft?.settingsLanguage ?? getSettingsLanguage();
-        const t = k => getUIText(k, lang);
+        const t = (key, vars) => {
+            const text = getUIText(key, lang);
+            return vars ? text.replace(/\{(\w+)\}/g, (token, name) => vars[name] ?? token) : text;
+        };
         const confirmPersistence = async (...saves) => {
             if ((await Promise.all(saves)).every(Boolean)) return true;
             showToast(t('storage_write_failed'), { type: 'error' });
@@ -436,7 +462,7 @@
             { k: 'artists', l: t('qt_artists') }, { k: 'groups', l: t('qt_groups') }, { k: 'languages', l: t('qt_languages') }, { k: 'pages', l: t('qt_pages') }
         ];
 
-        let qtHtml = '<div class="nh-setting-sub-group nh-setting-sub-group-3">';
+        let qtHtml = '<div class="nh-setting-sub-group">';
         qtKeys.forEach(item => {
             qtHtml += `<label class="nh-setting-sub-item"><input type="checkbox" data-qt-key="${item.k}" ${config.qt[item.k] !== false ? 'checked' : ''}> ${item.l}</label>`;
         });
@@ -447,10 +473,12 @@
             const count = name === 'preload' ? readingPreloadCount(ImageLoader.mobile(), null) : ImageLoader.snapshot().limit;
             return t('reading_auto_' + name).replace('{count}', count);
         };
-        const readingRow = (name, control) => `
+        const readingRow = (name, control, numeric = false) => `
             <div class="nh-setting-item">
                 <div class="nh-setting-content">
-                    <span class="nh-setting-label">${t('reading_mode_' + name)}</span>
+                    ${numeric
+                        ? `<label class="nh-setting-label" for="cfg-reading-mode-${name}">${t('reading_mode_' + name)}</label>`
+                        : `<span class="nh-setting-label">${t('reading_mode_' + name)}</span>`}
                     <div class="nh-info-text">${t('reading_mode_desc_' + name)}</div>
                 </div>
                 ${control}
@@ -468,7 +496,7 @@
                 <input type="number" id="cfg-reading-mode-${name}" class="nh-number-input" min="${min}" max="${max}" step="${step}"
                     value="${pick(key) ?? ''}" placeholder="${name === 'preload' ? autoLabel(name) : ''}">
                 <span class="nh-setting-unit">${unit}</span>
-            </div>`);
+            </div>`, true);
         };
 
         overlay.innerHTML = `
@@ -486,9 +514,9 @@
             <div class="nh-tabs" role="tablist">
                 <button type="button" class="nh-tab-btn active" data-tab="browse" role="tab" aria-selected="true">${t('tab_browse')}</button>
                 <button type="button" class="nh-tab-btn" data-tab="reading" role="tab" aria-selected="false">${t('tab_reading')}</button>
+                <button type="button" class="nh-tab-btn" data-tab="blocklist" role="tab" aria-selected="false">${t('tab_blocklist')}</button>
                 <button type="button" class="nh-tab-btn" data-tab="translate" role="tab" aria-selected="false">${t('tab_translate')}</button>
                 <button type="button" class="nh-tab-btn" data-tab="search" role="tab" aria-selected="false">${t('tab_search')}</button>
-                <button type="button" class="nh-tab-btn" data-tab="blacklist" role="tab" aria-selected="false">${t('tab_blacklist')}</button>
                 <button type="button" class="nh-tab-btn" data-tab="data" role="tab" aria-selected="false">${t('tab_data')}</button>
             </div>
 
@@ -523,7 +551,7 @@
                         <div class="nh-quicktags-label">${t('grp_hover_popup')}</div>
                         <div class="nh-setting-item nh-setting-item-compact">
                             <div class="nh-setting-content">
-                                <span class="nh-setting-label">${t('lbl_hover_popup_scale')}</span>
+                                <label class="nh-setting-label" for="cfg-hover-popup-scale">${t('lbl_hover_popup_scale')}</label>
                                 <div class="nh-info-text">${t('desc_hover_popup_scale')}</div>
                             </div>
                             <div class="nh-setting-control">
@@ -572,8 +600,7 @@
                     ${readingNumber('step', 'readingModeScrollStepPercent', '%')}
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
-                            <span class="nh-setting-label">${t('lbl_reading_mode_width')}</span>
-                            <div class="nh-info-text">${t('desc_reading_mode_width')}</div>
+                            <label class="nh-setting-label" for="cfg-reading-mode-width">${t('lbl_reading_mode_width')}</label>
                         </div>
                         <div class="nh-setting-control">
                             <input type="number" id="cfg-reading-mode-width" class="nh-number-input" min="${ReaderSettings.scale.min}" max="${ReaderSettings.scale.max}" step="1" value="${config.readingModeWidth}">
@@ -582,8 +609,7 @@
                     </div>
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
-                            <span class="nh-setting-label">${t('lbl_reading_mode_gap')}</span>
-                            <div class="nh-info-text">${t('desc_reading_mode_gap')}</div>
+                            <label class="nh-setting-label" for="cfg-reading-mode-gap">${t('lbl_reading_mode_gap')}</label>
                         </div>
                         <div class="nh-setting-control">
                             <input type="number" id="cfg-reading-mode-gap" class="nh-number-input" min="${ReaderSettings.gap.min}" max="${ReaderSettings.gap.max}" step="1" value="${config.readingModeGap}">
@@ -604,7 +630,7 @@
                     </div>
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
-                            <span class="nh-setting-label">${t('lbl_reading_mode_autoscroll_speed')}</span>
+                            <label class="nh-setting-label" for="cfg-reading-mode-autoscroll-speed">${t('lbl_reading_mode_autoscroll_speed')}</label>
                             <div class="nh-info-text">${t('desc_reading_mode_autoscroll_speed')}</div>
                         </div>
                         <div class="nh-setting-control">
@@ -613,6 +639,9 @@
                         </div>
                     </div>
                 </div>
+
+                <!-- Tab: Blocklist -->
+                <div id="tab-blocklist" class="nh-tab-content"></div>
 
                 <!-- Tab: Translate -->
                 <div id="tab-translate" class="nh-tab-content">
@@ -646,15 +675,16 @@
                             </select>
                         </div>
                     </div>
-                    <div class="nh-setting-group-title"><label for="nh-tag-aliases">${t('tag_alias_title')}</label></div>
+                    <div class="nh-setting-group-title"><label for="nh-tag-aliases-input">${t('tag_alias_title')}</label></div>
                     <div class="nh-api-key-card">
                         <div id="nh-tag-alias-hint" class="nh-info-text">${t('tag_alias_hint')}</div>
-                        <textarea id="nh-tag-aliases" rows="4" tabindex="0" spellcheck="false" autocomplete="off"
+                        <textarea id="nh-tag-aliases-input" rows="4" tabindex="0" spellcheck="false" autocomplete="off"
                             aria-describedby="nh-tag-alias-hint nh-tag-alias-message"
                             placeholder="artist:hanput = 汉普特&#10;sole female = 单女主"></textarea>
+                        <div id="nh-tag-alias-message" class="nh-api-key-message" role="status"></div>
                         <div class="nh-api-key-actions">
-                            <button type="button" class="nh-btn nh-btn-secondary" id="nh-tag-alias-save">${t('tag_alias_save')}</button>
-                            <span id="nh-tag-alias-message" class="nh-api-key-message" role="status"></span>
+                            <button type="button" class="nh-btn nh-btn-secondary" id="nh-tag-alias-save" aria-describedby="nh-tag-alias-message">${t('tag_alias_save')}</button>
+                            <button type="button" class="nh-btn nh-btn-secondary" id="nh-tag-alias-discard" hidden>${t('tag_alias_discard')}</button>
                         </div>
                     </div>
                 </div>
@@ -705,11 +735,8 @@
                         <label class="nh-setting-sub-item"><input type="checkbox" id="lf-en" ${config.langFilter.includes('12227') ? 'checked' : ''}> EN</label>
                         <label class="nh-setting-sub-item"><input type="checkbox" id="lf-jp" ${config.langFilter.includes('6346') ? 'checked' : ''}> JP</label>
                     </div>
-                </div>
 
-                <!-- Tab: Blacklist -->
-                <div id="tab-blacklist" class="nh-tab-content">
-                    <div class="nh-setting-group-title">${t('grp_blacklist')}</div>
+                    <div class="nh-setting-group-title">${t('search_site_blacklist_section')}</div>
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
                             <span class="nh-setting-label">${t('lbl_blacklist_hide')}</span>
@@ -784,7 +811,7 @@
                             <span>${t('btn_api_key_test')}: <strong id="cfg-api-key-test-state">${formatApiKeyTestStatus(config.apiKeyTestStatus)}</strong></span>
                         </div>
                         <div class="nh-api-key-actions">
-                            <button class="nh-btn nh-btn-primary" id="nh-api-key-save" type="button">${t('btn_api_key_save')}</button>
+                            <button class="nh-btn nh-btn-secondary" id="nh-api-key-save" type="button">${t('btn_api_key_save')}</button>
                             <button class="nh-btn nh-btn-secondary" id="nh-api-key-test" type="button">${t('btn_api_key_test')}</button>
                             <button class="nh-btn nh-btn-secondary" id="nh-api-key-clear" type="button">${t('btn_api_key_clear')}</button>
                         </div>
@@ -808,7 +835,7 @@
         const leaveFullscreen = () => {
             if (document.fullscreenElement !== host) document.body.appendChild(overlay);
         };
-        let selects, isSaving = false;
+        let selects, blocklistPanel, isSaving = false;
         session.closeModal = closeModal;
         host.appendChild(overlay);
         if (host !== document.body) document.addEventListener('fullscreenchange', leaveFullscreen, { once: true });
@@ -851,25 +878,26 @@
                 if (!isPlainEscape(event)) return;
                 event.preventDefault();
                 event.stopImmediatePropagation?.();
-                if (isSaving || event.repeat) return;
-                if (!selects.keydown(event)) closeModal();
+                if (isSaving || event.repeat || selects.keydown(event)) return;
+                if (session.activeTab === 'blocklist' && blocklistPanel?.cancelConfirm?.() === true) return;
+                closeModal();
                 return;
             }
             if (selects.keydown(event)) return;
             trapModalTab(event, overlay);
             const currentTab = event.target === modal ? modal.querySelector('.nh-tab-btn.active') : event.target;
-            if (currentTab.matches?.('.nh-tab-btn') && ['ArrowRight','ArrowLeft','ArrowUp','ArrowDown'].includes(event.key)) {
+            if (tabs.includes(currentTab) && ['ArrowRight','ArrowLeft','ArrowUp','ArrowDown','Home','End'].includes(event.key)) {
                 event.preventDefault();
                 const delta = ['ArrowRight','ArrowDown'].includes(event.key) ? 1 : -1;
-                const next = tabs[([...tabs].indexOf(currentTab) + delta + tabs.length) % tabs.length];
-                activateTab(next.dataset.tab);
-                next.focus();
-                return;
+                const index = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1
+                    : (tabs.indexOf(currentTab) + delta + tabs.length) % tabs.length;
+                session.switchTab(tabs[index].dataset.tab);
             }
         }
         function closeModal({ rebuilding = false } = {}) {
             if (isSaving || session.closeModal !== closeModal) return;
             session.closeModal = null;
+            session.switchTab = null;
             try {
                 if (typeof ShortcutsHelp !== 'undefined' && ShortcutsHelp.isOpen()) ShortcutsHelp.close();
                 selects?.destroy();
@@ -877,28 +905,36 @@
                 document.removeEventListener('fullscreenchange', leaveFullscreen);
                 document.removeEventListener('keydown', handleModalKeydown);
                 confirmTimers.forEach(clearTimeout);
-                overlay.remove();
+                if (blocklistPanel) Config.onBlocklistBlurChange = null;
+                blocklistPanel?.destroy?.();
             } finally {
+                overlay.remove();
                 if (!rebuilding) endSettingsSession(session);
             }
         }
         document.addEventListener('keydown', handleModalKeydown);
 
         // Tab Switching Logic
-        const tabs = overlay.querySelectorAll('.nh-tab-btn');
+        const tabs = Array.from(overlay.querySelectorAll('.nh-tab-btn'));
         const contents = overlay.querySelectorAll('.nh-tab-content');
         const body = overlay.querySelector('.nh-modal-body');
-        session.scrollPositions ??= new Map();
-        let currentTabName;
+        session.activeTab = null;
         const rememberScroll = () => {
-            if (currentTabName) session.scrollPositions.set(currentTabName, body.scrollTop);
+            if (session.activeTab) session.scrollPositions.set(session.activeTab, body.scrollTop);
         };
-        const activateTab = (name) => {
+        const activateTab = (name, focus = false) => {
+            const target = tabs.find(tab => tab.dataset.tab === name);
+            if (!target) return false;
             selects.close();
-            const target = Array.from(tabs).find(tab => tab.dataset.tab === name);
-            if (!target) return;
+            if (focus) target.focus({ preventScroll: true });
+            target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+            if (session.activeTab === name) return true;
             rememberScroll();
-            currentTabName = name;
+            if (session.activeTab === 'blocklist') {
+                blocklistPanel?.deactivate?.();
+                session.openedByBlocklistManager = false;
+            }
+            session.activeTab = name;
             tabs.forEach(btn => {
                 btn.tabIndex = -1;
                 btn.classList.remove('active');
@@ -909,10 +945,23 @@
             target.tabIndex = 0;
             target.classList.add('active');
             target.setAttribute('aria-selected', 'true');
-            document.getElementById(`tab-${name}`).classList.add('active');
+            const panel = document.getElementById(`tab-${name}`);
+            panel.classList.add('active');
+            if (name === 'blocklist' && typeof BlocklistPanel !== 'undefined') {
+                // 面板随语言重建，检索、排序和选择状态由整个设置会话持有。
+                blocklistPanel ??= BlocklistPanel.mount(panel, {
+                    session: session.blocklistSession, t,
+                    getBlur: () => Config.get('blocklistBlurCovers'),
+                    refreshBlur: () => GMCompat.refreshValues(['user_settings']),
+                    setBlur: enabled => confirmPersistence(Config.set('blocklistBlurCovers', enabled))
+                });
+                Config.onBlocklistBlurChange = blocklistPanel.syncBlur;
+                blocklistPanel.activate();
+            }
             body.scrollTop = session.scrollPositions.get(name) ?? 0;
-            target.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+            return true;
         };
+        session.switchTab = name => activateTab(name, true);
 
         tabs.forEach(tab => {
             const panel = overlay.querySelector('#tab-' + tab.dataset.tab);
@@ -922,7 +971,7 @@
             panel.setAttribute('aria-labelledby', tab.id);
             tab.onclick = () => activateTab(tab.dataset.tab);
         });
-        activateTab(activeTab);
+        if (!activateTab(tab)) activateTab('browse');
         modal.focus({ preventScroll: true });
         OverlayScrollLock.ensurePosition();
 
@@ -997,25 +1046,58 @@
         };
 
         // 别名单独提交。草稿只属于当前设置会话，不进入 Config 或备份。
-        const aliasInput = document.getElementById('nh-tag-aliases');
+        const aliasInput = document.getElementById('nh-tag-aliases-input');
         const aliasSave = document.getElementById('nh-tag-alias-save');
+        const aliasDiscard = document.getElementById('nh-tag-alias-discard');
         const aliasMessage = document.getElementById('nh-tag-alias-message');
+        let focusAliasAfterRead = false, aliasesReady = false;
+        function setSaving(saving) {
+            isSaving = saving;
+            aliasInput.disabled = aliasDiscard.disabled = saving;
+            aliasSave.disabled = saving || !aliasesReady;
+        }
         const aliasStatus = (message, state = 'failure') => {
             aliasMessage.textContent = message;
             aliasMessage.dataset.state = state;
         };
         function loadAliases() {
             session.aliasBase = TagAliases.getAll();
-            aliasInput.value = TagAliases.formatLines(session.aliasBase);
+            session.aliasOriginal = TagAliases.formatLines(session.aliasBase);
+            aliasInput.value = session.aliasOriginal;
+            delete session.aliasDraft;
+            aliasDiscard.hidden = true;
         }
-        if (session.aliasDraft == null) loadAliases();
-        else aliasInput.value = session.aliasDraft;
+        // 删除全部别名也是草稿。以回填时的文本为准，手动改回原值即可解除保存拦截。
+        function syncAliasDraft() {
+            const dirty = aliasInput.value !== session.aliasOriginal;
+            if (dirty) session.aliasDraft = aliasInput.value;
+            else delete session.aliasDraft;
+            aliasDiscard.hidden = !dirty;
+            if (aliasInput.readOnly) aliasStatus(t('tag_alias_read_failed'));
+            else aliasStatus(dirty ? t('tag_alias_unsaved') : '', dirty ? 'pending' : '');
+            return dirty;
+        }
+        function hasUnsavedAliasDraft() {
+            if (!syncAliasDraft()) return false;
+            activateTab('translate');
+            focusAliasAfterRead = aliasSave.disabled;
+            (aliasSave.disabled ? aliasDiscard : aliasSave).focus();
+            return true;
+        }
         aliasInput.readOnly = false;
-        aliasInput.oninput = () => {
-            session.aliasDraft = aliasInput.value;
-            aliasStatus('', '');
+        if (session.aliasDraft == null) loadAliases();
+        else {
+            aliasInput.value = session.aliasDraft;
+            syncAliasDraft();
+        }
+        aliasInput.oninput = syncAliasDraft;
+        aliasDiscard.onclick = () => {
+            if (isSaving || session.closeModal !== closeModal) return;
+            loadAliases();
+            if (!aliasInput.readOnly) aliasStatus('', '');
+            aliasInput.focus();
         };
-        aliasSave.disabled = true;
+        setSaving(false);
         // GM4 可能还在回读。只回填未编辑的表单，不覆盖输入或重建后的新面板。
         void TagAliases.refresh().catch(() => false).then(ok => {
             if (session.closeModal !== closeModal) return;
@@ -1023,24 +1105,29 @@
                 aliasInput.readOnly = true;
                 return aliasStatus(t('tag_alias_read_failed'));
             }
-            if (session.aliasDraft == null) loadAliases();
-            aliasSave.disabled = false;
+            if (session.aliasDraft == null && aliasInput.value === session.aliasOriginal) loadAliases();
+            aliasesReady = true;
+            aliasSave.disabled = isSaving;
+            if (focusAliasAfterRead && document.activeElement === aliasDiscard) aliasSave.focus();
         });
         aliasSave.onclick = async () => {
             if (isSaving || aliasSave.disabled || session.closeModal !== closeModal) return;
             const { entries, invalidLines, truncated } = TagAliases.parseLines(aliasInput.value);
-            if (invalidLines.length) return aliasStatus(t('tag_alias_invalid').replace('{lines}', invalidLines.join(', ')));
+            if (invalidLines.length) return aliasStatus(t('tag_alias_invalid', { lines: invalidLines.join(', ') }));
             if (truncated) return aliasStatus(t('tag_alias_limit'));
-            isSaving = aliasSave.disabled = aliasInput.readOnly = true;
+            setSaving(true);
             try {
                 const { ok, count, full } = await TagAliases.setAll(entries, session.aliasBase);
                 if (full) return aliasStatus(t('tag_alias_limit'));
-                if (!ok) return aliasStatus(t('storage_write_failed'));
-                delete session.aliasDraft;
+                if (!ok) {
+                    // 本次拒写已在别名区报告，结束失败批次，避免下次保存设置误报失败。
+                    await GMCompat.flush();
+                    return aliasStatus(t('storage_write_failed'));
+                }
                 loadAliases();
-                aliasStatus(t('tag_alias_saved').replace('{count}', count), 'success');
+                aliasStatus(t('tag_alias_saved', { count }), 'success');
             } finally {
-                isSaving = aliasSave.disabled = aliasInput.readOnly = false;
+                setSaving(false);
             }
         };
 
@@ -1103,8 +1190,8 @@
         importFileInput.onchange = async () => {
             const file = importFileInput.files?.[0];
             importFileInput.value = '';
-            if (!file || isSaving) return;
-            isSaving = true;
+            if (!file || isSaving || hasUnsavedAliasDraft()) return;
+            setSaving(true);
             setDataMessage('');
             try {
                 let payload;
@@ -1123,17 +1210,23 @@
                     return;
                 }
                 if (patch.enableMetaPersistentCache === false && !await clearGalleryCache()) return;
-                location.reload();
             } finally {
-                isSaving = false;
+                setSaving(false);
             }
+            if (!hasUnsavedAliasDraft()) location.reload();
         };
 
         armConfirm(document.getElementById('nh-settings-reset'), t('confirm_reset'), async () => {
-            const defaults = pickImportedSettings(DEFAULT_CONFIG);
-            delete defaults.settingsLanguage;
-            if (!await confirmPersistence(Config.setMany(defaults, session.draftValues))) return;
-            location.reload();
+            if (isSaving || hasUnsavedAliasDraft()) return;
+            setSaving(true);
+            try {
+                const defaults = pickImportedSettings(DEFAULT_CONFIG);
+                delete defaults.settingsLanguage;
+                if (!await confirmPersistence(Config.setMany(defaults, session.draftValues))) return;
+            } finally {
+                setSaving(false);
+            }
+            if (!hasUnsavedAliasDraft()) location.reload();
         });
 
         const apiKeyInput = document.getElementById('cfg-api-key');
@@ -1205,13 +1298,11 @@
         langSwitch.onclick = () => {
             if (isSaving || session.closeModal !== closeModal) return;
             rememberScroll();
-            const nextOptions = {
-                session,
+            renderSettingsModal(session, {
                 draft: { ...readSettingsForm(), settingsLanguage: lang === 'zh' ? 'en' : 'zh' },
-                activeTab: overlay.querySelector('.nh-tab-btn.active')?.dataset.tab || 'browse',
+                tab: session.activeTab,
                 apiKeyDraft: apiKeyInput.value
-            };
-            showSettingsModal(nextOptions);
+            });
         };
 
         const settingsCancel = document.getElementById('nh-settings-cancel');
@@ -1232,15 +1323,15 @@
         overlay.addEventListener('change', syncSaveLabel);
         syncSaveLabel();
         settingsSave.onclick = async () => {
-            if (isSaving) return;
+            if (isSaving || hasUnsavedAliasDraft()) return;
             const patch = readSettingsForm();
             // 没有改动时不刷新页面，保留无限滚动已加载的内容和滚动位置。
             const edits = Object.keys(patch).filter(key =>
                 (session.draftValues.has(key) && Config.dirty.has(key)) || !isSettingValueEqual(Config.get(key), patch[key]));
-            if (!edits.length && !session.pendingCacheClear) return closeModal();
+            if (!edits.length && !session.pendingCacheClear && !session.pendingKeys.size) return closeModal();
             const shouldClear = !patch.enableMetaPersistentCache
                 && (session.pendingCacheClear || Config.committedSettings.enableMetaPersistentCache !== false);
-            isSaving = true;
+            setSaving(true);
             settingsSave.disabled = settingsCancel.disabled = langSwitch.disabled = true;
             try {
                 if (edits.length) {
@@ -1250,9 +1341,11 @@
                 }
                 if (shouldClear && !await clearGalleryCache()) return;
             } finally {
-                isSaving = false;
+                setSaving(false);
                 settingsSave.disabled = settingsCancel.disabled = langSwitch.disabled = false;
             }
+            // 保存期间即使有迟到的输入事件，也要保留草稿和已提交设置的刷新任务。
+            if (hasUnsavedAliasDraft()) return;
             const changedKeys = [...session.pendingKeys];
             closeModal();
             if (requiresReload(patch)) {

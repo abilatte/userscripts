@@ -126,6 +126,7 @@
     }
 
     function beginPopupPreviewSession(gallery) {
+        closePreviewTags(previewPopupState);
         previewPopupState.sessionSerial += 1;
         previewPopupState.activeGallery = gallery || null;
         return previewPopupState.sessionSerial;
@@ -141,6 +142,13 @@
 
     function getPreviewCoverImage(gallery) {
         return gallery?.querySelector?.(GALLERY_SELECTORS.coverImage + ':not(.inline-preview-ui *, .tag-popup *)');
+    }
+
+    // undefined 表示尚未替换封面。已经替换时即便原图无效，也不能让调用方回读内页。
+    function getOriginalCoverUrl(gallery, galleryId) {
+        const original = previewBindings.get(gallery)?.originalCover;
+        if (!original) return undefined;
+        return original.id === String(galleryId) ? original.url : '';
     }
 
     function getGalleryCoverPlaceholderSrc(gallery) {
@@ -341,18 +349,18 @@
             if (!currentSrc) return;
             if (state.req !== reqId || !isPreviewTargetCurrent(gallery, binding)) return;
             if (usePopupMode && !isPopupPreviewSessionCurrent(gallery, popupSessionSerial)) return;
-            if (!usePopupMode) {
+            if (!usePopupMode && !binding.restore) {
                 const original = img.getAttribute('src');
                 const ratio = img.style.aspectRatio;
-                if (!binding.restore) {
-                    binding.restore = () => {
-                        if (img.getAttribute('src') !== binding.lastSrc) return;
-                        if (original == null) img.removeAttribute('src');
-                        else img.setAttribute('src', original);
-                        img.style.aspectRatio = ratio;
-                    };
-                    binding.signal.addEventListener('abort', binding.restore, { once: true });
-                }
+                binding.originalCover = { id: gallery.dataset.gid, url: blockCoverFromImage(img) };
+                binding.restore = () => {
+                    delete binding.originalCover;
+                    if (img.getAttribute('src') !== binding.lastSrc) return;
+                    if (original == null) img.removeAttribute('src');
+                    else img.setAttribute('src', original);
+                    img.style.aspectRatio = ratio;
+                };
+                binding.signal.addEventListener('abort', binding.restore, { once: true });
             }
             if (!usePopupMode && pageData.width && pageData.height) {
                 img.style.aspectRatio = `${pageData.width}/${pageData.height}`;
@@ -484,6 +492,7 @@
         }
         previewPopupState.listeners?.abort();
         previewPopupState.listeners = null;
+        closePreviewTags(previewPopupState);
         popup.classList.remove('is-visible', 'is-dragging');
         stopPopupSeekDragging();
         stopPreviewPreload(gallery);
@@ -502,7 +511,7 @@
                 hidePreviewPopup(true);
                 return;
             }
-            if (popup.matches(':hover') || gallery.matches(':hover')) {
+            if (popup.matches(':hover') || gallery.matches(':hover') || popup.querySelector(':focus-visible')) {
                 return;
             }
             if (isPopupPreviewSessionLocked() && isPointInsidePopupSession(undefined, undefined, gallery)) {
@@ -528,7 +537,7 @@
                 <img class="nh-preview-image" alt="">
                 <button type="button" class="nh-preview-hotzone nh-preview-hotzone-left" aria-label="Previous preview page"></button>
                 <button type="button" class="nh-preview-hotzone nh-preview-hotzone-right" aria-label="Next preview page"></button>
-                <div class="tag-trigger">${getUIText('preview_tags', uiLang)}</div>
+                <button type="button" class="tag-trigger" aria-expanded="false">${getUIText('preview_tags', uiLang)}</button>
                 <div class="tag-popup"><div class="nh-tag-popup-state">${getUIText('preview_loading', uiLang)}</div></div>
             </div>
             <div class="seek-container">
@@ -587,8 +596,7 @@
             event.stopPropagation();
             if (previewPopupState.activeGallery) updatePreview(previewPopupState.activeGallery, 1);
         });
-        previewPopupState.tagTrigger.addEventListener('mouseenter', () => {
-            clearHoverTimeout();
+        bindPreviewTags(previewPopupState, () => {
             clearPreviewPopupHideTimer();
             if (!previewPopupState.activeGallery) return;
             const id = previewPopupState.activeGallery.dataset.gid;
@@ -676,16 +684,20 @@
         });
     }
 
-    function bindInlineTags(gallery, { root, tagPopup, tagTrigger: trigger }) {
-        let pinned = false;
-        const show = open => {
-            if (open === root.classList.contains('is-tags-open')) return;
-            root.classList.toggle('is-tags-open', open);
-            trigger.setAttribute('aria-expanded', String(open));
-            if (open) {
-                clearHoverTimeout();
-                updatePreview(gallery, 0);
-            }
+    function closePreviewTags(controls) {
+        controls.tagsPinned = false;
+        controls.root.classList.remove('is-tags-open');
+        controls.tagTrigger.setAttribute('aria-expanded', 'false');
+    }
+
+    function bindPreviewTags(controls, onOpen) {
+        const { root, tagPopup, tagTrigger: trigger } = controls;
+        const show = () => {
+            if (root.classList.contains('is-tags-open')) return;
+            root.classList.add('is-tags-open');
+            trigger.setAttribute('aria-expanded', 'true');
+            clearHoverTimeout();
+            onOpen();
         };
         const consume = event => {
             event.preventDefault();
@@ -694,17 +706,17 @@
         const toggle = event => {
             consume(event);
             if (event.repeat) return;
-            pinned = !pinned;
-            if (pinned) trigger.focus({ preventScroll: true });
-            show(pinned);
+            if (controls.tagsPinned) return closePreviewTags(controls);
+            controls.tagsPinned = true;
+            trigger.focus({ preventScroll: true });
+            show();
         };
         trigger.onclick = toggle;
         const dismiss = event => {
             if (event.key !== 'Escape' || !root.classList.contains('is-tags-open')) return;
             consume(event);
-            pinned = false;
             trigger.focus({ preventScroll: true });
-            show(false);
+            closePreviewTags(controls);
         };
         trigger.onkeydown = event => {
             if (event.key === 'Enter' || event.key === ' ') toggle(event);
@@ -716,15 +728,17 @@
         tagPopup.onclick = consume;
         root.onfocusout = event => {
             if (root.contains(event.relatedTarget)) return;
-            pinned = false;
-            show(false);
+            closePreviewTags(controls);
+            if (controls === previewPopupState) scheduleHidePreviewPopup();
         };
         // 鼠标可悬停预览，点击后固定。触屏不响应合成的鼠标悬停。
         trigger.onpointerenter = event => {
-            if (event.pointerType === 'mouse') show(true);
+            if (event.pointerType === 'mouse') show();
         };
         trigger.onpointerleave = tagPopup.onpointerleave = event => {
-            if (!pinned && event.relatedTarget !== trigger && !tagPopup.contains(event.relatedTarget)) show(false);
+            if (!controls.tagsPinned && event.relatedTarget !== trigger && !tagPopup.contains(event.relatedTarget)) {
+                closePreviewTags(controls);
+            }
         };
     }
 
@@ -787,7 +801,7 @@
                 root: ui, tagTrigger: ui.querySelector('.tag-trigger'), tagPopup: ui.querySelector('.tag-popup'),
                 barFill: ui.querySelector('.seek-fill'), tip: ui.querySelector('.seek-tooltip')
             };
-            bindInlineTags(gallery, binding.inline);
+            bindPreviewTags(binding.inline, () => updatePreview(gallery, 0));
             const inlineSeekController = createPreviewSeekController({
                 seek,
                 tip: binding.inline.tip,

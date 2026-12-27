@@ -74,16 +74,59 @@ for (const key of Object.keys(zh)) {
     assert.deepEqual(zh[key].match(/{\w+}/g)?.sort(), en[key].match(/{\w+}/g)?.sort(), key);
 }
 console.log('[PASS] SettingsUIDict 中英文键和插值严格对等，共', Object.keys(zh).length, '项');
-// 功能模块支持独立加载。双语兜底文案不能掩盖打包时漏掉的词条或占位符。
+// 同时检查模块实际引用的键、条件分支、动态前缀和独立加载时的双语兜底。
+const moduleText = name => fs.readFileSync('src/modules/' + name + '.js', 'utf8');
+const placeholders = text => (text.match(/{\w+}/g) || []).sort();
+function checkKey(key, ...fallbacks) {
+    assert.ok(Object.hasOwn(zh, key) && Object.hasOwn(en, key), '缺少文案 ' + key);
+    for (const fallback of fallbacks) assert.deepEqual(placeholders(zh[key]), placeholders(fallback), key);
+}
+const tabs = ['browse', 'reading', 'blocklist', 'translate', 'search', 'data'];
+const settingsSource = moduleText('settings-modal');
+assert.deepEqual([...settingsSource.matchAll(/data-tab="(\w+)"/g)].map(m => m[1]), tabs);
+assert.deepEqual([...settingsSource.matchAll(/id="tab-(\w+)"/g)].map(m => m[1]), tabs);
 for (const name of ['gallery-blocklist', 'gallery-filters', 'reader-view', 'reader-thumbnails',
-    'favorite-service', 'detail-explore', 'preview-modal']) {
-    const source = fs.readFileSync(`src/modules/${name}.js`, 'utf8');
-    for (const [, key, fallback] of source.matchAll(/\b(?:t|label|readerText|previewLabel)\('([\w]+)',\s*'([^']*)'/g)) {
-        assert.ok(Object.hasOwn(zh, key), name + ': ' + key);
-        assert.deepEqual(zh[key].match(/{\w+}/g)?.sort(), fallback.match(/{\w+}/g)?.sort(), key);
+    'favorite-service', 'detail-explore', 'preview-modal', 'blocklist-panel', 'reading-library-ui', 'settings-modal']) {
+    const source = moduleText(name);
+    for (const [, key, cn, english] of source.matchAll(/\b(?:t|label|readerText|previewLabel)\('(\w+)',\s*'([^']*)',\s*'([^']*)'/g)) {
+        checkKey(key, cn, english);
+    }
+    for (const [, fn, key] of source.matchAll(/\b(getUIText|t|tr|label)\('(\w+)'(?!\s*\+)/g)) {
+        const prefix = name === 'reading-library-ui' && fn === 't' ? 'library_'
+            : name === 'reader-view' && fn === 'label' ? 'reading_mode_' : '';
+        checkKey(prefix + key);
     }
 }
-console.log('[PASS] 单本拉黑、筛选、缩略图、收藏、详情和灯箱的兜底键与插值均已收录');
+const panelSource = moduleText('blocklist-panel');
+const panelKeys = new Set();
+for (const [, key, cn, english] of panelSource.matchAll(/(blocklist_\w+): \['([^']*)', '([^']*)'\]/g)) {
+    panelKeys.add(key);
+    checkKey(key, cn, english);
+}
+assert.deepEqual(panelKeys, new Set(Object.keys(zh).filter(key => key.startsWith('blocklist_'))));
+for (const [, key] of panelSource.matchAll(/'(blocklist_\w+)'/g)) assert.ok(panelKeys.has(key), key);
+for (const [, key, cn, english] of moduleText('reading-library-ui').matchAll(/\['(library_action_\w+)', '([^']*)', '([^']*)'\]/g)) {
+    checkKey(key, cn, english);
+}
+for (const key of ['continue','later','finished','added','removed','unmark','resume','pause','show','hide',
+    'no_match','empty','confirm_all','confirm_later','confirm_progress']) checkKey('library_' + key);
+for (const key of ['desc_btn_forced_no_menu','desc_btn','api_key_configured','api_key_not_configured',
+    'api_key_saved','api_key_cleared','btn_save_reload','btn_save','tag_alias_unsaved','tag_alias_discard',
+    'gallery_filter_summary','gallery_reveal_count','gallery_manage_blocklist','gallery_clear_filters','explore_submit']) checkKey(key);
+for (const mode of ['off','inline','hover','click']) {
+    checkKey('preview_' + mode);
+    checkKey('hint_' + mode);
+}
+for (const [, name] of settingsSource.matchAll(/\breading(?:Row|Select|Number)\('(\w+)'/g)) {
+    checkKey('reading_mode_' + name);
+    checkKey('reading_mode_desc_' + name);
+}
+for (const bg of vm.runInContext('Object.keys(ReaderSettings.backgrounds)', context)) checkKey('reading_mode_' + bg);
+for (const [key, vars] of Object.entries({
+    reading_auto_preload:'{count}', reading_auto_concurrency:'{count}', tag_alias_invalid:'{lines}', tag_alias_saved:'{count}',
+    library_bookmarks:'{count}', library_current:'{tab}{count}', reading_mode_page_number:'{page}'
+})) checkKey(key, vars);
+console.log('[PASS] 设置六页签顺序，黑名单、阅读中心、筛选、缩略图、收藏、详情和灯箱引用及双语兜底插值');
 Object.assign(Config.settings, { enableSuggestions: true, enableQuickTags: true, settingsLanguage: 'zh' });
 const longStars = Object.fromEntries(Array.from({ length: 35 }, (_, i) => ['star a very long name ' + i, '']));
 const fragments = Object.fromEntries(Array.from({ length: 35 }, (_, i) => ['a' + i + 'beam', '']));
@@ -311,8 +354,9 @@ if (process.argv[2] === '--dom') {
             let revealed;
             win.HTMLElement.prototype.scrollIntoView = function() { revealed = this; };
             win.showSettingsModal();
+            assert.deepEqual([...doc.querySelectorAll('.nh-tab-btn')].map(el => el.dataset.tab), tabs);
             assert.deepEqual([...doc.querySelectorAll('.nh-tab-btn')].map(el => el.textContent),
-                ['浏览', '阅读', '翻译', '搜索与筛选', '黑名单', '数据与调试']);
+                ['浏览', '阅读', '黑名单', '翻译', '搜索与筛选', '数据与调试']);
             const body = () => $('.nh-modal-body');
             $('#nh-tab-reading').click();
             assert.equal(revealed, $('#nh-tab-reading'));

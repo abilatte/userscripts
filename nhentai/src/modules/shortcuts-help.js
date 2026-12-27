@@ -35,8 +35,11 @@
                     const row = element('div', 'nh-shortcuts-row');
                     const combo = element('dd');
                     keys.forEach((key, index) => {
-                        if (index) combo.append(element('span', '', '/'));
-                        combo.append(element('kbd', '', key));
+                        const cap = element('kbd', '', key);
+                        if (!index) return combo.append(cap);
+                        const alternative = element('span', 'nh-shortcuts-alternative', '/');
+                        alternative.append(cap);
+                        combo.append(alternative);
                     });
                     if (click) combo.append(element('span', '', '+'), element('span', 'nh-shortcuts-click', click));
                     row.append(element('dt', '', description), combo);

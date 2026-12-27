@@ -44,7 +44,7 @@
         }
         if (native.some(node => !ignore(node))) return true;
         return queryAll(document, '[aria-modal="true"], #nh-settings-modal[open], #nh-preview-modal[open], '
-            + '#nh-reading-library[open], #nh-library-overlay[open], #nh-block-manager[open], #nh-shortcuts-modal[open]')
+            + '#nh-reading-library[open], #nh-library-overlay[open], #nh-shortcuts-modal[open]')
             .some(node => {
                 if (ignore(node) || node.hidden || node.closest?.('[hidden], [aria-hidden="true"]')) return false;
                 if (node.checkVisibility) return node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });

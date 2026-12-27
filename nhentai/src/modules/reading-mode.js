@@ -1341,11 +1341,10 @@
 
         async openGallery({ galleryId, startPage, source = 'detail', returnFocus, previewSessionId }) {
             galleryId = String(galleryId || '');
-            if (!/^\d+$/.test(galleryId) || this.isOpen() || !this.isEnabled()) return;
-            if (!this.isExternalEntry(source) && galleryId !== getCurrentGalleryIdFromLocation()) return;
+            if (!/^\d+$/.test(galleryId) || this.isOpen() || !this.isEnabled()) return false;
+            if (!this.isExternalEntry(source) && galleryId !== getCurrentGalleryIdFromLocation()) return false;
             if (this.pendingOpen?.galleryId === galleryId && this.pendingOpen.source === source
-                && this.pendingOpen.route === location.href) return;
-            Styles.ensureFeatureStyles('readingMode');
+                && this.pendingOpen.route === location.href) return false;
 
             // 对象身份区分 A → B → A 的不同请求，旧请求也不能清掉新按钮的加载态。
             const request = { galleryId, source, route: location.href };
@@ -1361,14 +1360,15 @@
             entryButton?.classList.add('is-loading');
 
             try {
+                Styles.ensureFeatureStyles('readingMode');
                 await CDN.ensure();
-                if (!isCurrent()) return;
+                if (!isCurrent()) return false;
                 const meta = await GalleryMeta.get(galleryId, { priority: 'interactive' });
-                if (!isCurrent()) return;
+                if (!isCurrent()) return false;
                 if (this.hasBlockingModalAboveReader(sourceDialog)) return false;
                 if (!meta?.pages?.length) {
                     showToast(getUIText('reading_mode_open_failed'), { type: 'error' });
-                    return;
+                    return false;
                 }
 
                 this.source = source;
@@ -1431,7 +1431,7 @@
                 }).catch(error => console.warn('[nHentai Pro] Failed to record reader open', error));
                 return true;
             } catch (error) {
-                if (!isCurrent()) return;
+                if (!isCurrent()) return false;
                 if (this.view) this.close({ failed: true });
                 else if (this.sessionId) {
                     this.sessionId = null;
@@ -1439,6 +1439,7 @@
                 }
                 console.error('[nHentai Pro] Failed to open reading mode:', error);
                 showToast(getUIText('reading_mode_open_failed'), { type: 'error' });
+                return false;
             } finally {
                 if (this.pendingOpen === request) this.cancelOpen();
             }

@@ -755,7 +755,7 @@ for (const mobile of [false, true]) {
 
 {
     const { mode, env, opens, warnings, locks } = fixture(false);
-    assert.equal(await mode.openGallery({ galleryId: 42 }), undefined);
+    assert.equal(await mode.openGallery({ galleryId: 42 }), false);
     const pending = [];
     env.GalleryMeta.get = () => new Promise(resolve => pending.push(resolve));
     const first = mode.openGallery(entry);
@@ -766,11 +766,11 @@ for (const mobile of [false, true]) {
     await Promise.resolve();
     pending[0](meta);
     pending[1](meta);
-    await Promise.all([first, second]);
+    assert.deepEqual(await Promise.all([first, second]), [false, false]);
     assert.ok(mode.pendingOpen && !mode.isOpen() && !opens.length);
     env.location.href += '?next';
     pending[2](meta);
-    assert.equal(await third, undefined);
+    assert.equal(await third, false);
     assert.ok(!mode.pendingOpen && !locks.size && !opens.length);
     env.GalleryMeta.get = async () => meta;
     env.getCurrentGalleryIdFromLocation = () => '99';

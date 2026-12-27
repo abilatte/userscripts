@@ -589,7 +589,7 @@
             suggestionSnapshot = snapshot;
             if (suppressOfficial) form.classList.add('nh-helper-cn-suggestion-active');
             const box = snapshot.box ??= document.createElement('div');
-            const excludeHint = getSettingsLanguage() === 'en' ? ' (Exclude)' : ' (排除)';
+            const excludeHint = getSettingsLanguage() === 'en' ? '− Exclude' : '− 排除';
             // 默认不预选：Enter 直接搜索，方向键选中后 Enter 才填入。
             items.forEach((item, index) => {
                 const div = document.createElement('div');
@@ -599,6 +599,14 @@
                 div.setAttribute('aria-selected', 'false');
                 if (item.isAlias) renderAliasSuggestion(div, item);
                 else div.innerHTML = item.display;
+                // Worker 和自定义别名均以文本节点开头，单独包裹以便窄屏逐行截断。
+                const name = div.querySelector?.('.content-wrapper')?.firstChild;
+                if (name?.nodeType === 3) {
+                    const label = document.createElement('span');
+                    label.className = 'nh-suggestion-name';
+                    name.replaceWith(label);
+                    label.appendChild(name);
+                }
                 div.dataset.excludeHint = excludeHint;
                 div.addEventListener('pointerdown', e => e.preventDefault());
                 div.onclick = (e) => {

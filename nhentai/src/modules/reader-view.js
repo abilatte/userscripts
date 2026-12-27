@@ -47,8 +47,8 @@
             const button = (group, value, content) => `<button type="button" class="nh-reading-choice"
                 data-choice="${group}" data-value="${value}" aria-pressed="false">${content}</button>`;
             const choices = (name, buttons) => `<div class="nh-reading-tool-field">
-                <span>${label(name)}</span>
-                <div class="nh-reading-group" role="group" aria-label="${label(name)}">${buttons}</div>
+                <span id="nh-reading-label-${name}">${label(name)}</span>
+                <div class="nh-reading-group" role="group" aria-labelledby="nh-reading-label-${name}">${buttons}</div>
             </div>`;
             overlay.tabIndex = -1;
             overlay.setAttribute('role', 'dialog');
@@ -102,7 +102,7 @@
                     </div>
                     <div class="nh-reading-dock">
                         <div class="nh-reading-adjustments" id="nh-reading-adjustments" hidden>
-                            <div class="nh-reading-group nh-reading-tabs">
+                            <div class="nh-reading-group nh-reading-tabs" role="group" aria-label="${label('adjust')}">
                                 ${button('panel', 'display', label('display'))}
                                 ${button('panel', 'behavior', label('behavior'))}
                             </div>

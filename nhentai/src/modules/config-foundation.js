@@ -125,6 +125,7 @@
         enableFullBlacklistHide: true,
         enableDetailQuickBlacklist: true,
         enableUserSettingsBlacklistFilter: true,
+        blocklistBlurCovers: false,
         showDevPanel: false,
         enableMetaPersistentCache: true,
         disableAutoDbUpdate: true,
@@ -259,6 +260,19 @@
             // 事件只表示凭据已变化，绝不向页面传递 Key。
             if (typeof Event === 'function') window.dispatchEvent?.(new Event('nhentai:credentials-change'));
         },
+        syncBlocklistBlur() {
+            // 只同步独立保存的开关，不能用 load() 覆盖其他表单草稿或重置基线。
+            if (this.blurWrite || this.dirty.has('blocklistBlurCovers')) return;
+            let blur = this.baseline.blocklistBlurCovers;
+            try {
+                const raw = GMCompat.getValue('user_settings', '{}');
+                if (!GMCompat.hasReadError('user_settings')) blur = parseSettingsRecord(raw).blocklistBlurCovers === true;
+            } catch { /* 回读失败时保留最后一次成功提交的值 */ }
+            this.baseline.blocklistBlurCovers = blur;
+            if (this.settings.blocklistBlurCovers === blur) return;
+            this.settings.blocklistBlurCovers = blur;
+            this.onBlocklistBlurChange?.();
+        },
         snapshot() {
             const values = { ...this.settings };
             CREDENTIAL_FIELDS.forEach(key => delete values[key]);
@@ -320,6 +334,7 @@
                 ...DEFAULT_CONFIG,
                 ...parsed,
                 settingsLanguage: parsed.settingsLanguage === 'en' ? 'en' : 'zh',
+                blocklistBlurCovers: parsed.blocklistBlurCovers === true,
                 previewMode,
                 enableHoverPreview: ['inline', 'hover'].includes(previewMode),
                 enablePopupHoverPreview: previewMode === 'hover'
@@ -377,7 +392,7 @@
             return settings;
         },
         saveTimer: null,
-        async save(cleanLegacy = false, keys = null) {
+        async save(cleanLegacy = false, keys = null, includeCredentials = false) {
             if (!keys && this.saveTimer) {
                 clearTimeout(this.saveTimer);
                 this.saveTimer = null;
@@ -392,7 +407,7 @@
             // 单次操作只落盘自己的字段，避免顺带提交另一次失败的导入或设置草稿。
             const patch = Object.fromEntries([...(keys ?? this.dirty)].map(key => [key, values[key]]));
             if (!cleanLegacy && !Object.keys(patch).length) return GMCompat.flush();
-            GMCompat.updateValue('user_settings', raw => {
+            const write = GMCompat.updateValue('user_settings', raw => {
                 const latest = parseSettingsRecord(raw ?? '{}');
                 if (CREDENTIAL_FIELDS.some(key => key in latest)) {
                     // 队列里凭据写入成功后才会更新缓存。失败时保留唯一的旧副本。
@@ -404,7 +419,9 @@
                 }
                 return JSON.stringify({ ...latest, ...patch });
             });
-            if (!await GMCompat.flush()) return false;
+            // 独立设置只按本键的写入结果提交。其他功能此前的拒写也会计入 flush，不能误回滚已保存的偏好。
+            const [saved, batchSaved] = await Promise.all([write, GMCompat.flush()]);
+            if (!saved || ((!keys || cleanLegacy || includeCredentials) && !batchSaved)) return false;
             if (baseline === this.baseline) {
                 for (const [key, value] of Object.entries(patch)) {
                     baseline[key] = value;
@@ -433,6 +450,7 @@
         },
         get(key) {
             if (CREDENTIAL_FIELDS.includes(key) && GMCompat.capabilities.storage === 'sync') this.syncCredentials();
+            if (key === 'blocklistBlurCovers' && GMCompat.capabilities.storage === 'sync') this.syncBlocklistBlur();
             return this.settings[key];
         },
         set(key, val) {
@@ -445,6 +463,7 @@
                 if (!this.dirty.has(key) || JSON.stringify(this.settings[key]) !== value) continue;
                 this.settings[key] = committed[key];
                 this.dirty.delete(key);
+                if (key === 'blocklistBlurCovers') this.onBlocklistBlurChange?.();
             }
             draft.clear();
         },
@@ -464,8 +483,21 @@
                 this.dirty.add(key);
                 draft?.set(key, JSON.stringify(this.settings[key]));
             });
-            if (CREDENTIAL_FIELDS.some(key => key in patch)) this.saveCredentials(patch, previous);
-            return this.save(false, keys);
+            const includeCredentials = CREDENTIAL_FIELDS.some(key => key in patch);
+            if (includeCredentials) this.saveCredentials(patch, previous);
+            const write = this.save(false, keys, includeCredentials);
+            if (keys.has('blocklistBlurCovers')) {
+                // 迟到的拒写可跨越设置会话，只有最后一次操作能撤销当前开关。
+                this.blurWrite = write;
+                this.onBlocklistBlurChange?.();
+                write.then(saved => {
+                    if (this.blurWrite !== write) return;
+                    this.blurWrite = null;
+                    if (!saved) this.dirty.delete('blocklistBlurCovers');
+                    this.syncBlocklistBlur();
+                });
+            }
+            return write;
         },
         saveCredentials(patch, previous) {
             const replacing = 'apiKey' in patch;
@@ -521,6 +553,7 @@
     };
     Config.settings = Config.normalize({});
     Config.committedSettings = Config.snapshot();
+    GMCompat.watchValues(['user_settings'], () => Config.syncBlocklistBlur());
     GMCompat.watchValues(CREDENTIAL_KEYS, () => {
         const previousKey = Config.settings.apiKey;
         Config.syncCredentials();
