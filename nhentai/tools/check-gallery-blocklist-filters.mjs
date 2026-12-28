@@ -2235,6 +2235,256 @@ for (const gm4 of [false, true]) {
     pass('5,001 条 → 209 页，每页最多 24 张卡片，跨页多选、语言重建、批量恢复后钳制页码与搜索');
 }
 
+{
+    // 使用真实的打开、元数据渲染和关闭路径，只替换时钟与 DOM。
+    let now = 0, coarse = false, pending, request;
+    const timers = new Map();
+    const advance = ms => {
+        const end = now + ms;
+        while (timers.size) {
+            const [timer, due] = [...timers].sort((a, b) => a[1] - b[1])[0];
+            if (due > end) break;
+            now = due;
+            timers.delete(timer);
+            timer.fn();
+        }
+        now = end;
+    };
+    const document = new Element('document'), window = new EventTarget();
+    window.matchMedia = () => ({ matches: coarse });
+    const root = document.appendChild(new Element('div'));
+    const tagTrigger = root.appendChild(new Element('button'));
+    const tagPopup = root.appendChild(new Element('div', 'tag-popup is-loaded'));
+    const pill = tagPopup.appendChild(new Element('span'));
+    tagPopup.getBoundingClientRect = () => ({ left: 0, top: 0, right: 100, bottom: 100 });
+    const controls = { root, tagTrigger, tagPopup };
+    const binding = new AbortController();
+    binding.inline = controls;
+    const gallery = { dataset: { gid: '102' }, querySelector: () => ({}) };
+    const state = { curr: 1, generation: 0, req: 0 };
+    const env = vm.createContext({
+        document, window, AbortController, hoverTimeout: null, previewPopupState: {},
+        Date: { now: () => now },
+        setTimeout(fn, ms) { const timer = { fn }; timers.set(timer, now + ms); return timer; },
+        clearTimeout: timer => timers.delete(timer),
+        Config: { get: () => 'inline' }, getSettingsLanguage: () => 'zh', getUIText: key => key,
+        GALLERY_SELECTORS: { coverImage: 'img' }, previewBindings: new Map([[gallery, binding]]),
+        getPreviewState: () => state, isPreviewTargetCurrent: () => !binding.signal.aborted,
+        GalleryMeta: { get: () => pending.promise }
+    });
+    vm.runInContext(source('preview'), env);
+    env.bindPreviewTags(controls, () => {
+        if (pending) request = env.updatePreview(gallery, 0);
+    }, binding.signal);
+    const fire = (node, type, target, props = {}) => {
+        const event = Object.assign(new Event(type), props);
+        Object.defineProperty(event, 'target', { value: target });
+        node.dispatchEvent(event);
+    };
+    const pointer = (type, x = 20, target = pill) =>
+        fire(document, type, target, { pointerType: 'touch', clientX: x, clientY: 20 });
+    const expanded = open => {
+        assert.equal(root.classList.contains('is-tags-open'), open);
+        assert.equal(tagTrigger['aria-expanded'], String(open));
+    };
+    const clean = () => {
+        assert.equal(timers.size, 0);
+        assert.ok(!controls.touchAutoClose && !controls.touchAbort && !controls.onTagsSettled);
+        for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointercancel',
+            'touchstart', 'touchmove', 'touchend', 'touchcancel']) {
+            assert.equal(getEventListeners(document, type).length, 0, type);
+        }
+        for (const node of [window, tagPopup]) assert.equal(getEventListeners(node, 'scroll').length, 0);
+    };
+    const open = (pointerType = 'touch') => {
+        if (pointerType) tagTrigger.onpointerdown({ pointerType });
+        tagTrigger.click();
+        expanded(true);
+    };
+    const closesIn = ms => {
+        advance(ms - 1);
+        expanded(true);
+        advance(1);
+        expanded(false);
+        clean();
+    };
+    open();
+    closesIn(1600);
+    open('pen');
+    closesIn(1600);
+    for (const result of ['empty', 'failed', 'loaded']) {
+        tagPopup.classList.remove('is-loaded');
+        pending = Promise.withResolvers();
+        open();
+        advance(7000);
+        expanded(true);
+        if (result === 'failed') pending.reject(new Error('offline'));
+        else pending.resolve(result === 'loaded' ? { tags: [], pages: [], total: 1 } : null);
+        await request;
+        pending = null;
+        assert.equal(tagPopup.classList.contains('is-loaded'), result === 'loaded');
+        closesIn(1600);
+    }
+    pass('触摸与笔打开缓存标签、慢加载、空结果和失败，渲染后完整保留 1600ms');
+    open();
+    advance(1500);
+    pointer('pointerdown');
+    pointer('pointermove', 26);
+    advance(5000);
+    expanded(true);
+    pointer('pointerup');
+    closesIn(4500);
+    open();
+    fire(document, 'touchstart', pill, { touches: [{ clientX: 0, clientY: 0 }] });
+    fire(document, 'touchmove', pill, { touches: [{ clientX: 3, clientY: 4 }] });
+    advance(500);
+    fire(document, 'touchend', pill, { touches: [] });
+    closesIn(1600);
+    const scrollInside = () => {
+        fire(window, 'scroll', tagPopup);
+        fire(tagPopup, 'scroll', tagPopup);
+    };
+    open();
+    pointer('pointerdown');
+    scrollInside();
+    pointer('pointercancel');
+    advance(4400);
+    scrollInside();
+    fire(window, 'scroll', pill);
+    closesIn(4500);
+    pass('面板内拖动 6px、轻触抖动 5px、取消与惯性滚动的计时边界');
+    const touch = (type, count) => fire(document, type, pill, {
+        touches: Array.from({ length: count }, () => ({ clientX: 20, clientY: 20 }))
+    });
+    open();
+    touch('touchstart', 1);
+    pointer('pointerdown');
+    pointer('pointercancel');
+    assert.equal(timers.size, 0);
+    scrollInside();
+    assert.equal(timers.size, 0);
+    advance(5000);
+    expanded(true);
+    touch('touchend', 0);
+    closesIn(4500);
+    open();
+    pointer('pointerdown');
+    touch('touchstart', 1);
+    touch('touchstart', 2);
+    touch('touchend', 1);
+    pointer('pointerup');
+    advance(5000);
+    expanded(true);
+    touch('touchcancel', 0);
+    closesIn(1600);
+    open();
+    pointer('pointerdown');
+    touch('touchstart', 1);
+    touch('touchend', 0);
+    advance(5000);
+    expanded(true);
+    pointer('pointerup');
+    closesIn(1600);
+    pass('原生滚动取消指针、部分触点抬起或触摸先结束时，等两路事件都结束才计时');
+    for (const leave of [
+        () => fire(document, 'touchstart', document),
+        () => fire(window, 'scroll', document)
+    ]) {
+        open();
+        scrollInside();
+        leave();
+        advance(700);
+        scrollInside();
+        closesIn(300);
+    }
+    open();
+    fire(window, 'scroll', document);
+    advance(700);
+    touch('touchstart', 1);
+    scrollInside();
+    touch('touchend', 0);
+    closesIn(4500);
+    pass('外部操作后惯性滚动不能延长 1000ms 期限，重新按下面板可恢复滚动');
+    open();
+    scrollInside();
+    advance(500);
+    pointer('pointerdown');
+    pointer('pointerup');
+    closesIn(1600);
+    pass('滚动后新一次静止轻触使用 1600ms 短计时');
+    for (const outside of [
+        () => pointer('pointerdown', 20, document), () => fire(document, 'touchstart', document),
+        () => fire(window, 'scroll', window), () => fire(window, 'scroll', document),
+        () => fire(window, 'scroll', root), () => pointer('pointermove', 110)
+    ]) {
+        open();
+        pointer('pointerdown');
+        pointer('pointermove', 28);
+        outside();
+        pointer('pointerup');
+        advance(600);
+        fire(window, 'scroll', document);
+        closesIn(400);
+    }
+    open();
+    advance(1200);
+    fire(window, 'scroll', document);
+    scrollInside();
+    closesIn(400);
+    tagPopup.classList.remove('is-loaded');
+    pending = Promise.withResolvers();
+    open();
+    fire(document, 'touchstart', document);
+    advance(700);
+    pending.resolve({ tags: [], pages: [], total: 1 });
+    await request;
+    pending = null;
+    closesIn(300);
+    open();
+    root.onfocusout({ relatedTarget: new Element('button') });
+    expanded(false);
+    clean();
+    pass('面板外触摸或滚动最迟 1000ms 关闭，保留更早期限，焦点转移立即关闭');
+    coarse = true;
+    open(null);
+    closesIn(1600);
+    tagTrigger.onpointerenter({ pointerType: 'mouse' });
+    advance(10000);
+    expanded(true);
+    clean();
+    tagTrigger.onpointerleave({ relatedTarget: null });
+    expanded(false);
+    open('mouse');
+    advance(10000);
+    expanded(true);
+    clean();
+    tagTrigger.click();
+    for (const key of ['Enter', ' ']) {
+        tagTrigger.onkeydown({ key, preventDefault() {}, stopPropagation() {} });
+        advance(10000);
+        expanded(true);
+        clean();
+        tagTrigger.click();
+    }
+    open();
+    tagTrigger.click();
+    clean();
+    tagPopup.classList.remove('is-loaded');
+    open();
+    closesIn(8000);
+    pending = Promise.withResolvers();
+    open();
+    fire(window, 'scroll', document);
+    assert.equal(timers.size, 2);
+    binding.abort();
+    pending.resolve({ tags: [], pages: [], total: 1 });
+    await request;
+    assert(!tagPopup.classList.contains('is-loaded'));
+    expanded(false);
+    clean();
+    pass('粗指针回退、鼠标悬停和固定、键盘切换、加载上限、关闭与卸载零残留');
+}
+
 assert.match(read('src/styles/base.css'), /\.nh-helper-hidden\s*\{\s*display:\s*none !important/);
 {
     const launch = read('src/styles/preview.css').match(/^\.nh-preview-launch-btn\s*\{([^}]+)\}/m)[1];
@@ -2243,16 +2493,20 @@ assert.match(read('src/styles/base.css'), /\.nh-helper-hidden\s*\{\s*display:\s*
 }
 {
     const css = read('src/styles/filters.css');
+    assert.match(css, /@media \(hover: none\), \(pointer: coarse\)\s*\{\s*\.gallery > \.nh-block-gallery-btn\s*\{\s*opacity: 1; pointer-events: auto;/);
     assert.doesNotMatch(css, /\.inline-preview-ui(?!\[data-nh-owned="1"\])/);
     assert.equal(css.match(/\.inline-preview-ui\[data-nh-owned="1"\] \.tag-trigger/g).length, 2);
     assert.match(css, /#nh-gallery-filters button, #nh-block-detail, \.gallery > \.nh-block-gallery-btn\s*\{\s*appearance: none;/);
     const badge = css.match(/\.gallery > \.nh-preferred-badge\s*\{([^}]+)\}/)[1];
     const popup = css.match(/\.inline-preview-ui\[data-nh-owned="1"\] \.tag-popup\s*\{([^}]+)\}/)[1];
-    const preview = read('src/styles/preview.css').match(/\.inline-preview-ui(?:\[data-nh-owned="1"\])?\s*\{([^}]+)\}/)[1];
+    const previewCss = read('src/styles/preview.css');
+    const preview = previewCss.match(/\.inline-preview-ui(?:\[data-nh-owned="1"\])?\s*\{([^}]+)\}/)[1];
     const zIndex = rule => Number(rule.match(/z-index:\s*(\d+)/)[1]);
     const top = rule => Number(rule.match(/top:\s*(\d+)px/)[1]);
     assert(zIndex(badge) < zIndex(preview));
-    assert(top(badge) + 22 <= top(popup));
+    const offsets = [...previewCss.matchAll(/\.gallery:has\(> \.nh-block-gallery-btn\) .*?\.tag-popup\s*\{([^}]+)\}/g)];
+    assert.equal(offsets.length, 2);
+    for (const [, rule] of offsets) assert(top(badge) + 22 <= top(rule));
     assert.match(popup, /max-width:\s*calc\(100% - 10px\)/);
     pass('筛选及拉黑按钮外观、偏好星标与内联预览层级、宽度和 data-nh-owned 样式隔离');
 }
@@ -2339,6 +2593,29 @@ async function checkCoverCorners(card, mobile) {
     });
 }
 
+async function checkMobileTags(card, quick) {
+    await card.locator('.tag-trigger').tap();
+    const popup = card.locator('.tag-popup.is-loaded');
+    await popup.waitFor();
+    const layout = await card.evaluate(gallery => {
+        const rect = selector => gallery.querySelector(selector).getBoundingClientRect();
+        const block = rect('.nh-block-gallery-btn'), badge = rect('.nh-preferred-badge');
+        const trigger = rect('.tag-trigger'), popup = rect('.tag-popup');
+        const clear = (a, b) => a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top;
+        return {
+            triggerTop: getComputedStyle(gallery.querySelector('.tag-trigger')).top,
+            badgeLeft: getComputedStyle(gallery.querySelector('.nh-preferred-badge')).left,
+            clear: [badge, trigger, popup].every(r => r.height && r.width && clear(block, r))
+                && clear(trigger, popup) && clear(badge, popup),
+            scroll: getComputedStyle(gallery.querySelector('.tag-popup')).overscrollBehaviorY
+        };
+    });
+    assert.deepEqual(layout, { triggerTop: quick ? '45px' : '41px', badgeLeft: quick ? '48px' : '42px',
+        clear: true, scroll: 'contain' });
+    await popup.waitFor({ state: 'hidden', timeout: 2500 });
+    assert.equal(await card.locator('.tag-trigger').getAttribute('aria-expanded'), 'false');
+}
+
 // 可选真实排版检查，不写入生成物或截图。
 async function browserCheck() {
     const require = createRequire(import.meta.url);
@@ -2394,7 +2671,8 @@ async function browserCheck() {
             await block.waitFor({ state: 'attached' });
             await page.waitForSelector('.nh-page-number');
             assert.equal(await page.locator('#nh-filters-style').count(), 1);
-            assert.equal(await block.evaluate(b => getComputedStyle(b).opacity), '0');
+            assert.equal(await block.evaluate(b => getComputedStyle(b).opacity), mobile ? '1' : '0');
+            assert.equal(await block.evaluate(b => getComputedStyle(b).pointerEvents), mobile ? 'auto' : 'none');
             assert.deepEqual(await page.locator('.nh-filters-row button:visible').allTextContents(), ['筛选']);
             assert.ok(await page.locator('.nh-filter-count').isHidden());
             await page.click('.nh-filter-toggle');
@@ -2426,6 +2704,14 @@ async function browserCheck() {
             await page.locator('#nh-filter-panel input[type=text]').fill('海边的风');
             await page.locator('#nh-filter-panel input[type=text]').press('Enter');
             await card.locator('.nh-preferred-badge').waitFor();
+            if (mobile) {
+                assert.equal(await page.locator('html.nh-quick-block').count(), 0);
+                const initial = await checkCoverCorners(card, mobile);
+                assert.equal(initial.width, 390);
+                assert.equal(initial.pairs, 21);
+                assert.deepEqual(initial.block, [30, 30]);
+                pass('390px 默认拉黑按钮与同卡角标 ' + JSON.stringify(initial));
+            }
             await page.locator('#nh-filter-panel input[type=checkbox]').nth(1).check();
             if (process.argv.includes('--shots')) console.log('SHOT ' + (await page.screenshot({ type: 'jpeg', quality: 65 })).toString('base64'));
             const metrics = await page.evaluate(() => {
@@ -2440,6 +2726,7 @@ async function browserCheck() {
             const corners = await checkCoverCorners(card, mobile);
             assert.equal(corners.width, width);
             assert.equal(corners.pairs, 21);
+            if (mobile) assert.deepEqual(corners.block, [36, 36]);
             const url = page.url();
             const history = await page.evaluate(() => lab.historyCalls);
             const original = await card.boundingBox();
@@ -2479,7 +2766,9 @@ async function browserCheck() {
             await page.locator('#nh-filter-panel input[type=text]').fill('海边的风');
             await page.locator('#nh-filter-panel input[type=text]').press('Enter');
             await card.locator('.nh-preferred-badge').waitFor();
+            if (mobile) await checkMobileTags(card, false);
             await page.locator('#nh-filter-panel input[type=checkbox]').nth(1).check();
+            if (mobile) await checkMobileTags(card, true);
             const measurements = await card.evaluate(gallery => {
                 const find = selector => gallery.querySelector(selector);
                 const popup = find('.tag-popup'), badge = find('.nh-preferred-badge');

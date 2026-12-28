@@ -650,10 +650,16 @@
 
         // 仅在离开或卸载时使待返回的元数据失效，连续按键仍按顺序叠加。
         const revision = state.generation;
-        return GalleryMeta.get(id, { priority: 'interactive' }).then(meta => {
+        const render = meta => {
             if (state.generation !== revision || !isPreviewTargetCurrent(gallery, binding)) return null;
             if (usePopupMode && !isPopupPreviewSessionCurrent(gallery, popupSessionSerial)) return null;
-            if (!meta) return null;
+            if (!meta) {
+                if (controls.onTagsSettled) {
+                    controls.tagPopup.innerHTML = buildTagList([]);
+                    controls.onTagsSettled();
+                }
+                return null;
+            }
             state.meta = meta;
             if (usePopupMode) {
                 applyPopupFrameSize(popup.root, state, meta);
@@ -664,6 +670,7 @@
             let next = isJump ? val : state.curr + val;
             next = clampPreviewPage(next, meta.total);
             ensurePreviewTagsLoaded(controls.tagPopup, meta, state);
+            controls.onTagsSettled?.();
             if (next === state.curr && !isJump && val !== 0) return meta;
             state.curr = next;
             const reqId = ++state.req;
@@ -681,17 +688,131 @@
                 preloadPreviewImages(meta, state);
             }
             return meta;
-        });
+        };
+        return GalleryMeta.get(id, { priority: 'interactive' }).then(render, () => render(null));
+    }
+
+    const TOUCH_TAGS_INITIAL_CLOSE_MS = 1600;
+    const TOUCH_TAGS_OUTSIDE_CLOSE_MS = 1000;
+    const TOUCH_TAGS_IDLE_AFTER_MOVE_MS = 4500;
+    const TOUCH_TAGS_MOVE_THRESHOLD_PX = 6;
+    const TOUCH_TAGS_LOAD_CAP_MS = 8000;
+
+    function startTouchTagClose(controls) {
+        const { tagPopup, tagTrigger } = controls;
+        controls.touchAutoClose = true;
+        controls.touchAbort = new AbortController();
+        const { signal } = controls.touchAbort;
+        const options = { signal, capture: true, passive: true };
+        let touchCloseTimer, touchLoadFallbackTimer, deadline = null;
+        // 原生滚动可能先触发 pointercancel，直到最后一个触点离开才算松手。
+        let touchActive = false, pointerActive = false, outsideClosing = false;
+        const isFingerInside = () => touchActive || pointerActive;
+        let hasMovedInside = false, movedInCurrentGesture = false;
+        let startX, startY;
+
+        const clearTouchClose = () => {
+            clearTimeout(touchCloseTimer);
+            deadline = null;
+        };
+        const close = () => closePreviewTags(controls);
+        const scheduleTouchClose = delay => {
+            clearTouchClose();
+            deadline = Date.now() + delay;
+            touchCloseTimer = setTimeout(close, delay);
+        };
+        signal.addEventListener('abort', () => {
+            clearTouchClose();
+            clearTimeout(touchLoadFallbackTimer);
+            controls.onTagsSettled = null;
+        }, { once: true });
+
+        // 只在本次展开首次渲染时开始计时。重复翻页、迟到的响应不能延长外部操作的期限。
+        controls.onTagsSettled = () => {
+            clearTimeout(touchLoadFallbackTimer);
+            controls.onTagsSettled = null;
+            if (!isFingerInside() && deadline === null) scheduleTouchClose(TOUCH_TAGS_INITIAL_CLOSE_MS);
+        };
+        if (tagPopup.classList.contains('is-loaded')) controls.onTagsSettled();
+        else touchLoadFallbackTimer = setTimeout(close, TOUCH_TAGS_LOAD_CAP_MS);
+
+        const outside = () => {
+            outsideClosing = true;
+            touchActive = pointerActive = hasMovedInside = false;
+            if (deadline === null || deadline > Date.now() + TOUCH_TAGS_OUTSIDE_CLOSE_MS) {
+                scheduleTouchClose(TOUCH_TAGS_OUTSIDE_CLOSE_MS);
+            }
+        };
+        const down = event => {
+            if (tagTrigger.contains(event.target)) return;
+            if (!tagPopup.contains(event.target)) return outside();
+            if (event.pointerType === 'mouse') return;
+            const wasInside = isFingerInside();
+            if (event.type === 'touchstart') touchActive = true;
+            else pointerActive = true;
+            if (wasInside) return;
+            outsideClosing = false;
+            const point = event.touches?.[0] ?? event;
+            startX = point.clientX;
+            startY = point.clientY;
+            hasMovedInside = movedInCurrentGesture = false;
+            clearTouchClose();
+        };
+        const move = event => {
+            if (!isFingerInside() || event.pointerType === 'mouse') return;
+            const { clientX: x, clientY: y } = event.touches?.[0] ?? event;
+            // 触屏隐式捕获时，移出面板后 target 仍可能是最初按下的标签。
+            const rect = tagPopup.getBoundingClientRect();
+            if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) return outside();
+            if (movedInCurrentGesture || Math.hypot(x - startX, y - startY) < TOUCH_TAGS_MOVE_THRESHOLD_PX) return;
+            movedInCurrentGesture = hasMovedInside = true;
+            clearTouchClose();
+        };
+        const up = event => {
+            if (!isFingerInside() || event.pointerType === 'mouse') return;
+            if (event.type === 'touchend' || event.type === 'touchcancel') {
+                if (event.touches?.length) return;
+                touchActive = false;
+            } else {
+                pointerActive = false;
+            }
+            if (!isFingerInside() && !controls.onTagsSettled) {
+                scheduleTouchClose(hasMovedInside ? TOUCH_TAGS_IDLE_AFTER_MOVE_MS : TOUCH_TAGS_INITIAL_CLOSE_MS);
+            }
+        };
+        for (const type of ['pointerdown', 'touchstart']) document.addEventListener(type, down, options);
+        for (const type of ['pointermove', 'touchmove']) document.addEventListener(type, move, options);
+        for (const type of ['pointerup', 'pointercancel', 'touchend', 'touchcancel']) {
+            document.addEventListener(type, up, options);
+        }
+        tagPopup.addEventListener('scroll', () => {
+            // 离开后面板仍可能惯性滚动，只有重新按下面板才恢复交互。
+            if (outsideClosing) return;
+            hasMovedInside = true;
+            clearTouchClose();
+            if (!isFingerInside()) scheduleTouchClose(TOUCH_TAGS_IDLE_AFTER_MOVE_MS);
+        }, { signal, passive: true });
+        window.addEventListener('scroll', event => {
+            if (event.target !== window && tagPopup.contains(event.target)) return;
+            outside();
+        }, options);
     }
 
     function closePreviewTags(controls) {
+        controls.touchAbort?.abort();
+        controls.touchAbort = null;
+        controls.touchAutoClose = false;
         controls.tagsPinned = false;
         controls.root.classList.remove('is-tags-open');
         controls.tagTrigger.setAttribute('aria-expanded', 'false');
     }
 
-    function bindPreviewTags(controls, onOpen) {
+    function bindPreviewTags(controls, onOpen, signal) {
         const { root, tagPopup, tagTrigger: trigger } = controls;
+        signal?.addEventListener('abort', () => closePreviewTags(controls), { once: true });
+        let lastTriggerPointerType;
+        trigger.onpointerdown = event => { lastTriggerPointerType = event.pointerType; };
+        trigger.onpointercancel = () => { lastTriggerPointerType = null; };
         const show = () => {
             if (root.classList.contains('is-tags-open')) return;
             root.classList.add('is-tags-open');
@@ -705,10 +826,16 @@
         };
         const toggle = event => {
             consume(event);
+            const pointer = lastTriggerPointerType || event.pointerType;
+            lastTriggerPointerType = null;
             if (event.repeat) return;
             if (controls.tagsPinned) return closePreviewTags(controls);
             controls.tagsPinned = true;
             trigger.focus({ preventScroll: true });
+            if (!event.key && (pointer === 'touch' || pointer === 'pen'
+                || (pointer !== 'mouse' && window.matchMedia?.('(pointer: coarse)')?.matches))) {
+                startTouchTagClose(controls);
+            }
             show();
         };
         trigger.onclick = toggle;
@@ -728,6 +855,7 @@
         tagPopup.onclick = consume;
         root.onfocusout = event => {
             if (root.contains(event.relatedTarget)) return;
+            if (controls.touchAutoClose && !event.relatedTarget) return;
             closePreviewTags(controls);
             if (controls === previewPopupState) scheduleHidePreviewPopup();
         };
@@ -801,7 +929,7 @@
                 root: ui, tagTrigger: ui.querySelector('.tag-trigger'), tagPopup: ui.querySelector('.tag-popup'),
                 barFill: ui.querySelector('.seek-fill'), tip: ui.querySelector('.seek-tooltip')
             };
-            bindPreviewTags(binding.inline, () => updatePreview(gallery, 0));
+            bindPreviewTags(binding.inline, () => updatePreview(gallery, 0), signal);
             const inlineSeekController = createPreviewSeekController({
                 seek,
                 tip: binding.inline.tip,

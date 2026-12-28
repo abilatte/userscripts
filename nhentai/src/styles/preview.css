@@ -32,7 +32,11 @@
         opacity: 0; pointer-events: none;
     }
 }
-.inline-preview-ui[data-nh-owned="1"] .tag-popup { top: 29px; }
+.inline-preview-ui[data-nh-owned="1"] .tag-popup {
+    top: 29px;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+}
 .gallery:has(> .nh-block-gallery-btn) .inline-preview-ui[data-nh-owned="1"] .tag-popup { top: 65px; }
 .inline-preview-ui[data-nh-owned="1"].is-tags-open .tag-popup { display: block; pointer-events: auto; }
 @media (pointer: coarse) {
