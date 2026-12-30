@@ -18,7 +18,8 @@
                 ? (en ? '♡ Favorite this gallery · Bookmark icon adds to Read later' : '♡ 收藏到账号　·　书签图标加入稍后阅读')
                 : (en ? 'Bookmark saves this page · Grid opens thumbnails' : '书签标记本页　·　九宫格查看缩略图');
             root.append(message);
-            setTimeout(() => message.remove(), 4300);
+            // 阅读提示随工具栏第一次收起，只有预览提示使用独立计时。
+            if (kind === 'preview') setTimeout(() => message.remove(), 4300);
         }
         function diagnostics(en) {
             const text = (zh, english) => en ? english : zh;

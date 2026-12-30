@@ -218,8 +218,10 @@
                 if (waiting && InfiniteScroll.isListPage()) { waiting = false; returning = true; }
                 void checkPause();
             });
-            window.addEventListener('focus', checkPause);
-            document.addEventListener('visibilitychange', () => { if (!document.hidden) void checkPause(); });
+            const onResume = typeof Startup !== 'undefined' && Startup.deferHidden
+                ? debounce(() => { if (!document.hidden) void checkPause(); }, 90) : checkPause;
+            window.addEventListener('focus', onResume);
+            document.addEventListener('visibilitychange', () => { if (!document.hidden) void onResume(); });
             ReadingLibrary.subscribe(checkPause);
             void checkPause();
         }

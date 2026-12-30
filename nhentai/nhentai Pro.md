@@ -1,6 +1,6 @@
 # nHentai Pro
 
-![Version](https://img.shields.io/badge/Version-3.1.1.4-ed2553?style=flat-square)
+![Version](https://img.shields.io/badge/Version-3.1.1.5-ed2553?style=flat-square)
 ![License](https://img.shields.io/badge/License-GPLv3-blue?style=flat-square)
 
 给 [nhentai.net](https://nhentai.net/) 加上**中文搜索、标签汉化、封面预览和卷轴阅读**。在导航栏点「设置」调整偏好，点「阅读记录」找回上次读到的地方。
@@ -131,6 +131,12 @@ iOS Safari 可使用 [Userscripts](https://github.com/quoid/userscripts)。脚�
 2. 逐个切换到前台，打开导航菜单。默认设置下应各有一份「设置」「阅读记录」和语言筛选。回到首个标签页、前进后退或把 Safari 切到后台再回来，检查菜单和筛选仍可点击。
 3. 如果某页没有入口，等几秒，点右下角的「nH · 启动诊断」。也可在**出问题的标签页**将网址的片段换成 `#nh-startup`，例如 `https://nhentai.net/#nh-startup`。尽量在刷新之前复制诊断。「重新检查」只检查并补回可恢复的入口，不重置设置。
 4. 如果网址片段保留但没有诊断面板，先确认当前是站点内容页、Stay 在该标签页启用了本脚本且允许访问本站。此时无法单凭页面表现判断扩展是否注入。记录 iOS、Stay 版本、开页方式和刷新前后的差异即可。
+
+**可选的独立检测**。遇到新页失效、刷新旧页也失效时，可以在 Stay 里临时另装 [nH · Stay 启动检测](https://raw.githubusercontent.com/abilatte/userscripts/main/nhentai/tools/nhentai-stay-check.user.js)。先在新开的正常页确认左上角出现「检测已运行」，再按平时的速度打开几个标签页。检测脚本不使用 GM API、网络或存储。测试结束后停用它，点 × 只关闭当前页的标记。
+
+- 左上角显示「主脚本已挂载」或「主脚本已响应，未见菜单」时，点标记可直接打开启动诊断，无需修改地址。
+- 显示「主脚本未响应」时，等几秒再点标记复查。若仍无响应，说明检测脚本已运行，但没有收到主脚本的回应。检查是否只启用一份最新版主脚本。
+- 连检测标记都没有时，先确认检测脚本已启用。保留一个可用的旧页，记录新页面失效前大致打开了几页、经过多久，以及 Stay 在该页显示的启用情况。单凭没有标记无法确定失败原因。
 
 脚本在文档开始时注册每页独立的监听，不再等待远程 `@require`。站点提供桥接 API 时仍会使用，否则沿用页面数据、更新事件和 DOM 兼容路径。Stay 或 iOS 在后台新建的页面会等到前台再启动主要功能。启动诊断仅在本页保存阶段、触发事件、入口数量和错误类型等状态，不写入同步数据。
 

@@ -505,6 +505,14 @@ function inspect() {
     const server=createServer((req,res)=>{
         if(req.headers.host!=='127.0.0.1:41763') return res.writeHead(403).end();
         res.setHeader('Cache-Control','no-store');
+        if(req.url==='/stay-check.js') {
+            res.setHeader('Content-Type','application/javascript; charset=utf-8');
+            return res.end(fs.readFileSync(new URL('./nhentai-stay-check.user.js', import.meta.url),'utf8'));
+        }
+        if(req.url==='/stay-check-only') {
+            res.setHeader('Content-Type','text/html; charset=utf-8');
+            return res.end('<!doctype html><meta name="viewport" content="width=device-width"><title>Probe only</title><body><script src="/stay-check.js"></script></body>');
+        }
         if(req.url==='/stay.js') {
             res.setHeader('Content-Type','application/javascript; charset=utf-8');
             return res.end(fs.readFileSync(script,'utf8'));
@@ -535,7 +543,7 @@ function inspect() {
                 window.GM_registerMenuCommand=()=>{};
                 window.GM_xmlhttpRequest=req=>queueMicrotask(()=>req.onerror?.({status:503}));
             </script><script src="/stay.js"></script>`;
-            return res.end(fixture().replace('<script src="/bundle.js"></script>', '').replace('<body>', early + '<body>'));
+            return res.end(fixture().replace('<script src="/bundle.js"></script>', '<script src="/stay-check.js"></script>').replace('<body>', early + '<body>'));
         }
         if(!req.url.startsWith('/simulate?')) return res.writeHead(404).end();
         res.end(fixture().replace('</body>',`<script>

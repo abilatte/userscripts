@@ -101,12 +101,17 @@
 .nh-reading-topbar,
 .nh-reading-dock {
     background: var(--nh-cinema-bar, #18181cf0);
+}
+.nh-reading-topbar,
+.nh-reading-dock,
+#nh-reading-overlay > .nh-first-tip {
     opacity: 0;
     visibility: hidden;
     transition: opacity .18s ease, visibility .18s;
 }
 .is-tools-visible .nh-reading-topbar,
-.is-tools-visible .nh-reading-dock {
+.is-tools-visible .nh-reading-dock,
+#nh-reading-overlay.is-tools-visible > .nh-first-tip:not(.nh-tip-dismissed) {
     visibility: visible;
     opacity: 1;
 }
@@ -440,7 +445,7 @@
     .nh-reading-actions .nh-reading-autoscroll svg { height: 20px; }
 }
 @media (prefers-reduced-motion: reduce) {
-    .nh-reading-topbar, .nh-reading-dock { transition: none; }
+    .nh-reading-topbar, .nh-reading-dock, #nh-reading-overlay > .nh-first-tip { transition: none; }
 }
 .nh-reading-page.is-loading img {
     opacity: 0.82;

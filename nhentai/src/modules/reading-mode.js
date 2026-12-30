@@ -211,6 +211,7 @@
             this.view.toolRoot.setAttribute('aria-hidden', isVisible ? 'false' : 'true');
             this.view.toolRoot.inert = !isVisible;
             if (!isVisible) {
+                this.overlay.querySelector?.('.nh-first-tip')?.classList.add('nh-tip-dismissed');
                 this.setAdjustmentsVisible(false);
                 this.view.setFailuresVisible(false);
             }

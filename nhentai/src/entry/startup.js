@@ -1,9 +1,12 @@
     // 标记只属于本页 Document。Safari 复制标签页会复制 sessionStorage，不能用它判断是否已经启动。
     const bootKey = Symbol.for('nh-pro.document-start');
     try {
-        if (document[bootKey]) return;
-        document[bootKey] = true;
+        if (document[bootKey] === document) return;
+        document[bootKey] = document;
     } catch { /* 部分隔离环境禁止给 document 增加属性，仍由本次闭包保证只挂载一次。 */ }
+
+    // 检测脚本只检查当前文档是否有响应。使用原生事件，不跨沙箱传递对象或 GM 权限。
+    document.addEventListener('nh-pro:ping', event => event.preventDefault());
 
     // 独立于 GM、设置面板和站点菜单。即使模块初始化出错，也能从 #nh-startup 查看本页状态。
     const Startup = (() => {
@@ -14,6 +17,8 @@
         let phase = 'dom', trigger = '—', lastResume = '—', resumes = 0, mountedMs = null;
         let start, repair, started = false, observer, timer, checkTimer;
         let button, panel, report, dismissed = false;
+        let requested = location.hash === '#nh-startup';
+        let panelObserver;
         let storage = '—', readErrors = 0, english = false;
         let expected = [true, true, true];
         const selectors = ['#nh-web-settings-btn', '#nh-library-nav-btn', '#nh-lang-filter'];
@@ -97,11 +102,31 @@
                     copy.textContent = label('已复制', 'Copied');
                 } catch { window.prompt(label('请手动复制', 'Copy manually'), value); }
             });
-            const close = () => { dismissed = true; panel.remove(); };
+            const close = () => {
+                dismissed = true;
+                panelObserver?.disconnect();
+                panel.remove();
+            };
             actions.append(copy, action(label('重新检查', 'Recheck'), () => wake('manual')), action(label('关闭', 'Close'), close));
             panel.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
             panel.append(report, actions);
             document.body.append(panel);
+            // 页面水合或前台恢复可能覆盖 body；诊断打开期间保留原面板与按钮。
+            if (typeof MutationObserver === 'function') {
+                panelObserver?.disconnect();
+                panelObserver = new MutationObserver(() => {
+                    if (dismissed || panel.isConnected || !document.body) return;
+                    document.body.append(panel);
+                    watchPanel();
+                    update();
+                });
+                function watchPanel() {
+                    panelObserver.disconnect();
+                    panelObserver.observe(document.documentElement, { childList: true });
+                    panelObserver.observe(document.body, { childList: true });
+                }
+                watchPanel();
+            }
             update();
             copy.focus({ preventScroll: true });
         }
@@ -118,6 +143,10 @@
                 button.style.cssText += ';position:fixed;z-index:2147483646;bottom:max(12px,env(safe-area-inset-bottom));right:12px;box-shadow:0 3px 16px #0007';
             }
             if (!button.isConnected) document.body.append(button);
+        }
+
+        function notifyCheck() {
+            if (document.getElementById('nh-stay-check')) document.dispatchEvent(new Event('nh-pro:mounted'));
         }
 
         function note(name, error) {
@@ -141,6 +170,12 @@
             note(name, error);
             inspect();
         }
+        function checkFragment() {
+            const match = location.hash === '#nh-startup';
+            if (match && !requested) dismissed = false;
+            requested = match;
+            if (match && !dismissed && !panel?.isConnected) open();
+        }
         function wake(source) {
             if (!document.head || !document.body) {
                 if (!observer && typeof MutationObserver === 'function') {
@@ -153,16 +188,18 @@
             }
             observer?.disconnect();
             observer = null;
-            if (location.hash === '#nh-startup' && !dismissed) open();
+            if ((requested || location.hash === '#nh-startup') && !dismissed) open();
+            checkFragment();
             if (!start || (phase === 'error' && mountedMs === null)) return inspect();
-            if (document.hidden && deferHidden) {
+            if (document.hidden && deferHidden && source !== 'interaction' && source !== 'manual') {
                 if (!started) phase = 'visible';
                 update();
                 return;
             }
             if (!started) {
-                if (document.readyState === 'loading' && !['DOMContentLoaded', 'load', 'pageshow', 'manual', 'timeout'].includes(source)) return;
+                if (document.readyState === 'loading' && !['DOMContentLoaded', 'load', 'pageshow', 'manual', 'interaction', 'timeout'].includes(source)) return;
                 started = true;
+                document.removeEventListener?.('pointerdown', onInteraction, true);
                 entered = Date.now();
                 trigger = source;
                 checkTimer = setTimeout(inspect, 2800);
@@ -192,21 +229,30 @@
         window.addEventListener('pageshow', e => wake(e.persisted ? 'bfcache' : 'pageshow'));
         window.addEventListener('focus', () => wake('focus'));
         document.addEventListener('visibilitychange', () => { if (!document.hidden) wake('visibilitychange'); });
-        window.addEventListener('hashchange', () => {
-            if (location.hash === '#nh-startup') { dismissed = false; open(); }
+        // 后台页面可能漏掉 visibilitychange。首次真实触摸也能唤醒等待中的启动流程。
+        function onInteraction(event) {
+            if (event.isTrusted && !started) wake('interaction');
+        }
+        if (deferHidden) document.addEventListener('pointerdown', onInteraction, { capture: true, passive: true });
+        window.addEventListener('hashchange', checkFragment);
+        document.addEventListener('nh-pro:diagnose', () => {
+            dismissed = false;
+            open();
         });
         if (typeof setTimeout === 'function') setTimeout(() => {
             if (!started && !document.hidden && document.querySelector('nav ul.menu.left')) wake('timeout');
         }, 2500);
         return {
-            bind, step, fail, rows, manager,
+            bind, step, fail, rows, manager, checkFragment, deferHidden,
             navbarChanged() {
+                notifyCheck();
                 if (mountedMs !== null && (button?.isConnected || panel?.isConnected)) inspect();
             },
             setPhase(value) {
                 phase = value;
                 if (value === 'dictionary') {
                     mountedMs = Date.now() - entered;
+                    notifyCheck();
                     clearTimeout(checkTimer);
                     button?.remove();
                     checkTimer = setTimeout(inspect, 1800);

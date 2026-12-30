@@ -818,12 +818,25 @@ export async function exercise(expectedVersion) {
     await shot('lightbox');
     check(lab.gm.nh_reading_mode_progress_v1===initialProgress,'preview never saves');
     const previewState=JSON.stringify(history.state), listUrl=location.href;
+    const firstReaderVisit = !sessionStorage.getItem('nh-tip-v1-reader');
     click('.nh-light-read');
     check($(modal)?.open && $('.nh-light-read').disabled && JSON.stringify(history.state)===previewState,
         'handoff waits with preview visible');
     await wait(()=>$(reader) && !$(modal),'handoff');
     check(readPage()===target && historySnapshot()===initialHistory
         && location.href===listUrl,'reader page and history');
+    if (firstReaderVisit) {
+        const hint=$('#nh-reading-overlay > .nh-first-tip');
+        const dock=$('.nh-reading-dock');
+        const header=$('.nh-reading-topbar');
+        check(hint && getComputedStyle(hint).visibility==='visible'
+            && getComputedStyle(hint).transitionDuration===getComputedStyle(dock).transitionDuration,
+            'first reader hint shares toolbar transition');
+        await wait(()=>!$(reader).classList.contains('is-tools-visible'),'first reader auto-hide');
+        check(hint.classList.contains('nh-tip-dismissed'),'first reader hint dismissed in same frame');
+        await wait(()=>getComputedStyle(dock).visibility==='hidden','toolbar fade');
+        check([hint,header,dock].every(el=>getComputedStyle(el).visibility==='hidden'),'reader hint and both toolbars hidden together');
+    }
     await close();
     check($('.nh-read-progress')?.textContent===target+'/500' && document.activeElement===$(launch),'badge and focus');
     await wait(()=>JSON.parse(lab.gm.nh_reading_mode_progress_v1||'{}')[101]?.page===target,'progress committed');
@@ -832,6 +845,7 @@ export async function exercise(expectedVersion) {
     click('.nh-light-read');
     await wait(()=>$(reader) && !$(modal),'reopen from preview');
     check(readPage()===1,'preview starts at first page');
+    check(!$('#nh-reading-overlay > .nh-first-tip'),'reader hint stays dismissed on reopen');
     $('.nh-reading-scroller').scrollTop+=1;
     await sleep(180);
     check(readPage()===1,'one pixel stays on first page');

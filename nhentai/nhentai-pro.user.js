@@ -3,7 +3,7 @@
 // @name:en nhentai Pro
 // @namespace https://github.com/abilatte
 // @homepageURL https://github.com/abilatte/userscripts
-// @version 3.1.1.4
+// @version 3.1.1.5
 // @description 中文搜索标签、全站标签汉化、封面悬停预览、卷轴阅读、无限滚动与语言筛选
 // @description:en Chinese tag search, site-wide tag translation, cover hover preview, scroll reader, infinite scroll and language filter.
 // @author abilatte
@@ -35,9 +35,12 @@
     // 标记只属于本页 Document。Safari 复制标签页会复制 sessionStorage，不能用它判断是否已经启动。
     const bootKey = Symbol.for('nh-pro.document-start');
     try {
-        if (document[bootKey]) return;
-        document[bootKey] = true;
+        if (document[bootKey] === document) return;
+        document[bootKey] = document;
     } catch { /* 部分隔离环境禁止给 document 增加属性，仍由本次闭包保证只挂载一次。 */ }
+
+    // 检测脚本只检查当前文档是否有响应。使用原生事件，不跨沙箱传递对象或 GM 权限。
+    document.addEventListener('nh-pro:ping', event => event.preventDefault());
 
     // 独立于 GM、设置面板和站点菜单。即使模块初始化出错，也能从 #nh-startup 查看本页状态。
     const Startup = (() => {
@@ -48,6 +51,8 @@
         let phase = 'dom', trigger = '—', lastResume = '—', resumes = 0, mountedMs = null;
         let start, repair, started = false, observer, timer, checkTimer;
         let button, panel, report, dismissed = false;
+        let requested = location.hash === '#nh-startup';
+        let panelObserver;
         let storage = '—', readErrors = 0, english = false;
         let expected = [true, true, true];
         const selectors = ['#nh-web-settings-btn', '#nh-library-nav-btn', '#nh-lang-filter'];
@@ -91,7 +96,7 @@
         }
         function describe() {
             return [
-                ['nHentai Pro', 'v3.1.1.4 · 8f19f94fe6'],
+                ['nHentai Pro', 'v3.1.1.5 · 95a0e20075'],
                 [label('管理器 / 存储', 'Manager / storage'), manager() + ' / ' + storage],
                 ...rows(),
                 [label('设置 / 阅读 / 语言', 'Settings / library / language'),
@@ -131,11 +136,31 @@
                     copy.textContent = label('已复制', 'Copied');
                 } catch { window.prompt(label('请手动复制', 'Copy manually'), value); }
             });
-            const close = () => { dismissed = true; panel.remove(); };
+            const close = () => {
+                dismissed = true;
+                panelObserver?.disconnect();
+                panel.remove();
+            };
             actions.append(copy, action(label('重新检查', 'Recheck'), () => wake('manual')), action(label('关闭', 'Close'), close));
             panel.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
             panel.append(report, actions);
             document.body.append(panel);
+            // 页面水合或前台恢复可能覆盖 body；诊断打开期间保留原面板与按钮。
+            if (typeof MutationObserver === 'function') {
+                panelObserver?.disconnect();
+                panelObserver = new MutationObserver(() => {
+                    if (dismissed || panel.isConnected || !document.body) return;
+                    document.body.append(panel);
+                    watchPanel();
+                    update();
+                });
+                function watchPanel() {
+                    panelObserver.disconnect();
+                    panelObserver.observe(document.documentElement, { childList: true });
+                    panelObserver.observe(document.body, { childList: true });
+                }
+                watchPanel();
+            }
             update();
             copy.focus({ preventScroll: true });
         }
@@ -152,6 +177,10 @@
                 button.style.cssText += ';position:fixed;z-index:2147483646;bottom:max(12px,env(safe-area-inset-bottom));right:12px;box-shadow:0 3px 16px #0007';
             }
             if (!button.isConnected) document.body.append(button);
+        }
+
+        function notifyCheck() {
+            if (document.getElementById('nh-stay-check')) document.dispatchEvent(new Event('nh-pro:mounted'));
         }
 
         function note(name, error) {
@@ -175,6 +204,12 @@
             note(name, error);
             inspect();
         }
+        function checkFragment() {
+            const match = location.hash === '#nh-startup';
+            if (match && !requested) dismissed = false;
+            requested = match;
+            if (match && !dismissed && !panel?.isConnected) open();
+        }
         function wake(source) {
             if (!document.head || !document.body) {
                 if (!observer && typeof MutationObserver === 'function') {
@@ -187,16 +222,18 @@
             }
             observer?.disconnect();
             observer = null;
-            if (location.hash === '#nh-startup' && !dismissed) open();
+            if ((requested || location.hash === '#nh-startup') && !dismissed) open();
+            checkFragment();
             if (!start || (phase === 'error' && mountedMs === null)) return inspect();
-            if (document.hidden && deferHidden) {
+            if (document.hidden && deferHidden && source !== 'interaction' && source !== 'manual') {
                 if (!started) phase = 'visible';
                 update();
                 return;
             }
             if (!started) {
-                if (document.readyState === 'loading' && !['DOMContentLoaded', 'load', 'pageshow', 'manual', 'timeout'].includes(source)) return;
+                if (document.readyState === 'loading' && !['DOMContentLoaded', 'load', 'pageshow', 'manual', 'interaction', 'timeout'].includes(source)) return;
                 started = true;
+                document.removeEventListener?.('pointerdown', onInteraction, true);
                 entered = Date.now();
                 trigger = source;
                 checkTimer = setTimeout(inspect, 2800);
@@ -226,21 +263,30 @@
         window.addEventListener('pageshow', e => wake(e.persisted ? 'bfcache' : 'pageshow'));
         window.addEventListener('focus', () => wake('focus'));
         document.addEventListener('visibilitychange', () => { if (!document.hidden) wake('visibilitychange'); });
-        window.addEventListener('hashchange', () => {
-            if (location.hash === '#nh-startup') { dismissed = false; open(); }
+        // 后台页面可能漏掉 visibilitychange。首次真实触摸也能唤醒等待中的启动流程。
+        function onInteraction(event) {
+            if (event.isTrusted && !started) wake('interaction');
+        }
+        if (deferHidden) document.addEventListener('pointerdown', onInteraction, { capture: true, passive: true });
+        window.addEventListener('hashchange', checkFragment);
+        document.addEventListener('nh-pro:diagnose', () => {
+            dismissed = false;
+            open();
         });
         if (typeof setTimeout === 'function') setTimeout(() => {
             if (!started && !document.hidden && document.querySelector('nav ul.menu.left')) wake('timeout');
         }, 2500);
         return {
-            bind, step, fail, rows, manager,
+            bind, step, fail, rows, manager, checkFragment, deferHidden,
             navbarChanged() {
+                notifyCheck();
                 if (mountedMs !== null && (button?.isConnected || panel?.isConnected)) inspect();
             },
             setPhase(value) {
                 phase = value;
                 if (value === 'dictionary') {
                     mountedMs = Date.now() - entered;
+                    notifyCheck();
                     clearTimeout(checkTimer);
                     button?.remove();
                     checkTimer = setTimeout(inspect, 1800);
@@ -289,6 +335,26 @@
         const lostLease = Symbol();
         const watchers = new Map();
         const refreshErrors = new Set();
+        const pendingResume = new Map();
+        let resumeTimer;
+
+        // iOS 恢复一次常同时发出 focus 和 visibilitychange。只合并被动刷新，
+        // 保留独立记录的回调、凭据校验及用户主动读写的即时性。
+        function refreshOnResume(keys) {
+            if (typeof Startup === 'undefined' || !Startup.deferHidden || keys.some(isCredential)) {
+                return refreshValues(keys);
+            }
+            if (document.hidden) return;
+            pendingResume.set(keys[0], keys);
+            clearTimeout(resumeTimer);
+            resumeTimer = setTimeout(() => {
+                const groups = Array.from(pendingResume.values());
+                pendingResume.clear();
+                if (!document.hidden) {
+                    for (const group of groups) void refreshValues(group);
+                }
+            }, 90);
+        }
 
         function readSucceeded(key) {
             readErrors.delete(key);
@@ -342,7 +408,7 @@
                     // 部分管理器仅支持主动读取。
                 }
             }
-            const refresh = () => refreshValues(keys);
+            const refresh = () => refreshOnResume(keys);
             window.addEventListener('focus', refresh);
             globalThis.document?.addEventListener?.('visibilitychange', () => {
                 if (!document.hidden) void refresh();
@@ -4277,12 +4343,17 @@ form.nh-tags-expanded > [role="listbox"] { display: none !important; }
 .nh-reading-topbar,
 .nh-reading-dock {
     background: var(--nh-cinema-bar, #18181cf0);
+}
+.nh-reading-topbar,
+.nh-reading-dock,
+#nh-reading-overlay > .nh-first-tip {
     opacity: 0;
     visibility: hidden;
     transition: opacity .18s ease, visibility .18s;
 }
 .is-tools-visible .nh-reading-topbar,
-.is-tools-visible .nh-reading-dock {
+.is-tools-visible .nh-reading-dock,
+#nh-reading-overlay.is-tools-visible > .nh-first-tip:not(.nh-tip-dismissed) {
     visibility: visible;
     opacity: 1;
 }
@@ -4616,7 +4687,7 @@ form.nh-tags-expanded > [role="listbox"] { display: none !important; }
     .nh-reading-actions .nh-reading-autoscroll svg { height: 20px; }
 }
 @media (prefers-reduced-motion: reduce) {
-    .nh-reading-topbar, .nh-reading-dock { transition: none; }
+    .nh-reading-topbar, .nh-reading-dock, #nh-reading-overlay > .nh-first-tip { transition: none; }
 }
 .nh-reading-page.is-loading img {
     opacity: 0.82;
@@ -9017,7 +9088,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             ]);
             if (!bookmarksReady || !aliasesReady) throw new Error('Backup read failed');
             const backup = {
-                app, version: '3.1.1.4', exportedAt: new Date().toISOString(),
+                app, version: '3.1.1.5', exportedAt: new Date().toISOString(),
                 settings: exportableSettings(settings),
                 readingProgress: ReadingModeStorage.parse(GMCompat.getValue(READING_MODE_PROGRESS_KEY)),
                 readingLibrary: { entries, paused },
@@ -9495,7 +9566,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 </div>
                 <div class="nh-modal-tools">
                     <button type="button" id="nh-lang-switch" class="nh-btn nh-btn-secondary nh-lang-switch-btn">${lang === 'zh' ? 'English' : '中文'}</button>
-                    <button type="button" class="nh-build-badge"><span class="version">v3.1.1.4</span><small>8f19f94fe6</small></button>
+                    <button type="button" class="nh-build-badge"><span class="version">v3.1.1.5</span><small>95a0e20075</small></button>
                 </div>
             </div>
 
@@ -14031,6 +14102,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
     function syncRouteRefreshFromUserscript(data = NhentaiUserscriptBridge.getData()) {
         const pageName = NhentaiUserscriptBridge.getCurrentPageName(data);
         if (!pageName) return;
+        if (typeof Startup !== 'undefined') Startup.checkFragment();
         if (isRouteRefreshSuppressed()) return;
         const nextUrl = location.href;
         if (nextUrl === lastObservedUrl) return;
@@ -14040,6 +14112,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 
     function handlePotentialRouteChange() {
         if (location.href === lastObservedUrl) return;
+        // history.replaceState / pushState 修改片段不会触发 hashchange。
+        if (typeof Startup !== 'undefined') Startup.checkFragment();
         if (isRouteRefreshSuppressed()) {
             syncObservedUrl(location.href);
             return;
@@ -23116,6 +23190,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
             this.view.toolRoot.setAttribute('aria-hidden', isVisible ? 'false' : 'true');
             this.view.toolRoot.inert = !isVisible;
             if (!isVisible) {
+                this.overlay.querySelector?.('.nh-first-tip')?.classList.add('nh-tip-dismissed');
                 this.setAdjustmentsVisible(false);
                 this.view.setFailuresVisible(false);
             }
@@ -28495,8 +28570,10 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 if (waiting && InfiniteScroll.isListPage()) { waiting = false; returning = true; }
                 void checkPause();
             });
-            window.addEventListener('focus', checkPause);
-            document.addEventListener('visibilitychange', () => { if (!document.hidden) void checkPause(); });
+            const onResume = typeof Startup !== 'undefined' && Startup.deferHidden
+                ? debounce(() => { if (!document.hidden) void checkPause(); }, 90) : checkPause;
+            window.addEventListener('focus', onResume);
+            document.addEventListener('visibilitychange', () => { if (!document.hidden) void onResume(); });
             ReadingLibrary.subscribe(checkPause);
             void checkPause();
         }
@@ -28511,7 +28588,7 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 
     // 诊断信息来自固定字段，绝不复制请求、站点地址、用户设置或账号数据。
     const Experience = (() => {
-        const build = 'v3.1.1.4 · 8f19f94fe6';
+        const build = 'v3.1.1.5 · 95a0e20075';
         const visited = new Set();
         function tip(root, kind) {
             if (!root || visited.has(kind)) return;
@@ -28529,7 +28606,8 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
                 ? (en ? '♡ Favorite this gallery · Bookmark icon adds to Read later' : '♡ 收藏到账号　·　书签图标加入稍后阅读')
                 : (en ? 'Bookmark saves this page · Grid opens thumbnails' : '书签标记本页　·　九宫格查看缩略图');
             root.append(message);
-            setTimeout(() => message.remove(), 4300);
+            // 阅读提示随工具栏第一次收起，只有预览提示使用独立计时。
+            if (kind === 'preview') setTimeout(() => message.remove(), 4300);
         }
         function diagnostics(en) {
             const text = (zh, english) => en ? english : zh;

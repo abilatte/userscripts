@@ -29,6 +29,26 @@
         const lostLease = Symbol();
         const watchers = new Map();
         const refreshErrors = new Set();
+        const pendingResume = new Map();
+        let resumeTimer;
+
+        // iOS 恢复一次常同时发出 focus 和 visibilitychange。只合并被动刷新，
+        // 保留独立记录的回调、凭据校验及用户主动读写的即时性。
+        function refreshOnResume(keys) {
+            if (typeof Startup === 'undefined' || !Startup.deferHidden || keys.some(isCredential)) {
+                return refreshValues(keys);
+            }
+            if (document.hidden) return;
+            pendingResume.set(keys[0], keys);
+            clearTimeout(resumeTimer);
+            resumeTimer = setTimeout(() => {
+                const groups = Array.from(pendingResume.values());
+                pendingResume.clear();
+                if (!document.hidden) {
+                    for (const group of groups) void refreshValues(group);
+                }
+            }, 90);
+        }
 
         function readSucceeded(key) {
             readErrors.delete(key);
@@ -82,7 +102,7 @@
                     // 部分管理器仅支持主动读取。
                 }
             }
-            const refresh = () => refreshValues(keys);
+            const refresh = () => refreshOnResume(keys);
             window.addEventListener('focus', refresh);
             globalThis.document?.addEventListener?.('visibilitychange', () => {
                 if (!document.hidden) void refresh();

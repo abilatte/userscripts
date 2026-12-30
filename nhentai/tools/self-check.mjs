@@ -131,6 +131,7 @@ const requiredFiles = [
   'build-userscript.mjs',
   'src/entry/header.js',
   'src/entry/startup.js',
+  'tools/nhentai-stay-check.user.js',
   'src/modules/gm-compat.js',
   'src/modules/tag-aliases.js',
   'src/modules/settings-navbar.js',
@@ -268,6 +269,19 @@ if (builtScript.includes(VERSION_TOKEN)) {
 
 await runNodeScriptCheck('tools/check-browser-regression.mjs', '离线回归模块及模拟页加载', failures);
 checkUserscript(expectedMainScript, builtScript, failures);
+try {
+  const probePath = 'tools/nhentai-stay-check.user.js';
+  const probe = readFile(probePath);
+  new vm.Script(probe, { filename: probePath });
+  const grants = [...probe.matchAll(/^\/\/ @grant\s+(\S+)/gm)].map(match => match[1]);
+  if (grants.length !== 1 || grants[0] !== 'none' || /^\/\/ @(?:connect|require|resource)\s/m.test(probe)
+      || /\b(?:fetch|XMLHttpRequest|WebSocket|sendBeacon|localStorage|sessionStorage|indexedDB|cookie)\b/.test(probe)) {
+    throw Error('独立检测脚本不能依赖扩展权限、网络、账号或持久存储');
+  }
+  pass('独立 Stay 检测脚本语法及权限检查');
+} catch (error) {
+  fail(`检测脚本检查失败（${error.message}）`, failures);
+}
 await runNodeScriptCheck('tools/check-gm-compat.mjs', 'GM 同步与异步兼容性检查', failures);
 await runNodeScriptCheck('tools/check-config-migration.mjs', '配置与 DOM 兼容性检查', failures);
 await runNodeScriptCheck('tools/check-image-loader.mjs', '图片调度与阅读器检查', failures);

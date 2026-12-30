@@ -551,6 +551,7 @@
     function syncRouteRefreshFromUserscript(data = NhentaiUserscriptBridge.getData()) {
         const pageName = NhentaiUserscriptBridge.getCurrentPageName(data);
         if (!pageName) return;
+        if (typeof Startup !== 'undefined') Startup.checkFragment();
         if (isRouteRefreshSuppressed()) return;
         const nextUrl = location.href;
         if (nextUrl === lastObservedUrl) return;
@@ -560,6 +561,8 @@
 
     function handlePotentialRouteChange() {
         if (location.href === lastObservedUrl) return;
+        // history.replaceState / pushState 修改片段不会触发 hashchange。
+        if (typeof Startup !== 'undefined') Startup.checkFragment();
         if (isRouteRefreshSuppressed()) {
             syncObservedUrl(location.href);
             return;

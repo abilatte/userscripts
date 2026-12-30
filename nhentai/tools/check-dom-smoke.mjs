@@ -81,11 +81,22 @@ async function checkStayStartup() {
             page.sessionStorage.setItem('nh-tip-v1-preview','1');
         }
         // 同一份 GM 数据，同时有前台页、后台页、迟到的导航栏；后台页丢失 DOMContentLoaded。
+        const probe = fs.readFileSync(new URL('./nhentai-stay-check.user.js',import.meta.url),'utf8');
+        a.eval(probe);
+        a.eval(probe);
+        const status = page => page.document.querySelector('#nh-stay-check button');
+        assert.equal(a.document.querySelectorAll('#nh-stay-check').length,1);
+        assert.match(status(a).textContent,/主脚本未响应/);
         const shared = a.lab.gm;
         shared.nh_reading_mode_layout_preset_v2 = true;
         let hidden = true, reads = 0;
         Object.defineProperty(b.document,'hidden',{configurable:true,get:()=>hidden});
-        b.GM_getValue = async (key,fallback) => { reads++; return shared[key] ?? fallback; };
+        let progressReads=0;
+        b.GM_getValue = async (key,fallback) => {
+            reads++;
+            if (key==='nh_reading_mode_progress_v1') progressReads++;
+            return shared[key] ?? fallback;
+        };
         b.GM_setValue = async (key,value) => { shared[key] = value; };
         b.GM_addValueChangeListener = () => Promise.reject(Error('not supported'));
         const nav = b.document.querySelector('nav');
@@ -94,6 +105,9 @@ async function checkStayStartup() {
         b.eval(bundle);
         b.eval(bundle);
         await wait(()=>ready(a),'foreground startup');
+        assert.match(status(a).textContent,/主脚本已挂载/);
+        b.eval(probe);
+        assert.match(status(b).textContent,/已响应，未见菜单/);
         assert.deepEqual(mounts(b),[0,0,0]);
         assert.equal(reads,0,'do not make GM calls in background before activation');
         hidden = false;
@@ -104,7 +118,9 @@ async function checkStayStartup() {
         await wait(()=>ready(b),'late navbar on second tab');
         assert.ok(reads>0);
         b.eval(bundle);
+        await pause(220);
         const menus = b.lab.menus;
+        progressReads=0;
         const style = b.document.querySelector('[data-nh-style-key="critical-base"]');
         style.remove();
         for (const item of nav.querySelectorAll('.nh-nav-item')) item.remove();
@@ -116,6 +132,7 @@ async function checkStayStartup() {
         await wait(()=>ready(b) && style.isConnected,'second tab restoration');
         await pause(220);
         assert.equal(b.lab.menus,menus,'no duplicate registration');
+        assert.equal(progressReads,1,'foreground event burst refreshes watched progress once');
         for (const page of [a,b]) {
             assert.ok(ready(page));
             assert.equal(page.document.querySelectorAll('[data-nh-style-key="critical-base"]').length,1);
@@ -129,6 +146,18 @@ async function checkStayStartup() {
         assert.match(info,/1 \/ 1 \/ 1/);
         assert.doesNotMatch(info,/private-sentinel|offline\.invalid|user_settings|https?:/);
         assert.equal(a.document.querySelector('#nh-startup-panel'),null);
+        status(a).click();
+        const panel=a.document.querySelector('#nh-startup-panel');
+        assert.ok(panel);
+        panel.remove();
+        await wait(()=>panel.isConnected,'restore diagnostics after hydration');
+        panel.querySelector('button:last-child').click();
+        a.history.replaceState({},'', '/#nh-startup');
+        await wait(()=>a.document.querySelector('#nh-startup-panel'),'silent hash update');
+        a.document.querySelector('#nh-stay-check button:last-child').click();
+        a.dispatchEvent(new a.Event('pageshow'));
+        assert.equal(status(a),null);
+        console.log('PASS Independent Stay check before and after main, silent hash navigation and hydrated DOM');
         // 页面数据接口异常不能使菜单整体消失，报告中不能泄漏错误正文。
         c.nhentai_userscript_v1 = {onUpdate(){ throw new TypeError('SENSITIVE_ERROR'); }};
         c.eval(bundle);
@@ -224,6 +253,14 @@ async function checkAutoEnter() {
         const reader = lab.ReadingMode;
         await wait(overlay);
         assert.equal($('.nh-reading-tool-page-input').value,'7');
+        const tip=overlay().querySelector('.nh-first-tip');
+        assert.ok(tip && !tip.classList.contains('nh-tip-dismissed'));
+        reader.scheduleToolsAutoHide(30);
+        await wait(()=>!overlay().classList.contains('is-tools-visible'));
+        assert.ok(tip.classList.contains('nh-tip-dismissed'));
+        reader.showTools();
+        assert.ok(tip.classList.contains('nh-tip-dismissed'));
+        console.log('PASS One-time reader hint follows toolbar auto-hide and stays dismissed');
         overlay().dispatchEvent(new page.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
         assert.ok(!overlay() && doc.activeElement===$('#nh-reading-mode-btn'));
         $('#bigcontainer').outerHTML = detail;
