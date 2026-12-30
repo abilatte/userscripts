@@ -8,10 +8,10 @@ import { setImmediate as drain } from 'node:timers/promises';
 const read = path => fs.readFileSync(new URL('../' + path, import.meta.url), 'utf8');
 const source = name => read('src/modules/' + name + '.js');
 const scripts = [...read('build-userscript.mjs').matchAll(/'src\/modules\/([\w-]+)\.js'/g)].map(m => m[1]);
-assert.deepEqual(scripts.slice(-4), ['github-sync-data', 'github-sync-state', 'github-sync', 'bootstrap']);
+assert.deepEqual(scripts.slice(-6), ['github-sync-data', 'github-sync-state', 'github-sync', 'list-tools', 'experience', 'bootstrap']);
 const modules = new Set(['gm-compat', 'reader-policy', 'config-foundation', 'cdn-utils', 'tag-aliases',
     'settings-navbar', 'settings-modal', 'detail-blacklist', 'search-ui', 'gallery-runtime-bridge',
-    'reader-progress', 'page-bookmarks', 'gallery-blocklist', 'blocklist-panel', ...scripts.slice(-4)]);
+    'reader-progress', 'page-bookmarks', 'gallery-blocklist', 'blocklist-panel', ...scripts.slice(-6)]);
 const compiled = scripts.filter(name => modules.has(name)).map(name => {
     let text = source(name);
     if (name === 'bootstrap') text = text.slice(text.indexOf('    const Bootstrap ='), text.indexOf('    async function main'));
@@ -627,6 +627,13 @@ await group('G11 页书签三方合并、整本删除、清空下界、容量阻
     const book = (pages, at) => bookmarks({ 1: bookmark(pages, at) });
     const merge = (...args) => a.data.merge('bookmarks', ...args);
     const base = book([3, 12], 1), left = book([12], 2), right = book([3, 12, 28], 3);
+    const annotated = book([3, 12], 2), other = book([3, 12], 3);
+    annotated.items[1].notes = {3: '甲'};
+    other.items[1].notes = {12: '乙'};
+    const mergedNotes = (await merge(base, annotated, other)).merged;
+    equal(mergedNotes.items[1].notes, {3:'甲', 12:'乙'});
+    const profileWithNotes = { ...profile(), bookmarks: mergedNotes };
+    equal(a.data.validate('profile', a.data.serialize('profile', profileWithNotes)).bookmarks.items[1].notes, {3:'甲', 12:'乙'});
     const journal = a.data.diff('bookmarks', base, left);
     const first = await merge(base, left, right, journal);
     equal(first.merged.items[1].pages, [12, 28]);

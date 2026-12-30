@@ -270,8 +270,7 @@
             if (this.closeButtonNode.parentElement === host) return;
             const focused = document.activeElement === this.closeButtonNode;
             host.prepend(this.closeButtonNode);
-            if (compact) this.adjustmentsNode.prepend(this.titleNode);
-            else this.topbar.appendChild(this.titleNode);
+            // 窄屏只把退出移到底栏，标题和收藏保留在顶栏。
             if (focused) this.closeButtonNode.focus({ preventScroll: true });
         }
 

@@ -316,6 +316,7 @@
             }, { once: true, signal });
             root.showModal();
             s.quick = createQuickActions(s);
+            if (s.quick && typeof Experience !== 'undefined') Experience.tip(root, 'preview');
             syncActionBar();
             OverlayScrollLock.ensurePosition();
             requestAnimationFrame(() => {

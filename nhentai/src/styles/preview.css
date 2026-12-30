@@ -3,6 +3,11 @@
 .gallery.is-previewing .cover img:not(.inline-preview-ui *, .tag-popup *) { position: relative !important; height: auto !important; width: 100% !important; max-height: none !important; object-fit: contain; }
 .inline-preview-ui[data-nh-owned="1"] { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10; pointer-events: none; }
 .gallery:is(:hover, .is-previewing) .inline-preview-ui[data-nh-owned="1"] { pointer-events: auto; }
+/* 收藏页原站按钮在封面外层，需高于内联翻页区，保留原按钮的点击范围。 */
+.gallery:has(> .cover .inline-preview-ui[data-nh-owned="1"]) > .card-overlay:has(> .fb-remove) { z-index: 12; }
+.gallery:has(> .cover .inline-preview-ui[data-nh-owned="1"]) > button.nh-unfavorite {
+    top: 6px; bottom: auto; right: 6px; z-index: 12;
+}
 .gallery.is-previewing { vertical-align: top !important; }
 .gallery:not(:hover, .is-previewing) .inline-preview-ui[data-nh-owned="1"]:not(.is-dragging) :is(.hotzone, .seek-container) { visibility: hidden; }
 .inline-preview-ui[data-nh-owned="1"] .hotzone { position: absolute; top: 0; height: calc(100% - 15px); width: 40%; cursor: default; z-index: 20; }
@@ -323,4 +328,9 @@
     #nh-preview-modal .nh-light-bottom .nh-light-quick button { width: 40px; }
     #nh-preview-modal .nh-light-actions button { line-height: 1.25; padding-block: 4px; }
     .nh-light-top, .nh-light-bottom { padding-left: max(8px,env(safe-area-inset-left)); padding-right: max(8px,env(safe-area-inset-right)); }
+}
+
+#nh-preview-modal .nh-light-quick .nh-light-block {
+    margin-inline-start: clamp(3px, 1.9vw, 12px); color: #ff9bad;
+    box-shadow: -1px 0 0 #ffffff24;
 }

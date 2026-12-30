@@ -65,6 +65,7 @@ class Element extends EventTarget {
             } else if (id && id !== modal.id) {
                 controls.appendChild(new Element(tag)).id = id;
             }
+            if (attrs.includes('nh-block-done')) modal.appendChild(new Element(tag, 'nh-block-done'));
             if (attrs.includes('nh-preview-mode') && attrs.includes('checked')) {
                 modes.appendChild(new Element(':checked')).value = attrs.match(/value="(\w+)"/)[1];
             }
@@ -1285,7 +1286,18 @@ for (const gm4 of [false, true]) {
     assert.equal((await blocks.exportData())[33].title, '星夜');
     pass((gm4 ? 'GM4' : 'GM') + ' · 持久化、即时撤销、监听和 focus、临时显示、拒写回滚、导出与去重合并');
 
-    assert.equal($('.nh-filter-reveal').textContent, gm4 ? 'Reveal blocked (3)' : '临时显示已拉黑 (3)');
+    assert.equal($('.nh-filter-reveal').textContent, gm4 ? 'Reveal 3 hidden' : '可临时显示 3 本');
+    env.Config.settings.langFilter = ['29963'];
+    env.runLanguageFilter();
+    assert.equal($('.nh-filter-reveal').textContent, gm4 ? 'Reveal 2 hidden' : '可临时显示 2 本');
+    assert.match($('.nh-filter-reasons').firstChild.textContent, /1/);
+    const beforeReveal = visible().filter(Boolean).length;
+    $('.nh-filter-reveal').click();
+    assert.equal(visible().filter(Boolean).length - beforeReveal, 2);
+    assert(!cards[1].offsetParent && blocks.has(22), '仍受语言筛选的单本只计入交叠原因');
+    $('.nh-filter-reveal').click();
+    env.Config.settings.langFilter = [];
+    env.runLanguageFilter();
     $('.nh-filter-toggle').click();
     assert.equal($('.nh-filter-manage').hidden, false);
     $('.nh-filter-manage').click();
@@ -1526,7 +1538,7 @@ for (const gm4 of [false, true]) {
     await blocks.block(22);
     assert(!duplicate.offsetParent && !cards[1].offsetParent);
     assert.equal($('.nh-filter-count').textContent, '已加载 5 本 · 显示 1 本');
-    assert.equal($('.nh-filter-reveal').textContent, '临时显示已拉黑 (2)');
+    assert.equal($('.nh-filter-reveal').textContent, '可临时显示 2 本');
     duplicate.querySelector('a.cover').href = '/g/33/';
     env.resetSingleGalleryEnhancementState(duplicate);
     env.runLanguageFilter(duplicate);
@@ -1534,7 +1546,7 @@ for (const gm4 of [false, true]) {
     duplicate.remove();
     stats.mutate([{ type: 'childList', target: grid, addedNodes: [], removedNodes: [duplicate] }]);
     assert.equal($('.nh-filter-count').textContent, '已加载 4 本 · 显示 1 本');
-    assert.equal($('.nh-filter-reveal').textContent, '临时显示已拉黑 (1)');
+    assert.equal($('.nh-filter-reveal').textContent, '可临时显示 1 本');
     for (const [pathname, className] of [['/user/favorites', ''], ['/search/', 'gallery-grid'], ['/tag/sky/', 'index-container']]) {
         env.window.location.pathname = pathname;
         const next = new Element('div', className);
@@ -1546,7 +1558,7 @@ for (const gm4 of [false, true]) {
         assert.equal(next.childElementCount, 2);
         assert.equal(next.firstChild.offsetParent, null);
         assert.equal($('.nh-filter-count').textContent, '已加载 2 本 · 显示 1 本');
-        assert.equal($('.nh-filter-reveal').textContent, '临时显示已拉黑 (1)');
+        assert.equal($('.nh-filter-reveal').textContent, '可临时显示 1 本');
     }
     assert.equal(stats.requests, 0);
     assert.equal(stats.refreshes, 1);
@@ -1818,6 +1830,42 @@ for (const gm4 of [false, true]) {
     scroll.ensureFallbackListener();
     scroll.sentinel.getBoundingClientRect = () => ({ top: 600 });
     assert(scroll.hasUserScrollActivation(), '筛选前保留无滚动条补页');
+    // 模拟一页仍没有结果，哨兵依然可见。手动查一页不能解锁自动补页。
+    filters.change({ later: true });
+    await tick();
+    assert(!$('.nh-filter-empty').hidden && !$('.nh-filter-next').hidden);
+    const load = scroll.loadNextPage;
+    const steps = [];
+    scroll.loadNextPage = opts => {
+        steps.push(opts?.manual ? 'manual' : 'auto');
+        scroll.nextUrl = '/?page=' + (steps.length + 2);
+        if (opts?.manual) {
+            scroll.trackEmptyPage(grid);
+            scroll.finishLoadWithObserver();
+        }
+    };
+    try {
+        for (let index = 1; index <= 2; index++) {
+            $('.nh-filter-next').click();
+            stats.intersect([{ isIntersecting: true }]);
+            scroll.checkSentinelVisibility('visibility-900');
+            assert.equal(steps.length, index);
+            assert.equal(steps.at(-1), 'manual');
+            assert(filters.isSuppressingAutoRefill());
+        }
+        window.dispatchEvent(Object.assign(new Event('wheel'), { deltaY: 100 }));
+        assert.deepEqual(steps, ['manual', 'manual', 'auto']);
+    } finally {
+        filters.change({ later: false });
+        scroll.inputIntentSinceInit = true;
+        filters.isSuppressingAutoRefill();
+        scroll.inputIntentSinceInit = false;
+        scroll.loadNextPage = load;
+        scroll.nextUrl = '/?page=2';
+        scroll.resetEmptyPageState();
+        await tick();
+    }
+    pass((gm4 ? 'GM4' : 'GM') + ' · 逐页检查每次只加载一页，真实滚动入口恢复自动加载');
     assert.equal(bridge.isPassiveNetworkPaused(), false);
     window.scrollY = 220;
     scroll.inputIntentSinceInit = scroll.userScrolledSinceInit = true;
@@ -2701,8 +2749,8 @@ async function browserCheck() {
             await page.click('.nh-filter-clear');
             assert.equal(await card.isVisible(), true);
             assert.equal(await custom.isVisible(), false);
-            await page.locator('#nh-filter-panel input[type=text]').fill('海边的风');
-            await page.locator('#nh-filter-panel input[type=text]').press('Enter');
+            await page.locator('.nh-preference-field input').fill('海边的风');
+            await page.locator('.nh-preference-field input').press('Enter');
             await card.locator('.nh-preferred-badge').waitFor();
             if (mobile) {
                 assert.equal(await page.locator('html.nh-quick-block').count(), 0);
@@ -2748,7 +2796,8 @@ async function browserCheck() {
             await page.click('.nh-filter-reveal');
             assert.equal(await card.isVisible(), true);
             await page.click('.nh-filter-manage');
-            await page.waitForSelector('#nh-tab-blocklist[aria-selected="true"]');
+            await page.waitForSelector('#nh-tab-blocklist[aria-selected="true"]', {state:'attached'});
+            await page.waitForSelector('.nh-block-done');
             await page.click('#tab-blocklist .nh-block-card[data-id="102"] .nh-block-restore');
             await page.waitForFunction(key => !JSON.parse(lab.gm[key])[102], blockKey);
             await page.keyboard.press('Escape');
@@ -2763,8 +2812,8 @@ async function browserCheck() {
             const initialRequests = await listRequests();
             assert(!initialRequests.includes('/api/v2/galleries?page=2'));
             await page.click('.nh-filter-toggle');
-            await page.locator('#nh-filter-panel input[type=text]').fill('海边的风');
-            await page.locator('#nh-filter-panel input[type=text]').press('Enter');
+            await page.locator('.nh-preference-field input').fill('海边的风');
+            await page.locator('.nh-preference-field input').press('Enter');
             await card.locator('.nh-preferred-badge').waitFor();
             if (mobile) await checkMobileTags(card, false);
             await page.locator('#nh-filter-panel input[type=checkbox]').nth(1).check();

@@ -460,6 +460,20 @@
         return verifyPageSessionOwner(session, options);
     }
 
+    // 收藏页的默认排序是最近收藏。站点会在下一页链接中省略它，搜索页的 date 在这里返回 400。
+    function privateFavoritesSort(sort) {
+        return ['newest', 'oldest', 'popular'].includes(sort) ? sort : 'favorited';
+    }
+
+    function privateFavoritesEndpoint({ page, query, sort }) {
+        const params = [];
+        if (query) params.push('q=' + encodeURIComponent(query));
+        const order = privateFavoritesSort(sort);
+        if (order !== 'favorited') params.push('sort=' + order);
+        params.push('page=' + page);
+        return '/api/v2/favorites?' + params.join('&');
+    }
+
     // 分页和列表补查共用发送入口，凭据刷新之后及响应返回时都检查同一归属。
     async function requestPrivateFavoritesPage(endpoint, session, { signal, beforeFetch } = {}) {
         const ownerId = await verifyPrivateFavoritesAccess(session, { signal, beforeFetch });
@@ -690,6 +704,8 @@
         const tagId = Number(button?.dataset?.tagId || 0);
         if (!tagId || DetailQuickBlacklistState.pendingTagIds.has(tagId)) return;
 
+        if (button.dataset.blacklisted !== 'true' && typeof window.confirm === 'function'
+            && !window.confirm(getUIText('quick_blacklist_confirm').replace('{tag}', button.dataset.tagName || String(tagId)))) return;
         return performQuickBlacklistChange(tagId, button.dataset.blacklisted !== 'true', button.dataset.tagName || String(tagId), session);
     }
 

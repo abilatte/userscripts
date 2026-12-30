@@ -292,7 +292,16 @@
         let activeSearchToken = 0;
         let composing = false;
         let excludeNext = false;
-        let excludeButton, savedButton, savedPanel, renderSaved;
+        let excludeButton, savedButton, savedPanel, renderSaved, moreButton;
+        function expandTags(on) {
+            if (!moreButton) return;
+            moreButton.setAttribute('aria-expanded', String(on));
+            form.classList.toggle('nh-tags-expanded', on);
+            if (on) {
+                toggleSaved(false);
+                invalidateSuggestions();
+            }
+        }
         let submittingSaved = false;
         let loadingBox = null;
 
@@ -356,6 +365,7 @@
 
         function toggleSaved(open) {
             if (!savedPanel || savedPanel.hidden === !open) return;
+            if (open) expandTags(false);
             savedPanel.hidden = !open;
             savedButton.setAttribute('aria-expanded', String(open));
             form.classList.toggle('nh-saved-open', open);
@@ -367,6 +377,7 @@
         }
 
         function hideQuickTags() {
+            expandTags(false);
             toggleSaved(false);
             setExclude(false);
             form.classList.remove('nh-quick-open');
@@ -527,7 +538,20 @@
                 label: getUIText('qt_pages', uiLang),
                 suffix: ':'
             }];
-            tags.filter(t => qtSettings[t.ns] !== false).forEach(t => {
+            const visibleTags = tags.filter(t => qtSettings[t.ns] !== false);
+            const pinned = item => ['languages', 'pages'].includes(item.ns);
+            if (visibleTags.length > 2) {
+                moreButton = action('qt_more');
+                moreButton.classList.add('nh-quick-more');
+                scroll.id = 'nh-quick-options';
+                moreButton.setAttribute('aria-controls', scroll.id);
+                moreButton.setAttribute('aria-expanded', 'false');
+                moreButton.onclick = () => expandTags(moreButton.getAttribute('aria-expanded') !== 'true');
+                scroll.addEventListener('keydown', e => {
+                    if (e.key === 'Escape') { expandTags(false); moreButton.focus(); }
+                });
+            }
+            visibleTags.sort((a, b) => Number(pinned(b)) - Number(pinned(a))).forEach(t => {
                 const btn = document.createElement('button');
                 btn.type = 'button';
                 btn.className = 'nh-helper-tag-btn';
@@ -537,6 +561,7 @@
                     e.preventDefault();
                     e.stopPropagation();
                     toggleSaved(false);
+                    expandTags(false);
                     const val = input.value.trim();
                     const suffix = t.suffix || ':""';
                     const trailingMinus = /(?:^|\s)-$/.test(val);
@@ -581,11 +606,14 @@
             if (aliases.length) renderSuggestions(snapshot, aliases);
         }
         const handleInput = (event) => {
+            expandTags(false);
             invalidateSuggestions();
             if (composing || event?.isComposing || event?.[internalInput] || document.activeElement !== input) return;
             toggleSaved(false);
             if (qtContainer) form.classList.add('nh-quick-open');
             if (!Config.get('enableSuggestions') || getSearchSuggestionMode() === 'off') return;
+            // 后台标签页恢复时输入框可能已经是 activeElement，却没有收到 focus。
+            if (!DB.workerWanted) DB.ensureWorker();
             DB.workerListeners.add(onWorkerState);
             renderAliases(captureSnapshot(activeSearchToken));
             scheduleSearch(activeSearchToken);
@@ -665,12 +693,20 @@
             return Number.isFinite(caret) ? Math.max(0, Math.min(length, caret)) : length;
         }
 
-        // 只替换光标之前、离光标最近的那一处匹配，光标之后的内容原样保留。
+        // 光标在词中时，如果完整词也匹配同一候选，连同剩余字一起补全。保留其余搜索条件。
         function applySuggestion(suggestionItem, event) {
             const raw = input.value;
             const { start, end, originalMatch: matchStr } = suggestionItem;
             if (end !== getInputCaret() || raw.slice(start, end) !== matchStr) return;
             let tail = raw.slice(end);
+            if (/^\S/.test(tail)) {
+                const whole = parseSearchTokens(raw.slice(start))[0];
+                if (whole && whole.end > end - start && whole.term
+                    && [suggestionItem.cn, suggestionItem.value].some(value =>
+                        value?.toLowerCase().startsWith(whole.term.toLowerCase()))) {
+                    tail = raw.slice(start + whole.end);
+                }
+            }
             const hasOpenQuote = ((String(matchStr || '').match(/"/g) || []).length % 2) === 1;
             if (hasOpenQuote && tail.startsWith('"')) {
                 tail = tail.slice(1);
@@ -764,7 +800,19 @@
             }
         };
         input.addEventListener('focus', onFocus, { signal });
+        input.addEventListener('click', () => {
+            if (qtContainer && !form.classList.contains('nh-quick-open')) onFocus();
+            else expandTags(false);
+        }, { signal });
         if (document.activeElement === input) onFocus();
+        form.addEventListener('focusout', event => {
+            // 保留快捷栏内的键盘移动。触屏点击按钮时 relatedTarget 可能为空，交给外部点击处理。
+            if (event.relatedTarget && !form.contains(event.relatedTarget)) hideQuickTags();
+        }, { signal });
+        document.addEventListener('selectionchange', () => {
+            if (document.activeElement !== input || composing || !suggestionSnapshot) return;
+            if (!matchesSnapshot(suggestionSnapshot)) handleInput();
+        }, { signal });
         input.addEventListener('blur', () => {
             composing = false;
             clearLoadingWatcher();
@@ -789,6 +837,11 @@
                 return;
             }
             let activeIdx = Array.from(items).findIndex(el => el.classList.contains('active'));
+            // 原站的列表即使被 CSS 隐藏也在响应按键。只接管助手实际消费的键，
+            // 未选中时仍让 Enter 正常提交，输入法组字在上方已返回。
+            if (['ArrowDown', 'ArrowUp', 'Tab'].includes(e.key) || (e.key === 'Enter' && activeIdx >= 0)) {
+                e.stopImmediatePropagation();
+            }
             if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
                 e.preventDefault();
                 if (activeIdx > -1) {
@@ -826,6 +879,6 @@
                     });
                 }
             }
-        }, { signal });
+        }, { capture: true, signal });
     }
 

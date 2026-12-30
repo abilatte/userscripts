@@ -14,7 +14,7 @@
     gap: 6px;
     flex-wrap: wrap;
 }
-#nh-gallery-filters [hidden], .nh-filter-chips:empty { display: none; }
+#nh-gallery-filters [hidden], .nh-filter-chips:empty { display: none !important; }
 #nh-gallery-filters button, #nh-block-detail, .gallery > .nh-block-gallery-btn {
     appearance: none;
 }
@@ -263,4 +263,27 @@
     .nh-quick-block .gallery:not(.nh-block-revealed) > .nh-block-gallery-btn { width: 36px; height: 36px; }
     .nh-quick-block .gallery:has(> .nh-block-gallery-btn) .inline-preview-ui[data-nh-owned="1"] .tag-trigger { top: 45px; }
     .nh-quick-block .gallery > .nh-preferred-badge { left: 48px; top: 13px; }
+}
+
+#nh-gallery-filters .nh-filter-reasons { flex-basis: 100%; font-size: 13px; color: #c7c7d3; }
+#nh-gallery-filters .nh-filter-reasons summary { cursor: pointer; padding: 7px; }
+#nh-gallery-filters .nh-filter-reasons div { padding: 0 8px 8px; }
+#nh-gallery-filters :is(.nh-preset-tools,.nh-filter-empty) {
+    display:flex; align-items:center; flex-wrap:wrap; width:100%; gap:8px;
+    border-top: 1px solid #ffffff1a; padding-block:10px 2px;
+}
+#nh-gallery-filters .nh-filter-empty { justify-content:center; padding:22px 10px; color:#ddd; }
+#nh-gallery-filters .nh-filter-empty span { line-height:1.6; }
+#nh-gallery-filters .nh-preset-tools select { max-width: min(65vw, 330px); flex:1 1 120px; min-width:0; }
+#nh-gallery-filters .nh-preset-tools input { flex:1 1 140px; }
+#nh-gallery-filters .nh-preset-tools small { flex-basis:100%; line-height:1.6; }
+#nh-gallery-filters .nh-preset-delete { color:#ff9cad; }
+#nh-gallery-filters :is(.nh-filter-next, .nh-return-book, .nh-preset-use) { color:#fff; background:#ba1741; }
+.gallery.nh-returned-card { outline: 3px solid #ff668c; outline-offset: 3px; }
+@media (max-width: 600px) {
+    #nh-gallery-filters .nh-preset-tools { display:grid; grid-template-columns: minmax(0,1fr) auto auto; gap:6px; }
+    #nh-gallery-filters .nh-preset-tools :is(select,input) { width:100%; min-width:0; max-width:none; }
+    #nh-gallery-filters .nh-preset-save { grid-column:span 2; }
+    #nh-gallery-filters .nh-preset-tools small { grid-column: 1 / -1; }
+    #nh-gallery-filters :is(.nh-filter-empty,.nh-preset-tools) :is(button,input,select) { min-height:44px; }
 }

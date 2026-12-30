@@ -207,7 +207,11 @@
             return (state.reading !== 'all' || state.minPages) ? ReadingModeStorage.readAll() : {};
         }
 
+        const filterReasons = new WeakMap();
+        const languages = new WeakMap();
         function apply(gallery, id, meta, records) {
+            filterReasons.delete(gallery);
+            const exclude = reason => { filterReasons.set(gallery, reason); return true; };
             const match = matchPreferred(gallery, meta, id);
             let badge = gallery.querySelector('.nh-preferred-badge');
             if (match && !badge) {
@@ -220,16 +224,16 @@
             } else if (!match) badge?.remove();
 
             if (!bar?.root.isConnected || !id) return false;
-            if (state.onlyPreferred && match === false) return true;
-            if (state.later && laterIds && !laterIds.has(id)) return true;
+            if (state.onlyPreferred && match === false) return exclude('preferred');
+            if (state.later && laterIds && !laterIds.has(id)) return exclude('later');
             if (state.reading === 'all' && !state.minPages) return false;
             const record = records[id];
             const total = Number(meta?.total)
                 || parseInt(gallery.querySelector('.nh-page-number')?.textContent, 10)
                 || Number(record?.total);
-            if (state.minPages && total > 0 && total < state.minPages) return true;
+            if (state.minPages && total > 0 && total < state.minPages) return exclude('pages');
             const reading = ReadingModeStorage.getReadingState(record);
-            return state.reading !== 'all' && state.reading !== reading;
+            return state.reading !== 'all' && state.reading !== reading && exclude('reading');
         }
 
         async function refreshLater() {
@@ -333,10 +337,11 @@
         // 视口角标与追加页只结算本批卡片。节点断开后从汇总中减去上一次状态。
         let counted = new WeakMap();
         const cardsById = new Map();
-        let total = 0, shown = 0, blocked = 0;
+        let total = 0, shown = 0, blocked = 0, revealable = 0;
+        const counts = { site: 0, lang: 0, preferred: 0, later: 0, pages: 0, reading: 0, local: 0 };
         function updateCounts(galleries) {
             if (!bar?.root.isConnected) return;
-            const hadBlocked = blocked > 0;
+            const hadRevealable = revealable > 0;
             const hideSite = Config.get('enableFullBlacklistHide');
             for (const gallery of galleries) {
                 const previous = counted.get(gallery);
@@ -344,6 +349,8 @@
                 if (previous) {
                     total--;
                     blocked -= previous.blocked;
+                    revealable -= previous.revealable;
+                    if (previous.reason) counts[previous.reason]--;
                     shown -= previous.shown;
                     if (previous.id && previous.id !== id) {
                         const cards = cardsById.get(previous.id);
@@ -357,13 +364,20 @@
                 }
                 const classes = gallery.classList;
                 const isBlocked = classes.contains('nh-gallery-blocked');
-                const visible = !classes.contains(GALLERY_STATE_CLASSES.hidden) && !classes.contains(GALLERY_STATE_CLASSES.blacklisted)
-                    && !(hideSite && classes.contains('blacklisted') && gallery.dataset.nhUnblacklisted !== '1');
+                // 按优先级分配唯一主因，单本规则最后结算，按钮只报告可实际恢复的数量。
+                const site = classes.contains(GALLERY_STATE_CLASSES.blacklisted)
+                    || (hideSite && classes.contains('blacklisted') && gallery.dataset.nhUnblacklisted !== '1');
+                const other = site ? 'site' : languages.get(gallery) ? 'lang' : filterReasons.get(gallery);
+                const canReveal = isBlocked && !other;
+                const reason = other || (canReveal && !GalleryBlocklist.revealBlocked ? 'local' : '');
+                const visible = !site && !classes.contains(GALLERY_STATE_CLASSES.hidden);
                 if (id && previous?.id !== id) {
                     if (!cardsById.has(id)) cardsById.set(id, new Set());
                     cardsById.get(id).add(gallery);
                 }
-                counted.set(gallery, { id, blocked: isBlocked, shown: visible });
+                counted.set(gallery, { id, blocked: isBlocked, shown: visible, reason, revealable: canReveal });
+                if (reason) counts[reason]++;
+                if (canReveal) revealable++;
                 total++;
                 if (isBlocked) blocked++;
                 if (visible) shown++;
@@ -371,7 +385,7 @@
             // 最后一本恢复后，临时显示入口随之消失。下次拉黑应当立即隐藏。
             if (blocked === 0 && GalleryBlocklist.revealBlocked) GalleryBlocklist.setReveal(false);
             else bar.syncCounts();
-            if (hadBlocked !== (blocked > 0) && typeof BlocklistPanel !== 'undefined') BlocklistPanel.syncReveal();
+            if (hadRevealable !== (revealable > 0) && typeof BlocklistPanel !== 'undefined') BlocklistPanel.syncReveal();
             if (missingTags.size) prewarmTags();
             missingTags.clear();
             tagIndex.resolve();
@@ -646,8 +660,25 @@
                 change(defaults);
                 toggle.focus({ preventScroll: true });
             });
+            const reasons = document.createElement('details');
+            reasons.className = 'nh-filter-reasons';
+            const headline = document.createElement('summary');
+            const breakdown = document.createElement('div');
+            reasons.append(headline, breakdown);
+            const empty = document.createElement('div');
+            empty.className = 'nh-filter-empty';
+            const explanation = document.createElement('span');
+            explanation.setAttribute('role', 'status');
+            const more = galleryButton('nh-filter-next', '', () => {
+                // 空列表把底部哨兵留在视口内。只允许这一次手动请求，后续浏览再恢复自动加载。
+                suppressAutoRefill();
+                return InfiniteScroll.handleSentinelClick({ singlePage: true });
+            });
+            const reset = galleryButton('nh-filter-reset', t('gallery_reset_once', '清除本次筛选', 'Clear temporary filters'), () => clear.click());
+            empty.append(explanation, more, reset);
             row.append(toggle, chips, count, reveal, manage, clear);
-            root.append(row, panel);
+            if (typeof ListTools !== 'undefined') ListTools.mountReturn(row);
+            root.append(row, panel, reasons, empty);
 
             const statuses = {
                 all: getUIText('blacklist_filter_all'),
@@ -689,16 +720,57 @@
             const note = document.createElement('small');
             note.setAttribute('aria-live', 'polite');
             panel.appendChild(note);
+            if (typeof ListTools !== 'undefined') ListTools.mountPresets(panel, () => ({ ...state }), conditions => {
+                custom.hidden = [0, 20, 40, 100].includes(conditions.minPages);
+                change(conditions);
+            });
 
             function syncVisibility() {
                 toggle.setAttribute('aria-expanded', String(!panel.hidden));
                 clear.disabled = !chips.childElementCount;
                 clear.hidden = clear.disabled;
                 count.hidden = manage.hidden = panel.hidden && clear.disabled;
+                syncReasons();
             }
 
             // 追加、移除和跨标签拉黑只更新计数，不重建用户正在操作的筛选条件。
+            function syncReasons() {
+                const set = (node, value) => { if (node.textContent !== value) node.textContent = value; };
+                const other = blocked - revealable;
+                const names = {
+                    site: t('reason_site', '账号标签', 'Account tags'), lang: t('reason_lang', '语言', 'Language'),
+                    preferred: onlyText, later: laterText, pages: t('gallery_pages', '页数下限', 'Min. pages'),
+                    reading: t('gallery_status', '阅读状态', 'Reading status'), local: t('reason_local', '单本隐藏', 'Hidden galleries')
+                };
+                const hidden = total - shown;
+                reasons.hidden = !hidden || (!other && panel.hidden && shown > 0);
+                const reasonSummary = other
+                    ? t('hidden_elsewhere', '另有 {n} 本被其他规则隐藏', '{n} also hidden by other filters').replace('{n}', other)
+                    : t('hidden_total', '隐藏了 {n} 本，查看原因', '{n} hidden · See why').replace('{n}', hidden);
+                set(headline, reasonSummary);
+                set(breakdown, Object.entries(counts).filter(([, number]) => number)
+                    .map(([key, number]) => names[key] + ' ' + number).join(' · ')
+                    + t('reason_once', '（每本只计首个原因）', ' (first reason per card)'));
+                empty.hidden = !total || shown > 0;
+                if (empty.hidden) return;
+                const stream = typeof InfiniteScroll !== 'undefined' && InfiniteScroll;
+                const sentinel = stream?.sentinel;
+                const enabled = !!sentinel?.isConnected;
+                const ready = enabled && stream.status === 'idle' && !sentinel.disabled && !stream.pausedForEmptyPages;
+                const manual = !enabled && document.querySelector('.pagination .next');
+                const stateLabel = enabled && !ready ? sentinel.textContent
+                    : manual || ready ? t('filter_more', '还有后续页面', 'More pages available')
+                    : t('filter_end', '当前列表已到底', 'End of list');
+                set(explanation, t('filter_checked', '已检查 {n} 本，没有匹配项', 'Checked {n} galleries. No matches.')
+                    .replace('{n}', total) + ' · ' + stateLabel);
+                more.hidden = !enabled || !stream.hasNextPage();
+                more.disabled = !!sentinel?.disabled;
+                set(more, stream?.status === 'error' ? t('filter_retry', '重试', 'Retry') : t('filter_next', '再查一页', 'Check next page'));
+                reset.hidden = !chips.childElementCount;
+            }
+
             function syncCounts() {
+                syncReasons();
                 const message = preferred.get().length && tagIndex.resolving
                     ? t('gallery_resolving_tags', '正在解析偏好标签 ID…', 'Resolving preferred tag IDs…')
                     : preferred.get().length && tagIndex.unresolved
@@ -712,9 +784,9 @@
                 if (count.textContent !== summary) count.textContent = summary;
                 const active = GalleryBlocklist.revealBlocked;
                 const label = active ? t('gallery_hide_again', '恢复隐藏', 'Hide again')
-                    : t('gallery_reveal_count', '临时显示已拉黑 ({count})', 'Reveal blocked ({count})').replace('{count}', blocked);
+                    : t('gallery_reveal_count', '可临时显示 {count} 本', 'Reveal {count} hidden').replace('{count}', revealable);
                 if (reveal.textContent !== label) reveal.textContent = label;
-                const hideReveal = blocked === 0;
+                const hideReveal = !active && revealable === 0;
                 if (reveal.hidden !== hideReveal) reveal.hidden = hideReveal;
                 if (reveal.getAttribute('aria-pressed') !== String(active)) reveal.setAttribute('aria-pressed', String(active));
             }
@@ -779,13 +851,18 @@
             if (!bar.root.isConnected || bar.root.parentElement !== first.parentElement) {
                 counted = new WeakMap();
                 cardsById.clear();
-                total = shown = blocked = 0;
+                total = shown = blocked = revealable = 0;
+                for (const key of Object.keys(counts)) counts[key] = 0;
                 first.before(bar.root);
             }
             bar.sync();
+            if (typeof ListTools !== 'undefined') ListTools.offer();
         }
 
         return { mount, apply, progress, updateCounts, setPreferredTags, change, cleanup,
+            setLanguageHidden: (node, value) => languages.set(node, value),
+            canReveal: () => revealable > 0,
+            syncEmpty: () => bar?.root.isConnected && bar.syncCounts(),
             syncBar: () => bar?.sync(),
             suppressAutoRefill, isSuppressingAutoRefill, isPassiveNetworkPaused: isSuppressingAutoRefill,
             getState: () => ({ ...state }) };

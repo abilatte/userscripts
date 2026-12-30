@@ -929,7 +929,7 @@ assert.deepEqual(requests, [
     'https://local.invalid/api/v2/user',
     'https://local.invalid/api/v2/blacklist',
     'https://local.invalid/api/v2/user',
-    'https://local.invalid/api/v2/favorites?q=a%20b&sort=date&page=2'
+    'https://local.invalid/api/v2/favorites?q=a%20b&page=2'
 ]);
 assert.equal(failure.headers.get('Retry-After'), '4');
 const sentinel = { classList: {add(){},remove(){}}, isConnected:true, getBoundingClientRect:()=>({top:200}) };
@@ -946,6 +946,11 @@ for (const [headers,ms] of [[failure.headers,4000],[new Headers({'RateLimit-Rese
     list.resetRetryState();
 }
 vm.runInContext('fallbackRateLimitedUntil = 0', context);
+list.handleLoadError({status:400});
+assert.equal(list.manualRetryRequired,true);
+assert.match(sentinel.textContent,/400/);
+assert.equal(list.retryTimer,null);
+list.resetRetryState();
 for (const status of [401,403,0]) {
     list.handleLoadError({status});
     assert.equal(list.manualRetryRequired,!!status);
@@ -1032,6 +1037,7 @@ console.log('[PASS] 灯箱、阅读器、设置（含黑名单）和阅读中心
     } };
     const env = vm.createContext({
         URL, history, location: address, clearTimeout,
+        queryAll: () => [],
         OverlayScrollLock: scrollLock,
         document: { getElementById: id => preview && id === 'nh-preview-modal' ? {} : null },
         ReadingMode: { isOpen: () => false },

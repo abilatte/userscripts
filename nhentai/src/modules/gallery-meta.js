@@ -61,6 +61,16 @@
             return PageMetaResolver.tagIdCache.get(key);
         },
 
+        // 只复用同一会话中实际取得的公开分页。不能用当前地址猜测追加页的签名。
+        rememberListResponse(endpoint, entries, numPages, session) {
+            if (session !== currentPageSession() || !entries.length
+                || !/^\/api\/v2\/(?:galleries(?:\/tagged)?|search)\?/.test(endpoint)) return;
+            const pages = PageMetaResolver.recentPages;
+            pages.delete(endpoint);
+            pages.set(endpoint, { entries, numPages, generation: session.generation, fetchedAt: Date.now() });
+            if (pages.size > 6) pages.delete(pages.keys().next().value);
+        },
+
         // 仅补当前页列表，不走单本详情、热门列表或视口预取。
         prewarmListTags(ids, stillNeeded) {
             if (!ids.length || isViewportNetworkPaused() || RequestQueue.isRateLimited()) return;

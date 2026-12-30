@@ -75,8 +75,9 @@
             for (const key of keys) {
                 watchers.set(key, callback);
                 try {
-                    if (typeof GM_addValueChangeListener === 'function') GM_addValueChangeListener(key, listener);
-                    else Promise.resolve(gm?.addValueChangeListener?.(key, listener)).catch(() => {});
+                    const registration = typeof GM_addValueChangeListener === 'function'
+                        ? GM_addValueChangeListener(key, listener) : gm?.addValueChangeListener?.(key, listener);
+                    Promise.resolve(registration).catch(() => {});
                 } catch {
                     // 部分管理器仅支持主动读取。
                 }
@@ -1030,6 +1031,7 @@
                 }));
                 await initialization;
             },
+            get failedReadCount() { return readErrors.size; },
             hasReadError: key => readErrors.has(key) || refreshErrors.has(key),
             watchValues,
             refreshValues,
@@ -1070,10 +1072,22 @@
                 if (group === batch) batch = { ok: true };
                 return group.ok && results.every(Boolean);
             },
-            registerMenuCommand(label, callback) {
-                if (typeof GM_registerMenuCommand !== 'function') return false;
-                GM_registerMenuCommand(label, callback);
-                return true;
+            registerMenuCommand(label, callback, unavailable) {
+                if (!capabilities.menuCommand) return false;
+                const failed = () => {
+                    if (!capabilities.menuCommand) return;
+                    capabilities.menuCommand = false;
+                    console.warn('[nHentai Pro] 扩展菜单注册失败，使用页面内设置入口');
+                    unavailable?.();
+                };
+                try {
+                    const result = GM_registerMenuCommand(label, callback);
+                    if (typeof result?.then === 'function') Promise.resolve(result).catch(failed);
+                    return true;
+                } catch {
+                    failed();
+                    return false;
+                }
             },
             xmlhttpRequest(details) {
                 // GM4 可能触发回调、返回响应 Promise，或两者都有。终态只通知一次。

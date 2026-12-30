@@ -20,6 +20,9 @@ const pw = packages.find(name => {
 });
 
 const script = fileURLToPath(new URL('../nhentai-pro.user.js', import.meta.url));
+const header = fs.readFileSync(new URL('../src/entry/header.js', import.meta.url), 'utf8');
+const expectedVersion = header.match(/^\/\/ @version\s+([0-9.]+)/m)?.[1];
+assert.ok(expectedVersion, 'missing userscript header version');
 
 const fixtureBundle = () => exposePagination(fs.readFileSync(script, 'utf8'));
 
@@ -257,7 +260,9 @@ async function checkBlocklist(page, report, width) {
     const tabs = page.locator('.nh-tab-btn');
     assert.deepEqual(await tabs.evaluateAll(nodes => nodes.map(node => node.dataset.tab)),
         ['browse','reading','blocklist','translate','search','data']);
-    await page.locator('#nh-tab-blocklist[aria-selected="true"]').waitFor();
+    await page.locator('#nh-tab-blocklist[aria-selected="true"]').waitFor({state:'attached'});
+    await page.locator('.nh-block-done').waitFor();
+    assert.ok(await page.locator('#nh-settings-save').isHidden());
     const bar = page.locator('#tab-blocklist .nh-block-sync');
     assert.equal(await bar.count(), 1);
     const configure = bar.getByRole('button', {name:'配置云同步', exact:true});
@@ -298,7 +303,7 @@ async function checkBlocklist(page, report, width) {
         const overflow = boxes.filter(node => node.scrollWidth > node.clientWidth).map(node => node.id || node.className || node.tagName);
         return { width:innerWidth, columns, overflow, inside:rects.every(r => r.width > 0 && r.left >= 0 && r.right <= innerWidth) };
     });
-    assert.deepEqual(layout, { width, columns:mobile ? 2 : 3, overflow:[], inside:true });
+    assert.deepEqual(layout, { width, columns:mobile ? 1 : 3, overflow:[], inside:true });
     const image = cards.first().locator('.nh-block-cover img');
     const filter = () => image.evaluate(img => getComputedStyle(img).filter);
     assert.equal(await filter(), 'none');
@@ -458,7 +463,7 @@ async function regression() {
             await page.goto('https://offline.invalid/');
             try {
                 const navbar = await checkNavbar(page, report, prefix);
-                report[prefix]=await page.evaluate(exercise);
+                report[prefix]=await page.evaluate(exercise, expectedVersion);
                 report[prefix].navbar = navbar;
                 if (!mobile) {
                     const {initial,hidden,samples}=report[prefix].rail;
@@ -500,6 +505,10 @@ function inspect() {
     const server=createServer((req,res)=>{
         if(req.headers.host!=='127.0.0.1:41763') return res.writeHead(403).end();
         res.setHeader('Cache-Control','no-store');
+        if(req.url==='/stay.js') {
+            res.setHeader('Content-Type','application/javascript; charset=utf-8');
+            return res.end(fs.readFileSync(script,'utf8'));
+        }
         if(req.url==='/bundle.js') {
             res.setHeader('Content-Type','application/javascript; charset=utf-8');
             return res.end(fixtureBundle());
@@ -515,12 +524,25 @@ function inspect() {
         frame.src='/simulate?'+Date.now()+'#'+step;}
         onmessage=e=>{if(e.source===frame.contentWindow)document.querySelector('pre').textContent=e.data};run(w);
         </script>`);
+        // 在解析 body 之前运行原始产物，便于同时打开几个真实标签页，检查早注入及 GM 延迟。
+        if (req.url==='/stay' || req.url==='/stay-async') {
+            const early = `<script>
+                window.GM_info={scriptHandler:'stay'};
+                const read=(key,def)=>window.lab?.gm[key] ?? def;
+                window.GM_getValue=${req.url==='/stay' ? 'read' : 'async (...args)=>{await new Promise(r=>setTimeout(r,80));return read(...args)}'};
+                window.GM_setValue=(key,v)=>{window.lab.gm[key]=v};
+                window.GM_deleteValue=key=>{delete window.lab.gm[key]};
+                window.GM_registerMenuCommand=()=>{};
+                window.GM_xmlhttpRequest=req=>queueMicrotask(()=>req.onerror?.({status:503}));
+            </script><script src="/stay.js"></script>`;
+            return res.end(fixture().replace('<script src="/bundle.js"></script>', '').replace('<body>', early + '<body>'));
+        }
         if(!req.url.startsWith('/simulate?')) return res.writeHead(404).end();
         res.end(fixture().replace('</body>',`<script>
         addEventListener('load',async()=>{
             const notify=msg=>parent.postMessage(msg,location.origin);
             const timer=setInterval(()=>notify(JSON.stringify(window.result?.passed.slice(-2))+' '+lab.errors.join()),500);
-            try { const result=await (${exercise.toString()})();notify(JSON.stringify(result)); }
+            try { const result=await (${exercise.toString()})(${JSON.stringify(expectedVersion)});notify(JSON.stringify(result)); }
             catch(e){notify(e.stack+' '+JSON.stringify(window.result)+' '+JSON.stringify(lab.attempts));}
             finally{clearInterval(timer);}
         });</script></body>`));

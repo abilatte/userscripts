@@ -62,6 +62,102 @@ function installFixture(win) {
     win.eval(html.split('<script>')[1].split('</script>')[0]);
 }
 
+async function checkStayStartup() {
+    const a = makeWindow('/'), b = makeWindow('/?private-sentinel'), c = makeWindow('/#nh-startup');
+    const d = makeWindow('/?private-address'), e = makeWindow('/#nh-startup');
+    const pages = [a,b,c,d,e], selectors = ['#nh-web-settings-btn','#nh-library-nav-btn','#nh-lang-filter'];
+    const mounts = page => selectors.map(s=>page.document.querySelectorAll(s).length);
+    const ready = page => mounts(page).every(n=>n===1);
+    const wait = async (fn, label) => {
+        const until = performance.now()+5000;
+        while (!fn() && performance.now()<until) await pause(20);
+        assert.ok(fn(),label);
+    };
+    try {
+        for (const page of pages) {
+            installFixture(page);
+            page.GM_info = {scriptHandler:'stay'};
+            page.GM_registerMenuCommand = () => { page.lab.menus = (page.lab.menus || 0)+1; };
+            page.sessionStorage.setItem('nh-tip-v1-preview','1');
+        }
+        // 同一份 GM 数据，同时有前台页、后台页、迟到的导航栏；后台页丢失 DOMContentLoaded。
+        const shared = a.lab.gm;
+        shared.nh_reading_mode_layout_preset_v2 = true;
+        let hidden = true, reads = 0;
+        Object.defineProperty(b.document,'hidden',{configurable:true,get:()=>hidden});
+        b.GM_getValue = async (key,fallback) => { reads++; return shared[key] ?? fallback; };
+        b.GM_setValue = async (key,value) => { shared[key] = value; };
+        b.GM_addValueChangeListener = () => Promise.reject(Error('not supported'));
+        const nav = b.document.querySelector('nav');
+        nav.remove();
+        a.eval(bundle);
+        b.eval(bundle);
+        b.eval(bundle);
+        await wait(()=>ready(a),'foreground startup');
+        assert.deepEqual(mounts(b),[0,0,0]);
+        assert.equal(reads,0,'do not make GM calls in background before activation');
+        hidden = false;
+        b.document.dispatchEvent(new b.Event('visibilitychange'));
+        b.dispatchEvent(new b.Event('focus'));
+        await wait(()=>b.lab.menus>=2,'second tab boot without navigation');
+        b.document.body.prepend(nav);
+        await wait(()=>ready(b),'late navbar on second tab');
+        assert.ok(reads>0);
+        b.eval(bundle);
+        const menus = b.lab.menus;
+        const style = b.document.querySelector('[data-nh-style-key="critical-base"]');
+        style.remove();
+        for (const item of nav.querySelectorAll('.nh-nav-item')) item.remove();
+        for (let n=0;n<3;n++) {
+            b.dispatchEvent(new b.PageTransitionEvent('pageshow',{persisted:true}));
+            b.document.dispatchEvent(new b.Event('visibilitychange'));
+            b.dispatchEvent(new b.Event('focus'));
+        }
+        await wait(()=>ready(b) && style.isConnected,'second tab restoration');
+        await pause(220);
+        assert.equal(b.lab.menus,menus,'no duplicate registration');
+        for (const page of [a,b]) {
+            assert.ok(ready(page));
+            assert.equal(page.document.querySelectorAll('[data-nh-style-key="critical-base"]').length,1);
+            assert.equal(page.document.querySelector('#nh-startup-btn'),null);
+        }
+        b.location.hash = 'nh-startup';
+        await wait(()=>b.document.querySelector('#nh-startup-panel pre'),'hash entry');
+        const info = b.document.querySelector('#nh-startup-panel pre').textContent;
+        assert.match(info,/Stay \/ async/);
+        assert.match(info,/后台 → 前台/);
+        assert.match(info,/1 \/ 1 \/ 1/);
+        assert.doesNotMatch(info,/private-sentinel|offline\.invalid|user_settings|https?:/);
+        assert.equal(a.document.querySelector('#nh-startup-panel'),null);
+        // 页面数据接口异常不能使菜单整体消失，报告中不能泄漏错误正文。
+        c.nhentai_userscript_v1 = {onUpdate(){ throw new TypeError('SENSITIVE_ERROR'); }};
+        c.eval(bundle);
+        await wait(()=>ready(c) && c.document.querySelector('#nh-startup-panel pre')?.textContent.includes('TypeError'),'isolate optional startup errors');
+        assert.doesNotMatch(c.document.querySelector('#nh-startup-panel pre').textContent,/SENSITIVE_ERROR/);
+        // 检查设置入口根本未挂载时的救援入口，以及超时读取不得覆盖原有设置。
+        d.matchMedia = () => { throw new TypeError('PRIVATE_MODULE_DETAILS'); };
+        assert.throws(()=>d.eval(bundle),/PRIVATE_MODULE_DETAILS/);
+        assert.deepEqual(mounts(d),[0,0,0]);
+        const emergency = d.document.querySelector('#nh-startup-btn');
+        assert.ok(emergency);
+        emergency.click();
+        const diagnostic = d.document.querySelector('#nh-startup-panel pre').textContent;
+        assert.match(diagnostic,/modules \(TypeError\)/);
+        assert.doesNotMatch(diagnostic,/PRIVATE_MODULE_DETAILS|private-address/);
+        const settings = e.lab.gm.user_settings;
+        e.GM_getValue = (key,fallback) => key==='user_settings' ? new Promise(()=>{}) : Promise.resolve(e.lab.gm[key] ?? fallback);
+        e.eval(bundle);
+        await wait(()=>e.document.querySelector('#nh-startup-panel pre')?.textContent.includes('读取存储'),'diagnostics during storage wait');
+        await wait(()=>ready(e),'storage timeout fallback');
+        assert.match(e.document.querySelector('#nh-startup-panel pre').textContent,/启动读取失败数\s+1/);
+        assert.equal(e.lab.gm.user_settings,settings);
+        console.log('PASS Stay foreground, hidden async GM, late navigation, duplicate injection, BFCache, safe diagnostic panel');
+        console.log('PASS Early module failure and stalled GM read are diagnosable without opening settings');
+    } finally {
+        await Promise.all(pages.map(page=>page.happyDOM.close()));
+    }
+}
+
 async function checkNumericPreferences() {
     const page = makeWindow('/?numeric');
     try {
@@ -262,6 +358,7 @@ async function checkAutoEnter() {
 
 try {
     // Layout, drawing and network are deliberately unavailable. Simulate only bitmap load completion.
+    await checkStayStartup();
     await checkNumericPreferences();
     await checkAutoEnter();
     installFixture(win);
@@ -604,7 +701,7 @@ try {
     assert.equal(count('.nh-reading-close'),1);
     assert.equal(count('.nh-reading-title'),1);
     assert.ok($(mobile?'.nh-reading-actions > .nh-reading-close:first-child':'.nh-reading-topbar > .nh-reading-close'));
-    const readerTitle=$(mobile?'.nh-reading-adjustments > .nh-reading-title':'.nh-reading-topbar > .nh-reading-title');
+    const readerTitle=$('.nh-reading-topbar > .nh-reading-title');
     const titleText = readerTitle.querySelector('.nh-reading-title-text').textContent;
     assert.ok(titleText && readerTitle.title===titleText);
     assert.equal(count('.nh-reading-favorite > .nh-favorite-btn'), 1);
@@ -871,7 +968,8 @@ try {
         for (let page=2;page<=6;page++) {
             await infinite.handleSentinelClick();
             assert.equal(grids().length,page-1);
-            assert.equal(win.location.search,'?page='+page);
+            assert.equal(win.location.search,'');
+            assert.equal(infinite.getPageNumberFromUrl(infinite.lastLoadedPageUrl),page);
         }
         const before = historySnapshot();
         const loading = infinite.handleSentinelClick();
@@ -891,11 +989,11 @@ try {
             assert.equal(infinite.generation,generation);
             assert.ok(nodes.every(node=>node.isConnected));
             assert.equal(historySnapshot(),before);
-            assert.equal(win.location.search,'?page=6');
+            assert.equal(win.location.search,'');
         }
         win.lab.deepList = false;
         console.log('PASS six appended grids retained across in-flight preview and repeated init');
-        assert.equal(infinite.deferredRouteSyncFromUrl,'/?page=6');
+        assert.equal(infinite.deferredRouteSyncFromUrl,'/');
         win.history.pushState({}, '', '/?page=7');
         assert.equal(infinite.deferredRouteSyncFromUrl,'');
         win.history.pushState({}, '', '/?page=6');

@@ -253,6 +253,7 @@
                 readingProgress: ReadingModeStorage.parse(GMCompat.getValue(READING_MODE_PROGRESS_KEY)),
                 readingLibrary: { entries, paused },
                 pageBookmarks: PageBookmarks.exportSnapshot(),
+                ...(typeof ListTools !== 'undefined' ? { filterPresets: await ListTools.snapshot() } : {}),
                 tagAliases: TagAliases.exportSnapshot(),
                 blockedGalleries,
                 preferredTags: [...new Set(tags(GMCompat.getValue(tagsKey)))],
@@ -278,6 +279,7 @@
                 if (key in data && (!isObject(data[key]) || Array.isArray(data[key]))) throw new Error('Invalid ' + key);
             }
             if (data.pageBookmarks) PageBookmarks.validateSnapshot(data.pageBookmarks);
+            if ('filterPresets' in data && typeof ListTools !== 'undefined') data.filterPresets = ListTools.parse(data.filterPresets);
             if (data.tagAliases) TagAliases.validateSnapshot(data.tagAliases);
             for (const key of ['preferredTags', 'savedSearches']) {
                 if (key in data && !Array.isArray(data[key])) throw new Error('Invalid ' + key);
@@ -302,6 +304,7 @@
                 if (typeof library.paused === 'boolean') await ReadingLibrary.setPaused(library.paused);
             }
             if (data.blockedGalleries) await GalleryBlocklist.merge(data.blockedGalleries);
+            if (data.filterPresets?.length && typeof ListTools !== 'undefined' && !await ListTools.merge(data.filterPresets)) return false;
             if (data.pageBookmarks && !(await PageBookmarks.importSnapshot(data.pageBookmarks)).ok) return false;
             if (data.tagAliases && !(await TagAliases.importSnapshot(data.tagAliases)).ok) return false;
             if (data.preferredTags?.length) {
@@ -723,7 +726,7 @@
                 </div>
                 <div class="nh-modal-tools">
                     <button type="button" id="nh-lang-switch" class="nh-btn nh-btn-secondary nh-lang-switch-btn">${lang === 'zh' ? 'English' : '中文'}</button>
-                    <span class="version">v__NH_VERSION__</span>
+                    <button type="button" class="nh-build-badge"><span class="version">v__NH_VERSION__</span><small>__NH_BUILD_ID__</small></button>
                 </div>
             </div>
 
@@ -985,6 +988,16 @@
 
                 <!-- Tab: Data -->
                 <div id="tab-data" class="nh-tab-content">
+                            <div class="nh-data-summary">${lang === 'zh' ? '本机数据' : 'Local data'} · ${config.metaCache ? t('lbl_meta_cache') : (lang === 'zh' ? '缓存关闭' : 'Cache off')} · ${Config.get('githubSync')?.enabled ? (lang === 'zh' ? '同步已启用' : 'Sync on') : (lang === 'zh' ? '同步关闭' : 'Sync off')}</div>
+                            <details class="nh-data-fold"><summary>${lang === 'zh' ? '运行诊断' : 'Diagnostics'}</summary>
+                                <pre class="nh-safe-report"></pre>
+                                <div class="nh-api-key-actions">
+                                    <button class="nh-btn nh-btn-secondary nh-diag-refresh" type="button">${lang === 'zh' ? '刷新状态' : 'Refresh'}</button>
+                                    <button class="nh-btn nh-btn-secondary nh-diag-copy" type="button">${lang === 'zh' ? '复制诊断' : 'Copy diagnostics'}</button>
+                                </div>
+                                <p class="nh-info-text">${lang === 'zh' ? '不含账号、密钥、网址或阅读记录。若菜单缺失，在当前页面地址末尾加 #nh-startup 查看启动诊断。' : 'Omits credentials, accounts, URLs and history. Append #nh-startup to the page address if the menu is missing.'}</p>
+                            </details>
+                            <details class="nh-data-fold"><summary>${lang === 'zh' ? '词库、缓存与调试' : 'Dictionary, cache and debug'}</summary>
                     <div class="nh-setting-group-title">${t('grp_data')}</div>
                     <div class="nh-setting-item">
                         <div class="nh-setting-content">
@@ -1011,17 +1024,20 @@
                     <div class="nh-force-update-wrap">
                         <button type="button" class="nh-btn nh-btn-secondary nh-btn-block" id="nh-force-update"><i class="fa fa-refresh"></i> ${t('btn_update')}</button>
                     </div>
-                    <div class="nh-setting-group-title">${t('grp_backup')}</div>
+                    </details>
+                            <details class="nh-data-fold"><summary>${lang === 'zh' ? '备份与恢复' : 'Backup and restore'}</summary>
                     <div class="nh-api-key-card">
                         <div class="nh-info-text">${t('desc_backup')}</div>
                         <div class="nh-api-key-actions">
                             <button type="button" class="nh-btn nh-btn-secondary" id="nh-settings-export">${t('btn_export')}</button>
                             <button type="button" class="nh-btn nh-btn-secondary" id="nh-settings-import">${t('btn_import')}</button>
-                            <button type="button" class="nh-btn nh-btn-secondary" id="nh-settings-reset">${t('btn_reset')}</button>
+                            <span class="nh-info-text">${lang === 'zh' ? '包含筛选方案和页书签备注' : 'Includes filter presets and bookmark notes'}</span>
                         </div>
                         <input type="file" id="nh-settings-import-file" accept="application/json,.json" hidden>
                     </div>
-                    <div id="nh-data-message" class="nh-api-key-message" aria-live="polite"></div>
+                    </details>
+                            <div id="nh-data-message" class="nh-api-key-message" aria-live="polite"></div>
+                            <details class="nh-data-fold"><summary>${t('gh_sync_title')}</summary>
                     <section id="nh-github-sync" aria-labelledby="nh-gh-sync-title">
                         <div class="nh-setting-group-title nh-gh-sync-row">
                             <label id="nh-gh-sync-title" for="nh-gh-sync-enabled">${t('gh_sync_title')}</label>
@@ -1068,7 +1084,8 @@
                             </div>
                         </div>
                     </section>
-                    <div class="nh-setting-group-title">${t('grp_api_key')}</div>
+                    </details>
+                            <details class="nh-data-fold"><summary>${t('grp_api_key')}</summary>
                     <div class="nh-api-key-card">
                         <div class="nh-setting-content nh-api-key-content">
                             <span class="nh-setting-label">${t('lbl_api_key')}</span>
@@ -1085,11 +1102,18 @@
                             <button class="nh-btn nh-btn-secondary" id="nh-api-key-clear" type="button">${t('btn_api_key_clear')}</button>
                         </div>
                         <div id="nh-api-key-message" class="nh-api-key-message" aria-live="polite"></div>
-                    </div>
+                                </div>
+                            </details>
+                            <details class="nh-data-fold nh-data-danger"><summary>${lang === 'zh' ? '重置设置' : 'Reset settings'}</summary>
+                                <button type="button" class="nh-btn nh-btn-secondary" id="nh-settings-reset">${t('btn_reset')}</button>
+                            </details>
+
                 </div>
             </div>
 
             <div class="nh-settings-actions">
+                        <span class="nh-block-autosave">${lang === 'zh' ? '单本操作即时保存' : 'Changes saved immediately'}</span>
+                        <button type="button" class="nh-btn nh-btn-primary nh-block-done">${lang === 'zh' ? '完成' : 'Done'}</button>
                 <button type="button" class="nh-btn nh-btn-secondary" id="nh-settings-shortcuts"
                     title="${t('shortcuts_title')} (?)" aria-label="${t('shortcuts_title')}" aria-haspopup="dialog">?<span> ${t('shortcuts_title')}</span></button>
                 <button class="nh-btn nh-btn-secondary" id="nh-settings-cancel">${t('btn_cancel')}</button>
@@ -1104,7 +1128,7 @@
         const leaveFullscreen = () => {
             if (document.fullscreenElement !== host) document.body.appendChild(overlay);
         };
-        let selects, blocklistPanel, githubPanel, isSaving = false;
+        let selects, blocklistPanel, githubPanel, releaseExperience, isSaving = false;
         session.closeModal = closeModal;
         host.appendChild(overlay);
         if (host !== document.body) document.addEventListener('fullscreenchange', leaveFullscreen, { once: true });
@@ -1114,6 +1138,7 @@
         });
 
         const modal = overlay.querySelector('#nh-settings-modal');
+        if (typeof Experience !== 'undefined') releaseExperience = Experience.settings(modal, lang === 'en');
         selects = setupSettingsSelects(overlay, modal);
         githubPanel = setupGitHubSyncSettings(modal, t, githubDraft, () => blocklistPanel?.updateSync());
         function bindDependentControls(id, selector) {
@@ -1170,7 +1195,8 @@
             session.switchTab = null;
             try {
                 if (typeof ShortcutsHelp !== 'undefined' && ShortcutsHelp.isOpen()) ShortcutsHelp.close();
-                selects?.destroy();
+                releaseExperience?.();
+            selects?.destroy();
                 githubPanel?.destroy();
                 window.removeEventListener?.('resize', syncDeviceDefaults);
                 document.removeEventListener('fullscreenchange', leaveFullscreen);
@@ -1205,6 +1231,12 @@
                 blocklistPanel?.deactivate?.();
                 session.openedByBlocklistManager = false;
             }
+            if (name === 'blocklist' && session.activeTab) session.beforeBlocklist = session.activeTab;
+            const managing = name === 'blocklist';
+            modal.classList.toggle('nh-managing', managing);
+            modal.classList.toggle('nh-only-blocks', managing && session.openedByBlocklistManager);
+            modal.querySelector('#nh-settings-title').textContent = managing && session.openedByBlocklistManager
+                ? t('gallery_block_list') : t('title');
             session.activeTab = name;
             tabs.forEach(btn => {
                 btn.tabIndex = -1;
@@ -1239,6 +1271,8 @@
             const section = modal.querySelector('.nh-tab-content.active')?.querySelector(selector);
             if (!section) return;
             const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+            const fold = section.closest('details');
+            if (fold) fold.open = true;
             section.scrollIntoView?.({ block: 'start', behavior: reduced ? 'instant' : 'smooth' });
             const input = section.querySelector('#nh-gh-sync-repo') || section;
             input.focus({ preventScroll: true });
@@ -1596,6 +1630,10 @@
 
         const settingsCancel = document.getElementById('nh-settings-cancel');
         settingsCancel.onclick = () => closeModal();
+        modal.querySelector('.nh-block-done').onclick = () => {
+            if (session.openedByBlocklistManager) closeModal();
+            else activateTab(session.beforeBlocklist || 'browse', true);
+        };
         overlay.onclick = (e) => { if (e.target === overlay) closeModal(); };
 
         // 保留弹窗首次打开时的生效值，保存失败或清缓存重试时也使用同一判断。

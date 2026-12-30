@@ -124,7 +124,7 @@ for (const [, name] of settingsSource.matchAll(/\breading(?:Row|Select|Number)\(
 for (const bg of vm.runInContext('Object.keys(ReaderSettings.backgrounds)', context)) checkKey('reading_mode_' + bg);
 for (const [key, vars] of Object.entries({
     reading_auto_preload:'{count}', reading_auto_concurrency:'{count}', tag_alias_invalid:'{lines}', tag_alias_saved:'{count}',
-    library_bookmarks:'{count}', library_current:'{tab}{count}', reading_mode_page_number:'{page}'
+    library_bookmarks_count:'{count}', library_current:'{tab}{count}', reading_mode_page_number:'{page}'
 })) checkKey(key, vars);
 console.log('[PASS] 设置六页签顺序，黑名单、阅读中心、筛选、缩略图、收藏、详情和灯箱引用及双语兜底插值');
 Object.assign(Config.settings, { enableSuggestions: true, enableQuickTags: true, settingsLanguage: 'zh' });
@@ -239,6 +239,18 @@ exclude.click();
 tag('qt_artists').click();
 tag('qt_groups').click();
 assert.equal(input.value, '-artists:"" groups:""');
+for (const [query, caret, expected] of [
+    ['星空 pages:>20', 1, 'tags:"sky" pages:>20'],
+    ['-tags:"星空" pages:>20', 8, '-tags:"sky" pages:>20'],
+    ['星空后缀', 2, 'tags:"sky" 后缀']
+]) {
+    type(query);
+    input.setSelectionRange(caret, caret);
+    await listeners.scheduled();
+    suggestions()[0].children.find(row => row.innerHTML.includes('星空')).click();
+    assert.equal(input.value, expected);
+}
+console.log('[PASS] 词中联想消耗同词后缀，保留负号、后续条件和无关文本');
 input.listeners.blur();
 assert.equal(DB.workerListeners.size, 0);
 DB.terminateWorker();

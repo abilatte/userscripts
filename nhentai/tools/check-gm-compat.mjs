@@ -82,6 +82,29 @@ function sandbox(globals = {}) {
     return { ...api, nav };
 }
 
+{
+    // 模拟同一扩展的首个标签页可以注册菜单，后续标签页同步抛错或异步拒绝。
+    const tabs = ['first', 'throw', 'reject'].map(mode => sandbox({
+        GM_getValue: (key, fallback) => key === 'user_settings' ? '{"showPageSettingsButton":false}' : fallback,
+        GM_setValue() {},
+        GM_registerMenuCommand() {
+            if (mode === 'throw') throw Error('duplicate menu');
+            if (mode === 'reject') return Promise.reject(Error('no menu in background'));
+            return 1;
+        }
+    }));
+    for (const tab of tabs) {
+        await tab.gm.init();
+        tab.Config.load();
+        tab.updatePageSettingsButton();
+        tab.setupSettingsUI();
+    }
+    await new Promise(setImmediate);
+    assert.deepEqual(tabs.map(tab => tab.gm.capabilities.menuCommand), [true, false, false]);
+    assert.deepEqual(tabs.map(tab => tab.nav.button?.id), [undefined, 'nh-web-settings-btn', 'nh-web-settings-btn']);
+    console.log('[PASS] 多标签页菜单注册失败独立降级，同步抛错和异步拒绝都保留页面设置');
+}
+
 // 单键故障注入只拦截业务值，辅助键仍走独立的持久存储。
 function singleKeyGM(gm) {
     const meta = new Map();

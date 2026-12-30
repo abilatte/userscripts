@@ -9,7 +9,7 @@
 
     const ReadingLibraryUI = (() => {
         const hideKey = 'nh_library_hide_covers_v1';
-        const tabs = ['continue', 'later', 'finished'];
+        const tabs = ['continue', 'later', 'finished', 'bookmarks'];
         const t = key => getUIText('library_' + key);
         const readActions = {
             unread: ['library_action_start', '开始阅读', 'Start reading'],
@@ -199,7 +199,7 @@
             }
         }
 
-        function classify(entries, progress) {
+        function classify(entries, progress, session) {
             const rows = new Map(entries.map(item => [item.galleryId, { ...item, page: 0 }]));
             for (const [galleryId, saved] of Object.entries(progress)) {
                 if (!validReadingId(galleryId)) continue;
@@ -215,6 +215,8 @@
                 if (row.readLater === true) groups.later.push({ ...row, time: row.readLaterAt || row.time });
             }
             for (const group of Object.values(groups)) group.sort((a, b) => b.time - a.time);
+            session.bookmarkRows = rows;
+            groups.bookmarks = bookmarkGroups(rows);
             return groups;
         }
 
@@ -380,14 +382,81 @@
                 badge.setAttribute('role', 'img');
                 meta.append(badge);
             }
-            const label = t('bookmarks').replace('{count}', count);
+            const label = t('bookmarks_count').replace('{count}', count);
             if (badge.title === label) return;
             badge.textContent = '★ ' + count;
             badge.title = label;
             badge.setAttribute('aria-label', label);
         }
 
+        function bookmarkGroups(rows) {
+            const books = typeof PageBookmarks === 'undefined' ? {} : PageBookmarks.list?.() || {};
+            return Object.entries(books).map(([galleryId, item]) => ({
+                ...rows.get(galleryId), galleryId, ...item, time: item.updatedAt
+            })).sort((a, b) => b.time - a.time);
+        }
+
+        function bookmarkCard(s, row) {
+            const item = element('article', 'card');
+            item.dataset.galleryId = row.galleryId;
+            if (!s.hidden) item.append(coverLink(row));
+            const info = element('div', 'info');
+            const title = element('a', 'title', row.title || '#' + row.galleryId);
+            title.href = detailUrl(row.galleryId);
+            info.append(title, element('div', 'meta', '#' + row.galleryId + ' · ★ ' + row.pages.length));
+            const editor = element('form', 'note-editor');
+            editor.hidden = true;
+            const field = element('input', 'note-value');
+            field.maxLength = 120;
+            field.placeholder = t('bookmark_note');
+            field.setAttribute('aria-label', field.placeholder);
+            const save = element('button', 'note-save', getUIText('btn_save'));
+            save.type = 'submit';
+            const cancel = button('note-cancel', getUIText('btn_cancel'), () => {
+                editor.hidden = true;
+                source?.focus();
+            });
+            editor.append(field, save, cancel);
+            let page, original, source;
+            editor.onsubmit = async event => {
+                event.preventDefault();
+                if (s.busy || !page) return;
+                const current = page;
+                await change(s, async () => {
+                    if (!await PageBookmarks.setNote(row.galleryId, current, field.value, original)) {
+                        notify(t('bookmark_changed'), true);
+                    }
+                });
+            };
+            for (const number of row.pages) {
+                const note = row.notes?.[number] ?? '';
+                const line = element('div', 'bookmark-line');
+                const label = getUIText('reading_mode_page_number').replace('{page}', number);
+                const jump = button('jump', label, () => {
+                    if (!ReadingMode.isEnabled()) {
+                        location.assign(detailUrl(row.galleryId) + number + '/');
+                        return;
+                    }
+                    void launch(s, row.galleryId, jump, number);
+                });
+                const edit = button('edit', note || t('bookmark_note'), () => {
+                    source = edit;
+                    page = number;
+                    field.value = original = note;
+                    line.after(editor);
+                    editor.hidden = false;
+                    field.focus();
+                });
+                edit.setAttribute('aria-label', label + ' · ' + t('bookmark_note') + ' ' + note);
+                line.append(jump, edit);
+                info.append(line);
+            }
+            item.append(info);
+            return item;
+        }
+
         function card(s, row) {
+            if (row.pages) return bookmarkCard(s, row);
             const { galleryId, page, total, state } = row;
             const item = element('article', 'card');
             item.dataset.galleryId = galleryId;
@@ -426,12 +495,17 @@
             return item;
         }
 
+        function matchesQuery(query) {
+            const id = query.replace(/^#/, '');
+            return row => !query || (id && row.galleryId.includes(id))
+                || row.title?.toLowerCase().includes(query)
+                || (row.notes && Object.values(row.notes).some(note => note.toLowerCase().includes(query)));
+        }
+
         function render(s) {
             s.stopCovers?.();
             const query = s.search.value.trim().toLowerCase();
-            const id = query.replace(/^#/, '');
-            const matches = row => !query || (id && row.galleryId.includes(id))
-                || row.title?.toLowerCase().includes(query);
+            const matches = matchesQuery(query);
             const before = document.activeElement;
             const index = Array.from(s.list.children).indexOf(before?.closest?.('.nh-library-card'));
             let visible;
@@ -449,7 +523,10 @@
             s.note.hidden = !s.paused;
             s.hide.textContent = t(s.hidden ? 'show' : 'hide');
             s.hide.setAttribute('aria-pressed', String(s.hidden));
-            s.clear.disabled = !s.hasRecords;
+            s.clear.hidden = s.tab === 'bookmarks';
+            s.clear.disabled = s.clear.hidden || !s.hasRecords;
+            s.search.placeholder = t(s.tab === 'bookmarks' ? 'bookmark_search' : 'search');
+            s.search.setAttribute('aria-label', s.search.placeholder);
             // 同一份记录上的搜索只重排已有节点，避免逐字重新解码封面、解析图标。
             s.list.replaceChildren(...visible.map(row => {
                 if (!s.cards.has(row)) s.cards.set(row, card(s, row));
@@ -478,7 +555,7 @@
                 if (GMCompat.hasReadError(hideKey) || GMCompat.hasReadError(READING_MODE_PROGRESS_KEY)) {
                     throw new Error('Reading history unavailable');
                 }
-                s.groups = classify(items, progress);
+                s.groups = classify(items, progress, s);
                 s.hasRecords = !!(items.length || Object.keys(progress).length);
                 s.paused = paused;
                 s.hidden = s.hiding || hidden === true;
@@ -528,7 +605,7 @@
             }
         }
 
-        async function launch(s, galleryId, control) {
+        async function launch(s, galleryId, control, startPage) {
             if (s.busy) return;
             const detail = detailUrl(galleryId);
             if (!ReadingMode.isEnabled()) {
@@ -543,7 +620,7 @@
             const route = location.href;
             try {
                 // 先交接滚动锁，再移除 dialog。returnFocus 不能指向即将移除的卡片。
-                const opened = await ReadingMode.openGallery({ galleryId, source: 'library', returnFocus: s.anchor });
+                const opened = await ReadingMode.openGallery({ galleryId, ...(startPage ? { startPage } : {}), source: 'library', returnFocus: s.anchor });
                 if (active !== s) return;
                 s.launching = false;
                 if (opened) {
@@ -607,7 +684,7 @@
             confirm.setAttribute('aria-describedby', question.id);
             s.confirm.append(scope, question, cancel, confirm);
             s.clear = button('clear', t('clear'), () => {
-                if (s.busy || !s.groups) return;
+                if (s.busy || !s.groups || s.tab === 'bookmarks') return;
                 if (!s.confirm.hidden) return dismiss();
                 // 返回窗口时 focus 会刷新分组，不能把新出现的条目加入已经显示的确认范围。
                 const tab = s.tab;
@@ -682,7 +759,7 @@
             }
             strip.onkeydown = event => {
                 const index = tabs.indexOf(s.tab);
-                const next = { ArrowLeft: (index + 2) % 3, ArrowRight: (index + 1) % 3, Home: 0, End: 2 }[event.key];
+                const next = { ArrowLeft: (index + tabs.length - 1) % tabs.length, ArrowRight: (index + 1) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key];
                 if (next == null) return;
                 event.preventDefault();
                 choose(s, tabs[next]);
@@ -764,7 +841,16 @@
                     // 只更新已有卡片的角标，包含被搜索或页签暂时隐藏的卡片。保留焦点和封面。
                     s.unsubscribeBookmarks = PageBookmarks.subscribe(() => {
                         if (active !== s || !s.cards) return;
-                        for (const [row, item] of s.cards) {
+                        if (s.busy && s.tab === 'bookmarks') return;
+                    for (const row of s.groups.bookmarks) s.cards.delete(row);
+                    s.groups.bookmarks = bookmarkGroups(s.bookmarkRows);
+                    if (s.tab === 'bookmarks') {
+                        render(s);
+                        return;
+                    }
+                    const query = s.search.value.trim().toLowerCase();
+                    s.buttons.bookmarks.count.textContent = String(s.groups.bookmarks.filter(matchesQuery(query)).length);
+                    for (const [row, item] of s.cards) {
                             syncBookmarks(item.querySelector('.nh-library-meta'), row.galleryId);
                         }
                     });

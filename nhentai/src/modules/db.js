@@ -116,7 +116,8 @@
             return requiredNamespaces.every(ns => data[ns] && Object.keys(data[ns]).length > 0);
         },
         async init() {
-            GMCompat.registerMenuCommand(getUIText('menu_force_update'), () => this.update(true));
+            GMCompat.registerMenuCommand(getUIText('menu_force_update'), () => this.update(true),
+                () => updatePageSettingsButton());
             let dbMeta = (await IDB_Helper.get('db_meta')) || {
                 lastUpdate: 0,
                 version: 0

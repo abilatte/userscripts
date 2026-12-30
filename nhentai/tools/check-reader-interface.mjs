@@ -387,6 +387,20 @@ function queryDialogs(dialogs, selector, supportsModal = true) {
         assert.ok(!mode.overlay);
     }
     console.log('[PASS] 离开详情到首页、其他作品或单页时，卸载立即取消加载并丢弃迟到结果');
+
+    let confirmations = 0;
+    context.getSettingsLanguage = () => 'zh';
+    context.window.confirm = () => { confirmations++; return false; };
+    context.GalleryBlocklist = { has: id => id === '901' };
+    context.SiteBlacklist = { tagSet: new Set([42]), async ensureSynced() {} };
+    for (const [id, tags] of [[901, []], [902, [{id:42}]]]) {
+        const resolve = await start('/g/' + id + '/');
+        resolve({ pages: children, tags });
+        assert.equal(await attempts.at(-1), false);
+        assert.ok(!mode.overlay && !mode.pendingOpen);
+    }
+    assert.equal(confirmations, 2);
+    console.log('[PASS] 单本隐藏和账号屏蔽均在自动进入前请求确认，取消保留详情页');
 }
 
 {

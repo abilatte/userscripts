@@ -153,6 +153,28 @@ function createRuntime(overrides = {}) {
 }
 
 {
+    const { meta, scope, resolver, requests, location } = createRuntime();
+    location.href = origin + '/?page=2';
+    const endpoint = '/api/v2/galleries?page=2';
+    const session = scope.currentPageSession();
+    meta.rememberListResponse(endpoint, [detail(101)], 8, session);
+    const result = await resolver.fetchPageEntries(resolver.getContext(), session);
+    assert.equal(result.entries[0].id, 101);
+    assert.equal(result.numPages, 8);
+    assert.equal(requests.length, 0);
+    meta.rememberListResponse('/api/v2/favorites?page=2', [detail(202)], 1, session);
+    assert.equal(resolver.recentPages.size, 1);
+    resolver.recentPages.get(endpoint).fetchedAt = 0;
+    await resolver.fetchPageEntries(resolver.getContext(), session);
+    assert.equal(requests.length, 1);
+    meta.rememberListResponse(endpoint, [detail(101)], 8, session);
+    session.invalidated = 'changed';
+    await resolver.fetchPageEntries(resolver.getContext(), scope.currentPageSession());
+    assert.equal(requests.length, 2);
+    pass('公开分页结果供元数据读取复用，限同一会话和有效期，不复用私人收藏');
+}
+
+{
     const { scope, location, requests } = createRuntime();
     const { CDN, normalizeBlockCover: cover, normalizeBlockThumbnail: thumbnail } =
         vm.runInContext('({ CDN, normalizeBlockCover, normalizeBlockThumbnail })', scope);
@@ -430,7 +452,7 @@ for (const failure of ['conflict', '503', 'offline']) {
     assert.equal(meta.snapshot().queue.cacheSize, 0);
     resolver.failedAt -= resolver.failureCooldownMs;
     await loadPageCount(card);
-    assert.deepEqual(requests, [origin + '/api/v2/user', origin + '/api/v2/user', origin + '/api/v2/favorites?q=&sort=date&page=1']);
+    assert.deepEqual(requests, [origin + '/api/v2/user', origin + '/api/v2/user', origin + '/api/v2/favorites?page=1']);
     assert.equal(card.badges[0].textContent, '1P');
     pass('私人收藏有残缺 Bridge 种子也须验主，503 后冷却到期可重新核实并从列表恢复角标');
 }

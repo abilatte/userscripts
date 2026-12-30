@@ -26,6 +26,7 @@
         // 路由刷新会合并多次导航，离开时立即作废旧标记，避免快速往返漏判。
         const route = normalizeRouteUrl(url);
         if (route !== InfiniteScroll.deferredRouteSyncFromUrl) InfiniteScroll.deferredRouteSyncFromUrl = '';
+        if (route !== InfiniteScroll.viewportRouteUrl) InfiniteScroll.viewportRouteUrl = '';
         if (route !== suppressedRouteUrl) suppressRouteRefreshUntil = 0;
         lastObservedUrl = url;
     }
@@ -57,6 +58,8 @@
         pendingRequestToken: '',
         lastLoadedPageUrl: '',
         lastSyncedRouteUrl: '',
+        viewportRouteUrl: '',
+        pageSections: [],
         deferredRouteSyncFromUrl: '',
         userScrolledSinceInit: false,
         inputIntentSinceInit: false,
@@ -99,8 +102,13 @@
             return root?.querySelector(':scope > div.container > .gallery-grid')?.parentElement || root;
         },
 
-        getListKey() {
-            const url = new URL(location.href);
+        getListKey(href = location.href) {
+            const url = new URL(href, location.origin);
+            if (/^\/user\/favorites\/?$/.test(url.pathname)) {
+                // 站点生成的分页链接可能补尾斜杠，且省略默认排序与空搜索词。
+                const sort = privateFavoritesSort(url.searchParams.get('sort'));
+                return '/user/favorites?sort=' + sort + '&q=' + encodeURIComponent(url.searchParams.get('q') || '');
+            }
             url.searchParams.delete('page');
             return `${url.pathname}?${url.searchParams.toString()}`;
         },
@@ -136,9 +144,13 @@
 
         getNextUrl(root = document) {
             const pagination = this.getTailPagination(root);
+            if (pagination?.dataset?.nhFavoritesPager === '1') return '';
             const nextLink = pagination?.querySelector?.('a.next') || null;
             const href = nextLink?.getAttribute?.('href') ?? nextLink?.href;
-            return getSameOriginUrl(href, location.href)?.href || '';
+            const link = getSameOriginUrl(href, location.href);
+            // SPA 先切换 URL 再更新原分页，不能把旧排序的下一页拼到新列表。
+            if (link && /^\/user\/favorites\/?$/.test(location.pathname) && this.getListKey(link.href) !== this.getListKey()) return '';
+            return link?.href || '';
         },
 
         deriveImplicitNextUrl() {
@@ -162,7 +174,7 @@
             const domNextUrl = this.getNextUrl(root);
             const hasApiAppendedPages = this.hasAppendedPageNodes(root) && Boolean(this.lastLoadedPageUrl);
             const nextUrl = domNextUrl
-                || (hasApiAppendedPages ? '' : (this.deriveUserscriptNextUrl() || this.deriveImplicitNextUrl()));
+                || (hasApiAppendedPages ? this.nextUrl : (this.deriveUserscriptNextUrl() || this.deriveImplicitNextUrl()));
             recordInfiniteScrollDebug('lastNextUrlSyncSource', `${source}:${nextUrl ? 'hit' : 'miss'}${!nextUrl && preserveWhenMissing ? ':preserved' : ''}`);
             if (nextUrl || !preserveWhenMissing) {
                 this.nextUrl = nextUrl;
@@ -356,7 +368,12 @@
         },
 
         removeExistingPagination(contentRoot) {
-            queryAll(contentRoot, GALLERY_SELECTORS.pagination).forEach(pagination => pagination.remove());
+            // 收藏页切换排序时会复用同一个分页节点，保留它供站点更新链接。
+            const favorites = /^\/user\/favorites\/?$/.test(location.pathname);
+            queryAll(contentRoot, GALLERY_SELECTORS.pagination).forEach(pagination => {
+                if (favorites && !pagination.dataset.nhInfiniteAppended) pagination.dataset.nhFavoritesPager = '1';
+                else pagination.remove();
+            });
             const sentinel = contentRoot.querySelector('#nh-infinite-sentinel');
             sentinel?.remove();
         },
@@ -447,14 +464,14 @@
         },
 
         // 就绪时也可直接点击。手动重试同样遵守服务端退避。
-        handleSentinelClick() {
+        handleSentinelClick({ singlePage = false } = {}) {
             if (this.isLoadingState() || !this.hasNextPage() || this.hasReadingOverlay()) return;
             if (this.pauseForRateLimit()) return;
             this.resetRetryState();
             this.resetEmptyPageState();
             this.lastAttemptAt = 0;
-            this.markActivationSource('sentinel-click');
-            this.inputIntentSinceInit = true;
+            this.markActivationSource(singlePage ? 'filter-next' : 'sentinel-click');
+            this.inputIntentSinceInit = !singlePage;
             this.syncStatusByNextUrl();
             return this.loadNextPage({ manual: true });
         },
@@ -470,6 +487,7 @@
                 key = 'infinite_sync';
             } else if (state === 'error' || this.status === 'error') {
                 if (limited) key = 'infinite_limited';
+                else if (this.failureStatus === 400) key = 'infinite_bad_request';
                 else if ([401, 403].includes(this.failureStatus)) key = 'infinite_auth';
                 else key = this.manualRetryRequired ? 'infinite_error_manual' : 'infinite_error';
                 this.sentinel.classList.add('is-error');
@@ -487,6 +505,7 @@
             this.sentinel.textContent = (!limited && this.accountError) || getUIText(key)
                 .replace('{count}', String(this.consecutiveEmptyPages))
                 .replace('{seconds}', String(seconds));
+            if (typeof GalleryFilters !== 'undefined') GalleryFilters.syncEmpty?.();
         },
 
         // 离视口很远的已加载分页跳过渲染；进入视口附近前恢复，避免 paint containment 裁掉悬停浮层。
@@ -536,6 +555,7 @@
                         this.userScrolledSinceInit = true;
                         this.markActivationSource('scroll');
                     }
+                    this.syncViewportRoute();
                     this.checkSentinelVisibility('scroll');
                 }, 80);
                 window.addEventListener('scroll', this.scrollHandler, { passive: true });
@@ -633,6 +653,7 @@
             this.resetRetryState();
             this.resetEmptyPageState();
             if (contentRoot) {
+                queryAll(contentRoot, '[data-nh-favorites-pager]').forEach(node => node.removeAttribute('data-nh-favorites-pager'));
                 this.removeAppendedPageNodes(contentRoot);
                 this.clearPageMarkers(contentRoot);
             }
@@ -644,6 +665,8 @@
             this.pendingRequestToken = '';
             this.lastLoadedPageUrl = '';
             this.lastSyncedRouteUrl = '';
+            this.viewportRouteUrl = '';
+            this.pageSections = [];
             this.deferredRouteSyncFromUrl = '';
             this.userScrolledSinceInit = false;
             this.inputIntentSinceInit = false;
@@ -837,7 +860,7 @@
             const parsed = new URL(requestUrl, location.origin);
             const pathname = parsed.pathname;
             const page = this.getPageNumberFromUrl(requestUrl);
-            const sort = parsed.searchParams.get('sort') || 'date';
+            const sort = parsed.searchParams.get('sort');
             let endpoint = '';
             const beforeFetch = () => {
                 this.assertCanFetch(session, manual);
@@ -850,16 +873,17 @@
                 endpoint = `/api/v2/galleries?page=${page}`;
             } else if (/^\/search\/?$/.test(pathname)) {
                 const query = parsed.searchParams.get('q') || '';
-                endpoint = `/api/v2/search?query=${encodeURIComponent(query)}&sort=${encodeURIComponent(sort)}&page=${page}`;
+                endpoint = `/api/v2/search?query=${encodeURIComponent(query)}&sort=${encodeURIComponent(sort || 'date')}&page=${page}`;
             } else if (privateFavorites) {
-                const query = parsed.searchParams.get('q') || '';
-                endpoint = `/api/v2/favorites?q=${encodeURIComponent(query)}&sort=${encodeURIComponent(sort)}&page=${page}`;
+                endpoint = privateFavoritesEndpoint({
+                    page, query: parsed.searchParams.get('q'), sort
+                });
             } else {
                 const nsMatch = pathname.match(/^\/(tag|artist|group|parody|character|language|category)\/([^/]+)\/?$/);
                 if (!nsMatch) return null;
                 const tagId = await this.resolveApiTagId(nsMatch[1], decodeURIComponent(nsMatch[2]), requestToken, beforeFetch);
                 if (!tagId || !this.isRequestTokenActive(requestToken)) return null;
-                endpoint = `/api/v2/galleries/tagged?tag_id=${tagId}&sort=${encodeURIComponent(sort)}&page=${page}`;
+                endpoint = `/api/v2/galleries/tagged?tag_id=${tagId}&sort=${encodeURIComponent(sort || 'date')}&page=${page}`;
             }
 
             const payload = privateFavorites
@@ -872,6 +896,7 @@
             if (!entries.length) return null;
 
             const numPages = Number(payload?.num_pages || 0);
+            if (!privateFavorites) GalleryMeta.rememberListResponse?.(endpoint, entries, numPages, session);
             const nextPageUrl = (Number.isFinite(numPages) && numPages > page)
                 ? NhentaiUserscriptBridge.buildPageUrl(page + 1, requestUrl)
                 : '';
@@ -917,6 +942,7 @@
             });
             this.observeOffscreenPage(container);
             this.trackEmptyPage(container);
+            return { marker: pageMarker, container };
         },
 
         trackEmptyPage(container) {
@@ -939,6 +965,41 @@
                 || !!document.getElementById('nh-settings-overlay') || ReadingMode.isOpen();
         },
 
+        // 页尾决定下一次请求，视口决定刷新、复制链接和浏览器返回时的页码。
+        // 以视口上方三分之一为阅读位置，贴底时允许最后一页不足一屏。
+        syncViewportRoute() {
+            if (!this.pageSections.length || this.isLoadingState() || this.hasReadingOverlay()
+                || this.currentListKey !== this.getListKey() || this.getCurrentRouteUrl() !== this.lastSyncedRouteUrl) return;
+            const last = this.pageSections.at(-1);
+            if (!last.marker.isConnected) return;
+            const bottom = window.scrollY + window.innerHeight >= document.scrollingElement?.scrollHeight - 2;
+            const line = bottom ? window.innerHeight : window.innerHeight / 3;
+            let lo = 0, hi = window.scrollY > 8 ? this.pageSections.length : 0;
+            while (lo < hi) {
+                const mid = (lo + hi) >>> 1;
+                if (this.pageSections[mid].marker.getBoundingClientRect().top <= line) lo = mid + 1;
+                else hi = mid;
+            }
+            // 整页被筛选隐藏时，不把只有分隔线的页作为刷新目标。
+            while (lo && !Array.from(this.pageSections[lo - 1].container.children).some(node => node.offsetWidth)) lo--;
+            const route = lo ? this.pageSections[lo - 1].url : this.originRouteUrl;
+            if (normalizeRouteUrl(route) !== this.lastSyncedRouteUrl) this.syncRouteAfterAppend(route, location.href);
+            this.viewportRouteUrl = this.lastSyncedRouteUrl;
+        },
+
+        recoverList() {
+            if (!this.isListPage() || this.currentListKey !== this.getListKey()) return;
+            const root = this.getContentRoot();
+            if (!root || !this.getTailPagination(root)) return;
+            if (this.pageSections.length && !this.hasAppendedPageNodes(root)) {
+                if (this.getCurrentRouteUrl() === this.lastSyncedRouteUrl && this.lastSyncedRouteUrl !== this.originRouteUrl
+                    && this.getPageNumberFromUrl(this.getNextUrl(root)) === this.basePageNumber + 1) {
+                    this.syncRouteAfterAppend(this.originRouteUrl, location.href);
+                }
+                this.init(true);
+            } else this.init();
+        },
+
         syncRouteAfterAppend(requestUrl, initialUrl) {
             if (location.href !== initialUrl) {
                 this.deferredRouteSyncFromUrl = '';
@@ -954,7 +1015,7 @@
             if (typeof GalleryBlocklist !== 'undefined') GalleryBlocklist.syncRoute?.();
             this.deferredRouteSyncFromUrl = '';
             this.lastSyncedRouteUrl = normalizeRouteUrl(requestUrl);
-            syncObservedUrl(requestUrl);
+            syncObservedUrl(location.href);
         },
 
         finishLoadWithObserver() {
@@ -978,14 +1039,14 @@
             if (this.failureStatus === 429 && !error.rateLimitNoted) GalleryMeta.noteRateLimit(error.headers, 429);
             const backoff = this.failureStatus === 429 ? GalleryMeta.getRateLimitRemainingMs() : 0;
             const now = Date.now();
-            const auth = !!this.accountError || [401, 403].includes(this.failureStatus);
-            this.manualRetryRequired = auth || this.consecutiveErrors >= this.maxAutoRetries;
-            const retryDelay = auth ? 0 : backoff || this.retryBaseDelayMs * (2 ** (this.consecutiveErrors - 1));
+            const needsAction = !!this.accountError || [400, 401, 403].includes(this.failureStatus);
+            this.manualRetryRequired = needsAction || this.consecutiveErrors >= this.maxAutoRetries;
+            const retryDelay = needsAction ? 0 : backoff || this.retryBaseDelayMs * (2 ** (this.consecutiveErrors - 1));
             this.retryNotBefore = now + retryDelay;
             this.setStatus('error');
             this.disconnectObserver();
             clearTimeout(this.retryTimer);
-            if (!auth) this.scheduleRetry();
+            if (!needsAction) this.scheduleRetry();
         },
 
         handleDuplicateNextUrl(contentRoot, requestUrl) {
@@ -1187,7 +1248,7 @@
                 }
                 const pageNumber = this.getPageNumberFromUrl(requestUrl);
                 assertPageSession(session);
-                this.appendLoadedPage(latestContentRoot, entries, pagination, pageNumber, target.pathname, session);
+                const section = this.appendLoadedPage(latestContentRoot, entries, pagination, pageNumber, target.pathname, session);
                 if (!this.isRequestTokenActive(requestToken)) return;
                 this.loadedUrls.add(requestUrl);
                 this.lastLoadedPageUrl = requestUrl;
@@ -1202,8 +1263,13 @@
                 if (!apiResult) {
                     this.syncNextUrlFromDom(latestContentRoot, { preserveWhenMissing: true });
                 }
-                this.syncRouteAfterAppend(requestUrl, initialUrl);
+                if (section?.marker?.getBoundingClientRect && this.originRouteUrl) {
+                    this.pageSections.push({ ...section, url: requestUrl });
+                    this.viewportRouteUrl = this.lastSyncedRouteUrl;
+                    if (this.hasReadingOverlay()) this.deferredRouteSyncFromUrl = normalizeRouteUrl(initialUrl);
+                } else this.syncRouteAfterAppend(requestUrl, initialUrl);
                 this.finishLoadWithObserver();
+                this.syncViewportRoute();
             } catch (error) {
                 if (!this.isRequestTokenActive(requestToken)) {
                     if (error.status === 429 && !error.rateLimitNoted) GalleryMeta.noteRateLimit(error.headers, 429);
@@ -1241,10 +1307,16 @@
             if (context.currentRouteUrl !== this.deferredRouteSyncFromUrl) this.deferredRouteSyncFromUrl = '';
             // SPA 可能先替换列表，再挂载分页控件。切页时先清理旧请求和去重记录。
             const changedPage = context.hasAppendedNodes
-                ? context.currentRouteUrl !== context.normalizedLastLoadedPageUrl && !this.deferredRouteSyncFromUrl
+                ? context.currentRouteUrl !== (this.viewportRouteUrl || context.normalizedLastLoadedPageUrl) && !this.deferredRouteSyncFromUrl
                 : context.currentRouteUrl !== this.originRouteUrl;
             if (sameList && changedPage) {
                 this.sameContextReset(context);
+                return;
+            }
+
+            // 搜索或排序后即使新列表还没挂载分页（包括只有一页的结果），也要立刻清掉旧页。
+            if (!sameList && context.hasAppendedNodes) {
+                this.newContextReset(context);
                 return;
             }
 

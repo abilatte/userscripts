@@ -1330,7 +1330,10 @@
                 if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 8) start.moved = true;
             });
             this.scrollContainer.addEventListener('pointercancel', () => { this.pointerStart = null; });
-            this.scrollContainer.addEventListener('scroll', () => this.handleReaderScroll(), { passive: true });
+            this.scrollContainer.addEventListener('scroll', event => {
+                // 跳页后马上退出时，浏览器仍可能派发旧容器排队的 scroll。
+                if (event.currentTarget === this.scrollContainer) this.handleReaderScroll();
+            }, { passive: true });
             this.scrollContainer?.addEventListener('pointerup', (event) => this.handleReaderPointerUp(event));
             this.scrollContainer?.addEventListener('wheel', (event) => this.handleReaderWheel(event), { passive: false });
             this.scrollContainer?.addEventListener('touchstart', (event) => this.handleTouchStart(event), { passive: true });
@@ -1401,6 +1404,24 @@
                     return false;
                 }
 
+                if (autoEnter) {
+                    // 先等本地规则及已登录账号的标签状态。读取失败时留在详情，用户仍可手动进入。
+                    const local = typeof GalleryBlocklist !== 'undefined' && GalleryBlocklist;
+                    const site = typeof SiteBlacklist !== 'undefined' && SiteBlacklist;
+                    try {
+                        await Promise.all([local?.init?.(), site?.ensureSynced?.()]);
+                    } catch { return false; }
+                    if (!isCurrent() || !this.canAutoEnter() || local?.getReadError?.()) return false;
+                    const hidden = local?.has?.(galleryId)
+                        || meta.tags?.some(tag => site?.tagSet?.has(Number(tag.id ?? tag)))
+                        || meta.tagIds?.some(id => site?.tagSet?.has(Number(id)));
+                    if (hidden) {
+                        if (document.hidden || !window.confirm(getSettingsLanguage() === 'en'
+                            ? 'This gallery is hidden. Open the reader this time?'
+                            : '这本作品已被屏蔽。仅这一次进入卷轴阅读？')) return false;
+                        if (!isCurrent() || !this.canAutoEnter()) return false;
+                    }
+                }
                 this.source = source;
                 this.route = request.route;
                 this.returnFocus = returnFocus || (this.isExternalEntry(source) ? document.activeElement : entryButton);
@@ -1452,6 +1473,7 @@
                 this.bindKeydown();
                 this.bindPopstate();
                 this.restoreProgress(startPage);
+                if (typeof Experience !== 'undefined') Experience.tip(this.overlay, 'reader');
                 this.bindCloseWatcher();
                 // 阅读中心可独立装载。记录失败不应让已挂载的阅读器退出。
                 void Promise.resolve().then(() => {

@@ -30,6 +30,16 @@
             return [...pages].sort((a, b) => a - b).slice(0, limit);
         }
 
+        // 只保留仍有效的页码所附的备注，空备注不改变旧数据格式。
+        function book(pages, updatedAt, source) {
+            const notes = {};
+            for (const page of pages) {
+                const note = source?.[page];
+                if (typeof note === 'string' && note.trim()) notes[page] = note.trim().slice(0, 120);
+            }
+            return Object.keys(notes).length ? { pages, updatedAt, notes } : { pages, updatedAt };
+        }
+
         function parseRecord(id, item, backup) {
             if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
             if (id === '_meta') {
@@ -48,7 +58,10 @@
             if (!validReadingTimestamp(updatedAt) || !Array.isArray(item.pages)) return null;
             const pages = sortedPages(item.pages, Number.MAX_SAFE_INTEGER, !backup);
             if (!pages.length) return null;
-            return { pages, updatedAt };
+            if (item.notes !== undefined && (!item.notes || typeof item.notes !== 'object'
+                || Array.isArray(item.notes) || Object.entries(item.notes).some(([key, note]) =>
+                    !pages.includes(Number(key)) || String(Number(key)) !== key || typeof note !== 'string' || note.length > 120))) return null;
+            return book(pages, updatedAt, item.notes);
         }
 
         function parse(raw, backup = false) {
@@ -141,7 +154,7 @@
         function syncSnapshot(all) {
             const items = {}, deleted = {};
             for (const [id, record] of Object.entries(all)) {
-                if (record.pages) items[id] = { pages: record.pages.slice(), updatedAt: record.updatedAt };
+                if (record.pages) items[id] = book(record.pages.slice(), record.updatedAt, record.notes);
                 else if (record.deletedAt != null) deleted[id] = { deletedAt: record.deletedAt };
             }
             return { items, deleted, _meta: { floor: 0, ...all._meta }, removed: [] };
@@ -198,7 +211,7 @@
                     return;
                 }
                 pages = add ? sortedPages([...pages, page]) : pages.filter(n => n !== page);
-                all[id] = pages.length ? { pages, updatedAt } : { deletedAt: updatedAt };
+                all[id] = pages.length ? book(pages, updatedAt, current?.notes) : { deletedAt: updatedAt };
                 return true;
             });
             if (!ok) return result(false);
@@ -207,6 +220,18 @@
                     .replace('{count}', limit));
             }
             return result(!full && pages.includes(page) === add, pages);
+        }
+
+        async function setNote(id, page, value, expected) {
+            if (!validReadingId(id) || typeof value !== 'string' || value.length > 120) return false;
+            const note = value.trim();
+            const ok = await update(all => {
+                const item = all[id];
+                if (!item?.pages?.includes(page) || (item.notes?.[page] ?? '') !== expected || note === expected) return;
+                all[id] = book(item.pages, nextTime(all), { ...item.notes, [page]: note });
+                return true;
+            });
+            return ok && getPages(id).includes(page) && (records[id]?.notes?.[page] ?? '') === note;
         }
 
         function applyClear(all, clearedAt) {
@@ -240,7 +265,7 @@
                 // 普通备份只有页码。带元数据的快照只传播明确的全清，不把墓碑淘汰当成全清。
                 const cleared = applyClear(all, _meta?.clearedAt);
                 const changed = [];
-                for (const [id, { updatedAt, pages }] of Object.entries(items)) {
+                for (const [id, { updatedAt, pages, notes }] of Object.entries(items)) {
                     const current = all[id];
                     if (all._meta?.clearedAt >= updatedAt || (!current && all._meta?.floor >= updatedAt)
                         || current?.deletedAt >= updatedAt || current?.updatedAt > updatedAt) continue;
@@ -251,7 +276,12 @@
                         union.add(page);
                     }
                     if (current?.updatedAt === updatedAt && union.size === current.pages.length) continue;
-                    all[id] = { pages: sortedPages(union), updatedAt };
+                    const merged = { ...current?.notes };
+                    for (const page of pages) {
+                        if (notes?.[page]) merged[page] = notes[page];
+                        else if (notes && current?.updatedAt < updatedAt) delete merged[page];
+                    }
+                    all[id] = book(sortedPages(union), updatedAt, merged);
                     changed.push(id);
                 }
                 const kept = ReadingModeStorage.trim(all);
@@ -262,7 +292,7 @@
         }
 
         return {
-            init, refresh, getPages, toggle, importSnapshot, readSyncSnapshot, applyRemoteSync,
+            init, refresh, getPages, toggle, setNote, list: () => syncSnapshot(records).items, importSnapshot, readSyncSnapshot, applyRemoteSync,
             validateSnapshot(raw) { parse(raw, true); },
             has: (id, page) => validReadingId(id) && !!records[id]?.pages?.includes(readingNumber(page)),
             count: id => validReadingId(id) ? records[id]?.pages?.length ?? 0 : 0,
@@ -276,7 +306,7 @@
             exportSnapshot() {
                 if (!read()) throw new Error('Page bookmarks unavailable');
                 return Object.fromEntries(Object.entries(records).filter(([, item]) => item.pages)
-                    .map(([id, item]) => [id, { pages: item.pages.slice(), updatedAt: item.updatedAt }]));
+                    .map(([id, item]) => [id, book(item.pages.slice(), item.updatedAt, item.notes)]));
             }
         };
     })();

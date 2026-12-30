@@ -167,13 +167,24 @@
         }
 
         function bookmark(record) {
-            fields(record, ['pages', 'updatedAt']);
+            fields(record, Object.hasOwn(record, 'notes') ? ['pages', 'updatedAt', 'notes'] : ['pages', 'updatedAt']);
             const pages = array(record.pages, 50).map((page, i) => {
                 requireValid(integer(page, 1) > (i ? record.pages[i - 1] : 0));
                 return page;
             });
             requireValid(pages.length);
-            return { pages, updatedAt: time(record.updatedAt) };
+            const result = { pages, updatedAt: time(record.updatedAt) };
+            if (Object.hasOwn(record, 'notes')) {
+                const notes = {};
+                for (const key of keys(record.notes)) {
+                    const note = record.notes[key];
+                    requireValid(String(Number(key)) === key && pages.includes(Number(key))
+                        && typeof note === 'string' && note.length <= 120 && note.trim() === note && note.length > 0);
+                    notes[key] = note;
+                }
+                if (Object.keys(notes).length) result.notes = notes;
+            }
+            return result;
         }
 
         function records(data, name, clean) {
@@ -580,6 +591,13 @@
                 if (!latest) continue;
                 const item = pages.length ? { pages: pages.sort(numeric), updatedAt: latest.updatedAt }
                     : { deletedAt: latest.deletedAt ?? Math.max(Date.now(), latest.updatedAt + 1) };
+                // 双端编辑不同页时逐页合并。只有同一页同时改动才用较新一侧。
+                for (const page of pages) {
+                    const prior = base.items[id]?.notes?.[page];
+                    const x = a?.notes?.[page], y = b?.notes?.[page];
+                    const note = !l.has(page) ? y : !r.has(page) ? x : x === prior ? y : y === prior ? x : latest.notes?.[page];
+                    if (note) (item.notes ??= {})[page] = note;
+                }
                 rows.push([id, item]);
             }
             // 基线生成前添加又取消的页，三份快照中可能都没有。

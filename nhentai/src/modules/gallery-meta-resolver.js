@@ -12,6 +12,7 @@
         failedSignature: '',
         failedAt: 0,
         cacheTtlMs: 20 * 1000,
+        recentPages: new Map(),
         failureCooldownMs: 6 * 1000,
 
         isFresh(entry) {
@@ -30,7 +31,8 @@
             const pathname = location.pathname;
             const searchParams = new URLSearchParams(location.search);
             const page = Math.max(1, Number(searchParams.get('page') || '1'));
-            const sort = searchParams.get('sort') || 'date';
+            const requestedSort = searchParams.get('sort');
+            const sort = this.isPrivateFavorites(pathname) ? privateFavoritesSort(requestedSort) : requestedSort || 'date';
 
             if (pathname === '/') {
                 return {
@@ -202,6 +204,12 @@
 
         async fetchPageEntries(context, session = currentPageSession(), passive = false, stillNeeded) {
             const fetchList = async endpoint => {
+                const recent = this.recentPages.get(endpoint);
+                if (recent && recent.generation === session.generation && this.isFresh(recent)) {
+                    this.checkFetch(session, passive, stillNeeded);
+                    return { entries: recent.entries, numPages: recent.numPages };
+                }
+                if (recent) this.recentPages.delete(endpoint);
                 const payload = await this.fetchJson(endpoint, session, {
                     passive, stillNeeded, privateFavorites: context.type === 'favorites'
                 });
@@ -216,9 +224,7 @@
                 return fetchList(`/api/v2/search?query=${query}&sort=${sort}&page=${context.page}`);
             }
             if (context.type === 'favorites' && this.isPrivateFavorites(context.pathname)) {
-                const query = encodeURIComponent(context.query);
-                const sort = encodeURIComponent(context.sort);
-                return fetchList(`/api/v2/favorites?q=${query}&sort=${sort}&page=${context.page}`);
+                return fetchList(privateFavoritesEndpoint(context));
             }
             if (context.type === 'namespace') {
                 const tagId = await this.resolveNamespaceTagId(context, session, passive, stillNeeded);

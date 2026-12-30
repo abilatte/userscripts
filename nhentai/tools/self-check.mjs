@@ -50,18 +50,23 @@ function checkUserscript(scriptPath, source, failures) {
     // 执行真实产物到 DOMContentLoaded 注册，捕捉只做语法检查无法发现的声明顺序错误。
     let starts = 0;
     const location = new URL('https://offline.invalid/');
-    script.runInNewContext({
+    const inject = document => script.runInNewContext({
       location, URL, URLSearchParams, IntersectionObserver: class {}, matchMedia: () => ({ matches: false }),
-      window: { location, addEventListener() {} },
-      document: {
+      window: { location, addEventListener() {} }, document
+    }, { timeout: 3000 });
+    const tab = () => ({
         readyState: 'loading',
         addEventListener(type, listener) {
           if (type === 'DOMContentLoaded' && typeof listener === 'function') starts++;
         }
-      }
-    }, { timeout: 3000 });
-    if (starts !== 1) throw new Error(`启动监听注册了 ${starts} 次`);
-    pass('产物顶层初始化与启动监听注册');
+    });
+    const first = tab();
+    inject(first);
+    inject(first);
+    if (starts !== 1) throw new Error(`同一文档的启动监听注册了 ${starts} 次`);
+    inject(tab());
+    if (starts !== 2) throw new Error('新标签页没有独立安装启动监听');
+    pass('产物顶层初始化、同页重复注入与跨文档启动监听注册');
   } catch (error) {
     fail(`脚本语法或顶层初始化失败（${error.message}）`, failures);
   }
@@ -125,6 +130,7 @@ const requiredFiles = [
   expectedMainScript,
   'build-userscript.mjs',
   'src/entry/header.js',
+  'src/entry/startup.js',
   'src/modules/gm-compat.js',
   'src/modules/tag-aliases.js',
   'src/modules/settings-navbar.js',
@@ -199,6 +205,12 @@ if (rootUserScripts.length === 1 && rootUserScripts[0] === expectedMainScript) {
   pass(`根目录主脚本唯一且名称正确：${expectedMainScript}`);
 } else {
   fail(`根目录主脚本状态异常：${rootUserScripts.join(', ') || '无'}`, failures);
+}
+
+if (/^\/\/ @run-at\s+document-start\s*$/m.test(header) && !/^\/\/ @require\s/m.test(header)) {
+  pass('无需远程依赖即可在文档开始时监听当前标签页');
+} else {
+  fail('启动诊断必须在远程依赖和 DOM 就绪之前可用', failures);
 }
 
 if (buildOutputFile === expectedMainScript) {

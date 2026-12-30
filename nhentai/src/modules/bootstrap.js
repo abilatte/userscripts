@@ -1,6 +1,6 @@
     // ===== 7. 启动流程与动态观察器 =====
     const managedObserverSelector = [
-        '#nh-reading-overlay', '#nh-settings-overlay', '#nh-preview-modal', '.nh-preview-popup',
+        '#nh-startup-panel', '#nh-startup-btn', '#nh-reading-overlay', '#nh-settings-overlay', '#nh-preview-modal', '.nh-preview-popup',
         '#nh-dev-panel', '#nh-toast-root', '.nh-tag-blacklist-btn', '#nh-infinite-sentinel', '.nh-scroll-page-marker',
         '#nh-library-overlay', '#nh-shortcuts-modal', '#nh-gallery-filters', '#nh-block-detail',
         '.nh-explore-bar', '.nh-related-actions', '.nh-related-badge', '.inline-preview-ui[data-nh-owned="1"]'
@@ -150,15 +150,22 @@
                 processObservedNodes(liveNodes, {
                     fullRefresh: needsFullRefresh || liveNodes.length > MAX_INCREMENTAL_OBSERVED_NODES
                 });
+                // 同 URL 下站点可能用新列表替换首屏，旧哨兵和已追加节点随之脱离。
+                if (liveNodes.length && typeof InfiniteScroll !== 'undefined'
+                    && InfiniteScroll.sentinel && !InfiniteScroll.sentinel.isConnected) {
+                    InfiniteScroll.recoverList();
+                }
                 needsFullRefresh = false;
             }, 100);
         });
     }
 
-    function initCoreUI() {
-        Styles.inject();
-        bindSiteBlacklist();
-        SiteBlacklist.init();
+    function initCoreUI(step = (_, run) => run()) {
+        step('styles', () => Styles.inject());
+        step('site-blacklist', () => {
+            bindSiteBlacklist();
+            return SiteBlacklist.init();
+        });
         // 同步存储立即可用。各模块独立回读 GM4，单项失败不能中断其他界面和监听器的挂载。
         async function initStore(name, store) {
             try {
@@ -170,15 +177,16 @@
         if (typeof GalleryBlocklist !== 'undefined') void initStore('GalleryBlocklist', GalleryBlocklist);
         if (typeof TagAliases !== 'undefined') void initStore('TagAliases', TagAliases);
         if (typeof PageBookmarks !== 'undefined') void initStore('PageBookmarks', PageBookmarks);
-        Diagnostics.sync();
-        setupSettingsUI();
-        updatePageSettingsButton();
-        setupLanguageFilterUI();
-        runLanguageFilter();
-        runUITranslation();
-        void refreshDetailQuickBlacklistButtons(document);
-        ReadingMode.refresh();
+        step('debug', () => Diagnostics.sync());
+        step('settings', updatePageSettingsButton);
+        step('languages', setupLanguageFilterUI);
+        step('menu', setupSettingsUI);
+        step('filter', runLanguageFilter);
+        step('translation', runUITranslation);
+        step('detail', () => refreshDetailQuickBlacklistButtons(document));
+        step('reader', () => ReadingMode.refresh());
     }
+
     async function initSearchAndTranslation() {
         // 搜索表单先绑定，词库就绪后无需重复绑定或等待 Worker。
         setupSearchUI();
@@ -270,6 +278,7 @@
                     isUserLoggedIn(),
                     menuLeft?.childElementCount,
                     Boolean(document.getElementById('nh-web-settings-btn')),
+                    Boolean(document.getElementById('nh-library-nav-btn')),
                     Boolean(document.getElementById('nh-lang-filter')),
                     menuLeft?.textContent.replace(/\s+/g, ' ').trim()
                 ].join('|');
@@ -277,6 +286,7 @@
                 if (fingerprint === lastNavFingerprint) return;
                 lastNavFingerprint = fingerprint;
                 refreshNavbarUI();
+                if (typeof Startup !== 'undefined') Startup.navbarChanged();
             }, 80);
         };
 
@@ -303,7 +313,7 @@
     function initDynamicObservers() {
         const observer = createContentObserver();
         const navObserver = createNavbarObserver();
-        const contentRoot = document.body || document.documentElement;
+        const contentRoot = document.documentElement;
         if (contentRoot) {
             observer.observe(contentRoot, {
                 childList: true,
@@ -314,11 +324,34 @@
                 attributeOldValue: true
             });
         }
-        navObserver.observe(document.body, {
+        navObserver.observe(contentRoot, {
             childList: true,
             subtree: true
         });
         return { observer, navObserver };
+    }
+
+    // 恢复只补当前文档丢失的节点，不重复执行模块初始化、菜单注册或词库下载。
+    function restorePageUI() {
+        Startup.step('styles', () => {
+            Styles.inject();
+            for (const node of Styles.styleElements.values()) {
+                if (!node.isConnected) document.head.appendChild(node);
+            }
+        });
+        const menu = document.querySelector('nav ul.menu.left');
+        if (menu) {
+            if (!menu.querySelector('#nh-library-nav-btn')
+                || ((!GMCompat.capabilities.menuCommand || Config.get('showPageSettingsButton'))
+                    && !menu.querySelector('#nh-web-settings-btn'))) Startup.step('settings', updatePageSettingsButton);
+            if (Config.get('showLangDropDown') && !menu.querySelector('#nh-lang-filter')) {
+                Startup.step('languages', setupLanguageFilterUI);
+            }
+            Startup.step('layout', () => syncNavbarLayout());
+        }
+        Startup.step('search', setupSearchUI);
+        if (InfiniteScroll.sentinel && !InfiniteScroll.sentinel.isConnected) InfiniteScroll.recoverList();
+        else InfiniteScroll.syncViewportRoute();
     }
 
     function handlePreviewKeyNavigation(e) {
@@ -454,13 +487,15 @@
 
     const Bootstrap = {
         runSyncPhase() {
-            bindPreviewOwnership();
-            initCoreUI();
-            initPageMetaFeatures();
-            initRouteWatcher();
-            initDynamicObservers();
-            bindGlobalInteractions();
-            void PageScopedMounts.init();
+            const step = Startup.step;
+            step('preview', bindPreviewOwnership);
+            step('observers', initDynamicObservers);
+            initCoreUI(step);
+            step('routes', initRouteWatcher);
+            step('list-tools', () => ListTools.start());
+            step('shortcuts', bindGlobalInteractions);
+            step('galleries', initPageMetaFeatures);
+            step('page-data', () => PageScopedMounts.init());
         },
 
         async runAsyncPhase() {
@@ -474,10 +509,19 @@
 
         async start() {
             console.log('[nHentai Pro] 正在启动...');
+            const boot = typeof Startup === 'undefined' ? null : Startup;
+            boot?.setPhase('storage');
             await GMCompat.init();
+            boot?.setPhase('config');
             Config.load();
+            boot?.configure(GMCompat.capabilities.storage, GMCompat.failedReadCount,
+                getSettingsLanguage() === 'en', !GMCompat.capabilities.menuCommand || Config.get('showPageSettingsButton'),
+                Config.get('showLangDropDown'));
+            boot?.setPhase('ui');
             this.runSyncPhase();
+            boot?.setPhase('dictionary');
             await this.runAsyncPhase();
+            boot?.setPhase('ready');
         }
     };
 
@@ -485,6 +529,9 @@
         await Bootstrap.start();
     }
 
-    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', main);
-    else main();
+    Startup.bind(main, restorePageUI);
+    } catch (error) {
+        Startup.fail('modules', error);
+        throw error;
+    }
 })();

@@ -421,6 +421,7 @@
                 filters?.suppressAutoRefill?.(gallery);
             }
             const language = !showAllLangs && !resolveGalleryLanguageMatch(gallery, langIds);
+            if (filters) filters.setLanguageHidden?.(gallery, language);
             // 账号屏蔽独立保留。其余原因只写一次，预取和空页判断共享最终结果。
             setGalleryClass(gallery, GALLERY_STATE_CLASSES.hidden, blocked || filtered || language);
         });

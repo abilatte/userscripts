@@ -249,7 +249,17 @@
             function syncVisibleBlur() {
                 if (!document.hidden) syncBlur();
             }
-            head.append(heading, blur.label);
+            session.compact ??= typeof matchMedia === 'function' && matchMedia('(max-width: 650px)').matches;
+            const compact = button('compact', en ? 'Compact' : '紧凑', () => {
+                session.compact = !session.compact;
+                syncLayout();
+            });
+            function syncLayout() {
+                root.classList.toggle('nh-compact', session.compact);
+                compact.setAttribute('aria-pressed', String(session.compact));
+            }
+            syncLayout();
+            head.append(heading, compact, blur.label);
 
             const sync = typeof GitHubSync !== 'undefined' ? GitHubSync : null;
             const syncBar = element('div', 'nh-block-sync');
@@ -344,7 +354,8 @@
             const reveal = toggle('reveal', tr('blocklist_reveal_toggle'), GalleryBlocklist.isRevealed(),
                 enabled => GalleryBlocklist.setReveal(enabled));
             function syncReveal() {
-                reveal.input.disabled = !document.querySelector('.gallery.nh-gallery-blocked');
+                reveal.input.disabled = !GalleryBlocklist.isRevealed() && !(typeof GalleryFilters !== 'undefined' && GalleryFilters.canReveal
+                    ? GalleryFilters.canReveal() : document.querySelector('.gallery.nh-gallery-blocked'));
                 reveal.input.checked = GalleryBlocklist.isRevealed();
             }
             const file = element('input');
@@ -420,7 +431,7 @@
             pager.append(prev, status, next, jump);
             syncMore();
             empty.hidden = pager.hidden = batch.hidden = true;
-            root.replaceChildren(head, syncBar, tools, batch, actions, confirm, info, grid, empty, pager);
+            root.replaceChildren(head, syncBar, tools, actions, confirm, info, grid, empty, pager, batch);
 
             function makeCard(item, previous) {
                 const { id, title, blockedAt } = item;
@@ -696,7 +707,7 @@
                 unsubscribe();
                 cards.clear();
                 root.replaceChildren();
-                root.classList.remove('nh-block-panel', 'is-cover-blurred');
+                root.classList.remove('nh-block-panel', 'is-cover-blurred', 'nh-compact');
                 mounted = null;
             }
 

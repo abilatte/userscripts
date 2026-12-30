@@ -161,3 +161,26 @@ ul.menu.left[data-nh-nav-layout="drawer"] #nh-library-nav-btn { width: 100%; min
 @media (max-height: 460px) {
     .nh-library-panel > .nh-library-list { flex: none; height: 50dvh; }
 }
+
+#nh-library-overlay .nh-library-clear[hidden],
+.nh-library-note-editor[hidden] { display: none; }
+.nh-library-bookmark-line, .nh-library-note-editor {
+    display: flex; align-items: center; gap: 6px; margin-top: 6px;
+}
+#nh-library-overlay .nh-library-jump { min-width: 76px; color: #ffd479; background: #f0bd4b14; }
+#nh-library-overlay .nh-library-edit {
+    flex: 1; justify-content: start; text-align: left; white-space: normal;
+    height: auto; min-height: 38px; overflow-wrap: anywhere; color: #e7e7ed;
+}
+#nh-library-overlay .nh-library-note-value {
+    min-width: 0; flex: 1; padding: 8px; font-size: 16px; color: white;
+    background: #18181b; border: 1px solid #555; border-radius: 6px;
+}
+@media(max-width: 560px) {
+    #nh-library-overlay .nh-library-tab { flex: 1; flex-direction: column; height: 58px; gap: 2px; }
+    .nh-library-card:has(.nh-library-bookmark-line) { display: flex; align-items: flex-start; gap: 8px; }
+    .nh-library-card:has(.nh-library-bookmark-line) .nh-library-cover { width: 52px; }
+    .nh-library-note-editor { flex-wrap: wrap; }
+    #nh-library-overlay .nh-library-note-value { flex-basis: 100%; }
+    #nh-library-overlay :is(.nh-library-jump,.nh-library-edit) { min-height: 44px; }
+}

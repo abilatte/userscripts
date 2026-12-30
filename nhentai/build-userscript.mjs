@@ -1,11 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 
 const rootDir = process.cwd();
 
 const sourceFiles = [
   'src/entry/header.js',
   'src/entry/open.js',
+  'src/entry/startup.js',
   'src/modules/gm-compat.js',
   'src/modules/reader-policy.js',
   'src/modules/config-foundation.js',
@@ -64,6 +66,8 @@ const sourceFiles = [
   'src/modules/github-sync-data.js',
   'src/modules/github-sync-state.js',
   'src/modules/github-sync.js',
+  'src/modules/list-tools.js',
+  'src/modules/experience.js',
   'src/modules/bootstrap.js',
 ];
 
@@ -93,12 +97,14 @@ function compileSource(relativePath) {
   return '    const ' + name + 'Css = `\n' + css + '`;';
 }
 
-const output = sourceFiles
+const combined = sourceFiles
   .map(compileSource)
   .join('\n')
   .replace(/\n{3,}/g, '\n\n')
   .split(VERSION_TOKEN)
   .join(version);
+const buildId = createHash('sha256').update(combined).digest('hex').slice(0, 10);
+const output = combined.replaceAll('__NH_BUILD_ID__', buildId);
 
 if (process.argv.includes('--check')) {
   if (readSourceFile(outputFile) !== output) throw new Error('产物与源码不一致，请核对差异后重新构建');

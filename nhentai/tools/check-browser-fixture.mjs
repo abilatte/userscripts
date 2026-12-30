@@ -170,7 +170,11 @@ function install(gm4) {
                 });
                 return Response.json({ result, num_pages:7 });
             }
+            if (route === '/api/v2/favorites' && url.searchParams.get('sort') === 'date') {
+                return Response.json({error:'invalid sort'}, {status:400});
+            }
             if (route === '/api/v2/favorites' && url.searchParams.get('page') === '2') {
+                stats.favoriteQuery = url.search;
                 stats.attempts.push(performance.now());
                 if (stats.attempts.length === 1) return Response.json({}, {
                     status:429, headers:stats.holdFavorites ? {'Retry-After':'2'} : {}
@@ -287,7 +291,7 @@ function install(gm4) {
 }
 
 // Runs in the browser. The optional driver supplies real pointer drags, PNG capture and CDP GC.
-export async function exercise() {
+export async function exercise(expectedVersion) {
     const $ = s => document.querySelector(s);
     const all = s => [...document.querySelectorAll(s)];
     const sleep = ms => new Promise(resolve => setTimeout(resolve,ms));
@@ -383,6 +387,30 @@ export async function exercise() {
     const first = $('.gallery');
     const original = $('.cover img').src;
     const cfg = '#nh-web-settings-btn a';
+    const baseStyle = $('style[data-nh-style-key="critical-base"]');
+    baseStyle.remove();
+    for (const n of all('nav .nh-nav-item')) n.remove();
+    window.dispatchEvent(new Event('pageshow'));
+    document.dispatchEvent(new Event('visibilitychange'));
+    await wait(()=>baseStyle.isConnected && $(cfg) && $('#nh-library-nav-btn') && $('#nh-lang-filter'), 'resume UI');
+    check(all('nav .nh-nav-item').length===3 && all('style[data-nh-style-key="critical-base"]').length===1,
+        'single navigation and styles after resume');
+    click('.nh-filter-toggle');
+    const laterFilter = $('#nh-filter-panel input[type=checkbox]');
+    laterFilter.click();
+    await wait(()=>!$('.nh-filter-empty').hidden,'empty after filter');
+    check(!$('.nh-filter-reasons').hidden && $('.nh-filter-empty').textContent.includes('已检查')
+        && $('.nh-filter-reasons').textContent.includes('稍后阅读'), 'empty explanation and first reason');
+    $('.nh-preset-tools input').value='待看';
+    click('.nh-preset-save');
+    await wait(()=>$('.nh-preset-tools select').value==='待看','preset saved');
+    click('.nh-filter-reset');
+    check($('.nh-filter-empty').hidden && !laterFilter.checked,'clear transient filters');
+    click('.nh-preset-use');
+    await wait(()=>!$('.nh-filter-empty').hidden && laterFilter.checked,'preset reapplied');
+    check(JSON.parse(lab.gm.nh_filter_presets_v1)[0].later,'named preset persisted');
+    click('.nh-filter-reset');
+    if(!$('#nh-filter-panel').hidden) click('.nh-filter-toggle');
     const historySnapshot = () => JSON.stringify([location.href, history.length, history.state,
         lab.historyCalls.length, lab.popstateCount, document.documentElement.dataset.siteReset]);
     const settingsHistory = historySnapshot();
@@ -392,7 +420,7 @@ export async function exercise() {
     await shot('settings');
     const bounds=$('#nh-settings-modal').getBoundingClientRect();
     check(bounds.width<=(mobile?390:761) && bounds.bottom<=innerHeight+1 && bounds.top>=0,'settings bounds');
-    check($('#nh-settings-modal .version').textContent==='v3.1.0','version');
+    check(expectedVersion && $('#nh-settings-modal .version').textContent==='v'+expectedVersion,'version');
     const settingsTabs = ['browse','reading','blocklist','translate','search','data'];
     check(all('.nh-tab-btn').map(tab=>tab.dataset.tab).join()===settingsTabs.join(),'six settings tabs in order');
     const originalLanguage=JSON.parse(lab.gm.user_settings).settingsLanguage;
@@ -540,6 +568,12 @@ export async function exercise() {
         && $('#nh-gh-sync-token').type==='password' && all('.nh-gh-sync-scopes input').length===5
         && $('#nh-gh-sync-now').disabled,'cloud sync opt-in and empty token');
     const secret=$('#cfg-api-key');
+    check(all('.nh-data-fold').length===6 && !$('.nh-data-fold[open]') && $('.nh-build-badge small').textContent.match(/^[a-f0-9]{8,}$/i), 'compact data and build ID');
+    click('.nh-diag-refresh');
+    const bootReport=$('.nh-safe-report').textContent;
+    check(bootReport.includes('已注入') && bootReport.includes('启动触发') && bootReport.includes('1 / 1 / 1')
+        && !bootReport.includes(location.hostname) && !$('#nh-startup-btn'),'current tab startup diagnostics');
+    secret.closest('details').querySelector('summary').click();
     const protectedField=()=>{
         const css=getComputedStyle(secret);
         return css.appearance==='none' && css.backgroundColor==='rgba(0, 0, 0, 0.28)'
@@ -618,6 +652,20 @@ export async function exercise() {
     $('.nh-lang-btn').focus();
     key('ArrowDown');
     check(document.activeElement.matches('.nh-lang-item'),'filter keyboard');
+    if (mobile) {
+        const drawer = $('nav .collapse');
+        const extra = document.createElement('li');
+        extra.style.height = '380px';
+        drawer.querySelector('.menu.right').prepend(extra);
+        const last = drawer.querySelector('.menu.right li:last-child a');
+        drawer.scrollTop = drawer.scrollHeight;
+        const rect = last.getBoundingClientRect();
+        check(drawer.scrollTop>0 && getComputedStyle(drawer).overflowY==='auto'
+            && rect.bottom<=innerHeight+1 && rect.top>=drawer.getBoundingClientRect().top,
+            'long language drawer can reach last account entry');
+        extra.remove();
+        drawer.scrollTop = 0;
+    }
     const englishFilter=all('.nh-lang-item')[1];
     englishFilter.click();
     check(all('.nh-lang-item[aria-checked=true]').length===2 && document.activeElement===all('.nh-lang-item')[1],
@@ -649,6 +697,42 @@ export async function exercise() {
     search('星空新输入');
     stale.click();
     check(input.value==='星空新输入','stale click preserves typing');
+    let nativeKeys = 0;
+    const siteKeys = e => {
+        nativeKeys++;
+        if (e.key === 'Enter') input.value = 'title:"星空"';
+    };
+    input.addEventListener('keydown', siteKeys);
+    search('星空');
+    await wait(()=>$('.nh-helper-suggestion-item'),'keyboard suggestions');
+    key('ArrowDown', input);
+    key('Enter', input);
+    check(nativeKeys===0 && input.value==='tags:"sky" ', 'only visible list handles arrows and Enter');
+    input.removeEventListener('keydown',siteKeys);
+    search('星空');
+    await wait(()=>$('.nh-helper-suggestion-item'),'caret suggestions');
+    const originalRow = $('.nh-helper-suggestion-item');
+    input.setSelectionRange(1,1);
+    await wait(()=>!originalRow.isConnected && $('.nh-helper-suggestion-item'),'refresh after caret movement');
+    check(input.value==='星空','caret movement preserves input');
+    all('.nh-helper-suggestion-item').find(n=>n.textContent.includes('星空')).click();
+    check(input.value==='tags:"sky" ', 'completion inside matching token consumes its suffix');
+    input.click();
+    const shortcuts=all('.nh-quick-scroll button');
+    check(input.form.classList.contains('nh-quick-open') && shortcuts[0].textContent==='语言'
+        && shortcuts[1].textContent==='页数' && shortcuts.slice(0,2).every(b=>b.offsetWidth && b.scrollWidth<=b.clientWidth+1),
+        'reopen quick conditions with pinned language and pages');
+    click('.nh-quick-more');
+    check(shortcuts.every(b=>b.offsetWidth && b.getBoundingClientRect().right<=innerWidth+1),'all quick conditions fit expanded menu');
+    click('.nh-quick-more');
+    const exclude = $('#nh-helper-quick-tags [aria-pressed]');
+    exclude.click();
+    exclude.focus();
+    check(exclude.ariaPressed==='true','focus inside quick bar keeps exclusion');
+    const outside = first.querySelector('.cover');
+    outside.focus({preventScroll:true});
+    check(document.activeElement===outside && exclude.ariaPressed==='false'
+        && !input.form.classList.contains('nh-quick-open'),'leaving form resets exclusion');
     official.remove();
     const head = 'star ma -star   ma';
     search(head + ' pages:>30');
@@ -773,6 +857,33 @@ export async function exercise() {
     await mode('inline');
     click('.hotzone-right');
     await wait(()=>$('.cover img').src!==original,'inline');
+    // 实站收藏按钮位于封面链接的兄弟层中，内联预览右侧的热区不能截走点击。
+    const overlayButton = document.createElement('div');
+    overlayButton.className='card-overlay';
+    overlayButton.style.cssText='position:absolute;right:6px;top:6px';
+    overlayButton.innerHTML='<button class="fb-remove" style="width:28px;height:26px">×</button>';
+    const styleForOverlay = document.createElement('style');
+    styleForOverlay.textContent='.card-overlay { z-index:1 }';
+    document.head.append(styleForOverlay);
+    first.append(overlayButton);
+    const oldTop=scrollY;
+    first.scrollIntoView({block:'center',behavior:'instant'});
+    const hit=(node,x=.5,y=.5)=>{
+        const r=node.getBoundingClientRect();
+        return node.contains(document.elementFromPoint(r.left+x*r.width,r.top+y*r.height));
+    };
+    check(first.classList.contains('is-previewing') && [.1,.5,.9].every(x=>hit(overlayButton.firstChild,x))
+        && hit(first.querySelector('.hotzone-right'),.5,.65), 'native favorite control and adjacent preview both clickable');
+    overlayButton.remove();
+    styleForOverlay.remove();
+    const addedRemove=document.createElement('button');
+    addedRemove.className='remove-button nh-unfavorite';
+    first.append(addedRemove);
+    check([.1,.5,.9].every(y=>hit(addedRemove,.5,y)) && hit(first.querySelector('.hotzone-right'),.5,.65)
+        && addedRemove.getBoundingClientRect().bottom < first.querySelector('.seek-container').getBoundingClientRect().top,
+        'appended favorite control stays above preview without blocking the seek bar');
+    addedRemove.remove();
+    scrollTo({top:oldTop,behavior:'instant'});
     await mode('hover');
     check($('.cover img').src===original && !$(launch),'restore cover');
     if(!mobile && matchMedia('(hover:hover) and (pointer:fine)').matches) {
@@ -837,7 +948,7 @@ export async function exercise() {
         && ['fit','autoscroll','fullscreen','adjust'].every(k=>actionRow.querySelector('.nh-reading-'+k)),
         'one reader control set');
     if(mobile){
-        check(!header.offsetHeight && actionRow.firstElementChild===closeButton && rowFits()
+        check(header.offsetHeight && header.contains(readerTitle) && header.querySelector('.nh-reading-favorite > button').hidden && actionRow.firstElementChild===closeButton && rowFits()
             && nav.getBoundingClientRect().bottom<=actionRow.getBoundingClientRect().top,'portrait two rows');
         const buttons=visibleActions();
         check($('.nh-reading-fullscreen').hidden && buttons.length===4
@@ -847,7 +958,7 @@ export async function exercise() {
         await shot('reader-dock');
         if(driver){
             await resizeReader(844,390);
-            check(!header.offsetHeight && !$('.nh-reading-scrollbar').offsetWidth && singleRow()
+            check(header.offsetHeight && header.contains(readerTitle) && !$('.nh-reading-scrollbar').offsetWidth && singleRow()
                 && dock.offsetHeight===52 && buttons.every(b=>!b.querySelector('.nh-reading-short').offsetHeight
                     && b.getAttribute('aria-label')),'landscape single row');
             await shot('reader-landscape');
@@ -894,8 +1005,9 @@ export async function exercise() {
     choose('corner','toggle');
     await shot(mobile?'reader-adjust':'reader');
     if (mobile) {
-        check(!nav.offsetHeight && actionRow.offsetHeight && readerTitle.offsetHeight
-            && $('.nh-reading-adjustments').contains(readerTitle) && readerTitle.offsetHeight<=40,'portrait title and collapsed navigation');
+        await wait(()=>getComputedStyle(header).visibility==='hidden','portrait settings transition');
+        check(!nav.offsetHeight && actionRow.offsetHeight && getComputedStyle(header).visibility==='hidden'
+            && header.contains(readerTitle),'portrait settings keep title mounted and collapse navigation');
     } else {
         const edgeBox=$('.nh-reading-scrollbar').getBoundingClientRect();
         check(edgeBox.left>header.getBoundingClientRect().right && edgeBox.left>dock.getBoundingClientRect().right
@@ -1136,11 +1248,19 @@ export async function exercise() {
         for (let n=2; n<=6; n++) {
             if (grids().length < n-1 && !infinite.loading) click('#nh-infinite-sentinel');
             await wait(()=>grids().length === n-1 && !infinite.loading,'append page '+n);
-            check(new URL(location.href).searchParams.get('page') === String(n)
+            check(!new URL(location.href).searchParams.has('page')
+                && infinite.getPageNumberFromUrl(infinite.lastLoadedPageUrl) === n
                 && grids().at(-1).querySelectorAll('.gallery').length === 10,'real page '+n);
         }
-        check(lab.historyCalls.slice(writes).join(',') === Array(5).fill('replaceState').join(','),
-            'native history spy sees all five pagination writes');
+        check(lab.historyCalls.length === writes,'prefetch keeps the visible first page');
+        for (const [index, expected] of [[2,'4'],[1,'3']]) {
+            grids()[index].scrollIntoView({block:'start',behavior:'instant'});
+            await wait(()=>new URL(location.href).searchParams.get('page')===expected,'visible page '+expected);
+        }
+        window.scrollTo({top:0,behavior:'instant'});
+        await wait(()=>!location.search,'back to first page');
+        check(lab.historyCalls.slice(writes).join(',') === Array(3).fill('replaceState').join(',')
+            && infinite.loadedUrls.size===5 && grids().length===5, 'viewport history preserves all five appended pages');
         const card = grids()[2].querySelector('.gallery');
         await wait(()=>card.querySelector(launch),'deep preview trigger');
         card.scrollIntoView({block:'center', behavior:'instant'});
@@ -1261,9 +1381,13 @@ export async function exercise() {
     await open();
     click('.nh-light-read');
     await wait(()=>$(reader) && !$(modal),'favorites reader');
+    const heart=$('.nh-reading-topbar .nh-reading-favorite button');
+    check(heart && !heart.hidden && heart.offsetWidth>=(mobile?44:1)
+        && (!mobile || heart.offsetHeight>=44) && heart.getBoundingClientRect().right<=innerWidth,'account favorite visible in reader title row');
     const readerUrl=location.href, readerState=JSON.stringify(history.state);
     lab.releaseFavorites();
     await wait(()=>$('a.cover[href$="/g/777/"]'),'favorites pagination');
+    check(lab.favoriteQuery==='?page=2','default favorites parameters');
     check(location.href===readerUrl && JSON.stringify(history.state)===readerState,'pagination preserves reader history');
     await close();
     check(location.href===readerUrl,'favorites back stack');
@@ -1283,6 +1407,77 @@ export async function exercise() {
     removeFavorite.click();
     await wait(()=>!appended.isConnected,'favorite removed');
     check(lab.removals===2 && !!$('a.cover[href="/g/101/"]'),'remove only selected favorite');
+    {
+        const pager = content.querySelector('.pagination');
+        const oldGrid = content.querySelector('.index-container[data-nh-infinite-appended]');
+        const list = lab.infinite;
+        check(pager && !pager.offsetHeight && oldGrid && !list.nextUrl, 'keep native favorites pager without repeating the last page');
+        check(list.getListKey('/user/favorites/?sort=favorited&page=2')===list.getListKey('/user/favorites'),
+            'canonical default favorites link');
+        lab.holdFavorites=false;
+        $('#favcontainer').style.height='220vh';
+        window.scrollTo(0,0);
+        history.pushState({},'', '/user/favorites?sort=newest');
+        await wait(()=>!oldGrid.isConnected && list.currentListKey===list.getListKey(),'clear previous favorites page before pager refresh');
+        check(pager.isConnected && !list.nextUrl && !list.loadedUrls.size,'ignore stale sort while waiting for new favorites');
+        pager.querySelector('.next').href='/user/favorites/?sort=newest&page=2';
+        await wait(()=>list.nextUrl && !$('#nh-infinite-sentinel')?.disabled, 'recover reused favorites pager');
+        click('#nh-infinite-sentinel');
+        await wait(()=>$('a.cover[href$="/g/777/"]'),'new sort favorites pagination');
+        check(lab.favoriteQuery==='?sort=newest&page=2' && lab.attempts.length===3,'reuse updated sort exactly once');
+        $('#favcontainer').style.height='190px';
+    }
+    await open();
+    click('.nh-light-read');
+    await wait(()=>$('.nh-reading-bookmark') && !$('.nh-reading-bookmark').hidden,'page bookmark ready');
+    jumpTo(37);
+    await wait(()=>readPage()===37,'choose bookmark target page');
+    const markedPage=readPage();
+    click('.nh-reading-bookmark');
+    await wait(()=>$('.nh-reading-bookmark').getAttribute('aria-pressed')==='true','bookmark added');
+    jumpTo(15);
+    await wait(()=>readPage()===15,'move away from bookmark');
+    await close();
+    click('#nh-library-nav-btn');
+    await wait(()=>$('#nh-library-tab-bookmarks') && !$('.nh-library-search').disabled,'library ready');
+    click('#nh-library-tab-bookmarks');
+    await wait(()=>$('.nh-library-edit'),'bookmark group');
+    check($('.nh-library-clear').hidden && $('.nh-library-jump').textContent.includes(markedPage),'bookmark page offered without bulk clear');
+    click('.nh-library-edit');
+    $('.nh-library-note-value').value='QA-定位';
+    click('.nh-library-note-save');
+    await wait(()=>$('.nh-library-edit')?.textContent==='QA-定位','note saved');
+    const query=$('.nh-library-search');
+    query.value='no such note'; query.dispatchEvent(new Event('input'));
+    check(!$('.nh-library-jump'),'bookmark hides on mismatch');
+    query.value='qa-定位'; query.dispatchEvent(new Event('input'));
+    check($('.nh-library-jump') && $('.nh-library-edit').textContent==='QA-定位','find by note');
+    click('.nh-library-jump');
+    await wait(()=>$(reader) && !$('#nh-library-overlay'),'bookmark jump to reader');
+    check(readPage()===markedPage,'bookmark jump position');
+    const oldScroller=$('.nh-reading-scroller');
+    jumpTo(84);
+    await close();
+    oldScroller.dispatchEvent(new Event('scroll'));
+    check(!lab.errors.length && !$(reader),'late scroll from retired reader ignored');
+    const anchor = $('a.cover[href="/g/101/"]');
+    anchor.addEventListener('click', event=>event.preventDefault(), {once:true});
+    anchor.click();
+    window.dispatchEvent(new PageTransitionEvent('pageshow',{persisted:true}));
+    await wait(()=>!$('.nh-return-book').hidden && document.activeElement===anchor,'restore cached gallery');
+    click('.nh-return-book');
+    check($('.nh-return-book').hidden && anchor.closest('.gallery').classList.contains('nh-returned-card'),'locate previous card');
+    click('.nh-block-gallery-btn');
+    if($('#nh-filter-panel').hidden) click('.nh-filter-toggle');
+    click('.nh-filter-manage');
+    await wait(()=>$('.nh-block-restore'),'block manager ready');
+    check(!$('#nh-settings-save').offsetHeight && $('.nh-block-done').offsetWidth &&
+        (!mobile || $('.nh-block-panel').classList.contains('nh-compact') && $('.nh-block-restore').getBoundingClientRect().bottom<innerHeight),
+        'dedicated block manager with immediate save and reachable restore');
+    click('.nh-block-restore');
+    await wait(()=>!$('.nh-block-card'),'removed local block');
+    click('.nh-block-done');
+    check(!$('#nh-settings-modal'),'close local manager');
     check(lab.githubRequests===0,'disabled sync made no GitHub requests');
     check(!lab.errors.length,'no page errors');
     return result;

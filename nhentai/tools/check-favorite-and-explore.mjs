@@ -1063,6 +1063,17 @@ for (const recovery of ['remove', 'add', 'sync', 'alreadyRemoved', 'offline']) {
     body.append(button);
     env.ensureQuickBlacklistButton({ nextElementSibling: button }, { id: tagId, name: 'tag' });
     const click = () => env.handleQuickBlacklistToggle({ ...clickEvent, currentTarget: button });
+    if (recovery === 'add') {
+        const before = calls.length;
+        let confirmations = 0;
+        window.confirm = () => { confirmations++; return false; };
+        await click();
+        assert.equal(confirmations, 1);
+        assert.equal(calls.length, before);
+        assert.equal(button.dataset.blacklisted, 'false');
+        window.confirm = () => true;
+        console.log('[PASS] 取消账号标签屏蔽不会发送账号请求或改变按钮状态');
+    }
     const owner = env.currentPageSession();
     respond({}, 401);
     if (recovery === 'sync') await site.syncFromApi();
@@ -1219,6 +1230,31 @@ function paginationFixture(path = '/list/') {
     return { ...f, root, errors, handleLoadError };
 }
 
+for (const [sort, prefix] of [
+    ['', ''], ['favorited', ''], ['date', ''], ['invalid', ''],
+    ['newest', 'sort=newest&'], ['oldest', 'sort=oldest&'], ['popular', 'sort=popular&']
+]) {
+    const { env, location, login, respond, calls, scroll } = paginationFixture('/user/favorites/');
+    login();
+    const query = sort === 'newest' ? 'q=a%20b%26%2B%23&' : '';
+    const params = query + (sort ? 'sort=' + sort + '&' : '');
+    location.search = '?' + params + 'page=1';
+    const resolver = vm.runInContext('PageMetaResolver', env);
+    const context = resolver.getContext();
+    assert.equal(context.sort, prefix ? sort : 'favorited');
+    respond({ id: 7 });
+    respond({ result: [{ id: 101 }], num_pages: 3 });
+    await resolver.fetchPageEntries(context);
+    respond({ result: [{ id: 202 }], num_pages: 3 });
+    const page = await scroll.fetchNextPageViaApi('/user/favorites/?' + params + 'page=2');
+    assert.equal(page.entries[0].id, 202);
+    assert.deepEqual(calls.map(c => c.endpoint), [
+        identity, origin + '/api/v2/favorites?' + query + prefix + 'page=1',
+        origin + '/api/v2/favorites?' + query + prefix + 'page=2'
+    ]);
+}
+console.log('[PASS] 收藏首屏与翻页共用站点排序规则，保留搜索词并兼容旧版 date 链接');
+
 for (const recovery of ['same', 'rotated', 'other']) {
     const { login, doc, env, scroll, root, calls, errors, respond, service, toasts } = paginationFixture('/user/favorites/');
     login();
@@ -1239,7 +1275,7 @@ for (const recovery of ['same', 'rotated', 'other']) {
     respond({ id: recovery === 'other' ? 8 : 7 });
     if (recovery !== 'other') respond(null, 204);
     await button.onclick(clickEvent);
-    const expected = [[identity, 'GET'], [origin + '/api/v2/favorites?q=&sort=date&page=2', 'GET'],
+    const expected = [[identity, 'GET'], [origin + '/api/v2/favorites?page=2', 'GET'],
         [url(777), 'DELETE'], [identity, 'GET']];
     if (recovery === 'other') {
         assert.ok(env.currentPageSession().accountEpoch > owner.accountEpoch);
@@ -1385,7 +1421,7 @@ console.log('[PASS] 收藏分页身份冲突、发送前切号或校验失败时
     late.resolve(Response.json({ result: [{ id: 777, blacklisted: false }] }));
     await loading;
     assert.ok(errors[0].accountChanged);
-    assert.deepEqual(calls.map(c => c.endpoint), [identity, origin + '/api/v2/favorites?q=&sort=date&page=2']);
+    assert.deepEqual(calls.map(c => c.endpoint), [identity, origin + '/api/v2/favorites?page=2']);
     assert.equal(root.childElementCount, 0);
     assert.equal(cache.size, 0);
     console.log('[PASS] 私人分页响应返回时再验会话，迟到结果不能缓存、挂载或触发 HTML 回退');
@@ -1419,7 +1455,7 @@ for (const switched of [true, false]) {
             [url(777), 'DELETE'], [identity, 'GET'], [url(777), 'DELETE']
         ]);
     }
-    assert.deepEqual(calls.slice(0, 3).map(c => c.endpoint), [identity, origin + '/api/v2/favorites?q=&sort=date&page=2', identity]);
+    assert.deepEqual(calls.slice(0, 3).map(c => c.endpoint), [identity, origin + '/api/v2/favorites?page=2', identity]);
 }
 console.log('[PASS] 无令牌账号 42 追加取消写前逐次验主，403 重试 204 仅移除目标，切号后旧卡片零 DELETE');
 
